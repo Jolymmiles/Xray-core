@@ -383,6 +383,18 @@ guard it.
   start; and a connection whose reader pauses before the client's first
   credit loses the limit for good, even under it.
   `transport/internet/splithttp/BASELINE.md` has all three under "Limits".
+  On a connection whose client returns credit in small steps the limit
+  stays when downloads get stuck: the guard fires per stream, a download
+  that returned no credit over a whole guard round is parked out of the
+  budget until its own credit comes back, and what the client holds stays
+  within the budget plus three of its stream windows however many readers
+  stop. Parked downloads are raised in turn towards where their reader
+  returns credit, downloads that ended unread keep their body in that bound
+  until the client returns its connection credit, and guard rounds that give
+  nothing back off to 5s. Covered by `h2flow_quiet_downloads_test.go`,
+  `h2flow_matrix_model_test.go` (Chromium with and without its 5s credit
+  timer, Firefox and Go readers over 21 scenarios),
+  `h2flow_mixed_credit_test.go` and `h2flow_ended_bodies_test.go`.
   `transport/internet/splithttp/BASELINE.md` holds its benchmarks and gates.
   Covered by the `h2flow*_test.go` tests and
   `common/singmux/xhttp_flow_verify_integration_test.go`.
