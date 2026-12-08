@@ -383,6 +383,32 @@ guard it.
   start; and a connection whose reader pauses before the client's first
   credit loses the limit for good, even under it.
   `transport/internet/splithttp/BASELINE.md` has all three under "Limits".
+  On a connection whose client returns credit in small steps the limit
+  stays when downloads get stuck: the guard fires per stream, a download
+  that returned no credit over a whole guard round is parked out of the
+  budget until its own credit comes back, and what the client holds stays
+  within the budget plus three of its stream windows however many readers
+  stop. Parked downloads are raised in turn towards where their reader
+  returns credit, downloads that ended unread keep their body in that bound
+  until the client returns its connection credit, and guard rounds that give
+  nothing back off to 5s. Covered by `h2flow_quiet_downloads_test.go`,
+  `h2flow_matrix_model_test.go` (Chromium with and without its 5s credit
+  timer, Firefox and Go readers over 21 scenarios),
+  `h2flow_mixed_credit_test.go` and `h2flow_ended_bodies_test.go`.
+  A client that credits as it reads (four stream credits in a row under
+  64 KiB, each within 1s of the last, and none of 256 KiB or more, as
+  Go's x/net) holds what it holds unread: it gets no reserve, raises or
+  trickles for stopped downloads, and holds three budgets at most a
+  connection (or the budget and one of its stream windows up to 6 MiB,
+  Chromium's, where that is more). Readers keep the whole budget while stopped downloads hold up to
+  two, less from two to three, a frame at three. Only a download that
+  made such a run itself is stopped without raises, and it still gets a
+  frame in its trickle rounds: credits are told by when they arrive, and
+  Chromium's 5s timer credits delivered together after a stall look like
+  a run, while its timer credits again only at a read. A credit of
+  256 KiB or more brings the stopped downloads back to the guard. Covered
+  by `h2flow_small_step_test.go` and the batched-timer cases in
+  `h2flow_matrix_model_test.go`.
   `transport/internet/splithttp/BASELINE.md` holds its benchmarks and gates.
   Covered by the `h2flow*_test.go` tests and
   `common/singmux/xhttp_flow_verify_integration_test.go`.

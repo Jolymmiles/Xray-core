@@ -157,7 +157,11 @@ func downCountersAgree(c *flowConn) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var open, forwarded, sent, returned int64
+	parked := 0
 	for _, s := range c.streams {
+		if s.down.parked {
+			parked++
+		}
 		if !s.serverDone {
 			open++
 			forwarded += s.downForwarded
@@ -168,6 +172,9 @@ func downCountersAgree(c *flowConn) error {
 	if open != c.downOpen || forwarded != c.downOpenForwarded || sent != c.downOpenSent || returned != c.downOpenReturned {
 		return fmt.Errorf("unfinished streams: %d forwarded %d sent %d returned %d, the connection counts %d forwarded %d sent %d returned %d",
 			open, forwarded, sent, returned, c.downOpen, c.downOpenForwarded, c.downOpenSent, c.downOpenReturned)
+	}
+	if parked != c.downParked {
+		return fmt.Errorf("%d streams parked, the connection counts %d", parked, c.downParked)
 	}
 	return nil
 }
