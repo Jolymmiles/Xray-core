@@ -392,11 +392,18 @@ guard it.
   payload holds ends sniffing at once, where sniffing waited out its 200 ms
   window.
   The writers send no more than older readers take: the Mux.Cool writer drops
-  a packet above `buf.Size`, where upstream's frames it; the Trojan writer
-  sends up to 8192 bytes, where upstream's fails with `ErrBufferFull` from
-  8182 bytes to an IPv4 address, and drops a longer datagram; the Shadowsocks
-  2022 writer drops a datagram too large for a packet, where upstream's ends
-  the session. The VLESS, VMess and XUDP writers already dropped what they
+  a packet above `buf.Size`, where upstream's frames it. The frame that opens
+  a UDP session names its target, and the server sends that frame's packet
+  there: when the Mux.Cool or XUDP writer dropped the session's first packet
+  and the next goes to another address, the opening frame takes that
+  packet's address, where it went to the dropped packet's target (upstream's
+  XUDP writer does so after an empty or oversized first datagram). Without a
+  drop, or for a packet to the dropped one's address, the target stays, so a
+  domain that sniffing or FakeDNS put there still opens the session. The
+  Trojan writer sends up to 8192 bytes, where upstream's fails with
+  `ErrBufferFull` from 8182 bytes to an IPv4 address, and drops a longer
+  datagram; the Shadowsocks 2022 writer drops a datagram too large for a
+  packet, where upstream's ends the session. The VLESS, VMess and XUDP writers already dropped what they
   cannot frame, but with global padding the VMess writer took the chunk's
   padding length from the stream it shares with the size mask before it
   dropped the datagram, and the peer, which takes one per chunk it receives,
@@ -458,10 +465,15 @@ guard it.
   `TestPacketWriterSendsWhatReadersTake` (`proxy/trojan`),
   `TestPacketReaderKeepsLargePacketsWhole`,
   `TestPacketReaderTakesMemoryAsThePacketArrives`,
-  `TestServerWorkerKeepsLargePacketsWhole` and
-  `TestWriterDropsPacketsOlderReadersRefuse` (`common/mux`),
-  `TestPacketReaderKeepsLargePacketsWhole` and
-  `TestPacketReaderTakesMemoryAsThePacketArrives` (`common/xudp`),
+  `TestServerWorkerKeepsLargePacketsWhole`,
+  `TestWriterDropsPacketsOlderReadersRefuse`,
+  `TestWriterSendsThePacketAfterADroppedFirstOneToItsDestination` and
+  `TestWriterKeepsTheSessionTargetForThePacketsOfItsAddress` (`common/mux`),
+  `TestPacketReaderKeepsLargePacketsWhole`,
+  `TestPacketReaderTakesMemoryAsThePacketArrives`,
+  `TestPacketWriterSendsTheDatagramAfterASkippedFirstOneToItsDestination` and
+  `TestPacketWriterKeepsTheSessionTargetForTheDatagramsOfItsAddress`
+  (`common/xudp`),
   `TestCachedReaderLendsAFirstDatagramLongerThanThePayload` and
   `TestSniffJudgesAFirstDatagramLongerThanThePayload` (`app/dispatcher`),
   `TestUDPWriterDropsDatagramsTooLargeForAPacket`,
