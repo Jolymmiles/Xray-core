@@ -42,6 +42,9 @@ type Writer struct {
 	transferType protocol.TransferType
 	globalID     [8]byte
 	inbound      *session.Inbound
+	// dropped is the address of the first packet the writer dropped before
+	// the session opened, the one dest stands for.
+	dropped *net.Destination
 }
 
 func NewWriter(id uint16, dest net.Destination, writer buf.Writer, transferType protocol.TransferType, globalID [8]byte, inbound *session.Inbound) *Writer {
@@ -113,6 +116,16 @@ func writeMetaWithFrame(writer buf.Writer, meta FrameMetadata, data buf.MultiBuf
 func (w *Writer) writeData(mb buf.MultiBuffer) error {
 	meta := w.getNextFrameMeta()
 	meta.Option.Set(OptionData)
+	// The server sends the packet of the frame that opens the session to the
+	// frame's target, which stands for the session's first packet. When that
+	// packet was dropped and this one goes elsewhere, the frame takes this
+	// packet's address. Otherwise the target stays, even where it is not the
+	// packet's address: sniffing's destOverride and FakeDNS put a domain there.
+	if meta.SessionStatus == SessionStatusNew && w.dropped != nil && len(mb) == 1 && mb[0].UDP != nil &&
+		!sameDestination(*mb[0].UDP, *w.dropped) {
+		meta.Target.Address = mb[0].UDP.Address
+		meta.Target.Port = mb[0].UDP.Port
+	}
 
 	return writeMetaWithFrame(w.writer, meta, mb)
 }
@@ -136,6 +149,7 @@ func (w *Writer) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				// An older Xray reader ends the connection on a packet
 				// above buf.Size, so the writer drops such a packet, as
 				// the XUDP writer drops its own.
+				w.noteDropped(b)
 				b.Release()
 				continue
 			}
@@ -147,6 +161,22 @@ func (w *Writer) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	}
 
 	return nil
+}
+
+// noteDropped records the address of a packet dropped before the session
+// opened, if it is the first such packet.
+func (w *Writer) noteDropped(b *buf.Buffer) {
+	if w.followup || w.dropped != nil || b.UDP == nil {
+		return
+	}
+	// b.UDP can point into b's pooled metadata, which the next packet reuses.
+	dropped := *b.UDP
+	dropped.Address = net.OwnedAddress(dropped.Address)
+	w.dropped = &dropped
+}
+
+func sameDestination(a, b net.Destination) bool {
+	return a.Network == b.Network && a.Port == b.Port && net.AddressEqual(a.Address, b.Address)
 }
 
 // Close implements common.Closable.

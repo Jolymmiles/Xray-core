@@ -198,3 +198,78 @@ func TestPacketReaderTakesMemoryAsThePacketArrives(t *testing.T) {
 		}
 	}
 }
+
+// The first packet of a session opens it on the server, and the server sends
+// it to the frame's target. When the writer drops the session's first packet,
+// the next one opens the session instead and must still reach its own
+// destination, not the one the session was dialed for, whether both arrive in
+// one write or in two.
+func TestWriterSendsThePacketAfterADroppedFirstOneToItsDestination(t *testing.T) {
+	dialed := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 53)
+	next := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 2}), 54)
+	for _, oneWrite := range []bool{true, false} {
+		var frames buf.MultiBufferContainer
+		writer := mux.NewWriter(1, dialed, &frames, protocol.TransferTypePacket, [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, nil)
+		large := buf.NewWithSize(9000)
+		large.Extend(9000)
+		large.UDP = &dialed
+		small := buf.New()
+		small.Extend(100)
+		small.UDP = &next
+		if oneWrite {
+			common.Must(writer.WriteMultiBuffer(buf.MultiBuffer{large, small}))
+		} else {
+			common.Must(writer.WriteMultiBuffer(buf.MultiBuffer{large}))
+			common.Must(writer.WriteMultiBuffer(buf.MultiBuffer{small}))
+		}
+
+		var meta mux.FrameMetadata
+		common.Must(meta.Unmarshal(&frames, false))
+		if meta.SessionStatus != mux.SessionStatusNew || !meta.Option.Has(mux.OptionData) {
+			t.Fatalf("one write %v: the first frame has status %d and option %d, want a new session with data", oneWrite, meta.SessionStatus, meta.Option)
+		}
+		if meta.Target.Network != net.Network_UDP || meta.GlobalID == [8]byte{} {
+			t.Fatalf("one write %v: the first frame opens a %v session with global ID %v, want UDP with the writer's", oneWrite, meta.Target.Network, meta.GlobalID)
+		}
+		// The server reads the packet of a new session as mux.ServerWorker does.
+		mb, err := mux.NewPacketReader(&frames, &meta.Target).ReadMultiBuffer()
+		common.Must(err)
+		if mb.Len() != 100 || mb[0].UDP == nil || mb[0].UDP.NetAddr() != next.NetAddr() {
+			t.Fatalf("one write %v: the server got %d bytes for %v, want 100 for %v", oneWrite, mb.Len(), mb[0].UDP, next)
+		}
+		buf.ReleaseMulti(mb)
+		if frames.Len() != 0 {
+			t.Fatalf("one write %v: %d bytes follow the packet, want none", oneWrite, frames.Len())
+		}
+	}
+}
+
+// A session's target may not be the address its packets carry: sniffing's
+// destOverride and FakeDNS put a domain there. The frame that opens the
+// session must keep the target unless a dropped packet came before it and the
+// packet it carries goes elsewhere.
+func TestWriterKeepsTheSessionTargetForThePacketsOfItsAddress(t *testing.T) {
+	target := net.UDPDestination(net.DomainAddress("example.com"), 443)
+	sniffed := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 443)
+	for _, dropFirst := range []bool{false, true} {
+		var frames buf.MultiBufferContainer
+		writer := mux.NewWriter(1, target, &frames, protocol.TransferTypePacket, [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, nil)
+		var mb buf.MultiBuffer
+		if dropFirst {
+			large := buf.NewWithSize(9000)
+			large.Extend(9000)
+			large.UDP = &sniffed
+			mb = append(mb, large)
+		}
+		small := buf.New()
+		small.Extend(100)
+		small.UDP = &sniffed
+		common.Must(writer.WriteMultiBuffer(append(mb, small)))
+
+		var meta mux.FrameMetadata
+		common.Must(meta.Unmarshal(&frames, false))
+		if meta.SessionStatus != mux.SessionStatusNew || meta.Target != target {
+			t.Fatalf("drop first %v: the first frame has status %d and target %v, want a new session to %v", dropFirst, meta.SessionStatus, meta.Target, target)
+		}
+	}
+}

@@ -90,6 +90,9 @@ type PacketWriter struct {
 	Writer   buf.Writer
 	Dest     net.Destination
 	GlobalID [8]byte
+	// skipped is the address of the first datagram the writer skipped before
+	// the session opened, the one Dest stands for.
+	skipped *net.Destination
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -98,6 +101,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	for _, b := range mb {
 		length := b.Len()
 		if length == 0 || length+666 > buf.Size {
+			w.noteSkipped(b)
 			continue
 		}
 
@@ -107,7 +111,17 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			eb.WriteByte(1) // New
 			eb.WriteByte(1) // Opt
 			eb.WriteByte(2) // UDP
-			AddrParser.WriteAddressPort(eb, w.Dest.Address, w.Dest.Port)
+			// The server sends this datagram to the address of the frame,
+			// which stands for the session's first datagram. When that one
+			// was skipped and this one goes elsewhere, the frame takes this
+			// datagram's address. Otherwise Dest stays, even where it is not
+			// the datagram's address: sniffing's destOverride and FakeDNS put
+			// a domain there.
+			dest := w.Dest
+			if w.skipped != nil && b.UDP != nil && !sameDestination(*b.UDP, *w.skipped) {
+				dest = *b.UDP
+			}
+			AddrParser.WriteAddressPort(eb, dest.Address, dest.Port)
 			if b.UDP != nil { // make sure it's user's proxy request
 				eb.Write(w.GlobalID[:]) // no need to check whether it's empty
 			}
@@ -133,6 +147,22 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		return nil
 	}
 	return w.Writer.WriteMultiBuffer(mb2Write)
+}
+
+// noteSkipped records the address of a datagram skipped before the session
+// opened, if it is the first such datagram.
+func (w *PacketWriter) noteSkipped(b *buf.Buffer) {
+	if w.Dest.Network != net.Network_UDP || w.skipped != nil || b.UDP == nil {
+		return
+	}
+	// b.UDP can point into b's pooled metadata, which the next packet reuses.
+	skipped := *b.UDP
+	skipped.Address = net.OwnedAddress(skipped.Address)
+	w.skipped = &skipped
+}
+
+func sameDestination(a, b net.Destination) bool {
+	return a.Network == b.Network && a.Port == b.Port && net.AddressEqual(a.Address, b.Address)
 }
 
 func NewPacketReader(reader io.Reader) *PacketReader {
