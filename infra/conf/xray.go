@@ -436,7 +436,6 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
 	return nil
 }
 
-// validateXDrive allows only encrypted VLESS on xdrive, with native multiplex on every client connection.
 // checkLegacyMux refuses an enabled legacy "mux" block. Upstream ignores it
 // with a warning and runs the outbound without Multiplex, which silently
 // changes the outbound's connections; a disabled block is only reported.
@@ -457,6 +456,7 @@ func checkLegacyMux(raw json.RawMessage) error {
 	return nil
 }
 
+// validateXDrive allows only encrypted VLESS on xdrive, with native multiplex on every client connection.
 func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortList) error {
 	if ss == nil || ss.ProtocolName != "xdrive" {
 		return nil
