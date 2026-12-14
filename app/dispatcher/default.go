@@ -7,22 +7,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 var (
@@ -175,11 +174,11 @@ func (r *cachedReader) Interrupt() {
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
 	ohm                 outbound.Manager
-	router              routing.Router
+	router              routeSource
 	routePicker         routeTagPicker
 	sniffingRequirement sniffingAttributeRequirement
-	policy              policy.Manager
-	stats               stats.Manager
+	policy              *policy.Instance
+	stats               *stats.Instance
 	fdns                dns.FakeDNSEngine
 	snifferTemplate     Sniffer
 	detourCache         atomic.Pointer[detourCache]
@@ -223,27 +222,17 @@ func (d *DefaultDispatcher) configureSniffingAttributes(content *session.Content
 	}
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DefaultDispatcher)
-		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, dc dns.Client) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				d.fdns = fdns
-			})
-			return d.Init(config.(*Config), om, router, pm, sm)
-		}); err != nil {
-			return nil, err
-		}
-		d.snifferTemplate = newSniffer(ctx)
-		return d, nil
-	}))
+// routeSource is the part of the router the dispatcher calls; tests give
+// their own.
+type routeSource interface {
+	PickRoute(ctx routing.Context) (routing.Route, error)
 }
 
 func (d *DefaultDispatcher) connectionSniffer(ctx context.Context) Sniffer {
 	if d.snifferTemplate.sniffer != nil {
 		return d.snifferTemplate
 	}
-	return newSniffer(ctx)
+	return newSniffer(ctx, d.fdns)
 }
 
 func (d *DefaultDispatcher) detour(inboundTag, outboundTag string, route int) string {
@@ -328,24 +317,29 @@ func (d *DefaultDispatcher) detour(inboundTag, outboundTag string, route int) st
 }
 
 // Init initializes DefaultDispatcher.
-func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager) error {
+func (d *DefaultDispatcher) Init(om outbound.Manager, r *router.Router, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
+	var source routeSource
+	if r != nil {
+		source = r
+	}
+	d.init(om, source, pm, sm, fakeDNS)
+}
+
+// init takes the router as a routeSource, so that tests can give their own.
+func (d *DefaultDispatcher) init(om outbound.Manager, source routeSource, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
 	d.ohm = om
-	d.router = router
-	d.routePicker, _ = router.(routeTagPicker)
-	d.sniffingRequirement, _ = router.(sniffingAttributeRequirement)
+	d.router = source
+	d.routePicker, _ = source.(routeTagPicker)
+	d.sniffingRequirement, _ = source.(sniffingAttributeRequirement)
 	d.policy = pm
 	d.stats = sm
+	d.fdns = fakeDNS
+	d.snifferTemplate = newSniffer(context.Background(), fakeDNS)
 	d.presenceProvider = newDefaultPresenceProvider(newPresenceTracker(pm, sm))
-	return nil
 }
 
 func (d *DefaultDispatcher) PresenceProvider() session.PresenceProvider {
 	return d.presenceProvider
-}
-
-// Type implements common.HasType.
-func (*DefaultDispatcher) Type() interface{} {
-	return routing.DispatcherType()
 }
 
 // Start implements common.Runnable.
@@ -356,21 +350,21 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link) {
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) {
 	return d.getLinkWithInbound(ctx, session.InboundFromContext(ctx))
 }
 
-func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbound *session.Inbound) (*transport.Link, *transport.Link) {
+func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbound *session.Inbound) (*buf.Link, *buf.Link) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	inboundLink := &transport.Link{
+	inboundLink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
 
-	outboundLink := &transport.Link{
+	outboundLink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
@@ -385,7 +379,7 @@ func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbou
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-				inboundLink.Writer = &SizeStatWriter{
+				inboundLink.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  inboundLink.Writer,
 				}
@@ -394,7 +388,7 @@ func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbou
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-				outboundLink.Writer = &SizeStatWriter{
+				outboundLink.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  outboundLink.Writer,
 				}
@@ -406,15 +400,15 @@ func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbou
 	return inboundLink, outboundLink
 }
 
-func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) *transport.Link {
+func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link) *buf.Link {
 	return wrapLink(ctx, policyManager, statsManager, link, true)
 }
 
-func wrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link, needTimeout bool) *transport.Link {
+func wrapLink(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link, needTimeout bool) *buf.Link {
 	return wrapLinkWithInbound(ctx, policyManager, statsManager, link, needTimeout, session.InboundFromContext(ctx))
 }
 
-func wrapLinkWithInbound(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link, needTimeout bool, sessionInbound *session.Inbound) *transport.Link {
+func wrapLinkWithInbound(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link, needTimeout bool, sessionInbound *session.Inbound) *buf.Link {
 	var user *protocol.MemoryUser
 	if sessionInbound != nil {
 		user = sessionInbound.User
@@ -431,7 +425,7 @@ func wrapLinkWithInbound(ctx context.Context, policyManager policy.Manager, stat
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
-				link.Writer = &SizeStatWriter{
+				link.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  link.Writer,
 				}
@@ -516,7 +510,7 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
 }
 
 // Dispatch implements routing.Dispatcher.
-func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*buf.Link, error) {
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
@@ -574,7 +568,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 }
 
 // DispatchLink implements routing.Dispatcher.
-func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
@@ -630,7 +624,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 }
 
 func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
-	return sniff(ctx, cReader, metadataOnly, network, newSniffer(ctx))
+	return sniff(ctx, cReader, metadataOnly, network, newSniffer(ctx, nil))
 }
 
 func sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network, sniffer Sniffer) (SniffResult, error) {
@@ -703,7 +697,7 @@ func (d *DefaultDispatcher) directPresence(ctx context.Context) (session.Presenc
 	return scope, scope.Prepare()
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination, ob *session.Outbound, content *session.Content, routingLink routing.Context, presenceScope session.PresenceScope, presence session.PresenceReservation) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination, ob *session.Outbound, content *session.Content, routingLink routing.Context, presenceScope session.PresenceScope, presence session.PresenceReservation) {
 	accepted := false
 	if presence != nil {
 		defer func() {

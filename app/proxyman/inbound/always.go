@@ -3,17 +3,15 @@ package inbound
 import (
 	"context"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/singmux"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
@@ -39,21 +37,18 @@ func receiverH2MuxOptions(config *proxyman.ReceiverConfig) singmux.H2MuxOptions 
 	return singmux.H2MuxOptions{MaxReadFrameSize: config.SmuxSettings.H2MuxMaxReadFrameSize}
 }
 
-func getStatCounter(v *core.Instance, tag string) (stats.Counter, stats.Counter) {
+func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter) {
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
 
-	policy := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	if len(tag) > 0 && policy.ForSystem().Stats.InboundUplink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
+	if len(tag) > 0 && policyManager.ForSystem().Stats.InboundUplink {
 		name := "inbound>>>" + tag + ">>>traffic>>>uplink"
 		c, _ := statsManager.GetOrRegisterCounter(name)
 		if c != nil {
 			uplinkCounter = c
 		}
 	}
-	if len(tag) > 0 && policy.ForSystem().Stats.InboundDownlink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
+	if len(tag) > 0 && policyManager.ForSystem().Stats.InboundDownlink {
 		name := "inbound>>>" + tag + ">>>traffic>>>downlink"
 		c, _ := statsManager.GetOrRegisterCounter(name)
 		if c != nil {
@@ -65,7 +60,7 @@ func getStatCounter(v *core.Instance, tag string) (stats.Counter, stats.Counter)
 }
 
 type AlwaysOnInboundHandler struct {
-	proxyConfig    interface{}
+	proxyConfig    proto.Message
 	receiverConfig *proxyman.ReceiverConfig
 	proxy          proxy.Inbound
 	workers        []worker
@@ -73,7 +68,10 @@ type AlwaysOnInboundHandler struct {
 	tag            string
 }
 
-func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *proxyman.ReceiverConfig, proxyConfig interface{}) (*AlwaysOnInboundHandler, error) {
+// CreateProxy builds an inbound proxy and returns the decoded proxy config.
+type CreateProxy func(context.Context, *serial.TypedMessage, proxy.Dependencies) (proxy.Inbound, proto.Message, error)
+
+func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *proxyman.ReceiverConfig, settings *serial.TypedMessage, deps proxy.Dependencies, create CreateProxy) (*AlwaysOnInboundHandler, error) {
 	sniffingRequest, err := proxyman.BuildSniffingRequest(receiverConfig.SniffingSettings)
 	if err != nil {
 		return nil, err
@@ -99,19 +97,12 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 	newCtx = session.ContextWithContent(newCtx, &session.Content{SniffingRequest: sniffingRequest})
 	newCtx = session.ContextWithStreamSettings(newCtx, mss)
 
-	rawProxy, err := common.CreateObject(newCtx, proxyConfig)
+	p, proxyConfig, err := create(newCtx, settings, deps)
 	if err != nil {
 		return nil, err
 	}
-	p, ok := rawProxy.(proxy.Inbound)
-	if !ok {
-		return nil, errors.New("not an inbound proxy.")
-	}
 
-	dispatcher := new(smuxDispatcher)
-	if err := core.RequireFeatures(ctx, func(d routing.Dispatcher) { *dispatcher = *newSMUXDispatcher(d) }); err != nil {
-		return nil, err
-	}
+	dispatcher := newSMUXDispatcher(deps.Dispatcher)
 	h := &AlwaysOnInboundHandler{
 		receiverConfig: receiverConfig,
 		proxyConfig:    proxyConfig,
@@ -120,7 +111,7 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 		tag:            tag,
 	}
 
-	uplinkCounter, downlinkCounter := getStatCounter(core.MustFromContext(ctx), tag)
+	uplinkCounter, downlinkCounter := getStatCounter(deps.Policy, deps.Stats, tag)
 
 	nl := p.Network()
 	pl := receiverConfig.PortList
@@ -248,8 +239,5 @@ func (h *AlwaysOnInboundHandler) ReceiverSettings() *serial.TypedMessage {
 
 // ProxySettings implements inbound.Handler.
 func (h *AlwaysOnInboundHandler) ProxySettings() *serial.TypedMessage {
-	if v, ok := h.proxyConfig.(proto.Message); ok {
-		return serial.ToTypedMessage(v)
-	}
-	return nil
+	return serial.ToTypedMessage(h.proxyConfig)
 }

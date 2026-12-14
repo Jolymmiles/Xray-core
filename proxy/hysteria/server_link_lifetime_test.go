@@ -7,14 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/hysteria/account"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	hysteriatransport "github.com/xtls/xray-core/transport/internet/hysteria"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -25,19 +23,18 @@ import (
 // like mux/XUDP workers or the goroutines task.Run leaves behind when an
 // outbound returns early. The link must stay memory-safe for them.
 type detachedDispatcher struct {
-	links chan transport.Link
+	links chan buf.Link
 }
 
-func (*detachedDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (*detachedDispatcher) Start() error      { return nil }
-func (*detachedDispatcher) Close() error      { return nil }
+func (*detachedDispatcher) Start() error { return nil }
+func (*detachedDispatcher) Close() error { return nil }
 
-func (*detachedDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (*detachedDispatcher) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	return nil, errors.New("not used by the Hysteria inbound")
 }
 
-func (d *detachedDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
-	d.links <- transport.Link{Reader: link.Reader, Writer: link.Writer}
+func (d *detachedDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
+	d.links <- buf.Link{Reader: link.Reader, Writer: link.Writer}
 	return nil
 }
 
@@ -55,7 +52,7 @@ func startServerLinkHarness(t *testing.T) *serverLinkHarness {
 	settings := newHysteriaTestSettings()
 	harness := &serverLinkHarness{
 		settings:   settings,
-		dispatcher: &detachedDispatcher{links: make(chan transport.Link, 1)},
+		dispatcher: &detachedDispatcher{links: make(chan buf.Link, 1)},
 		processed:  make(chan error, 1),
 	}
 	server := &Server{validator: account.NewValidator(), sessionPolicy: policy.SessionDefault()}
@@ -112,9 +109,9 @@ func (h *serverLinkHarness) dial(t *testing.T, datagram bool) stat.Connection {
 
 // detachedLink waits until Server.Process has returned and the handler has
 // closed the connection, then returns the link it dispatched.
-func (h *serverLinkHarness) detachedLink(t *testing.T) transport.Link {
+func (h *serverLinkHarness) detachedLink(t *testing.T) buf.Link {
 	t.Helper()
-	var link transport.Link
+	var link buf.Link
 	select {
 	case link = <-h.dispatcher.links:
 	case <-time.After(10 * time.Second):
@@ -142,7 +139,7 @@ func callAfterProcess(t *testing.T, operation string, call func() error) error {
 	return err
 }
 
-func assertDetachedLinkFailsClosed(t *testing.T, link transport.Link) {
+func assertDetachedLinkFailsClosed(t *testing.T, link buf.Link) {
 	t.Helper()
 	response := buf.New()
 	response.WriteString("late response")

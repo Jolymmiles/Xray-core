@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
@@ -16,12 +19,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
 )
 
 type discardLogHandler struct{}
@@ -139,19 +136,19 @@ type captureOutbound struct {
 
 type statelessOutbound struct{}
 
-func (*statelessOutbound) Start() error                              { return nil }
-func (*statelessOutbound) Close() error                              { return nil }
-func (*statelessOutbound) Tag() string                               { return "direct" }
-func (*statelessOutbound) SenderSettings() *serial.TypedMessage      { return nil }
-func (*statelessOutbound) ProxySettings() *serial.TypedMessage       { return nil }
-func (*statelessOutbound) Dispatch(context.Context, *transport.Link) {}
+func (*statelessOutbound) Start() error                         { return nil }
+func (*statelessOutbound) Close() error                         { return nil }
+func (*statelessOutbound) Tag() string                          { return "direct" }
+func (*statelessOutbound) SenderSettings() *serial.TypedMessage { return nil }
+func (*statelessOutbound) ProxySettings() *serial.TypedMessage  { return nil }
+func (*statelessOutbound) Dispatch(context.Context, *buf.Link)  {}
 
 func (*captureOutbound) Start() error                         { return nil }
 func (*captureOutbound) Close() error                         { return nil }
 func (*captureOutbound) Tag() string                          { return "direct" }
 func (*captureOutbound) SenderSettings() *serial.TypedMessage { return nil }
 func (*captureOutbound) ProxySettings() *serial.TypedMessage  { return nil }
-func (h *captureOutbound) Dispatch(_ context.Context, link *transport.Link) {
+func (h *captureOutbound) Dispatch(_ context.Context, link *buf.Link) {
 	h.reader = link.Reader
 }
 
@@ -160,7 +157,6 @@ type fixedOutboundManager struct {
 }
 
 type fixedRouteTagRouter struct {
-	routing.DefaultRouter
 	outboundTag string
 	ruleTag     string
 }
@@ -170,17 +166,25 @@ func (r *fixedRouteTagRouter) PickRouteTag(routing.Context) (string, string, err
 }
 
 type fixedSniffingRequirementRouter struct {
-	routing.DefaultRouter
 	needsAttributes bool
+}
+
+func (*fixedSniffingRequirementRouter) PickRoute(routing.Context) (routing.Route, error) {
+	return nil, common.ErrNoClue
+}
+
+func (*fixedRouteTagRouter) PickRoute(routing.Context) (routing.Route, error) {
+	return nil, common.ErrNoClue
 }
 
 func (r *fixedSniffingRequirementRouter) NeedsSniffingAttributes() bool {
 	return r.needsAttributes
 }
 
-func (*fixedOutboundManager) Type() interface{} { return outbound.ManagerType() }
-func (*fixedOutboundManager) Start() error      { return nil }
-func (*fixedOutboundManager) Close() error      { return nil }
+func (*fixedOutboundManager) Start() error { return nil }
+
+func (*fixedOutboundManager) Select([]string) []string { return nil }
+func (*fixedOutboundManager) Close() error             { return nil }
 func (m *fixedOutboundManager) GetHandler(string) outbound.Handler {
 	return m.handler
 }
@@ -196,9 +200,7 @@ func (m *fixedOutboundManager) ListHandlers(context.Context) []outbound.Handler 
 func newPerformanceDispatcher(handler outbound.Handler) *DefaultDispatcher {
 	return &DefaultDispatcher{
 		ohm:    &fixedOutboundManager{handler: handler},
-		router: routing.DefaultRouter{},
-		policy: policy.DefaultManager{},
-		stats:  stats.NoopManager{},
+		policy: &policy.Instance{},
 	}
 }
 
@@ -211,7 +213,7 @@ func TestDispatchLinkWithoutSniffingOrStatsPreservesReader(t *testing.T) {
 	handler := new(captureOutbound)
 	dispatcher := newPerformanceDispatcher(handler)
 	reader := new(performanceReader)
-	link := &transport.Link{Reader: reader, Writer: buf.Discard}
+	link := &buf.Link{Reader: reader, Writer: buf.Discard}
 
 	if err := dispatcher.DispatchLink(performanceContext(), net.TCPDestination(net.DomainAddress("example.com"), 443), link); err != nil {
 		t.Fatal(err)
@@ -229,7 +231,7 @@ func TestDispatchLinkRecordsHandlerTagOnCurrentOutbound(t *testing.T) {
 	if len(outbounds) != 1 {
 		t.Fatalf("outbounds = %d, want 1", len(outbounds))
 	}
-	link := &transport.Link{Reader: new(performanceReader), Writer: buf.Discard}
+	link := &buf.Link{Reader: new(performanceReader), Writer: buf.Discard}
 
 	if err := dispatcher.DispatchLink(ctx, net.TCPDestination(net.DomainAddress("example.com"), 443), link); err != nil {
 		t.Fatal(err)
@@ -257,7 +259,7 @@ func TestDispatchLinkSnapshotsAccessMessageWithActualStreamDestination(t *testin
 		Status:     corelog.AccessAccepted,
 	}
 	ctx = corelog.ContextWithAccessMessage(ctx, carrier)
-	link := &transport.Link{Reader: new(performanceReader), Writer: buf.Discard}
+	link := &buf.Link{Reader: new(performanceReader), Writer: buf.Discard}
 
 	if err := dispatcher.DispatchLink(ctx, destination, link); err != nil {
 		t.Fatal(err)
@@ -307,7 +309,7 @@ func TestConcurrentMuxStreamsDoNotMutateSharedAccessCarrier(t *testing.T) {
 		dispatches.Add(1)
 		go func() {
 			defer dispatches.Done()
-			link := &transport.Link{Reader: new(performanceReader), Writer: buf.Discard}
+			link := &buf.Link{Reader: new(performanceReader), Writer: buf.Discard}
 			if err := dispatcher.DispatchLink(streamContext, destination, link); err != nil {
 				t.Errorf("DispatchLink(%s): %v", destination, err)
 			}
@@ -339,7 +341,7 @@ func TestDispatchLinkWithoutSniffingOrStatsAllocationBudget(t *testing.T) {
 	ctx := performanceContext()
 	destination := net.TCPDestination(net.DomainAddress("example.com"), 443)
 	reader := new(performanceReader)
-	link := &transport.Link{Reader: reader, Writer: buf.Discard}
+	link := &buf.Link{Reader: reader, Writer: buf.Discard}
 
 	allocations := testing.AllocsPerRun(1000, func() {
 		link.Reader = reader
@@ -358,7 +360,7 @@ func BenchmarkDispatchLinkWithoutSniffingOrStats(b *testing.B) {
 	ctx := performanceContext()
 	destination := net.TCPDestination(net.DomainAddress("example.com"), 443)
 	reader := new(performanceReader)
-	link := &transport.Link{Reader: reader, Writer: buf.Discard}
+	link := &buf.Link{Reader: reader, Writer: buf.Discard}
 
 	b.ReportAllocs()
 	for b.Loop() {
@@ -383,7 +385,7 @@ func BenchmarkDispatchLinkWithAccessMessage(b *testing.B) {
 	access := new(corelog.AccessMessage)
 	ctx = corelog.ContextWithAccessMessage(ctx, access)
 	reader := new(performanceReader)
-	link := &transport.Link{Reader: reader, Writer: buf.Discard}
+	link := &buf.Link{Reader: reader, Writer: buf.Discard}
 
 	b.ReportAllocs()
 	for b.Loop() {
@@ -399,13 +401,11 @@ func BenchmarkDispatchLinkWithRouteTagPicker(b *testing.B) {
 	handler := new(captureOutbound)
 	manager := &fixedOutboundManager{handler: handler}
 	dispatcher := new(DefaultDispatcher)
-	if err := dispatcher.Init(nil, manager, &fixedRouteTagRouter{outboundTag: "direct", ruleTag: "static"}, policy.DefaultManager{}, stats.NoopManager{}); err != nil {
-		b.Fatal(err)
-	}
+	dispatcher.init(manager, &fixedRouteTagRouter{outboundTag: "direct", ruleTag: "static"}, &policy.Instance{}, nil, nil)
 	destination := net.TCPDestination(net.DomainAddress("example.com"), 443)
 	ctx := session.ContextWithConnection(context.Background(), 42, session.Inbound{Tag: "vless-in"}, session.Outbound{Target: destination}, session.Content{})
 	reader := new(performanceReader)
-	link := &transport.Link{Reader: reader, Writer: buf.Discard}
+	link := &buf.Link{Reader: reader, Writer: buf.Discard}
 
 	b.ReportAllocs()
 	for b.Loop() {
@@ -418,9 +418,7 @@ func BenchmarkDispatchLinkWithRouteTagPicker(b *testing.B) {
 
 func BenchmarkConfigureSniffingAttributes(b *testing.B) {
 	dispatcher := new(DefaultDispatcher)
-	if err := dispatcher.Init(nil, nil, &fixedSniffingRequirementRouter{}, policy.DefaultManager{}, stats.NoopManager{}); err != nil {
-		b.Fatal(err)
-	}
+	dispatcher.init(nil, &fixedSniffingRequirementRouter{}, &policy.Instance{}, nil, nil)
 	content := new(session.Content)
 	b.ReportAllocs()
 	for b.Loop() {
@@ -440,9 +438,7 @@ func TestConfigureSniffingAttributes(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			dispatcher := new(DefaultDispatcher)
 			router := &fixedSniffingRequirementRouter{needsAttributes: test.needsAttributes}
-			if err := dispatcher.Init(nil, nil, router, policy.DefaultManager{}, stats.NoopManager{}); err != nil {
-				t.Fatal(err)
-			}
+			dispatcher.init(nil, router, &policy.Instance{}, nil, nil)
 			content := &session.Content{SkipSniffingAttributes: !test.wantSkip}
 			dispatcher.configureSniffingAttributes(content)
 			if content.SkipSniffingAttributes != test.wantSkip {
@@ -463,7 +459,7 @@ func TestDispatchLinkWithAccessMessageAllocationBudget(t *testing.T) {
 	access := new(corelog.AccessMessage)
 	ctx = corelog.ContextWithAccessMessage(ctx, access)
 	reader := new(performanceReader)
-	link := &transport.Link{Reader: reader, Writer: buf.Discard}
+	link := &buf.Link{Reader: reader, Writer: buf.Discard}
 	allocations := testing.AllocsPerRun(1000, func() {
 		link.Reader = reader
 		access.Detour = ""
@@ -633,8 +629,8 @@ func TestCachedReaderCacheOwnership(t *testing.T) {
 }
 
 func BenchmarkSnifferCachedSingleBuffer(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(ctx)}
+	ctx := context.Background()
+	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(ctx, nil)}
 	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
@@ -650,8 +646,8 @@ func BenchmarkSnifferCachedSingleBuffer(b *testing.B) {
 }
 
 func BenchmarkSnifferCachedSingleBufferAttributes(b *testing.B) {
-	parent := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(parent)}
+	parent := context.Background()
+	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(parent, nil)}
 	ctx := session.ContextWithConnection(parent, 42, session.Inbound{}, session.Outbound{}, session.Content{})
 	content := session.ContentFromContext(ctx)
 	content.SkipSniffingAttributes = true
@@ -671,7 +667,7 @@ func BenchmarkSnifferCachedSingleBufferAttributes(b *testing.B) {
 }
 
 func TestSnifferCachedSingleBufferAllocationBudget(t *testing.T) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
+	ctx := context.Background()
 	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	allocations := testing.AllocsPerRun(1000, func() {
 		reader := cachedReader{reader: &singleBufferTimeoutReader{payload: payload}}
@@ -746,12 +742,12 @@ func TestSnifferFastHTTPShortcutPreservesResult(t *testing.T) {
 }
 
 func BenchmarkNewSnifferHTTP(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
+	ctx := context.Background()
 	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
 	for b.Loop() {
-		result, err := NewSniffer(ctx).Sniff(ctx, payload, net.Network_TCP)
+		result, err := NewSniffer(ctx, nil).Sniff(ctx, payload, net.Network_TCP)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -760,24 +756,24 @@ func BenchmarkNewSnifferHTTP(b *testing.B) {
 }
 
 func BenchmarkNewSniffer(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
+	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		snifferBenchmarkSink = NewSniffer(ctx)
+		snifferBenchmarkSink = NewSniffer(ctx, nil)
 	}
 }
 
 func BenchmarkNewSnifferValue(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
+	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		snifferValueBenchmarkSink = newSniffer(ctx)
+		snifferValueBenchmarkSink = newSniffer(ctx, nil)
 	}
 }
 
 func BenchmarkSnifferTemplateCopy(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(ctx)}
+	ctx := context.Background()
+	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(ctx, nil)}
 	b.ReportAllocs()
 	for b.Loop() {
 		snifferValueBenchmarkSink = dispatcher.connectionSniffer(ctx)
@@ -785,9 +781,9 @@ func BenchmarkSnifferTemplateCopy(b *testing.B) {
 }
 
 func TestNewSnifferAllocationBudget(t *testing.T) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
+	ctx := context.Background()
 	allocations := testing.AllocsPerRun(1000, func() {
-		snifferBenchmarkSink = NewSniffer(ctx)
+		snifferBenchmarkSink = NewSniffer(ctx, nil)
 	})
 	if allocations > 1 {
 		t.Fatalf("NewSniffer allocations = %.0f, want at most 1", allocations)
@@ -795,9 +791,9 @@ func TestNewSnifferAllocationBudget(t *testing.T) {
 }
 
 func BenchmarkSnifferHTTP(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
+	ctx := context.Background()
 	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	sniffer := NewSniffer(ctx)
+	sniffer := NewSniffer(ctx, nil)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
 	for b.Loop() {
@@ -939,8 +935,8 @@ func BenchmarkShouldOverrideDomainReuse(b *testing.B) {
 }
 
 func BenchmarkShouldOverrideSniffedHTTP(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-	result, err := NewSniffer(ctx).Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
+	ctx := context.Background()
+	result, err := NewSniffer(ctx, nil).Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -954,8 +950,8 @@ func BenchmarkShouldOverrideSniffedHTTP(b *testing.B) {
 }
 
 func BenchmarkShouldOverrideNormalizedHTTPDomain(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-	normalized, err := NewSniffer(ctx).Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
+	ctx := context.Background()
+	normalized, err := NewSniffer(ctx, nil).Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -984,8 +980,8 @@ func BenchmarkShouldOverrideNormalizedHTTPDomain(b *testing.B) {
 }
 
 func BenchmarkShouldOverrideSniffedTLS(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-	result, err := NewSniffer(ctx).Sniff(ctx, dispatcherTLSClientHello("example.com"), net.Network_TCP)
+	ctx := context.Background()
+	result, err := NewSniffer(ctx, nil).Sniff(ctx, dispatcherTLSClientHello("example.com"), net.Network_TCP)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -999,8 +995,8 @@ func BenchmarkShouldOverrideSniffedTLS(b *testing.B) {
 }
 
 func BenchmarkShouldOverrideNormalizedTLSDomain(b *testing.B) {
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-	normalized, err := NewSniffer(ctx).Sniff(ctx, dispatcherTLSClientHello("example.com"), net.Network_TCP)
+	ctx := context.Background()
+	normalized, err := NewSniffer(ctx, nil).Sniff(ctx, dispatcherTLSClientHello("example.com"), net.Network_TCP)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1038,8 +1034,8 @@ func TestTLSNormalizedDomainMarker(t *testing.T) {
 		{name: "uppercase", serverName: "Example.COM", wantDomain: "example.com"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := context.WithValue(context.Background(), core.XrayKey(1), &core.Instance{})
-			result, err := NewSniffer(ctx).Sniff(ctx, dispatcherTLSClientHello(test.serverName), net.Network_TCP)
+			ctx := context.Background()
+			result, err := NewSniffer(ctx, nil).Sniff(ctx, dispatcherTLSClientHello(test.serverName), net.Network_TCP)
 			if err != nil {
 				t.Fatal(err)
 			}

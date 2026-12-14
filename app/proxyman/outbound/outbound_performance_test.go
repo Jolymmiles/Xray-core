@@ -5,13 +5,12 @@ import (
 	"testing"
 	"time"
 
+	featureoutbound "github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	featureoutbound "github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -21,7 +20,7 @@ type lookupHandler struct {
 
 type performanceOutbound struct{}
 
-func (*performanceOutbound) Process(context.Context, *transport.Link, internet.Dialer) error {
+func (*performanceOutbound) Process(context.Context, *buf.Link, internet.Dialer) error {
 	return nil
 }
 
@@ -31,12 +30,12 @@ func (*performanceLinkReader) ReadMultiBuffer() (buf.MultiBuffer, error) { retur
 
 var _ proxy.Outbound = (*performanceOutbound)(nil)
 
-func (*lookupHandler) Start() error                              { return nil }
-func (*lookupHandler) Close() error                              { return nil }
-func (h *lookupHandler) Tag() string                             { return h.tag }
-func (*lookupHandler) SenderSettings() *serial.TypedMessage      { return nil }
-func (*lookupHandler) ProxySettings() *serial.TypedMessage       { return nil }
-func (*lookupHandler) Dispatch(context.Context, *transport.Link) {}
+func (*lookupHandler) Start() error                         { return nil }
+func (*lookupHandler) Close() error                         { return nil }
+func (h *lookupHandler) Tag() string                        { return h.tag }
+func (*lookupHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (*lookupHandler) ProxySettings() *serial.TypedMessage  { return nil }
+func (*lookupHandler) Dispatch(context.Context, *buf.Link)  {}
 
 func TestHandlerLookupDoesNotWaitForWriterLock(t *testing.T) {
 	manager, err := New(context.Background(), nil)
@@ -112,7 +111,7 @@ func BenchmarkHandlerDispatchWithoutSenderSettings(b *testing.B) {
 		session.Outbound{Target: destination}, session.Content{},
 	)
 	reader := new(performanceLinkReader)
-	link := &transport.Link{Reader: reader, Writer: buf.Discard}
+	link := &buf.Link{Reader: reader, Writer: buf.Discard}
 	b.ReportAllocs()
 	for b.Loop() {
 		handler.Dispatch(ctx, link)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	_ "github.com/xtls/xray-core/core" // Install the default transport table.
+
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/transport/internet"

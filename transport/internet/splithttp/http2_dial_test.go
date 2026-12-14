@@ -59,7 +59,7 @@ func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 	})
 
 	streamSettings := &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "splithttp",
 		ProtocolSettings: &Config{},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{ServerName: "localhost", Fingerprint: "chrome"},

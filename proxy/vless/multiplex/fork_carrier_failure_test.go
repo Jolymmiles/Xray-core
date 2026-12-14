@@ -11,9 +11,8 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Ported from the fork's common/mux/client_carrier_failure_test.go
@@ -37,12 +36,12 @@ type testCarrier struct {
 // test through carriers.
 func testPool(t *testing.T, strategy ClientStrategy) (*Pool, chan *testCarrier) {
 	carriers := make(chan *testCarrier, 4)
-	pool := NewPool(context.Background(), strategy, func(ctx context.Context) (context.Context, *transport.Link, error) {
+	pool := NewPool(context.Background(), strategy, func(ctx context.Context) (context.Context, *buf.Link, error) {
 		upR, upW := pipe.New(pipe.WithoutSizeLimit())
 		downR, downW := pipe.New(pipe.WithoutSizeLimit())
 		ctx, cancel := context.WithCancel(ctx)
 		carriers <- &testCarrier{ctx: ctx, cancel: cancel, up: upR, down: downW}
-		return ctx, &transport.Link{Reader: downR, Writer: upW}, nil
+		return ctx, &buf.Link{Reader: downR, Writer: upW}, nil
 	})
 	return pool, carriers
 }
@@ -54,7 +53,7 @@ func tcpOutboundContext() context.Context {
 }
 
 // dispatchSession starts a session on pool and returns when it is admitted.
-func dispatchSession(t *testing.T, pool *Pool, link *transport.Link) chan error {
+func dispatchSession(t *testing.T, pool *Pool, link *buf.Link) chan error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() {
@@ -124,7 +123,7 @@ func TestForkPoolEndsSessionsWhenCarrierFails(t *testing.T) {
 	input, inputWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer inputWriter.Close()
 	outputReader, output := pipe.New(pipe.WithoutSizeLimit())
-	dispatched := dispatchSession(t, pool, &transport.Link{Reader: input, Writer: output})
+	dispatched := dispatchSession(t, pool, &buf.Link{Reader: input, Writer: output})
 	c := receiveCarrier(t, carriers)
 	openingSessionID(t, c)
 	c.down.Interrupt() // the connection resets
@@ -179,7 +178,7 @@ func TestForkPoolDeliversWhatItsCarrierWroteBeforeEnding(t *testing.T) {
 			sink := &heldWriter{Writer: output, writing: make(chan struct{}), resume: make(chan struct{})}
 			resume := sync.OnceFunc(func() { close(sink.resume) })
 			defer resume()
-			dispatchSession(t, pool, &transport.Link{Reader: input, Writer: sink})
+			dispatchSession(t, pool, &buf.Link{Reader: input, Writer: sink})
 			c := receiveCarrier(t, carriers)
 			id := openingSessionID(t, c)
 

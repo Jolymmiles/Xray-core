@@ -14,9 +14,9 @@ stop at the first failed completion criterion.
 
 - `date -u +'%y.%-m.%-d-%H%M'` prints the stamp, e.g. 7 Oct 2026 23:04 UTC gives
   `26.10.7-2304`. The hyphen before the time keeps it valid semver.
-- `Version_x`, `Version_y`, `Version_z` in `core/core.go` hold year, month, day;
-  `versionHHMM` holds `HHMM`. `core.Version()` returns
-  `fmt.Sprintf("%v.%v.%v-%04d", Version_x, Version_y, Version_z, versionHHMM)`.
+- `Major`, `Minor`, `Patch` in `common/version/version.go` hold year, month,
+  day and `HHMM` the time; `core.Version_x/y/z` are those numbers.
+  `core.Version()` returns `fmt.Sprintf("%s-%04d", version.String(), version.HHMM)`.
 - Tag `v26.10.7-2304`; release title `Xray-core v26.10.7-2304`. Panel output, tag, and
   title match.
 - REALITY sends only the three numeric bytes `Version_x/y/z`; the time is display-only.
@@ -50,7 +50,7 @@ stop at the first failed completion criterion.
    `AGENTS.md` "Required test tiers" (unit, race, vet, checkptr, the interop process
    matrices) plus the Linux build gate ("Linux server and network gates") and the
    checks of `Tests and Checkings` (`.github/workflows/test.yml`), including
-   `check-proto`: protobuf headers must match `core/config.pb.go`
+   `check-proto`: protobuf headers must match `core/configpb/config.pb.go`
    (`protoc-gen-go v1.36.11`, `protoc v6.33.5`); regenerate with that toolchain through
    `go run ./infra/vprotogen`. `testing/release/structural_presence.sh standard` is the
    full local entrypoint. Completion: every applicable gate is green. Only a test that
@@ -59,8 +59,8 @@ stop at the first failed completion criterion.
    run blocks the stamp until a clean rerun passes. A gate fix lands before the stamp,
    so no stamp is spent on a candidate that still changes.
 
-4. **Stamp.** Take the current UTC stamp and edit `core/core.go` (`Version_x/y/z`,
-   `versionHHMM`) and `core/version_test.go` to the same string. Commit
+4. **Stamp.** Take the current UTC stamp and edit `common/version/version.go`
+   (`Major`, `Minor`, `Patch`, `HHMM`) and `core/version_test.go` to the same string. Commit
    `chore(release): stamp version as YY.M.D-HHMM UTC`. Completion:
    `git diff --stat <candidate>..HEAD` lists only those two files;
    `go test ./core -run '^TestVersionFollowsYearMonthDayHHMM$' -count=1 -timeout 120s`

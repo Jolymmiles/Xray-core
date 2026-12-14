@@ -10,9 +10,8 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // ServerUDPSession.EncodeServerPacket wrote the reply header, address and
@@ -154,7 +153,7 @@ func TestUDPReplyLoopDropsRepliesTheSocketRefusesAsTooLong(t *testing.T) {
 			writer.Close()
 			done := make(chan struct{})
 			go func() {
-				handleUDPResponse(s, &transport.Link{Reader: reader}, dest, encode)
+				handleUDPResponse(s, &buf.Link{Reader: reader}, dest, encode)
 				close(done)
 			}()
 			select {

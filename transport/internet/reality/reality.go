@@ -28,7 +28,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/common/version"
 	"github.com/xtls/xray-core/transport/internet/tls"
 	"golang.org/x/net/http2"
 )
@@ -233,9 +233,9 @@ func (c *UConn) seal() error {
 	}
 	hello.SessionId = make([]byte, 32)
 	copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
-	hello.SessionId[0] = core.Version_x
-	hello.SessionId[1] = core.Version_y
-	hello.SessionId[2] = core.Version_z
+	hello.SessionId[0] = version.Major
+	hello.SessionId[1] = version.Minor
+	hello.SessionId[2] = version.Patch
 	hello.SessionId[3] = 0 // reserved
 	if c.browserTickets != nil {
 		hello.SessionId[3] = realityTicketsFlag

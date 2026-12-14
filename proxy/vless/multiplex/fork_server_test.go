@@ -11,16 +11,15 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // Ported from the fork's common/mux pooled_reader_lifetime_test.go,
 // mutex_writer_test.go, server_presence_test.go, server_test.go,
 // response_sink_shutdown_test.go and max_reuse_test.go.
 
-func noopDispatch(_ context.Context, _ net.Destination, link *transport.Link) error {
+func noopDispatch(_ context.Context, _ net.Destination, link *buf.Link) error {
 	go func() {
 		for {
 			mb, err := link.Reader.ReadMultiBuffer()
@@ -40,7 +39,7 @@ func TestForkServerWorkerDoneMeansLinkIsFullyReleased(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		server, client := stdnet.Pipe()
 		pooled := buf.NewPooledBufferedReader(buf.NewPooledReader(server), nil)
-		worker := NewServerWorker(context.Background(), noopDispatch, &transport.Link{Reader: pooled, Writer: buf.Discard})
+		worker := NewServerWorker(context.Background(), noopDispatch, &buf.Link{Reader: pooled, Writer: buf.Discard})
 		_ = client.Close()
 		_ = server.Close()
 		<-worker.WaitClosed()
@@ -69,7 +68,7 @@ func (w *interruptRecorder) Interrupt() { w.interrupted.Store(true) }
 func TestForkWorkerEndInterruptsItsWriter(t *testing.T) {
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	out := &interruptRecorder{Writer: buf.Discard}
-	worker := NewServerWorker(context.Background(), noopDispatch, &transport.Link{Reader: reader, Writer: out})
+	worker := NewServerWorker(context.Background(), noopDispatch, &buf.Link{Reader: reader, Writer: out})
 	common.Must(writer.Close())
 	select {
 	case <-worker.WaitClosed():
@@ -88,7 +87,7 @@ func TestForkWorkerEndInterruptsItsWriter(t *testing.T) {
 func TestForkServerDuplicateSessionDoesNotDispatchOrReplaceItsOwner(t *testing.T) {
 	dispatched := make(chan net.Destination, 4)
 	serverUplink, serverDownlink := forkLinkPair()
-	worker := NewServerWorker(session.ContextWithInbound(context.Background(), &session.Inbound{User: vlessUser("alice", "55555555-5555-5555-5555-555555555555")}), func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	worker := NewServerWorker(session.ContextWithInbound(context.Background(), &session.Inbound{User: vlessUser("alice", "55555555-5555-5555-5555-555555555555")}), func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 		dispatched <- dest
 		return noopDispatch(ctx, dest, link)
 	}, serverUplink)
@@ -154,10 +153,10 @@ func (w stuckWriter) WriteMultiBuffer(buf.MultiBuffer) error {
 func TestForkServerWorkerCloseDoesNotWaitForAStuckResponseWrite(t *testing.T) {
 	serverReader, peerWriter := pipe.New(pipe.WithoutSizeLimit())
 	out := stuckWriter{entered: make(chan struct{})}
-	worker := NewServerWorker(context.Background(), func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	worker := NewServerWorker(context.Background(), func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 		go func() { _ = link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("reply"))}) }()
 		return noopDispatch(ctx, dest, link)
-	}, &transport.Link{Reader: serverReader, Writer: out})
+	}, &buf.Link{Reader: serverReader, Writer: out})
 	frame := buf.New()
 	common.Must((FrameMetadata{SessionID: 1, SessionStatus: SessionStatusNew, Target: net.TCPDestination(net.LocalHostIP, 80)}).WriteTo(frame))
 	common.Must(peerWriter.WriteMultiBuffer(buf.MultiBuffer{frame}))
@@ -178,9 +177,9 @@ func TestForkServerWorkerCloseDoesNotWaitForAStuckResponseWrite(t *testing.T) {
 // echoPool returns a pool whose connections end at server workers that echo
 // every session, and the number of connections it opened.
 func echoPool(t *testing.T, strategy ClientStrategy) (*Pool, func() []*ClientWorker) {
-	pool := NewPool(context.Background(), strategy, func(ctx context.Context) (context.Context, *transport.Link, error) {
+	pool := NewPool(context.Background(), strategy, func(ctx context.Context) (context.Context, *buf.Link, error) {
 		clientLink, serverLink := forkLinkPair()
-		worker := NewServerWorker(context.Background(), func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+		worker := NewServerWorker(context.Background(), func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 			go func() {
 				_ = buf.Copy(link.Reader, link.Writer)
 				common.Close(link.Writer)
@@ -253,11 +252,11 @@ func TestForkClientWorkerLargestBudgetNeverWrapsIDs(t *testing.T) {
 	sink, _ := pipe.New(pipe.WithoutSizeLimit())
 	_ = sink
 	_, upW := pipe.New(pipe.WithoutSizeLimit())
-	worker := NewClientWorker(context.Background(), transport.Link{Reader: reader, Writer: upW}, ClientStrategy{})
+	worker := NewClientWorker(context.Background(), buf.Link{Reader: reader, Writer: upW}, ClientStrategy{})
 	defer worker.Close()
 	ctx := testOutboundContext()
 	for want := 1; want <= 65535; want++ {
-		s := NewSession(ctx, &transport.Link{Writer: buf.Discard})
+		s := NewSession(ctx, &buf.Link{Writer: buf.Discard})
 		if !worker.TryAdmit(ctx, s) {
 			t.Fatalf("session %d was refused", want)
 		}
@@ -265,7 +264,7 @@ func TestForkClientWorkerLargestBudgetNeverWrapsIDs(t *testing.T) {
 			t.Fatalf("session %d got ID %d", want, s.ID)
 		}
 	}
-	if worker.TryAdmit(ctx, NewSession(ctx, &transport.Link{Writer: buf.Discard})) {
+	if worker.TryAdmit(ctx, NewSession(ctx, &buf.Link{Writer: buf.Discard})) {
 		t.Fatal("a session past the ID space was admitted")
 	}
 	_ = session.ContextWithOutbounds

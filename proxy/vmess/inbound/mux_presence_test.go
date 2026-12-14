@@ -11,18 +11,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
-	"github.com/xtls/xray-core/transport"
 )
 
 // vmessModeDispatcher reports the presence mode of every link it is given.
@@ -30,18 +28,17 @@ type vmessModeDispatcher struct {
 	modes chan session.PresenceMode
 }
 
-func (*vmessModeDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (*vmessModeDispatcher) Start() error      { return nil }
-func (*vmessModeDispatcher) Close() error      { return nil }
+func (*vmessModeDispatcher) Start() error { return nil }
+func (*vmessModeDispatcher) Close() error { return nil }
 func (*vmessModeDispatcher) PresenceProvider() session.PresenceProvider {
 	return vmessPresenceProvider{}
 }
 
-func (*vmessModeDispatcher) Dispatch(context.Context, corenet.Destination) (*transport.Link, error) {
+func (*vmessModeDispatcher) Dispatch(context.Context, corenet.Destination) (*buf.Link, error) {
 	return nil, errors.New("unexpected Dispatch call")
 }
 
-func (d *vmessModeDispatcher) DispatchLink(ctx context.Context, _ corenet.Destination, _ *transport.Link) error {
+func (d *vmessModeDispatcher) DispatchLink(ctx context.Context, _ corenet.Destination, _ *buf.Link) error {
 	d.modes <- session.PresenceModeFromContext(ctx)
 	return nil
 }
@@ -58,7 +55,7 @@ func TestVMessMuxXUDPFlowTakesPresenceFromTheDispatcher(t *testing.T) {
 	common.Must(err)
 	user := &protocol.MemoryUser{Email: "xudp@example.com", Account: account}
 	handler := &Handler{
-		policyManager:  policy.DefaultManager{},
+		policyManager:  &policy.Instance{},
 		clients:        vmess.NewTimedUserValidator(),
 		usersByEmail:   newUserByEmail(&DefaultConfig{}),
 		sessionHistory: encoding.NewSessionHistory(),

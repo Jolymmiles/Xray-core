@@ -16,7 +16,6 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/apernet/quic-go/quicvarint"
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -391,10 +390,6 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	go l.keepAccepting()
 
 	return l, nil
-}
-
-func init() {
-	common.Must(internet.RegisterTransportListener(protocolName, Listen))
 }
 
 // validateUnixMasqueradeURL accepts the masquerade proxy URLs Hysteria 2.12.2

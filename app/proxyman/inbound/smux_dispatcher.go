@@ -4,14 +4,14 @@ import (
 	"context"
 	"io"
 
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/singmux"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // smuxDispatcher serves the SMUX carriers (sing-box multiplex) that an inbound
@@ -36,7 +36,7 @@ func (d *smuxDispatcher) PresenceProvider() session.PresenceProvider {
 }
 
 // Dispatch implements routing.Dispatcher.
-func (d *smuxDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *smuxDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	if !singmux.IsDestination(dest) {
 		return d.Dispatcher.Dispatch(ctx, dest)
 	}
@@ -52,11 +52,11 @@ func (d *smuxDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*t
 			errors.LogInfoInner(ctx, err, "failed to handle SMUX connection")
 		}
 	}()
-	return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+	return &buf.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
 }
 
 // DispatchLink implements routing.Dispatcher.
-func (d *smuxDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (d *smuxDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
 	if !singmux.IsDestination(dest) {
 		return d.Dispatcher.DispatchLink(ctx, dest, link)
 	}

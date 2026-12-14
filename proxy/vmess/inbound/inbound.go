@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -15,15 +17,10 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/core"
-	feature_inbound "github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -104,24 +101,22 @@ func (v *userByEmail) Remove(email string) bool {
 
 // Handler is an inbound connection handler that handles messages in VMess protocol.
 type Handler struct {
-	policyManager         policy.Manager
-	inboundHandlerManager feature_inbound.Manager
-	clients               *vmess.TimedUserValidator
-	usersByEmail          *userByEmail
-	sessionHistory        *encoding.SessionHistory
-	userMu                sync.Mutex // serializes AddUser and RemoveUser
-	connections           proxy.UserConnections
+	policyManager  *policy.Instance
+	clients        *vmess.TimedUserValidator
+	usersByEmail   *userByEmail
+	sessionHistory *encoding.SessionHistory
+	userMu         sync.Mutex // serializes AddUser and RemoveUser
+	connections    proxy.UserConnections
 }
 
 // New creates a new VMess inbound handler.
 func New(ctx context.Context, config *Config) (*Handler, error) {
-	v := core.MustFromContext(ctx)
+	deps := proxy.DependenciesFromContext(ctx)
 	handler := &Handler{
-		policyManager:         v.GetFeature(policy.ManagerType()).(policy.Manager),
-		inboundHandlerManager: v.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager),
-		clients:               vmess.NewTimedUserValidator(),
-		usersByEmail:          newUserByEmail(config.GetDefaultValue()),
-		sessionHistory:        encoding.NewSessionHistory(),
+		policyManager:  deps.Policy,
+		clients:        vmess.NewTimedUserValidator(),
+		usersByEmail:   newUserByEmail(config.GetDefaultValue()),
+		sessionHistory: encoding.NewSessionHistory(),
 	}
 
 	for _, user := range config.User {
@@ -270,7 +265,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return errors.New("failed to start decoding response").Base(err)
 	}
 	writer.SetFlushNext()
-	link := &transport.Link{Reader: bodyReader, Writer: bodyWriter}
+	link := &buf.Link{Reader: bodyReader, Writer: bodyWriter}
 
 	if request.Command == protocol.RequestCommandMux {
 		worker := multiplex.NewServerWorkerWithPresence(ctx, dispatcher.DispatchLink, link, session.SnapshotPresenceOf(ctx, dispatcher))
@@ -286,10 +281,4 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 // Stub command generator
 func (h *Handler) generateCommand(ctx context.Context, request *protocol.RequestHeader) protocol.ResponseCommand {
 	return nil
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*Config))
-	}))
 }

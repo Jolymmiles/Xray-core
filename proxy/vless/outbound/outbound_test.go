@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
-	"github.com/xtls/xray-core/transport"
 )
 
 func TestShouldUseTestpreForOrdinaryCarrier(t *testing.T) {
@@ -35,14 +35,14 @@ func TestShouldUseTestpreForOrdinaryCarrier(t *testing.T) {
 }
 
 // countingOpen counts the carriers a reverse dials and fails each dial.
-func countingOpen(opened *atomic.Int32) func(context.Context) (context.Context, *transport.Link, error) {
-	return func(context.Context) (context.Context, *transport.Link, error) {
+func countingOpen(opened *atomic.Int32) func(context.Context) (context.Context, *buf.Link, error) {
+	return func(context.Context) (context.Context, *buf.Link, error) {
 		opened.Add(1)
 		return nil, nil, errors.New("not dialed in this test")
 	}
 }
 
-func noDispatch(context.Context, net.Destination, *transport.Link) error { return nil }
+func noDispatch(context.Context, net.Destination, *buf.Link) error { return nil }
 
 // reverseInterval is how often reverse.StartIntranet checks its carriers.
 const reverseInterval = 2 * time.Second

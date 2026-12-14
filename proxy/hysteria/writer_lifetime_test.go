@@ -9,12 +9,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 // retainedWriterDispatcher keeps link.Writer after DispatchLink returns, as
@@ -25,7 +24,7 @@ type retainedWriterDispatcher struct {
 	writer buf.Writer
 }
 
-func (d *retainedWriterDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d *retainedWriterDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	d.writer = link.Writer
 	return nil
 }

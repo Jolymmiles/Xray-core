@@ -60,7 +60,7 @@ func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 	})
 
 	streamSettings := &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "splithttp",
 		ProtocolSettings: &Config{H2Flow: &H2FlowConfig{Mode: 2}}, // stock HTTP/2 wiring, whatever XRAY_XHTTP_FLOW says
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{

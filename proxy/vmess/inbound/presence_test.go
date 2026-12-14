@@ -8,17 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
-	"github.com/xtls/xray-core/transport"
 )
 
 type vmessPresenceConn struct {
@@ -35,20 +33,19 @@ type vmessPresenceDispatcher struct {
 	subject  chan session.PresenceSubject
 }
 
-func (*vmessPresenceDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (*vmessPresenceDispatcher) Start() error      { return nil }
-func (*vmessPresenceDispatcher) Close() error      { return nil }
+func (*vmessPresenceDispatcher) Start() error { return nil }
+func (*vmessPresenceDispatcher) Close() error { return nil }
 func (d *vmessPresenceDispatcher) PresenceProvider() session.PresenceProvider {
 	return d.provider
 }
 
-func (*vmessPresenceDispatcher) Dispatch(context.Context, corenet.Destination) (*transport.Link, error) {
+func (*vmessPresenceDispatcher) Dispatch(context.Context, corenet.Destination) (*buf.Link, error) {
 	return nil, errors.New("unexpected Dispatch call")
 }
 
 // DispatchLink reports the presence subject of the connection and then reads
 // its uplink to the end, as an outbound would, before ending the downlink.
-func (d *vmessPresenceDispatcher) DispatchLink(ctx context.Context, _ corenet.Destination, link *transport.Link) error {
+func (d *vmessPresenceDispatcher) DispatchLink(ctx context.Context, _ corenet.Destination, link *buf.Link) error {
 	d.subject <- d.provider.SnapshotPresence(ctx).Subject()
 	defer common.Close(link.Writer)
 	for {
@@ -82,7 +79,7 @@ func TestHandlerSnapshotsAuthenticatedUserAndPhysicalPeer(t *testing.T) {
 	common.Must(err)
 	user := &protocol.MemoryUser{Email: "alice@example.com", Level: 7, Account: account}
 	handler := &Handler{
-		policyManager:  policy.DefaultManager{},
+		policyManager:  &policy.Instance{},
 		clients:        vmess.NewTimedUserValidator(),
 		usersByEmail:   newUserByEmail(&DefaultConfig{}),
 		sessionHistory: encoding.NewSessionHistory(),

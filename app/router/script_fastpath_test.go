@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	featureDNS "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
-	featureDNS "github.com/xtls/xray-core/features/dns"
 )
 
 // The dispatcher routes through PickRouteTag, the fork's allocation-free

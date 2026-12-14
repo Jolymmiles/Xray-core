@@ -6,13 +6,12 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/extension"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
 	presencefixture "github.com/xtls/xray-core/testing/presence"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -31,7 +30,7 @@ func TestRVSThousandSlotsEndAtZero(t *testing.T) {
 	defer common.Close(carrierWriter)
 	accepted := make(chan error, 1)
 	go func() {
-		accepted <- endpoint.AcceptWithPresence(context.Background(), &transport.Link{Reader: carrierReader, Writer: peerWriter}, fixture.Scope(t, email, "192.0.2.44"))
+		accepted <- endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, fixture.Scope(t, email, "192.0.2.44"))
 	}()
 
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
@@ -40,7 +39,7 @@ func TestRVSThousandSlotsEndAtZero(t *testing.T) {
 	for index := range 1000 {
 		requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, responseWriter := pipe.New(pipe.WithoutSizeLimit())
-		link := &transport.Link{Reader: requestReader, Writer: responseWriter}
+		link := &buf.Link{Reader: requestReader, Writer: responseWriter}
 		// HandleConnection serves the session until it ends. The endpoint
 		// takes sessions once AcceptWithPresence has registered the bridge's
 		// connection.
@@ -77,9 +76,8 @@ func TestRVSThousandSlotsEndAtZero(t *testing.T) {
 // connections each time it has registered one.
 type registrations chan struct{}
 
-func (registrations) Type() interface{} { return extension.ObservatoryType() }
-func (registrations) Start() error      { return nil }
-func (registrations) Close() error      { return nil }
+func (registrations) Start() error { return nil }
+func (registrations) Close() error { return nil }
 func (registrations) GetObservation(context.Context) (proto.Message, error) {
 	return nil, nil
 }
@@ -101,7 +99,7 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 		_, peerWriter := pipe.New(pipe.WithoutSizeLimit())
 		defer common.Close(carrierWriter)
 		go func() {
-			_ = endpoint.AcceptWithPresence(context.Background(), &transport.Link{Reader: carrierReader, Writer: peerWriter}, fixture.Scope(t, email, ip))
+			_ = endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, fixture.Scope(t, email, ip))
 		}()
 		select {
 		case <-registered:
@@ -117,7 +115,7 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 		requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, responseWriter := pipe.New(pipe.WithoutSizeLimit())
 		go func() {
-			_ = endpoint.HandleConnection(ctx, &transport.Link{Reader: requestReader, Writer: responseWriter})
+			_ = endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
 		}()
 		fixture.WaitIPs(t, email, want...)
 		return func() { common.Must(requestWriter.Close()) }

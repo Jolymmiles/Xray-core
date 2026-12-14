@@ -10,17 +10,16 @@ import (
 	appstats "github.com/xtls/xray-core/app/stats"
 	statscmd "github.com/xtls/xray-core/app/stats/command"
 	"github.com/xtls/xray-core/common/session"
-	featurestats "github.com/xtls/xray-core/features/stats"
 )
 
 // Fixture exposes real exact OnlineMap ownership and StatsService over one
 // in-memory stats manager for structural owner integration tests.
 type Fixture struct {
-	manager *appstats.Manager
+	manager *appstats.Instance
 	server  statscmd.StatsServiceServer
 }
 
-func (f *Fixture) Manager() featurestats.Manager { return f.manager }
+func (f *Fixture) Manager() *appstats.Instance { return f.manager }
 
 func New(testingT testing.TB) *Fixture {
 	testingT.Helper()
@@ -37,9 +36,9 @@ func (f *Fixture) Scope(testingT testing.TB, email, ip string) session.PresenceS
 	if err != nil {
 		testingT.Fatal(err)
 	}
-	exact, ok := onlineMap.(*appstats.OnlineMap)
+	exact, ok := onlineMap.(*appstats.ExactOnlineMap)
 	if !ok {
-		testingT.Fatalf("online map = %T, want *stats.OnlineMap", onlineMap)
+		testingT.Fatalf("online map = %T, want *stats.ExactOnlineMap", onlineMap)
 	}
 	return session.NewPresenceScope(session.PresenceSubject{Email: email, IP: mustIP(ip)}, &exactTracker{online: exact})
 }
@@ -103,14 +102,14 @@ func sameIPs(got map[string]int64, want []string) bool {
 	return true
 }
 
-type exactTracker struct{ online *appstats.OnlineMap }
+type exactTracker struct{ online *appstats.ExactOnlineMap }
 
 func (t *exactTracker) Prepare(subject session.PresenceSubject) session.PresenceReservation {
 	return &exactReservation{online: t.online, ip: subject.IP.String()}
 }
 
 type exactReservation struct {
-	online   *appstats.OnlineMap
+	online   *appstats.ExactOnlineMap
 	ip       string
 	terminal atomic.Bool
 }
@@ -196,7 +195,7 @@ func (r *exactReservation) acquire() session.PresenceLease {
 }
 
 type exactLease struct {
-	online *appstats.OnlineMap
+	online *appstats.ExactOnlineMap
 	token  uint64
 	closed atomic.Bool
 }

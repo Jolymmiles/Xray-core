@@ -22,7 +22,6 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	goreality "github.com/xtls/reality"
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -686,10 +685,6 @@ func getTLSConfig(streamSettings *internet.MemoryStreamConfig) *gotls.Config {
 		return &gotls.Config{}
 	}
 	return config.GetTLSConfig()
-}
-
-func init() {
-	common.Must(internet.RegisterTransportListener(protocolName, ListenXH))
 }
 
 type QListener struct {

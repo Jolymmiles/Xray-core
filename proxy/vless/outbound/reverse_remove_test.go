@@ -7,15 +7,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/outbound"
 	proxymanConfig "github.com/xtls/xray-core/app/proxyman"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport/internet"
@@ -104,35 +103,25 @@ func (l *carrierListener) waitCarrier(t *testing.T) *carrier {
 // bridged traffic takes, is freedom.
 func newReverseClient(t *testing.T, server net.Destination, account *vless.Account, stream *internet.StreamConfig) (outbound.Manager, *Handler) {
 	t.Helper()
-	v, err := core.New(&core.Config{
-		App: []*serial.TypedMessage{
-			serial.ToTypedMessage(&dispatcher.Config{}),
-			serial.ToTypedMessage(&proxymanConfig.OutboundConfig{}),
+	v := newTestInstance(t, nil, nil, []*configpb.OutboundHandlerConfig{
+		{
+			Tag:           "direct",
+			ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}}),
 		},
-		Outbound: []*core.OutboundHandlerConfig{
-			{
-				Tag:           "direct",
-				ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}}),
-			},
-			{
-				Tag:            "bridge",
-				SenderSettings: serial.ToTypedMessage(&proxymanConfig.SenderConfig{StreamSettings: stream}),
-				ProxySettings: serial.ToTypedMessage(&Config{Vnext: &protocol.ServerEndpoint{
-					Address: net.NewIPOrDomain(server.Address),
-					Port:    uint32(server.Port),
-					User:    &protocol.User{Account: serial.ToTypedMessage(account)},
-				}}),
-			},
+		{
+			Tag:            "bridge",
+			SenderSettings: serial.ToTypedMessage(&proxymanConfig.SenderConfig{StreamSettings: stream}),
+			ProxySettings: serial.ToTypedMessage(&Config{Vnext: &protocol.ServerEndpoint{
+				Address: net.NewIPOrDomain(server.Address),
+				Port:    uint32(server.Port),
+				User:    &protocol.User{Account: serial.ToTypedMessage(account)},
+			}}),
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = v.Close() })
 	if err := v.Start(); err != nil {
 		t.Fatal(err)
 	}
-	ohm := v.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	ohm := v.outbound
 	return ohm, ohm.GetHandler("bridge").(*proxyman.Handler).GetOutbound().(*Handler)
 }
 

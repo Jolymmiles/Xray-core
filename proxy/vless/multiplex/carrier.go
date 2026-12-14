@@ -10,7 +10,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 )
 
 // Control intents carry no encoded DATA or caller payload.
@@ -24,7 +23,7 @@ type carrier struct {
 	active     int
 	client     bool
 	reuseLimit uint32 // sessions a client carrier admits in its life; 0 is no limit
-	link       transport.Link
+	link       buf.Link
 	writeMutex sync.Mutex
 	control    *sync.Cond
 	ctx        context.Context
@@ -36,7 +35,7 @@ type carrier struct {
 	done chan struct{}
 }
 
-func newCarrier(parent context.Context, link transport.Link, idle time.Duration, client bool) *carrier {
+func newCarrier(parent context.Context, link buf.Link, idle time.Duration, client bool) *carrier {
 	ctx, cancel := context.WithCancelCause(parent)
 	c := &carrier{
 		sessions: make(map[uint16]*Session, 16), link: link, ctx: ctx, cancel: cancel,

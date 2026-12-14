@@ -3,6 +3,8 @@ package internet_test
 import (
 	"testing"
 
+	_ "github.com/xtls/xray-core/core" // Install the default transport table.
+
 	"github.com/xtls/xray-core/common/serial"
 	. "github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/mkcp/aes128gcm"

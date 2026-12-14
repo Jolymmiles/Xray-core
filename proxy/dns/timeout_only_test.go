@@ -10,17 +10,16 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	featuredns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	featuredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
 	dns_proxy "github.com/xtls/xray-core/proxy/dns"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const (
@@ -29,22 +28,17 @@ const (
 	upstreamAnswer        = "192.0.2.1"
 )
 
-// timeoutOnlyPolicy gives the DNS outbound a chosen idle timeout.
-type timeoutOnlyPolicy struct {
-	idle time.Duration
+// timeoutOnlyPolicy gives the DNS outbound a chosen idle timeout, in whole
+// seconds as a policy config holds it.
+func timeoutOnlyPolicy(idle time.Duration) *policy.Instance {
+	instance, err := policy.New(context.Background(), &policy.Config{Level: map[uint32]*policy.Policy{
+		0: {Timeout: &policy.Policy_Timeout{ConnectionIdle: &policy.Second{Value: uint32(idle / time.Second)}}},
+	}})
+	if err != nil {
+		panic(err)
+	}
+	return instance
 }
-
-func (*timeoutOnlyPolicy) Type() interface{} { return policy.ManagerType() }
-func (*timeoutOnlyPolicy) Start() error      { return nil }
-func (*timeoutOnlyPolicy) Close() error      { return nil }
-
-func (p *timeoutOnlyPolicy) ForLevel(uint32) policy.Session {
-	s := policy.SessionDefault()
-	s.Timeouts.ConnectionIdle = p.idle
-	return s
-}
-
-func (*timeoutOnlyPolicy) ForSystem() policy.System { return policy.System{} }
 
 // ownLinkClient treats sessions from timeoutOnlyInboundTag as the DNS
 // module's own queries, like app/dns does for its configured tag.
@@ -52,9 +46,8 @@ type ownLinkClient struct {
 	lookups atomic.Int32
 }
 
-func (*ownLinkClient) Type() interface{} { return featuredns.ClientType() }
-func (*ownLinkClient) Start() error      { return nil }
-func (*ownLinkClient) Close() error      { return nil }
+func (*ownLinkClient) Start() error { return nil }
+func (*ownLinkClient) Close() error { return nil }
 
 func (c *ownLinkClient) LookupIP(string, featuredns.IPOption) ([]net.IP, uint32, error) {
 	c.lookups.Add(1)
@@ -177,7 +170,7 @@ func startTimeoutOnlySession(t *testing.T, parent context.Context, config *dns_p
 		done:   make(chan error, 1),
 	}
 	handler := new(dns_proxy.Handler)
-	if err := handler.Init(config, s.client, &timeoutOnlyPolicy{idle: idle}); err != nil {
+	if err := handler.Init(config, s.client, timeoutOnlyPolicy(idle)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -197,7 +190,7 @@ func startTimeoutOnlySession(t *testing.T, parent context.Context, config *dns_p
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	s.uplink = uplinkWriter
 	s.downlink = downlinkReader
-	link := &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}
+	link := &buf.Link{Reader: uplinkReader, Writer: downlinkWriter}
 	go func() { s.done <- handler.Process(ctx, link, s.dialer) }()
 	// Interrupting both pipes releases Process and its copy goroutines on
 	// every exit path, as the outbound handler does after Process returns.
@@ -378,7 +371,7 @@ func TestTimeoutOnlySessionDialsAfterParentCancel(t *testing.T) {
 
 func TestTimeoutOnlySessionEndsOnItsIdleTimeout(t *testing.T) {
 	parent, cancelParent := context.WithCancel(context.Background())
-	s := startTimeoutOnlySession(t, parent, directAll(), 100*time.Millisecond)
+	s := startTimeoutOnlySession(t, parent, directAll(), time.Second)
 	cancelParent()
 
 	select {
@@ -388,6 +381,6 @@ func TestTimeoutOnlySessionEndsOnItsIdleTimeout(t *testing.T) {
 			t.Fatalf("DNS outbound ended with %v, want its idle timer's cancel", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("DNS outbound outlived its 100ms idle timeout by 10s")
+		t.Fatal("DNS outbound outlived its 1s idle timeout by 10s")
 	}
 }

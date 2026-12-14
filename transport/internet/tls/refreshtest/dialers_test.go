@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/xtls/xray-core/core" // Install the default transport table.
+
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	_ "github.com/xtls/xray-core/transport/internet/grpc"

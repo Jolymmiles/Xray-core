@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	localsmux "github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/transport"
 )
 
 func TestServiceCarrierHandshakeDeadline(t *testing.T) {
@@ -55,7 +55,7 @@ type blockingServiceDispatcher struct {
 	release  chan struct{}
 }
 
-func (d *blockingServiceDispatcher) DispatchLink(ctx context.Context, _ X.Destination, _ *transport.Link) error {
+func (d *blockingServiceDispatcher) DispatchLink(ctx context.Context, _ X.Destination, _ *buf.Link) error {
 	d.started <- struct{}{}
 	defer func() { d.finished <- struct{}{} }()
 	select {

@@ -7,11 +7,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 // Manager is to manage all outbound handlers.
@@ -49,12 +48,7 @@ func (m *Manager) publishSnapshotLocked() {
 	})
 }
 
-// Type implements common.HasType.
-func (m *Manager) Type() interface{} {
-	return outbound.ManagerType()
-}
-
-// Start implements core.Feature
+// Start implements common.Runnable
 func (m *Manager) Start() error {
 	m.access.Lock()
 	defer m.access.Unlock()
@@ -76,7 +70,7 @@ func (m *Manager) Start() error {
 	return nil
 }
 
-// Close implements core.Feature
+// Close implements common.Runnable
 func (m *Manager) Close() error {
 	m.access.Lock()
 	defer m.access.Unlock()
@@ -95,7 +89,6 @@ func (m *Manager) Close() error {
 	return errors.Combine(errs...)
 }
 
-// GetDefaultHandler implements outbound.Manager.
 func (m *Manager) GetDefaultHandler() outbound.Handler {
 	snapshot := m.lookup.Load()
 	if snapshot == nil {
@@ -104,7 +97,6 @@ func (m *Manager) GetDefaultHandler() outbound.Handler {
 	return snapshot.defaultHandler
 }
 
-// GetHandler implements outbound.Manager.
 func (m *Manager) GetHandler(tag string) outbound.Handler {
 	snapshot := m.lookup.Load()
 	if snapshot == nil {
@@ -113,7 +105,6 @@ func (m *Manager) GetHandler(tag string) outbound.Handler {
 	return snapshot.taggedHandler[tag]
 }
 
-// AddHandler implements outbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) error {
 	m.access.Lock()
 	defer m.access.Unlock()
@@ -142,7 +133,6 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 	return nil
 }
 
-// RemoveHandler implements outbound.Manager.
 func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	if tag == "" {
 		return common.ErrNoClue
@@ -170,7 +160,6 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	return nil
 }
 
-// ListHandlers implements outbound.Manager.
 func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
 	m.access.RLock()
 	defer m.access.RUnlock()
@@ -185,7 +174,7 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
 	return response
 }
 
-// Select implements outbound.HandlerSelector.
+// Select implements outbound.Manager.
 func (m *Manager) Select(selectors []string) []string {
 	key := strings.Join(selectors, ",")
 	if cache := m.tagsCache.Load(); cache != nil {
@@ -220,13 +209,4 @@ func (m *Manager) Select(selectors []string) []string {
 	}
 
 	return tags
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*proxyman.OutboundConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*proxyman.OutboundConfig))
-	}))
-	common.Must(common.RegisterConfig((*core.OutboundHandlerConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewHandler(ctx, config.(*core.OutboundHandlerConfig))
-	}))
 }

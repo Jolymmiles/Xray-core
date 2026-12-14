@@ -3,6 +3,7 @@ package dispatcher
 import (
 	"context"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -132,17 +133,17 @@ func sniffHTTPOrTracker(c context.Context, b []byte) (SniffResult, error) {
 	return tracker, nil
 }
 
-func NewSniffer(ctx context.Context) *Sniffer {
-	ret := newSniffer(ctx)
+func NewSniffer(ctx context.Context, fakeDNS dns.FakeDNSEngine) *Sniffer {
+	ret := newSniffer(ctx, fakeDNS)
 	return &ret
 }
 
-func newSniffer(ctx context.Context) Sniffer {
+func newSniffer(ctx context.Context, fakeDNS dns.FakeDNSEngine) Sniffer {
 	ret := Sniffer{
 		sniffer:  defaultProtocolSniffers[:],
 		fastHTTP: defaultProtocolSniffers[1].protocolSniffer,
 	}
-	if sniffer, err := newFakeDNSSniffer(ctx); err == nil {
+	if sniffer, err := newFakeDNSSniffer(fakeDNS); err == nil {
 		ret.hasMetadata = true
 		others := ret.sniffer
 		ret.sniffer = append(ret.sniffer, sniffer)

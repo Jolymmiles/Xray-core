@@ -16,7 +16,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/transport"
 )
 
 const (
@@ -569,7 +568,7 @@ func closeClientLinkWriter(writer buf.Writer) error {
 	return common.Close(writer)
 }
 
-func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination X.Destination) error {
+func (c *Client) Dispatch(ctx context.Context, link *buf.Link, destination X.Destination) error {
 	if !c.ShouldHandle(destination.Network) {
 		return errors.New("SMUX client does not handle this network")
 	}

@@ -11,10 +11,9 @@ import (
 	"github.com/miekg/dns"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	dns_proxy "github.com/xtls/xray-core/proxy/dns"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // packedQuery returns an A query for domain with id, padded with zeros to
@@ -50,7 +49,7 @@ func TestDNSOutboundDropsQueriesTheSocketRefusesAsTooLong(t *testing.T) {
 		t.Run(path.name, func(t *testing.T) {
 			upstream := startUpstreamDNS(t)
 			handler := new(dns_proxy.Handler)
-			if err := handler.Init(directAll(), &ownLinkClient{}, &timeoutOnlyPolicy{idle: time.Minute}); err != nil {
+			if err := handler.Init(directAll(), &ownLinkClient{}, timeoutOnlyPolicy(time.Minute)); err != nil {
 				t.Fatal(err)
 			}
 			ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
@@ -63,7 +62,7 @@ func TestDNSOutboundDropsQueriesTheSocketRefusesAsTooLong(t *testing.T) {
 			downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
 			done := make(chan error, 1)
 			go func() {
-				done <- handler.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, &recordingDialer{})
+				done <- handler.Process(ctx, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter}, &recordingDialer{})
 			}()
 			t.Cleanup(func() {
 				uplinkWriter.Close()
@@ -169,7 +168,7 @@ func startRawUpstream(t *testing.T) (net.Destination, <-chan struct{}) {
 func TestDNSOutboundDropsRepliesLongerThanARead(t *testing.T) {
 	upstream, wroteLarge := startRawUpstream(t)
 	handler := new(dns_proxy.Handler)
-	if err := handler.Init(directAll(), &ownLinkClient{}, &timeoutOnlyPolicy{idle: time.Minute}); err != nil {
+	if err := handler.Init(directAll(), &ownLinkClient{}, timeoutOnlyPolicy(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "socks-in", Source: net.UDPDestination(net.LocalHostIP, 5353)})
@@ -178,7 +177,7 @@ func TestDNSOutboundDropsRepliesLongerThanARead(t *testing.T) {
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	done := make(chan error, 1)
 	go func() {
-		done <- handler.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, &recordingDialer{})
+		done <- handler.Process(ctx, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter}, &recordingDialer{})
 	}()
 	t.Cleanup(func() {
 		uplinkWriter.Close()

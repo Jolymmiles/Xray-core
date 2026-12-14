@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -260,10 +261,18 @@ func waitForServerExit(server *exec.Cmd, grace time.Duration) error {
 	}
 }
 
+// withDefaultApps adds the apps every scenario needs and does not have yet:
+// core refuses an app configured twice.
 func withDefaultApps(config *core.Config) *core.Config {
-	config.App = append(config.App, serial.ToTypedMessage(&dispatcher.Config{}))
-	config.App = append(config.App, serial.ToTypedMessage(&proxyman.InboundConfig{}))
-	config.App = append(config.App, serial.ToTypedMessage(&proxyman.OutboundConfig{}))
+	for _, app := range []*serial.TypedMessage{
+		serial.ToTypedMessage(&dispatcher.Config{}),
+		serial.ToTypedMessage(&proxyman.InboundConfig{}),
+		serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+	} {
+		if !slices.ContainsFunc(config.App, func(existing *serial.TypedMessage) bool { return existing.Type == app.Type }) {
+			config.App = append(config.App, app)
+		}
+	}
 	return config
 }
 

@@ -13,12 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/cmdarg"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type shutdownDuringStart struct {
@@ -59,22 +54,10 @@ func TestShutdownSignalDuringStartup(t *testing.T) {
 		if requested == "SIGTERM" {
 			shutdown = syscall.SIGTERM
 		}
-		err := common.RegisterConfig(&emptypb.Empty{}, func(context.Context, interface{}) (interface{}, error) {
-			return &shutdownDuringStart{signal: shutdown, closed: os.Getenv("XRAY_TEST_CLOSED_FILE")}, nil
-		})
-		if err != nil {
-			t.Fatal(err)
+		closed := os.Getenv("XRAY_TEST_CLOSED_FILE")
+		startXrayServer = func() (core.Server, error) {
+			return &shutdownDuringStart{signal: shutdown, closed: closed}, nil
 		}
-		encoded, err := proto.Marshal(&core.Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&emptypb.Empty{})}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		config := filepath.Join(t.TempDir(), "startup.pb")
-		if err := os.WriteFile(config, encoded, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		configFiles = cmdarg.Arg{config}
-		*format = "protobuf"
 		executeRun(cmdRun, nil)
 		return
 	}

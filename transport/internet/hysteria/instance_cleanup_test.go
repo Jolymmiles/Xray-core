@@ -14,7 +14,7 @@ import (
 
 	"github.com/apernet/quic-go"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -24,18 +24,24 @@ import (
 // deadline, not a latency budget: the awaited events happen on loopback.
 const cleanupTestDeadline = 10 * time.Second
 
-// instanceContext returns a context that carries instance, as the contexts
-// of outbound dials do.
-func instanceContext(instance *core.Instance) context.Context {
-	return context.WithValue(context.Background(), core.XrayKey(1), instance)
+// testInstance stands for the Xray instance that owns a dial; Close stops it.
+type testInstance struct{ running atomic.Bool }
+
+func (i *testInstance) Close() error {
+	i.running.Store(false)
+	return nil
 }
 
-func startCleanupTestInstance(t *testing.T) *core.Instance {
+// instanceContext returns a context that reports whether instance runs, as
+// the contexts of outbound dials do.
+func instanceContext(instance *testInstance) context.Context {
+	return session.ContextWithRunningCheck(context.Background(), instance.running.Load)
+}
+
+func startCleanupTestInstance(t *testing.T) *testInstance {
 	t.Helper()
-	instance := new(core.Instance)
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
+	instance := new(testInstance)
+	instance.running.Store(true)
 	t.Cleanup(func() { _ = instance.Close() })
 	return instance
 }
@@ -449,35 +455,22 @@ func TestCleanerWaitingForOneClientDoesNotBlockOthers(t *testing.T) {
 	}
 }
 
-// closeBlockingFeature is a feature whose Close waits until the test
-// unblocks it, as app/geodata's Close waits for a download through an
-// outbound to finish.
-type closeBlockingFeature struct {
-	closing     chan struct{}
+// closingStatus stands for an instance that is closing: its running check
+// waits until the test releases it, as Instance.IsRunning waits for the lock
+// that Close holds while app/geodata's Close waits for a download through an
+// outbound.
+type closingStatus struct {
 	release     chan struct{}
-	closingOnce sync.Once
 	releaseOnce sync.Once
 }
 
-func newCloseBlockingFeature() *closeBlockingFeature {
-	return &closeBlockingFeature{
-		closing: make(chan struct{}),
-		release: make(chan struct{}),
-	}
+func (c *closingStatus) isRunning() bool {
+	<-c.release
+	return false
 }
 
-func (*closeBlockingFeature) Type() interface{} { return (*closeBlockingFeature)(nil) }
-
-func (*closeBlockingFeature) Start() error { return nil }
-
-func (f *closeBlockingFeature) Close() error {
-	f.closingOnce.Do(func() { close(f.closing) })
-	<-f.release
-	return nil
-}
-
-func (f *closeBlockingFeature) unblock() {
-	f.releaseOnce.Do(func() { close(f.release) })
+func (c *closingStatus) unblock() {
+	c.releaseOnce.Do(func() { close(c.release) })
 }
 
 // An instance holds its status lock while its features start or close, and
@@ -492,39 +485,14 @@ func TestCleanerWaitingForInstanceStatusDoesNotBlockDials(t *testing.T) {
 	newDest := startEchoListener(t, settings)
 	m := newTestClientManager(t, settings)
 
-	feature := newCloseBlockingFeature()
-	instance := new(core.Instance)
-	if err := instance.AddFeature(feature); err != nil {
-		t.Fatal(err)
-	}
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		feature.unblock()
-		_ = instance.Close()
-	})
+	status := &closingStatus{release: make(chan struct{})}
+	t.Cleanup(status.unblock)
+	closing := session.ContextWithRunningCheck(context.Background(), status.isRunning)
 
-	m.echo(t, instanceContext(instance), dest, "before close")
+	m.echo(t, closing, dest, "before close")
 	owned := m.pooled(dest)
 	if owned == nil {
 		t.Fatal("the pool holds no client after a dial")
-	}
-
-	closeErr := make(chan error, 1)
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		closeErr <- instance.Close()
-	}()
-	t.Cleanup(func() {
-		feature.unblock()
-		joinWithin(t, closed, "the instance close")
-	})
-	select {
-	case <-feature.closing:
-	case <-time.After(cleanupTestDeadline):
-		t.Fatal("the instance did not start closing its features")
 	}
 
 	reached := make(chan struct{})
@@ -539,7 +507,7 @@ func TestCleanerWaitingForInstanceStatusDoesNotBlockDials(t *testing.T) {
 		m.cleanOnce()
 	}()
 	t.Cleanup(func() {
-		feature.unblock()
+		status.unblock()
 		joinWithin(t, swept, "the cleaner pass")
 	})
 	select {
@@ -557,20 +525,12 @@ func TestCleanerWaitingForInstanceStatusDoesNotBlockDials(t *testing.T) {
 			t.Fatalf("a dial of a running instance failed while another instance was closing: %v", err)
 		}
 	case <-time.After(cleanupTestDeadline):
-		feature.unblock()
+		status.unblock()
 		joinWithin(t, dialed, "the dial")
 		t.Fatal("a dial of a running instance to a new destination waited for another instance to finish closing")
 	}
 
-	feature.unblock()
-	select {
-	case <-closed:
-		if err := <-closeErr; err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(cleanupTestDeadline):
-		t.Fatal("the instance did not finish closing")
-	}
+	status.unblock()
 	select {
 	case <-swept:
 	case <-time.After(cleanupTestDeadline):

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -192,7 +193,7 @@ func TestPresenceProviderSnapshotsAuthenticatedPhysicalPeer(t *testing.T) {
 }
 
 func TestPresenceProviderNeverFallsBackToEffectiveSource(t *testing.T) {
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{})
 	provider := &defaultPresenceProvider{
 		tracker:  tracker,
 		keyValid: true,
@@ -228,13 +229,7 @@ func TestPresenceProviderNeverFallsBackToEffectiveSource(t *testing.T) {
 
 func TestDefaultDispatcherExposesPresenceProvider(t *testing.T) {
 	dispatcher := new(DefaultDispatcher)
-	if err := dispatcher.Init(
-		&Config{}, nil, nil,
-		&presenceTestPolicy{online: true},
-		&presenceTestStatsManager{},
-	); err != nil {
-		t.Fatal(err)
-	}
+	dispatcher.init(nil, nil, &policy.Instance{}, nil, nil)
 	source, ok := any(dispatcher).(session.PresenceProviderSource)
 	if !ok || source.PresenceProvider() == nil {
 		t.Fatal("default dispatcher does not expose its presence provider")

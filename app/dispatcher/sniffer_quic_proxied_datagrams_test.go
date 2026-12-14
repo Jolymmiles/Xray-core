@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/protocol/quic"
 	"github.com/xtls/xray-core/common/session"
@@ -25,8 +26,6 @@ import (
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vmess"
 	vmessencoding "github.com/xtls/xray-core/proxy/vmess/encoding"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // longestTarget is a destination with the longest domain an address field
@@ -209,12 +208,12 @@ func muxCoolRoundTrip(t *testing.T, sent buf.MultiBuffer) [][]byte {
 	carrierReader, carrierWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer common.Close(downlinkWriter)
-	worker := multiplex.NewClientWorker(context.Background(), transport.Link{Reader: downlinkReader, Writer: carrierWriter}, multiplex.ClientStrategy{})
+	worker := multiplex.NewClientWorker(context.Background(), buf.Link{Reader: downlinkReader, Writer: carrierWriter}, multiplex.ClientStrategy{})
 	defer worker.Close()
 	inputReader, inputWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer common.Close(inputWriter)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: longestTarget}})
-	go multiplex.Dispatch(ctx, &transport.Link{Reader: inputReader, Writer: buf.Discard}, func(ctx context.Context, s *multiplex.Session) error {
+	go multiplex.Dispatch(ctx, &buf.Link{Reader: inputReader, Writer: buf.Discard}, func(ctx context.Context, s *multiplex.Session) error {
 		if !worker.TryAdmit(ctx, s) {
 			return io.ErrClosedPipe
 		}
