@@ -877,12 +877,18 @@ guard it.
 - `outbound.Manager.RemoveHandler`, which HandlerService `RemoveOutbound`
   calls, closes the handler it removes, after unpublishing it and without the
   manager lock: a port of upstream XTLS/Xray-core#7112 at `29885292ca`, open
-  when ported. Removal ends what the handler's `Close` ends; in this fork that
-  includes its SMUX sessions and the VLESS reverse's connected bridges, which
-  upstream's reverse leaves running. The fork's reverse `Close` waits for its
-  bridges, so it also cancels the reverse's context and closes each bridge's
-  connection: a bridge stalled in a dial, a TLS or REALITY handshake, or the
-  VLESS encryption handshake does not hold the removal. VLESS `testpre`
+  when ported. Removal closes the handler's SMUX sessions. For VLESS reverse,
+  the fork now uses upstream's `reverse.StartIntranet` in
+  `proxy/vless/reverse/intranet.go`. The outbound's `Close` calls the returned
+  cancellation function (`h.closeReverse`) without waiting for bridges.
+  Cancellation stops the dial loop, cancels pending dials and interrupts
+  established connections through `context.AfterFunc` in
+  `proxy/vless/outbound/outbound.go`. The old `TestReverseStartRejectsAfterClose`
+  tested restarting a closed monitor. It was dropped because
+  `StartIntranet` exposes no `Reverse.Start` method to call after cancellation.
+  `TestReverseCloseCancelsDelayedStart` and
+  `TestReverseStopsDialingAfterClose` check cancellation before the first
+  dial and after dialing has begun, respectively. VLESS `testpre`
   pre-connects stop on `Close`, which may run more than once, and a request
   waiting for a pre-connection returns on `Close` or its own cancellation.
   That is the lifecycle part of upstream XTLS/Xray-core#7113, which upstream
@@ -1103,13 +1109,36 @@ guard it.
   replacement; a disabled block only logs a warning, and an unparsable one
   fails. Upstream ignores the block. The fork runs on servers, where a
   client config that silently lost its multiplexing is the worse outcome.
-  `smux` with `settings.multiplex` on one outbound also fails: both would
-  multiplex the same connections. So do `concurrency` and `xudpConcurrency`
-  in `settings.multiplex`, which upstream renamed to `maxInnerConns` and
+  Enabling `smux` alongside `settings.multiplex` would multiplex the same
+  connections twice. Both the JSON builder and `NewHandler` reject this
+  combination, including protobuf and HandlerService configs
+  (`TestNewHandlerRefusesSMuxWithMultiplex` in
+  `app/proxyman/outbound/handler_test.go`). The JSON builder also rejects
+  `concurrency` and `xudpConcurrency` in `settings.multiplex`, which upstream
+  renamed to `maxInnerConns` and
   `xudpMaxInnerConns` (7a229698) and ignores, leaving the pools off. Covered by `TestOutboundMultiplexConfig`
   and `TestOutboundRefusesSMuxWithMultiplex` (`infra/conf/xray_test.go`)
   and the legacy-mux cases in `infra/conf/masque_test.go` and
   `infra/conf/transport_test.go`.
+- Old-engine tests whose checks moved or changed in the rewrite.
+  - `TestClientWorkerDoneMeansLinkIsFullyReleased` shared its invariant with
+    the server test. Both workers now use the same `carrier.shutdown`, covered
+    by `TestForkServerWorkerDoneMeansLinkIsFullyReleased`.
+  - `TestLegacyMuxPresenceDoesNotActivateFailedDispatch` assumed synchronous
+    dispatch before activation. The worker now activates the lease on
+    admission, then dispatches asynchronously. A dispatch error cancels the
+    carrier and ends the flow, releasing the lease.
+  - `TestLegacyMuxPresenceOwnsOnlyPublishedDataSessions` is covered for TCP
+    and UDP by `TestForkPlainSessionsCountTheirUserWhileTheyLast`, which
+    checks external presence and lease release while the carrier stays open.
+  - `TestDialingWorkerClosesBeforeItReportsItsCarrier` also checked the old
+    pipe handoff, which no longer exists.
+    `TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader` checks
+    that a blocked error log does not hold sessions open.
+  - `TestNewHandlerAppliesMuxMaxReuseTimes` inspected pools that the outbound
+    handler no longer owns. The `maxReuseTimes=1` cases of
+    `TestMuxCoolMaxReuseTimesProcess` count the TCP connections the client
+    opens over TLS and REALITY to verify the budget reaches the pool.
 - Old-engine tests with no counterpart on the multiplex engine, by reason.
   The pipe takeover and its sorting, which the engine has no pipe for:
   `TestDialingWorkerDeliversTheRestOfAFrameItWasWriting`,
@@ -1177,10 +1206,16 @@ guard it.
   fork's dial over TLS goes through `ClientHandshake` with a client config, as
   every other dialer's (see the uTLS and certificate refresh entries above),
   and `TestServiceClientDialsStartNoCertificateRefreshWorkers` keeps the
-  servers it dials from the removed tests. The fork's two other XDRIVE fixes,
-  an XMUX connection reserved under the pool lock (8713d6a4) and the
-  template storage's retry delay taken when it is built (62cbb7a6), are
-  upstream's behavior in the rewrite; their tests went with upstream's.
+  servers it dials from the removed tests. Upstream now reserves the XMUX
+  connection under the pool lock (`AddRunning` in `client.go`), preserving
+  the behavior of 8713d6a4. The fork still carries 62cbb7a6 in
+  `transport/internet/xdrive/template.go`. `newTemplateStorage` saves
+  `driveInitialBackoff` in `templateShared` at construction and `do` starts
+  each request with that delay. Upstream uses `driveInitialBackoff` directly
+  on each request. The original fix prevented a race with tests that changed
+  the delay while a reader was still retrying. The delay is now a constant
+  in both trees. `TestTemplateBackoffIsTakenAtBuild` was dropped with the old
+  template tests and has no replacement.
 - Upstream removed the feature registry (78275015): core builds every
   component from fixed tables (`core/creators.go`, `core/transports.go`) and
   hands proxies their dependencies in `proxy.Dependencies`. The fork follows
