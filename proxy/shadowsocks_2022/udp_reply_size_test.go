@@ -34,14 +34,14 @@ func TestEncodeServerPacketKeepsLargeRepliesWhole(t *testing.T) {
 			common.Must2(rand.Read(key))
 			clientCodec, err := NewUDPPacketCodec(method, [][]byte{key})
 			common.Must(err)
-			serverCodec, err := NewUDPServerCodec(method, key, time.Minute)
+			serverCodec, err := NewUDPServerCodec(method, key, nil, time.Minute)
 			common.Must(err)
 			clientSession, err := clientCodec.NewClientSession()
 			common.Must(err)
 
 			req, err := clientSession.EncodePacket(dests[0], []byte("ping"))
 			common.Must(err)
-			decodedReq, err := serverCodec.DecodePacket(req.Bytes())
+			_, decodedReq, err := serverCodec.DecodePacket(req.Bytes())
 			req.Release()
 			common.Must(err)
 
@@ -109,14 +109,14 @@ func TestUDPReplyLoopDropsRepliesTheSocketRefusesAsTooLong(t *testing.T) {
 				common.Must2(rand.Read(key))
 				clientCodec, err := NewUDPPacketCodec(method, [][]byte{key})
 				common.Must(err)
-				serverCodec, err := NewUDPServerCodec(method, key, time.Minute)
+				serverCodec, err := NewUDPServerCodec(method, key, nil, time.Minute)
 				common.Must(err)
 				clientSession, err := clientCodec.NewClientSession()
 				common.Must(err)
 
 				req, err := clientSession.EncodePacket(dest, []byte("init"))
 				common.Must(err)
-				decodedReq, err := serverCodec.DecodePacket(req.Bytes())
+				_, decodedReq, err := serverCodec.DecodePacket(req.Bytes())
 				req.Release()
 				common.Must(err)
 

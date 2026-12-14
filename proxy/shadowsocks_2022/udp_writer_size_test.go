@@ -38,7 +38,7 @@ func TestUDPWriterDropsDatagramsTooLargeForAPacket(t *testing.T) {
 	common.Must2(rand.Read(key))
 	clientCodec, err := NewUDPPacketCodec(method, [][]byte{key})
 	common.Must(err)
-	serverCodec, err := NewUDPServerCodec(method, key, time.Minute)
+	serverCodec, err := NewUDPServerCodec(method, key, nil, time.Minute)
 	common.Must(err)
 	session, err := clientCodec.NewClientSession()
 	common.Must(err)
@@ -59,7 +59,7 @@ func TestUDPWriterDropsDatagramsTooLargeForAPacket(t *testing.T) {
 		t.Fatalf("sent %d packets, want 2", len(conn.packets))
 	}
 	for i, want := range [][]byte{payloads[0], payloads[2]} {
-		decoded, err := serverCodec.DecodePacket(conn.packets[i])
+		_, decoded, err := serverCodec.DecodePacket(conn.packets[i])
 		common.Must(err)
 		if !bytes.Equal(decoded.Payload, want) {
 			t.Fatalf("packet %d carries %d bytes, want %d", i, len(decoded.Payload), len(want))
@@ -102,7 +102,7 @@ func TestUDPWriterDropsDatagramsTheSocketRefusesAsTooLong(t *testing.T) {
 	common.Must2(rand.Read(key))
 	clientCodec, err := NewUDPPacketCodec(method, [][]byte{key})
 	common.Must(err)
-	serverCodec, err := NewUDPServerCodec(method, key, time.Minute)
+	serverCodec, err := NewUDPServerCodec(method, key, nil, time.Minute)
 	common.Must(err)
 	session, err := clientCodec.NewClientSession()
 	common.Must(err)
@@ -123,7 +123,7 @@ func TestUDPWriterDropsDatagramsTheSocketRefusesAsTooLong(t *testing.T) {
 		t.Fatalf("sent %d packets, want 2", len(conn.packets))
 	}
 	for i, want := range [][]byte{payloads[0], payloads[2]} {
-		decoded, err := serverCodec.DecodePacket(conn.packets[i])
+		_, decoded, err := serverCodec.DecodePacket(conn.packets[i])
 		common.Must(err)
 		if !bytes.Equal(decoded.Payload, want) {
 			t.Fatalf("packet %d carries %d bytes, want %d", i, len(decoded.Payload), len(want))
@@ -164,7 +164,7 @@ func TestUDPReaderSkipsSocketTooLongError(t *testing.T) {
 	common.Must2(rand.Read(key))
 	clientCodec, err := NewUDPPacketCodec(method, [][]byte{key})
 	common.Must(err)
-	serverCodec, err := NewUDPServerCodec(method, key, time.Minute)
+	serverCodec, err := NewUDPServerCodec(method, key, nil, time.Minute)
 	common.Must(err)
 	session, err := clientCodec.NewClientSession()
 	common.Must(err)
@@ -172,7 +172,7 @@ func TestUDPReaderSkipsSocketTooLongError(t *testing.T) {
 	destination := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 7}), 5353)
 	req, err := session.EncodePacket(destination, []byte("ping"))
 	common.Must(err)
-	decodedReq, err := serverCodec.DecodePacket(req.Bytes())
+	_, decodedReq, err := serverCodec.DecodePacket(req.Bytes())
 	req.Release()
 	common.Must(err)
 	replyWire, err := serverCodec.EncodeServerPacket(decodedReq.SessionID, destination, []byte("pong"))

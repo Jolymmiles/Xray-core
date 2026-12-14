@@ -474,13 +474,12 @@ func revokeBystanderClientConfig(t *testing.T, cell revokeCell, serverPort, sock
 	t.Helper()
 	if cell.protocol == "vless" {
 		return revokeEditOutbound(t, xrayVLESSTCPConfig(t, false, serverPort, socksPort, cell.security, cell.flow, certificate, "", ""), func(outbound map[string]any) {
-			vnext := outbound["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)
-			vnext["users"].([]any)[0].(map[string]any)["id"] = revokeBystanderUUID
+			outbound["settings"].(map[string]any)["id"] = revokeBystanderUUID
 		})
 	}
 	return revokeEditOutbound(t, xrayConfig(t, false, "trojan", serverPort, socksPort, "smux", false, certificate, ""), func(outbound map[string]any) {
 		revokeDeleteKey(t, outbound, "smux")
-		outbound["settings"].(map[string]any)["servers"].([]any)[0].(map[string]any)["password"] = revokeBystanderPassword
+		outbound["settings"].(map[string]any)["password"] = revokeBystanderPassword
 	})
 }
 

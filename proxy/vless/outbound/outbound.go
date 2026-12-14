@@ -261,6 +261,13 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 	rec := h.server
 	var conn stat.Connection
 
+	account := rec.User.Account.(*vless.MemoryAccount)
+
+	if !native && ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 && account.Flow == vless.XRV {
+		proxy.DropUDP(ctx, link.Reader)
+		return nil, nil, errors.New("XTLS rejected UDP/443 traffic")
+	}
+
 	if shouldUseTestpre(proxyman.IsSMUXBrutalCarrier(ctx), h.testpre, h.reverse) {
 		if h.preCtx.Err() != nil {
 			return nil, nil, errors.New("closed handler")
@@ -316,8 +323,6 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		request.Address, request.Port = target.Address, target.Port
 	}
 
-	account := request.User.Account.(*vless.MemoryAccount)
-
 	requestAddons := &encoding.Addons{
 		Flow: account.Flow,
 	}
@@ -325,17 +330,12 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 	var input *bytes.Reader
 	var rawInput **bytes.Buffer
 	var visionCarrier proxy.VisionCarrier
-	allowUDP443 := false
 	switch requestAddons.Flow {
 	case vless.XRV + "-udp443":
-		allowUDP443 = true
 		requestAddons.Flow = requestAddons.Flow[:16]
 		fallthrough
 	case vless.XRV:
 		ob.CanSpliceCopy = 2
-		if request.Command == protocol.RequestCommandUDP && !allowUDP443 && request.Port == 443 {
-			return nil, nil, errors.New("XTLS rejected UDP/443 traffic").AtInfo()
-		}
 		visionCarrier = proxy.ResolveOutboundVisionCarrier(conn, iConn)
 		switch request.Command {
 		case protocol.RequestCommandUDP:

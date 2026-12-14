@@ -53,7 +53,8 @@ type tcpWorker struct {
 	hub   internet.Listener
 	conns liveConnections
 
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyMode {
@@ -211,6 +212,11 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
 }
 
 func (w *tcpWorker) Start() error {
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	ctx := context.Background()
 
 	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
@@ -226,6 +232,9 @@ func (w *tcpWorker) Start() error {
 }
 
 func (w *tcpWorker) Close() error {
+	if w.cancel != nil {
+		w.cancel()
+	}
 	// End the connections before the hub: some hubs wait in Close for the
 	// handlers serving their connections.
 	w.conns.closeAll()
@@ -354,7 +363,8 @@ type udpWorker struct {
 	activeConn map[connID]*udpConn
 	closed     bool // no new sessions once Close has run
 
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // getConnection returns the session of id, opening it if needed together
@@ -515,6 +525,11 @@ func (w *udpWorker) clean() error {
 }
 
 func (w *udpWorker) Start() error {
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	w.activeConn = make(map[connID]*udpConn, 16)
 	ctx := context.Background()
 	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))
@@ -536,6 +551,10 @@ func (w *udpWorker) Close() error {
 	w.Lock()
 	// Open no more sessions; a datagram already in callback then opens none.
 	w.closed = true
+
+	if w.cancel != nil {
+		w.cancel()
+	}
 
 	var errs []interface{}
 
@@ -597,7 +616,8 @@ type dsWorker struct {
 	hub   internet.Listener
 	conns liveConnections
 
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func (w *dsWorker) callback(conn stat.Connection) {
@@ -653,6 +673,11 @@ func (w *dsWorker) Port() net.Port {
 }
 
 func (w *dsWorker) Start() error {
+	if w.ctx == nil {
+		w.ctx = context.Background()
+	}
+	w.ctx, w.cancel = context.WithCancel(w.ctx)
+
 	ctx := context.Background()
 	hub, err := internet.ListenUnix(ctx, w.address, w.stream, func(conn stat.Connection) {
 		go w.callback(conn)
@@ -665,6 +690,9 @@ func (w *dsWorker) Start() error {
 }
 
 func (w *dsWorker) Close() error {
+	if w.cancel != nil {
+		w.cancel()
+	}
 	// End the connections before the hub: some hubs wait in Close for the
 	// handlers serving their connections.
 	w.conns.closeAll()

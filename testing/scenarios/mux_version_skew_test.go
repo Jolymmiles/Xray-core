@@ -17,11 +17,13 @@ import (
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy/dokodemo"
 	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/inbound"
 	"github.com/xtls/xray-core/proxy/vmess/outbound"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/testing/servers/udp"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestLegacyMuxVersionSkew(t *testing.T) {
@@ -61,7 +63,7 @@ func testLegacyMuxVersionSkew(t *testing.T, xudp bool) {
 			if test.serverBinary == testBinaryPath {
 				commandPort = tcpPorts[2]
 			}
-			serverConfig, clientConfig := legacyMuxVersionSkewConfigs(tcpDestination, udpDestination, hostIP, serverPort, clientTCPPort, clientUDPPort, commandPort, xudp)
+			serverConfig, clientConfig := legacyMuxVersionSkewConfigs(tcpDestination, udpDestination, hostIP, serverPort, clientTCPPort, clientUDPPort, commandPort, xudp, test.clientBinary == testBinaryPath)
 			commands := make([]*exec.Cmd, 0, 2)
 			t.Cleanup(func() { CloseAllServers(commands) })
 			commands = append(commands, startReverseVersionSkewProcess(t, test.serverBinary, serverConfig))
@@ -94,7 +96,12 @@ func testLegacyMuxVersionSkew(t *testing.T, xudp bool) {
 	}
 }
 
-func legacyMuxVersionSkewConfigs(tcpDestination, udpDestination net.Destination, hostIP netip.Addr, serverPort, clientTCPPort, clientUDPPort, commandPort net.Port, xudp bool) (*core.Config, *core.Config) {
+// legacyMuxVersionSkewConfigs builds a VMess server and a Mux.Cool client.
+// A current client takes Mux.Cool from settings.multiplex; the old release
+// takes it from the sender's legacy MultiplexingConfig, which this tree no
+// longer has, so that field is encoded by hand (SenderConfig field 4:
+// enabled 1, concurrency 2, xudpConcurrency 3).
+func legacyMuxVersionSkewConfigs(tcpDestination, udpDestination net.Destination, hostIP netip.Addr, serverPort, clientTCPPort, clientUDPPort, commandPort net.Port, xudp, currentClient bool) (*core.Config, *core.Config) {
 	id := uuid.New()
 	userID := protocol.NewID(id)
 	server := &core.Config{
@@ -119,10 +126,29 @@ func legacyMuxVersionSkewConfigs(tcpDestination, udpDestination net.Destination,
 			{ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(clientTCPPort)}}, Listen: net.NewIPOrDomain(net.LocalHostIP)}), ProxySettings: serial.ToTypedMessage(&dokodemo.Config{RewriteAddress: net.NewIPOrDomain(tcpDestination.Address), RewritePort: uint32(tcpDestination.Port), AllowedNetworks: []net.Network{net.Network_TCP}})},
 			{ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(clientUDPPort)}}, Listen: net.NewIPOrDomain(net.LocalHostIP)}), ProxySettings: serial.ToTypedMessage(&dokodemo.Config{RewriteAddress: net.NewIPOrDomain(udpDestination.Address), RewritePort: uint32(udpDestination.Port), AllowedNetworks: []net.Network{net.Network_UDP}})},
 		},
-		Outbound: []*core.OutboundHandlerConfig{{
-			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{MultiplexSettings: &proxyman.MultiplexingConfig{Enabled: true, Concurrency: 4, XudpConcurrency: xudpConcurrency}}),
-			ProxySettings:  serial.ToTypedMessage(&outbound.Config{Receiver: &protocol.ServerEndpoint{Address: net.NewIPOrDomain(net.IPAddress(hostIP.AsSlice())), Port: uint32(serverPort), User: &protocol.User{Account: serial.ToTypedMessage(&vmess.Account{Id: userID.String(), SecuritySettings: &protocol.SecurityConfig{Type: protocol.SecurityType_AES128_GCM}})}}}),
-		}},
 	}
+	sender := &proxyman.SenderConfig{}
+	outboundConfig := &outbound.Config{Receiver: &protocol.ServerEndpoint{Address: net.NewIPOrDomain(net.IPAddress(hostIP.AsSlice())), Port: uint32(serverPort), User: &protocol.User{Account: serial.ToTypedMessage(&vmess.Account{Id: userID.String(), SecuritySettings: &protocol.SecurityConfig{Type: protocol.SecurityType_AES128_GCM}})}}}
+	if currentClient {
+		outboundConfig.Multiplex = &vless.Multiplex{Concurrency: 4, XudpConcurrency: xudpConcurrency}
+	} else {
+		var legacy []byte
+		legacy = protowire.AppendTag(legacy, 1, protowire.VarintType)
+		legacy = protowire.AppendVarint(legacy, 1)
+		legacy = protowire.AppendTag(legacy, 2, protowire.VarintType)
+		legacy = protowire.AppendVarint(legacy, 4)
+		if xudpConcurrency != 0 {
+			legacy = protowire.AppendTag(legacy, 3, protowire.VarintType)
+			legacy = protowire.AppendVarint(legacy, uint64(xudpConcurrency))
+		}
+		var field []byte
+		field = protowire.AppendTag(field, 4, protowire.BytesType)
+		field = protowire.AppendBytes(field, legacy)
+		sender.ProtoReflect().SetUnknown(field)
+	}
+	client.Outbound = []*core.OutboundHandlerConfig{{
+		SenderSettings: serial.ToTypedMessage(sender),
+		ProxySettings:  serial.ToTypedMessage(outboundConfig),
+	}}
 	return server, client
 }

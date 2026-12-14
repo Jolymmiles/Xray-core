@@ -291,10 +291,10 @@ func remnaNodeXrayClientConfig(t *testing.T, serverPort, socksPort int, id strin
 	t.Helper()
 	outbound := map[string]any{
 		"protocol": "vless",
-		"settings": map[string]any{"vnext": []any{map[string]any{
+		"settings": map[string]any{
 			"address": "127.0.0.1", "port": serverPort,
-			"users": []any{map[string]any{"id": id, "encryption": "none", "flow": ""}},
-		}}},
+			"id": id, "encryption": "none", "flow": "",
+		},
 		"streamSettings": map[string]any{
 			"network": "raw", "security": "reality",
 			"realitySettings": map[string]any{

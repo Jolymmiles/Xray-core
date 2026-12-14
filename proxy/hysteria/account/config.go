@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -56,6 +57,9 @@ func parseAuthUUID(auth string) (uuid.UUID, bool) {
 type MemoryAccount struct {
 	Auth string
 	VR   net.Port
+
+	Ctx    context.Context
+	Cancel context.CancelFunc
 }
 
 func (a *MemoryAccount) Equals(other protocol.Account) bool {
@@ -94,7 +98,9 @@ func NewValidator() *Validator {
 func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 	v.mu.Lock()
 	warmed := v.snapshot.Load() != nil
-	auth := user.Account.(*MemoryAccount).Auth
+	a := user.Account.(*MemoryAccount)
+	a.Ctx, a.Cancel = context.WithCancel(context.Background())
+	auth := a.Auth
 	previous, loaded := v.users.Swap(auth, user)
 	if !loaded {
 		v.count.Add(1)
@@ -119,7 +125,8 @@ func (v *Validator) DelByEmail(email string) (err error) {
 	v.mu.Lock()
 	warmed := v.snapshot.Load() != nil
 	if user := v.GetByEmail(email); user != nil {
-		auth := user.Account.(*MemoryAccount).Auth
+		a := user.Account.(*MemoryAccount)
+		auth := a.Auth
 		if _, loaded := v.users.LoadAndDelete(auth); loaded {
 			v.count.Add(-1)
 		}
@@ -132,6 +139,9 @@ func (v *Validator) DelByEmail(email string) (err error) {
 		generation := v.generation.Add(1)
 		if warmed {
 			v.rebuildSnapshotLocked(generation)
+		}
+		if a.Cancel != nil {
+			a.Cancel()
 		}
 	}
 	v.mu.Unlock()
@@ -148,13 +158,16 @@ func (v *Validator) Get(auth string) (user *protocol.MemoryUser) {
 	if id, ok := parseAuthUUID(auth); ok {
 		if user = v.GetByID(id); user != nil {
 			VR := net.PortFromBytes(id[6:8])
-			if user.Account.(*MemoryAccount).VR != VR {
+			orig := user.Account.(*MemoryAccount)
+			if orig.VR != VR {
 				user = &protocol.MemoryUser{
 					Email: user.Email,
 					Level: user.Level,
 					Account: &MemoryAccount{
-						Auth: auth,
-						VR:   VR,
+						Auth:   auth,
+						VR:     VR,
+						Ctx:    orig.Ctx,
+						Cancel: orig.Cancel,
 					},
 				}
 			}
