@@ -1039,8 +1039,10 @@ guard it.
   (`NewServerWorkerWithPresence`, `session.SnapshotPresenceOf`). A plain
   session counts its user online while it lasts and an XUDP flow while a
   session is bound to it, at the IP of that session's connection: a rebind
-  hands the lease over without a gap, and a flow kept for its client's
-  return counts no one. Both are dispatched with external presence. Left to
+  hands the lease over without a gap once its binding opens (the previous
+  binding's lease stays on the flow while the new one starts, since a
+  rebind that finds a binding still starting is refused), and a flow kept
+  for its client's return counts no one. Both are dispatched with external presence. Left to
   the dispatcher, a plain session's lease would last as long as the
   connection's context, one for each session the connection ever carried. A
   reverse data session counts the bridge's user at the IP of the connection
@@ -1052,6 +1054,8 @@ guard it.
   `TestForkXUDPConcurrentRebindsLeaveOneBinding` and
   `TestXUDPThousandRebindsEndAtZero`
   (`proxy/vless/multiplex/fork_presence_test.go`),
+  `TestXUDPRebindPublishesPresenceOnlyOnceOpen`
+  (`proxy/vless/multiplex/fork_xudp_starting_presence_test.go`),
   `TestVLESSMuxXUDPFlowTakesPresenceFromTheDispatcher`
   (`proxy/vless/inbound/mux_presence_test.go`),
   `TestVMessMuxXUDPFlowTakesPresenceFromTheDispatcher`
