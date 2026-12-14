@@ -235,12 +235,16 @@ func TestMultiplexConfig_Build(t *testing.T) {
 		bad    bool
 	}{
 		{name: "empty", fields: `{}`},
-		{name: "both zero", fields: `{"concurrency":0,"xudpConcurrency":0}`},
-		{name: "regular pool", fields: `{"concurrency":4}`, want: &vless.Multiplex{Concurrency: 4, XudpProxyUDP443: "reject"}},
-		{name: "XUDP only", fields: `{"xudpConcurrency":8}`, want: &vless.Multiplex{XudpConcurrency: 8, XudpProxyUDP443: "reject"}},
-		{name: "negative concurrency", fields: `{"concurrency":-1,"xudpConcurrency":8}`, bad: true},
-		{name: "negative XUDP concurrency", fields: `{"concurrency":4,"xudpConcurrency":-1}`, bad: true},
-		{name: "invalid UDP policy", fields: `{"concurrency":4,"xudpProxyUDP443":"invalid"}`, bad: true},
+		{name: "both zero", fields: `{"maxInnerConns":0,"xudpMaxInnerConns":0}`},
+		{name: "regular pool with zero reuse limit", fields: `{"maxInnerConns":4,"maxReuseTimes":0}`, want: &vless.Multiplex{MaxInnerConns: 4, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"}},
+		{name: "regular pool with maxReuseTimes", fields: `{"maxInnerConns":4,"maxReuseTimes":128}`, want: &vless.Multiplex{MaxInnerConns: 4, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject", MaxReuseTimes: 128}},
+		{name: "XUDP only", fields: `{"xudpMaxInnerConns":8}`, want: &vless.Multiplex{XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"}},
+		{name: "negative maxInnerConns", fields: `{"maxInnerConns":-1,"xudpMaxInnerConns":8}`, bad: true},
+		{name: "negative XUDP maxInnerConns", fields: `{"maxInnerConns":4,"xudpMaxInnerConns":-1}`, bad: true},
+		{name: "separate reuse limits", fields: `{"maxInnerConns":4,"xudpMaxInnerConns":8,"maxReuseTimes":32,"xudpMaxReuseTimes":64}`, want: &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: 8, MaxReuseTimes: 32, XudpMaxReuseTimes: 64, XudpProxyUDP443: "reject"}},
+		{name: "negative XUDP reuse limit", fields: `{"xudpMaxInnerConns":8,"xudpMaxReuseTimes":-1}`, bad: true},
+		{name: "negative maxReuseTimes", fields: `{"maxInnerConns":4,"maxReuseTimes":-1}`, bad: true},
+		{name: "invalid UDP policy", fields: `{"maxInnerConns":4,"xudpProxyUDP443":"invalid"}`, bad: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var config MultiplexConfig
@@ -275,22 +279,32 @@ func TestOutboundMultiplexConfig(t *testing.T) {
 		{name: "empty native object", native: `{}`},
 		{name: "enabled flag alone does not create a pool", native: `{"enabled":true}`},
 		{
-			name: "positive concurrency with old enabled flag", native: `{"concurrency":4,"enabled":false}`,
-			want: &vless.Multiplex{Concurrency: 4, XudpProxyUDP443: "reject"},
+			name: "positive maxInnerConns with old enabled flag", native: `{"maxInnerConns":4,"enabled":false}`,
+			want: &vless.Multiplex{MaxInnerConns: 4, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"},
 		},
 		{
-			name: "native XUDP only", native: `{"xudpConcurrency":8}`,
-			want: &vless.Multiplex{XudpConcurrency: 8, XudpProxyUDP443: "reject"},
+			name: "native XUDP only", native: `{"xudpMaxInnerConns":8}`,
+			want: &vless.Multiplex{XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"},
 		},
 		{
 			name: "native options with legacy enabled", legacy: `{"enabled":true,"concurrency":16}`,
-			native: `{"concurrency":4,"xudpConcurrency":8,"xudpProxyUDP443":"allow"}`, wantErr: true,
+			native: `{"maxInnerConns":4,"xudpMaxInnerConns":8,"xudpProxyUDP443":"allow"}`, wantErr: true,
 		},
 		{
 			name: "native options with legacy disabled", legacy: `{"enabled":false,"concurrency":16}`,
-			native: `{"concurrency":4,"xudpConcurrency":8,"xudpProxyUDP443":"allow"}`,
-			want:   &vless.Multiplex{Concurrency: 4, XudpConcurrency: 8, XudpProxyUDP443: "allow"},
+			native: `{"maxInnerConns":4,"xudpMaxInnerConns":8,"xudpProxyUDP443":"allow"}`,
+			want:   &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "allow"},
 		},
+		{
+			name: "largest maxReuseTimes", native: `{"maxInnerConns":4,"maxReuseTimes":65535,"xudpMaxInnerConns":8,"xudpMaxReuseTimes":65535}`,
+			want: &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: 8, MaxReuseTimes: 65535, XudpMaxReuseTimes: 65535, XudpProxyUDP443: "reject"},
+		},
+		{name: "maxReuseTimes above the session IDs", native: `{"maxInnerConns":4,"maxReuseTimes":65536}`, wantErr: true},
+		{name: "xudpMaxReuseTimes above the session IDs", native: `{"xudpMaxInnerConns":4,"xudpMaxReuseTimes":65536}`, wantErr: true},
+		{name: "negative maxReuseTimes", native: `{"maxInnerConns":4,"maxReuseTimes":-1}`, wantErr: true},
+		// 7a229698 renamed these; the old names would leave the pools off.
+		{name: "concurrency renamed", native: `{"concurrency":4}`, wantErr: true},
+		{name: "xudpConcurrency renamed", native: `{"maxInnerConns":4,"xudpConcurrency":8}`, wantErr: true},
 		{name: "empty native with legacy enabled", legacy: `{"enabled":true}`, native: `{}`, wantErr: true},
 	}
 	for _, protoName := range []string{"vless", "vmess"} {
@@ -347,7 +361,7 @@ func TestOutboundMultiplexConfig(t *testing.T) {
 
 func TestOutboundRefusesSMuxWithMultiplex(t *testing.T) {
 	for _, protoName := range []string{"vless", "vmess"} {
-		settings := `"address":"127.0.0.1","port":443,"id":"d19768cb-2891-4c3c-b45d-863f8fd64b6d","multiplex":{"concurrency":4}`
+		settings := `"address":"127.0.0.1","port":443,"id":"d19768cb-2891-4c3c-b45d-863f8fd64b6d","multiplex":{"maxInnerConns":4}`
 		if protoName == "vless" {
 			settings += `,"encryption":"none"`
 		}

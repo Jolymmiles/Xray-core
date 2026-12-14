@@ -119,7 +119,7 @@ func xrayXHTTPMuxCoolConfig(t *testing.T, server bool, serverPort, socksPort int
 			"protocol": "vless",
 			"settings": map[string]any{
 				"address": "127.0.0.1", "port": serverPort, "id": testUUID, "encryption": "none",
-				"multiplex": map[string]any{"concurrency": 8},
+				"multiplex": map[string]any{"maxInnerConns": 8},
 			},
 			"streamSettings": stream,
 		}}
