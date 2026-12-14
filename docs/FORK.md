@@ -329,6 +329,16 @@ guard it.
   and warns the client instead. Covered
   by `proxy/vless/multiplex/fork_keepalive_test.go` and
   `common/singmux/xhttp_muxcool_integration_test.go`.
+- A stream-up response pads its downlink at once and then after an interval
+  drawn anew from `scStreamUpServerSecs` for each write
+  (`transport/internet/splithttp/stream_up_padding.go`), as the server did
+  before upstream's b56ffef3. That commit moved the padding to a
+  `task.Periodic`, which draws one interval per request and waits it out
+  before the first write: a quiet stream-up response then sent nothing for
+  20 to 80 s after its headers, and strictly periodic writes after that, a
+  rhythm a passive observer of the response can fingerprint. Covered by
+  `transport/internet/splithttp/stream_up_padding_test.go` and
+  `TestStreamUpResponsePadsAtOnce` in `hub_stream_up_padding_test.go`.
 - The TCP worker serves an accepted connection inline
   (`tcpWorker.handleConnection`, `aa7aaf17`); upstream starts a goroutine per
   connection. The XHTTP GET handler runs `addConn` itself, so the call returns
