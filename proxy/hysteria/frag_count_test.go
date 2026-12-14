@@ -2,10 +2,13 @@ package hysteria
 
 import "testing"
 
-// FragCount is one byte on the wire. A message that needs more than 255
-// fragments, such as a whole datagram of up to 65535 bytes against a small
-// datagram limit, wrapped the count and indexed past the fragment slice. It
-// must be split into at most 255 fragments, or not at all.
+// FragCount is one byte on the wire. FragUDPMessage wrapped the count of a
+// message that needs more than 255 fragments and indexed past the fragment
+// slice. It must split a message into at most 255 fragments, or not at all.
+// No server path reaches this: the client fragments through
+// UDPWriter.sendFragments, which refuses more than 255 fragments, and QUIC's
+// datagram limit splits even a 65535-byte datagram into far fewer. The test
+// calls the exported helper with an artificially small limit.
 func TestFragUDPMessageFragCountBoundary(t *testing.T) {
 	msg := &UDPMessage{PacketID: 1, FragCount: 1, Addr: "a.example:443", Data: make([]byte, 255*10)}
 	frags := FragUDPMessage(msg, 10+msg.HeaderSize())
