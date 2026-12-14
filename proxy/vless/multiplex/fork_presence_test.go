@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	presencefixture "github.com/xtls/xray-core/testing/presence"
-	"github.com/xtls/xray-core/transport"
 )
 
 // Ported from the fork's common/mux stats_service_presence_test.go. An XUDP
@@ -24,11 +24,11 @@ type presenceDispatch struct {
 	mode session.PresenceMode
 }
 
-func presenceServer(t *testing.T, scope session.PresenceScope, user string, modes chan presenceDispatch) (*ServerWorker, *transport.Link) {
+func presenceServer(t *testing.T, scope session.PresenceScope, user string, modes chan presenceDispatch) (*ServerWorker, *buf.Link) {
 	t.Helper()
 	serverUplink, serverDownlink := forkLinkPair()
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{User: vlessUser("alice", user)})
-	worker := NewServerWorkerWithPresence(ctx, func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	worker := NewServerWorkerWithPresence(ctx, func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 		modes <- presenceDispatch{session.PresenceModeFromContext(ctx)}
 		return noopDispatch(ctx, dest, link)
 	}, serverUplink, scope)
@@ -135,7 +135,7 @@ func TestXUDPThousandRebindsEndAtZero(t *testing.T) {
 	modes := make(chan presenceDispatch, 1002)
 	globalID := newGlobalID()
 	ips := [2]string{"192.0.2.10", "198.51.100.20"}
-	var links [2]*transport.Link
+	var links [2]*buf.Link
 	_, links[0] = presenceServer(t, fixture.Scope(t, email, ips[0]), id, modes)
 	_, links[1] = presenceServer(t, fixture.Scope(t, email, ips[1]), id, modes)
 
@@ -168,7 +168,7 @@ func TestForkXUDPConcurrentRebindsLeaveOneBinding(t *testing.T) {
 	fixture := presencefixture.New(t)
 	modes := make(chan presenceDispatch, 16)
 	globalID := newGlobalID()
-	links := make([]*transport.Link, 8)
+	links := make([]*buf.Link, 8)
 	for i := range links {
 		_, links[i] = presenceServer(t, fixture.Scope(t, email, fmt.Sprintf("192.0.2.%d", 10+i)), id, modes)
 	}

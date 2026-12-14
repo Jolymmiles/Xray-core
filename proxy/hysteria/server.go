@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
@@ -14,11 +16,8 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/hysteria/account"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -27,15 +26,15 @@ import (
 type Server struct {
 	config        *ServerConfig
 	validator     *account.Validator
-	policyManager policy.Manager
+	policyManager *policy.Instance
 	sessionPolicy policy.Session
 }
 
 var anonymousHysteriaUser = new(protocol.MemoryUser)
 
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
+	deps := proxy.DependenciesFromContext(ctx)
+	p := deps.Policy
 
 	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
 	if _, ok := streamSettings.ProtocolSettings.(*hysteria.Config); !ok {
@@ -121,7 +120,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		}
 		reader.firstBuf = b
 		writer := &UDPWriter{writer: conn, addr: reader.serverPacketAddress(packetDestination)}
-		return dispatcher.DispatchLink(ctx, reader.serverPacketDestination(packetDestination), &transport.Link{
+		return dispatcher.DispatchLink(ctx, reader.serverPacketDestination(packetDestination), &buf.Link{
 			Reader: reader,
 			Writer: writer,
 		})
@@ -166,7 +165,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		}
 
 		// Like the UDP link, these stay reachable after Process returns.
-		return dispatcher.DispatchLink(ctx, dest, &transport.Link{
+		return dispatcher.DispatchLink(ctx, dest, &buf.Link{
 			Reader: buf.NewReader(conn),
 			Writer: newServerStreamWriter(conn),
 		})
@@ -292,10 +291,4 @@ func parseServerPort(port string) (net.Port, bool) {
 		}
 	}
 	return net.Port(value), true
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ServerConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewServer(ctx, config.(*ServerConfig))
-	}))
 }

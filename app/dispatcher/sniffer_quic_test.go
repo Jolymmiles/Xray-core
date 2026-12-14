@@ -111,7 +111,7 @@ func TestSniffQUICFromCachedDatagramsKeepsThemIntact(t *testing.T) {
 			reader := newCachedReader(&datagramReader{datagrams: received})
 			ctx := snifferContext()
 
-			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx, nil))
 			if err != nil {
 				t.Errorf("sniff() error = %v, want quic %q", err, tt.domain)
 			} else if result.Protocol() != "quic" || result.Domain() != tt.domain {

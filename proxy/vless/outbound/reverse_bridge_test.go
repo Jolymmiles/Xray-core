@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/app/dispatcher"
 	proxymanConfig "github.com/xtls/xray-core/app/proxyman"
 	_ "github.com/xtls/xray-core/app/proxyman/inbound"
 	"github.com/xtls/xray-core/app/router"
@@ -16,7 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy/dokodemo"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -129,17 +128,12 @@ func newReversePortal(t *testing.T, id string, echo net.Destination) (vlessPort,
 			Listen:   net.NewIPOrDomain(net.LocalHostIP),
 		})
 	}
-	v, err := core.New(&core.Config{
-		App: []*serial.TypedMessage{
-			serial.ToTypedMessage(&dispatcher.Config{}),
-			serial.ToTypedMessage(&proxymanConfig.InboundConfig{}),
-			serial.ToTypedMessage(&proxymanConfig.OutboundConfig{}),
-			serial.ToTypedMessage(&router.Config{Rule: []*router.RoutingRule{{
-				InboundTag: []string{"entry"},
-				TargetTag:  &router.RoutingRule_Tag{Tag: "portal"},
-			}}}),
-		},
-		Inbound: []*core.InboundHandlerConfig{
+	v := newTestInstance(t,
+		&router.Config{Rule: []*router.RoutingRule{{
+			InboundTag: []string{"entry"},
+			TargetTag:  &router.RoutingRule_Tag{Tag: "portal"},
+		}}},
+		[]*configpb.InboundHandlerConfig{
 			{
 				Tag:              "vless-in",
 				ReceiverSettings: receiver(vlessPort),
@@ -161,15 +155,11 @@ func newReversePortal(t *testing.T, id string, echo net.Destination) (vlessPort,
 				}),
 			},
 		},
-		Outbound: []*core.OutboundHandlerConfig{{
+		[]*configpb.OutboundHandlerConfig{{
 			Tag:           "direct",
 			ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}}),
 		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = v.Close() })
+	)
 	if err := v.Start(); err != nil {
 		t.Fatal(err)
 	}

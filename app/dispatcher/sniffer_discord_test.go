@@ -48,7 +48,7 @@ func TestSniffDiscordRTCNotOverTCP(t *testing.T) {
 // longer than the scratch, leaves the payload: the sniffer reads that, as the
 // uTP sniffer does.
 func TestSniffDiscordRTCWithoutDatagrams(t *testing.T) {
-	s := newSniffer(snifferContext())
+	s := newSniffer(snifferContext(), nil)
 	result, err := s.SniffDatagrams(snifferContext(), discordIPDiscovery(), [][]byte{}, net.Network_UDP)
 	if err != nil || result.Protocol() != "discordrtc" {
 		t.Fatalf("SniffDatagrams() = %v, %v; want discordrtc", result, err)
@@ -69,7 +69,7 @@ func sniffBatch(t *testing.T, datagrams ...[]byte) (SniffResult, error) {
 	t.Helper()
 	reader := newTestCachedReader(t, &batchReader{datagrams: datagrams})
 	ctx := snifferContext()
-	return sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+	return sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx, nil))
 }
 
 // The request and the RTP after it in one read: the request is still the

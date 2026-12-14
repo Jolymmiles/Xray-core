@@ -6,15 +6,14 @@ import (
 	"io"
 	"testing"
 
+	featurepolicy "github.com/xtls/xray-core/app/policy"
 	policyapp "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/protocol"
-	featurepolicy "github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
 )
 
 var (
-	hysteriaServerLinkSink *transport.Link
+	hysteriaServerLinkSink *buf.Link
 	hysteriaPolicySink     featurepolicy.Session
 	hysteriaUserSink       *protocol.MemoryUser
 )
@@ -26,7 +25,7 @@ func BenchmarkServerUDPIOSetup(b *testing.B) {
 	source := bytes.NewReader(nil)
 	b.ReportAllocs()
 	for b.Loop() {
-		hysteriaServerLinkSink = &transport.Link{
+		hysteriaServerLinkSink = &buf.Link{
 			Reader: &UDPReader{reader: source},
 			Writer: &UDPWriter{writer: io.Discard, addr: "example.com:443"},
 		}
@@ -89,6 +88,6 @@ func BenchmarkServerTCPIOSetup(b *testing.B) {
 		if err := writeTCPResponseOK(io.Discard); err != nil {
 			b.Fatal(err)
 		}
-		hysteriaServerLinkSink = &transport.Link{Reader: buf.NewReader(readerSource), Writer: &serverStreamWriter{writer: buf.NewWriter(io.Discard)}}
+		hysteriaServerLinkSink = &buf.Link{Reader: buf.NewReader(readerSource), Writer: &serverStreamWriter{writer: buf.NewWriter(io.Discard)}}
 	}
 }

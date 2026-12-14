@@ -10,12 +10,12 @@ import (
 	"github.com/xtls/xray-core/app/stats"
 	. "github.com/xtls/xray-core/app/stats/command"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
 	presencefixture "github.com/xtls/xray-core/testing/presence"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // A reverse data session counts its bridge's user online while it lasts: the
@@ -29,7 +29,7 @@ func TestRVSDataSlotIsVisibleThroughStatsService(t *testing.T) {
 	_, peerWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer common.Close(carrierWriter)
 	go func() {
-		_ = endpoint.AcceptWithPresence(context.Background(), &transport.Link{Reader: carrierReader, Writer: peerWriter}, scope)
+		_ = endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, scope)
 	}()
 	fixture.AssertIPs(t, "reverse@example.com")
 
@@ -41,7 +41,7 @@ func TestRVSDataSlotIsVisibleThroughStatsService(t *testing.T) {
 	dispatched := make(chan error, 1)
 	go func() {
 		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-			err := endpoint.HandleConnection(ctx, &transport.Link{Reader: requestReader, Writer: responseWriter})
+			err := endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
 			if err == nil || time.Now().After(deadline) {
 				dispatched <- err
 				return

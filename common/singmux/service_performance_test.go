@@ -5,14 +5,14 @@ import (
 	"net"
 	"testing"
 
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	localsmux "github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/transport"
 )
 
 type handshakeBenchmarkDispatcher struct{ *echoDispatcher }
 
-func (*handshakeBenchmarkDispatcher) DispatchLink(context.Context, X.Destination, *transport.Link) error {
+func (*handshakeBenchmarkDispatcher) DispatchLink(context.Context, X.Destination, *buf.Link) error {
 	return nil
 }
 

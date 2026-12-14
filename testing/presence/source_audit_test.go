@@ -15,7 +15,7 @@ func TestProductionPresenceOwnershipSourceAudit(t *testing.T) {
 		t.Fatal("source path unavailable")
 	}
 	repositoryRoot := filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
-	productionRoots := []string{"app", "common", "features", "proxy", "transport"}
+	productionRoots := []string{"app", "common", "core", "proxy", "transport"}
 	forbidden := []string{
 		"trackOnlineIP",
 		// XUDPManager is back as the upstream multiplex engine's flow table

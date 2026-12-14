@@ -18,7 +18,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 	"golang.org/x/net/http2"
 )
 
@@ -68,7 +67,7 @@ type captureLinkWriterDispatcher struct {
 	writer chan buf.Writer
 }
 
-func (d *captureLinkWriterDispatcher) DispatchLink(_ context.Context, _ X.Destination, link *transport.Link) error {
+func (d *captureLinkWriterDispatcher) DispatchLink(_ context.Context, _ X.Destination, link *buf.Link) error {
 	d.writer <- link.Writer
 	return nil
 }

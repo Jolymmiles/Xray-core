@@ -6,8 +6,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // heldInterruptReader holds its Interrupt until released: an interrupt that
@@ -28,7 +27,7 @@ func (r *heldInterruptReader) Interrupt() {
 func TestForkWorkerIsClosedOnlyAfterItInterruptedItsLink(t *testing.T) {
 	reader, _ := pipe.New(pipe.WithoutSizeLimit())
 	held := &heldInterruptReader{Reader: reader, entered: make(chan struct{}), release: make(chan struct{})}
-	worker := NewServerWorker(context.Background(), noopDispatch, &transport.Link{Reader: held, Writer: buf.Discard})
+	worker := NewServerWorker(context.Background(), noopDispatch, &buf.Link{Reader: held, Writer: buf.Discard})
 	worker.Close()
 	select {
 	case <-held.entered:

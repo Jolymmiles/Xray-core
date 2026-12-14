@@ -12,7 +12,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
-	_ "github.com/xtls/xray-core/transport/internet/udp"
+	"github.com/xtls/xray-core/transport/internet/udp"
 )
 
 // A UDP mask hides the socket from freedom's reader, which then read without
@@ -76,5 +76,13 @@ func TestPacketReaderDropsRepliesCutBelowAMask(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("passed on %d bytes of %#x, want the reply of %d bytes of %#x", len(got), got[0], len(want), want[0])
 		}
+	}
+}
+
+// The transports these tests dial with; core registers them otherwise, and
+// these tests cannot import core, which imports this package.
+func init() {
+	internet.Transports = map[string]internet.Transport{
+		"udp": {NewConfig: func() interface{} { return new(udp.Config) }, Dial: udp.Dial},
 	}
 }

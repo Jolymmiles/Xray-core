@@ -18,11 +18,9 @@ import (
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
-	"github.com/xtls/xray-core/transport"
 )
 
 // modeDispatcher reports the presence mode of every link it is given and
@@ -34,18 +32,17 @@ type modeDispatcher struct {
 
 func (d *modeDispatcher) PresenceProvider() session.PresenceProvider { return d.provider }
 
-func (*modeDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*modeDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, fmt.Errorf("unexpected Dispatch call")
 }
 
-func (d *modeDispatcher) DispatchLink(ctx context.Context, _ X.Destination, _ *transport.Link) error {
+func (d *modeDispatcher) DispatchLink(ctx context.Context, _ X.Destination, _ *buf.Link) error {
 	d.modes <- session.PresenceModeFromContext(ctx)
 	return nil
 }
 
-func (*modeDispatcher) Start() error      { return nil }
-func (*modeDispatcher) Close() error      { return nil }
-func (*modeDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*modeDispatcher) Start() error { return nil }
+func (*modeDispatcher) Close() error { return nil }
 
 // xudpMuxOpening is a Mux.Cool frame that opens an XUDP session with data.
 func xudpMuxOpening(t *testing.T) string {

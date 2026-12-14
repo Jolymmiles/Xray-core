@@ -10,18 +10,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
 	policyapp "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
-	"github.com/xtls/xray-core/transport"
 )
 
 type vlessReverseOutboundManager struct {
@@ -31,13 +29,13 @@ type vlessReverseOutboundManager struct {
 	listed   chan struct{}
 }
 
-func (*vlessReverseOutboundManager) Type() interface{} { return outbound.ManagerType() }
-func (*vlessReverseOutboundManager) Start() error      { return nil }
-func (*vlessReverseOutboundManager) Close() error      { return nil }
+func (*vlessReverseOutboundManager) Start() error { return nil }
+func (*vlessReverseOutboundManager) Close() error { return nil }
 func (m *vlessReverseOutboundManager) GetHandler(tag string) outbound.Handler {
 	return m.handlers[tag]
 }
 func (*vlessReverseOutboundManager) GetDefaultHandler() outbound.Handler { return nil }
+func (*vlessReverseOutboundManager) Select([]string) []string            { return nil }
 func (m *vlessReverseOutboundManager) AddHandler(_ context.Context, handler outbound.Handler) error {
 	if m.handlers == nil {
 		m.handlers = make(map[string]outbound.Handler)
@@ -129,18 +127,18 @@ func TestHandlerCloseRejectsLateReverseRegistration(t *testing.T) {
 }
 
 type retainingDispatcher struct {
-	link     chan *transport.Link
+	link     chan *buf.Link
 	provider session.PresenceProvider
 	subject  chan session.PresenceSubject
 }
 
 func (d *retainingDispatcher) PresenceProvider() session.PresenceProvider { return d.provider }
 
-func (*retainingDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*retainingDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, fmt.Errorf("unexpected Dispatch call")
 }
 
-func (d *retainingDispatcher) DispatchLink(ctx context.Context, _ X.Destination, link *transport.Link) error {
+func (d *retainingDispatcher) DispatchLink(ctx context.Context, _ X.Destination, link *buf.Link) error {
 	if d.provider != nil && d.subject != nil {
 		d.subject <- d.provider.SnapshotPresence(ctx).Subject()
 	}
@@ -148,9 +146,8 @@ func (d *retainingDispatcher) DispatchLink(ctx context.Context, _ X.Destination,
 	return nil
 }
 
-func (*retainingDispatcher) Start() error      { return nil }
-func (*retainingDispatcher) Close() error      { return nil }
-func (*retainingDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*retainingDispatcher) Start() error { return nil }
+func (*retainingDispatcher) Close() error { return nil }
 
 type vlessPresenceProvider struct{}
 
@@ -193,7 +190,7 @@ func TestVLESSMuxSessionLinkRemainsUsableAfterDispatchReturns(t *testing.T) {
 	}
 	handler := &Handler{policyManager: policyManager, validator: validator, ctx: context.Background()}
 	dispatcher := &retainingDispatcher{
-		link: make(chan *transport.Link, 1), provider: vlessPresenceProvider{}, subject: make(chan session.PresenceSubject, 1),
+		link: make(chan *buf.Link, 1), provider: vlessPresenceProvider{}, subject: make(chan session.PresenceSubject, 1),
 	}
 	serverPipe, client := stdnet.Pipe()
 	server := &noReadDeadlineConnection{Conn: serverPipe}
@@ -238,7 +235,7 @@ func TestVLESSMuxSessionLinkRemainsUsableAfterDispatchReturns(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("VLESS authenticated snapshot was not observed")
 	}
-	var retained *transport.Link
+	var retained *buf.Link
 	select {
 	case retained = <-dispatcher.link:
 	case <-time.After(time.Second):

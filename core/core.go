@@ -15,16 +15,14 @@ import (
 	"runtime/debug"
 
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/version"
 )
 
-var (
-	Version_x byte = 26
-	Version_y byte = 11
-	Version_z byte = 10
+const (
+	Version_x = version.Major
+	Version_y = version.Minor
+	Version_z = version.Patch
 )
-
-// versionHHMM is the UTC hour and minute baked into Version().
-const versionHHMM = 1249
 
 var (
 	build    = "Custom"
@@ -63,7 +61,7 @@ func init() {
 // Version returns year.month.day-HHMM in UTC so the panel string is semver-compatible.
 // Numeric Version_x/y/z remain the protocol identity (REALITY session id).
 func Version() string {
-	return fmt.Sprintf("%v.%v.%v-%04d", Version_x, Version_y, Version_z, versionHHMM)
+	return fmt.Sprintf("%s-%04d", version.String(), version.HHMM)
 }
 
 // VersionStatement returns a list of strings representing the full version info.

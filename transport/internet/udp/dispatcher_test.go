@@ -10,22 +10,20 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol/udp"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 	. "github.com/xtls/xray-core/transport/internet/udp"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type TestDispatcher struct {
-	OnDispatch func(ctx context.Context, dest net.Destination) (*transport.Link, error)
+	OnDispatch func(ctx context.Context, dest net.Destination) (*buf.Link, error)
 }
 
-func (d *TestDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *TestDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	return d.OnDispatch(ctx, dest)
 }
 
-func (d *TestDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *TestDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	return nil
 }
 
@@ -35,10 +33,6 @@ func (d *TestDispatcher) Start() error {
 
 func (d *TestDispatcher) Close() error {
 	return nil
-}
-
-func (*TestDispatcher) Type() interface{} {
-	return routing.DispatcherType()
 }
 
 func TestSameDestinationDispatching(t *testing.T) {
@@ -59,9 +53,9 @@ func TestSameDestinationDispatching(t *testing.T) {
 
 	var count uint32
 	td := &TestDispatcher{
-		OnDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+		OnDispatch: func(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 			atomic.AddUint32(&count, 1)
-			return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+			return &buf.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
 		},
 	}
 	dest := net.UDPDestination(net.LocalHostIP, 53)
@@ -92,7 +86,7 @@ func TestSameDestinationDispatching(t *testing.T) {
 
 func TestDispatcherOwnsInitialRouteAddress(t *testing.T) {
 	var routed net.Destination
-	router := &TestDispatcher{OnDispatch: func(_ context.Context, dest net.Destination) (*transport.Link, error) {
+	router := &TestDispatcher{OnDispatch: func(_ context.Context, dest net.Destination) (*buf.Link, error) {
 		routed = dest
 		return nil, errors.New("route unavailable")
 	}}

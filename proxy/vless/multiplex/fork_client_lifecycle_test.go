@@ -12,8 +12,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // Ported from the fork's common/mux client_carrier_*_test.go and
@@ -95,7 +94,7 @@ func startApp(t *testing.T, pool *Pool, output buf.Writer, outputReader *pipe.Re
 	t.Helper()
 	inputReader, input := pipe.New(pipe.WithoutSizeLimit())
 	t.Cleanup(func() { common.Interrupt(input) })
-	return app{input: input, output: outputReader, dispatched: dispatchSession(t, pool, &transport.Link{Reader: inputReader, Writer: output})}
+	return app{input: input, output: outputReader, dispatched: dispatchSession(t, pool, &buf.Link{Reader: inputReader, Writer: output})}
 }
 
 func pipeApp(t *testing.T, pool *Pool) app {
@@ -285,7 +284,7 @@ func TestForkClientSendsTheLastBatchAndMarksAFailedUpload(t *testing.T) {
 			pool, carriers := testPool(t, ClientStrategy{})
 			outputReader, output := pipe.New(pipe.WithoutSizeLimit())
 			_ = outputReader
-			dispatched := dispatchSession(t, pool, &transport.Link{Reader: input, Writer: output})
+			dispatched := dispatchSession(t, pool, &buf.Link{Reader: input, Writer: output})
 			c := receiveCarrier(t, carriers)
 			frames := serveFrames(c)
 			var data string
@@ -324,12 +323,12 @@ func TestForkClientSendsTheLastBatchAndMarksAFailedUpload(t *testing.T) {
 func TestForkClientEndsItsSessionsPastAFullUplink(t *testing.T) {
 	pool := NewPool(context.Background(), ClientStrategy{}, nil)
 	carriers := make(chan *testCarrier, 1)
-	pool.open = func(ctx context.Context) (context.Context, *transport.Link, error) {
+	pool.open = func(ctx context.Context) (context.Context, *buf.Link, error) {
 		upR, upW := pipe.New(pipe.WithSizeLimit(64))
 		downR, downW := pipe.New(pipe.WithoutSizeLimit())
 		ctx, cancel := context.WithCancel(ctx)
 		carriers <- &testCarrier{ctx: ctx, cancel: cancel, up: upR, down: downW}
-		return ctx, &transport.Link{Reader: downR, Writer: upW}, nil
+		return ctx, &buf.Link{Reader: downR, Writer: upW}, nil
 	}
 	a := pipeApp(t, pool)
 	c := receiveCarrier(t, carriers)

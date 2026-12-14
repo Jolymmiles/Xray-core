@@ -20,10 +20,8 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	xraytls "github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -98,9 +96,9 @@ func (pipeDialer) DestIpAddress() net.IP { return nil }
 
 func (pipeDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
-func newFlowHandler(t *testing.T, v *core.Instance, id uuid.UUID, flow string) *Handler {
+func newFlowHandler(t *testing.T, v *testInstance, id uuid.UUID, flow string) *Handler {
 	t.Helper()
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), v)
+	ctx := v.handlerContext()
 	ctx = context.WithValue(ctx, "cone", true)
 	h, err := New(ctx, &Config{Vnext: &protocol.ServerEndpoint{
 		Address: net.NewIPOrDomain(net.LocalHostIP),
@@ -127,7 +125,7 @@ type firstPayloadFixture struct {
 // over a pipe. With tlsCarrier the outbound dials TLS 1.3, which Vision
 // requires, and the peer reads the plaintext.
 // The instance comes from outside the bubble, as in the testpre tests.
-func startFirstPayloadRequest(t *testing.T, v *core.Instance, flow string, tlsCarrier bool, wrap func(buf.Reader) buf.Reader) (*firstPayloadFixture, uuid.UUID) {
+func startFirstPayloadRequest(t *testing.T, v *testInstance, flow string, tlsCarrier bool, wrap func(buf.Reader) buf.Reader) (*firstPayloadFixture, uuid.UUID) {
 	t.Helper()
 	id := uuid.New()
 	h := newFlowHandler(t, v, id, flow)
@@ -155,7 +153,7 @@ func startFirstPayloadRequest(t *testing.T, v *core.Instance, flow string, tlsCa
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
 	}})
-	link := &transport.Link{Reader: wrap(reader), Writer: buf.Discard}
+	link := &buf.Link{Reader: wrap(reader), Writer: buf.Discard}
 	go func() { f.processed <- h.Process(ctx, link, pipeDialer{conn: outboundConn}) }()
 	return f, id
 }
@@ -376,7 +374,7 @@ func TestPendingReadReleasedAfterHeaderWriteFails(t *testing.T) {
 			Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
 		}})
 		processed := make(chan error, 1)
-		link := &transport.Link{Reader: reader, Writer: buf.Discard}
+		link := &buf.Link{Reader: reader, Writer: buf.Discard}
 		go func() { processed <- h.Process(ctx, link, pipeDialer{conn: failingWriteConn{clientEnd}}) }()
 
 		time.Sleep(time.Second)

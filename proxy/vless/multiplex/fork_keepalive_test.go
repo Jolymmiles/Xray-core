@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 )
 
 // Ported from the fork's common/mux server_test.go. An XHTTP inbound whose
@@ -174,7 +173,7 @@ func TestForkServerWorkerKeepAliveSkipsClosingWorker(t *testing.T) {
 		defer close(reader.eof)
 		writer := &linkWriter{}
 		conn := pausedConn{checking: make(chan struct{}), resume: make(chan struct{})}
-		worker := NewServerWorker(keepAliveContext(conn), noopDispatch, &transport.Link{Reader: reader, Writer: writer})
+		worker := NewServerWorker(keepAliveContext(conn), noopDispatch, &buf.Link{Reader: reader, Writer: writer})
 
 		<-conn.checking
 		go worker.Close()
@@ -198,7 +197,7 @@ func TestForkServerWorkerCloseDoesNotWaitForStuckKeepAliveWrite(t *testing.T) {
 		defer close(reader.eof)
 		writer := &linkWriter{writing: make(chan struct{}), release: make(chan struct{})}
 		defer close(writer.release)
-		worker := NewServerWorker(keepAliveContext(keepAliveConn{}), noopDispatch, &transport.Link{Reader: reader, Writer: writer})
+		worker := NewServerWorker(keepAliveContext(keepAliveConn{}), noopDispatch, &buf.Link{Reader: reader, Writer: writer})
 
 		<-writer.writing
 		go worker.Close()

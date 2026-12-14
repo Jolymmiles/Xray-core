@@ -6,17 +6,16 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	presencefixture "github.com/xtls/xray-core/testing/presence"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -25,9 +24,13 @@ func TestDirectTCPAndUDPStatsServiceTrackAcceptedRequests(t *testing.T) {
 		t.Run(network.String(), func(t *testing.T) {
 			fixture := presencefixture.New(t)
 			owner := new(dispatcher.DefaultDispatcher)
-			if err := owner.Init(nil, &fixedOutboundManager{handler: &acceptedOutbound{}}, routing.DefaultRouter{}, onlinePolicy{}, fixture.Manager()); err != nil {
+			online, err := policy.New(context.Background(), &policy.Config{Level: map[uint32]*policy.Policy{
+				7: {Stats: &policy.Policy_Stats{UserOnline: true}},
+			}})
+			if err != nil {
 				t.Fatal(err)
 			}
+			owner.Init(&fixedOutboundManager{handler: &acceptedOutbound{}}, nil, online, fixture.Manager(), nil)
 			ctx, cancel := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
 				PhysicalPeer: netip.MustParseAddr("192.0.2.44"),
 				Tag:          "direct-inbound",
@@ -48,24 +51,14 @@ func TestDirectTCPAndUDPStatsServiceTrackAcceptedRequests(t *testing.T) {
 	}
 }
 
-type onlinePolicy struct{}
-
-func (onlinePolicy) Type() any                { return policy.ManagerType() }
-func (onlinePolicy) Start() error             { return nil }
-func (onlinePolicy) Close() error             { return nil }
-func (onlinePolicy) ForSystem() policy.System { return policy.System{} }
-func (onlinePolicy) ForLevel(uint32) policy.Session {
-	return policy.Session{Stats: policy.Stats{UserOnline: true}}
-}
-
 type acceptedOutbound struct{}
 
-func (*acceptedOutbound) Dispatch(context.Context, *transport.Link) {}
-func (*acceptedOutbound) Tag() string                               { return "accepted" }
-func (*acceptedOutbound) Start() error                              { return nil }
-func (*acceptedOutbound) Close() error                              { return nil }
-func (*acceptedOutbound) SenderSettings() *serial.TypedMessage      { return nil }
-func (*acceptedOutbound) ProxySettings() *serial.TypedMessage       { return nil }
+func (*acceptedOutbound) Dispatch(context.Context, *buf.Link)  {}
+func (*acceptedOutbound) Tag() string                          { return "accepted" }
+func (*acceptedOutbound) Start() error                         { return nil }
+func (*acceptedOutbound) Close() error                         { return nil }
+func (*acceptedOutbound) SenderSettings() *serial.TypedMessage { return nil }
+func (*acceptedOutbound) ProxySettings() *serial.TypedMessage  { return nil }
 
 type fixedOutboundManager struct {
 	outbound.Manager
@@ -75,9 +68,9 @@ type fixedOutboundManager struct {
 func (m *fixedOutboundManager) GetDefaultHandler() outbound.Handler { return m.handler }
 func (m *fixedOutboundManager) GetHandler(string) outbound.Handler  { return m.handler }
 
-func directLink() *transport.Link {
+func directLink() *buf.Link {
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
-	return &transport.Link{Reader: reader, Writer: writer}
+	return &buf.Link{Reader: reader, Writer: writer}
 }
 
 type directAccount struct{}

@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
 )
 
 // Ported from the fork's common/mux runtime_test.go and xudp_runtime_test.go
@@ -38,14 +37,14 @@ func vlessUser(email, id string) *protocol.MemoryUser {
 
 // xudpServer is a server worker for one connection of user (nil for none)
 // whose dispatches are reported on dispatched.
-func xudpServer(t *testing.T, user *protocol.MemoryUser, dispatched chan xudpDispatch) (*ServerWorker, *transport.Link) {
+func xudpServer(t *testing.T, user *protocol.MemoryUser, dispatched chan xudpDispatch) (*ServerWorker, *buf.Link) {
 	t.Helper()
 	serverUplink, serverDownlink := forkLinkPair()
 	inbound := &session.Inbound{User: user}
 	if user != nil {
 		inbound.Source = net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 9}), 40000)
 	}
-	dispatch := func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	dispatch := func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 		email := "no user"
 		if u := session.InboundFromContext(ctx).User; u != nil {
 			email = u.Email

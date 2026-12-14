@@ -12,19 +12,18 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // Ported from the fork's common/mux/packet_size_test.go (docs/FORK.md, UDP
 // datagrams above buf.Size).
 
-func forkLinkPair() (*transport.Link, *transport.Link) {
+func forkLinkPair() (*buf.Link, *buf.Link) {
 	opt := pipe.WithoutSizeLimit()
 	uplinkReader, uplinkWriter := pipe.New(opt)
 	downlinkReader, downlinkWriter := pipe.New(opt)
-	return &transport.Link{Reader: uplinkReader, Writer: downlinkWriter},
-		&transport.Link{Reader: downlinkReader, Writer: uplinkWriter}
+	return &buf.Link{Reader: uplinkReader, Writer: downlinkWriter},
+		&buf.Link{Reader: downlinkReader, Writer: uplinkWriter}
 }
 
 // A peer may frame a packet above buf.Size, up to the 65535 bytes the length
@@ -60,7 +59,7 @@ func TestForkServerWorkerKeepsLargePacketsWhole(t *testing.T) {
 		sizes       []int
 	}
 	received := make(chan delivery, 4)
-	dispatch := func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	dispatch := func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 		go func() {
 			for {
 				mb, err := link.Reader.ReadMultiBuffer()

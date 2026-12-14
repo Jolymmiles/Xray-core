@@ -10,8 +10,8 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const (
@@ -149,7 +149,7 @@ func TestSniffStopsCachingOnceTheSnifferSeesNoMore(t *testing.T) {
 		sniffer Sniffer
 		first   []byte
 	}{
-		{"TLS records of a ClientHello past the view", net.Network_TCP, newSniffer(snifferContext()), craftedTLSRecords()},
+		{"TLS records of a ClientHello past the view", net.Network_TCP, newSniffer(snifferContext(), nil), craftedTLSRecords()},
 		{"TCP sniffer that always needs more", net.Network_TCP, needMoreDataSniffer(net.Network_TCP, 1<<30), nil},
 		{"UDP sniffer that always needs more", net.Network_UDP, needMoreDataSniffer(net.Network_UDP, 1<<30), nil},
 	}
@@ -234,7 +234,7 @@ func TestSniffReassemblesAClientHelloAcrossReads(t *testing.T) {
 		message = message[n:]
 	}
 	records := len(link.chunks)
-	result, err := sniff(snifferContext(), boundCachedReader(t, link), false, net.Network_TCP, newSniffer(snifferContext()))
+	result, err := sniff(snifferContext(), boundCachedReader(t, link), false, net.Network_TCP, newSniffer(snifferContext(), nil))
 	if err != nil || result.Domain() != "example.com" {
 		t.Fatalf("sniffed %v, %v", result, err)
 	}

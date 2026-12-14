@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/transport"
 )
 
 type gatedHandshakeConn struct {
@@ -281,7 +281,7 @@ type lifecycleBlockingDispatcher struct {
 	release  chan struct{}
 }
 
-func (d *lifecycleBlockingDispatcher) DispatchLink(ctx context.Context, _ X.Destination, _ *transport.Link) error {
+func (d *lifecycleBlockingDispatcher) DispatchLink(ctx context.Context, _ X.Destination, _ *buf.Link) error {
 	close(d.started)
 	<-ctx.Done()
 	close(d.canceled)

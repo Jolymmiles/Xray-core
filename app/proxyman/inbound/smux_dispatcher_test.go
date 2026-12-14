@@ -12,11 +12,9 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/singmux"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type smuxEchoDispatcher struct {
@@ -26,11 +24,11 @@ type smuxEchoDispatcher struct {
 
 func (d *smuxEchoDispatcher) PresenceProvider() session.PresenceProvider { return d.provider }
 
-func (*smuxEchoDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*smuxEchoDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, io.ErrClosedPipe
 }
 
-func (d *smuxEchoDispatcher) DispatchLink(_ context.Context, destination X.Destination, link *transport.Link) error {
+func (d *smuxEchoDispatcher) DispatchLink(_ context.Context, destination X.Destination, link *buf.Link) error {
 	d.target <- destination
 	for {
 		buffers, err := link.Reader.ReadMultiBuffer()
@@ -43,9 +41,8 @@ func (d *smuxEchoDispatcher) DispatchLink(_ context.Context, destination X.Desti
 	}
 }
 
-func (*smuxEchoDispatcher) Start() error      { return nil }
-func (*smuxEchoDispatcher) Close() error      { return nil }
-func (*smuxEchoDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*smuxEchoDispatcher) Start() error { return nil }
+func (*smuxEchoDispatcher) Close() error { return nil }
 
 type smuxServerDialer struct {
 	server *smuxDispatcher
@@ -59,11 +56,11 @@ func (d *smuxServerDialer) DialContext(ctx context.Context, destination X.Destin
 	return cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), cnc.ConnectionOutputMulti(link.Reader)), nil
 }
 
-func smuxTestLinkPair() (*transport.Link, *transport.Link) {
+func smuxTestLinkPair() (*buf.Link, *buf.Link) {
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
-	return &transport.Link{Reader: uplinkReader, Writer: downlinkWriter},
-		&transport.Link{Reader: downlinkReader, Writer: uplinkWriter}
+	return &buf.Link{Reader: uplinkReader, Writer: downlinkWriter},
+		&buf.Link{Reader: downlinkReader, Writer: uplinkWriter}
 }
 
 func newSMUXTestClient(t *testing.T, server *smuxDispatcher) *singmux.Client {

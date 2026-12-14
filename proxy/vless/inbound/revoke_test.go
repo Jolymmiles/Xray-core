@@ -11,18 +11,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
 	policyapp "github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
-	"github.com/xtls/xray-core/transport"
 )
 
 const revokeWait = 5 * time.Second
@@ -77,11 +76,11 @@ func newRevokeDispatcher() *revokeDispatcher {
 	return &revokeDispatcher{dispatched: make(chan string, 16), payloads: make(chan string, 16)}
 }
 
-func (*revokeDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*revokeDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, errors.New("unexpected Dispatch call")
 }
 
-func (d *revokeDispatcher) DispatchLink(ctx context.Context, _ X.Destination, link *transport.Link) error {
+func (d *revokeDispatcher) DispatchLink(ctx context.Context, _ X.Destination, link *buf.Link) error {
 	d.dispatched <- session.InboundFromContext(ctx).User.Email
 	for {
 		mb, err := link.Reader.ReadMultiBuffer()
@@ -97,9 +96,8 @@ func (d *revokeDispatcher) DispatchLink(ctx context.Context, _ X.Destination, li
 	}
 }
 
-func (*revokeDispatcher) Start() error      { return nil }
-func (*revokeDispatcher) Close() error      { return nil }
-func (*revokeDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*revokeDispatcher) Start() error { return nil }
+func (*revokeDispatcher) Close() error { return nil }
 
 // contextDispatcher holds each link until its context ends, like an outbound
 // waiting on a dial or a transport that only the context interrupts.
@@ -108,20 +106,19 @@ type contextDispatcher struct {
 	canceled   chan string
 }
 
-func (*contextDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*contextDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, errors.New("unexpected Dispatch call")
 }
 
-func (d *contextDispatcher) DispatchLink(ctx context.Context, _ X.Destination, _ *transport.Link) error {
+func (d *contextDispatcher) DispatchLink(ctx context.Context, _ X.Destination, _ *buf.Link) error {
 	d.dispatched <- session.InboundFromContext(ctx).User.Email
 	<-ctx.Done()
 	d.canceled <- session.InboundFromContext(ctx).User.Email
 	return ctx.Err()
 }
 
-func (*contextDispatcher) Start() error      { return nil }
-func (*contextDispatcher) Close() error      { return nil }
-func (*contextDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*contextDispatcher) Start() error { return nil }
+func (*contextDispatcher) Close() error { return nil }
 
 type revokeConnection struct {
 	client stdnet.Conn
@@ -437,9 +434,8 @@ type revokeOutboundManager struct {
 	onAdd func()
 }
 
-func (*revokeOutboundManager) Type() interface{} { return outbound.ManagerType() }
-func (*revokeOutboundManager) Start() error      { return nil }
-func (*revokeOutboundManager) Close() error      { return nil }
+func (*revokeOutboundManager) Start() error { return nil }
+func (*revokeOutboundManager) Close() error { return nil }
 
 func (m *revokeOutboundManager) GetHandler(tag string) outbound.Handler {
 	if m.onLookup != nil && m.looked.CompareAndSwap(false, true) {
@@ -451,6 +447,7 @@ func (m *revokeOutboundManager) GetHandler(tag string) outbound.Handler {
 }
 
 func (*revokeOutboundManager) GetDefaultHandler() outbound.Handler { return nil }
+func (*revokeOutboundManager) Select([]string) []string            { return nil }
 
 func (m *revokeOutboundManager) AddHandler(_ context.Context, handler outbound.Handler) error {
 	m.mu.Lock()
@@ -569,11 +566,11 @@ type closeCountingOutbound struct {
 	closes int
 }
 
-func (h *closeCountingOutbound) Tag() string                             { return h.tag }
-func (*closeCountingOutbound) Start() error                              { return nil }
-func (*closeCountingOutbound) Dispatch(context.Context, *transport.Link) {}
-func (*closeCountingOutbound) SenderSettings() *serial.TypedMessage      { return nil }
-func (*closeCountingOutbound) ProxySettings() *serial.TypedMessage       { return nil }
+func (h *closeCountingOutbound) Tag() string                        { return h.tag }
+func (*closeCountingOutbound) Start() error                         { return nil }
+func (*closeCountingOutbound) Dispatch(context.Context, *buf.Link)  {}
+func (*closeCountingOutbound) SenderSettings() *serial.TypedMessage { return nil }
+func (*closeCountingOutbound) ProxySettings() *serial.TypedMessage  { return nil }
 
 func (h *closeCountingOutbound) Close() error {
 	h.mu.Lock()

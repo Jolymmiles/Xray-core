@@ -8,7 +8,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // A uTP SYN is a whole datagram. Several datagrams queued before the first
@@ -37,7 +37,7 @@ func TestSniffUTPReadsTheFirstDatagram(t *testing.T) {
 				}
 			}
 			reader := newTestCachedReader(t, r)
-			result, err := sniff(context.Background(), reader, false, net.Network_UDP, newSniffer(snifferContext()))
+			result, err := sniff(context.Background(), reader, false, net.Network_UDP, newSniffer(snifferContext(), nil))
 			forwarded, readErr := reader.ReadMultiBufferTimeout(time.Millisecond)
 			if readErr != nil {
 				t.Fatal(readErr)
@@ -63,7 +63,7 @@ func TestSniffUTPRejectsDataInTheFirstDatagram(t *testing.T) {
 	ctx := snifferContext()
 	first := append(vUTPSYN(), "data"...)
 	datagrams := [][]byte{first, vUTPSYN()}
-	result, err := NewSniffer(ctx).SniffDatagrams(ctx, bytes.Join(datagrams, nil), datagrams, net.Network_UDP)
+	result, err := NewSniffer(ctx, nil).SniffDatagrams(ctx, bytes.Join(datagrams, nil), datagrams, net.Network_UDP)
 	if err == nil && result.Protocol() == "bittorrent" {
 		t.Fatal("SYN with data in its datagram classified as bittorrent")
 	}
@@ -75,7 +75,7 @@ func TestSniffShortUTPDatagramReadsOnce(t *testing.T) {
 	ctx := snifferContext()
 	link := &countingReader{datagramReader: datagramReader{datagrams: [][]byte{make([]byte, 19)}}}
 	reader := newTestCachedReader(t, link)
-	_, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+	_, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx, nil))
 	if link.reads != 1 {
 		t.Errorf("19-byte datagram: %d reads (%v), want 1", link.reads, err)
 	}

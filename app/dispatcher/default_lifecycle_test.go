@@ -1,7 +1,6 @@
 package dispatcher
 
 import (
-	"context"
 	"runtime/debug"
 	"testing"
 
@@ -9,19 +8,17 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/transport"
 )
 
 func TestDispatchLinkCachedReaderSurvivesOutboundDispatch(t *testing.T) {
 	handler := new(captureOutbound)
 	dispatcher := newPerformanceDispatcher(handler)
-	ctx := context.WithValue(performanceContext(), core.XrayKey(1), &core.Instance{})
+	ctx := performanceContext()
 	content := session.ContentFromContext(ctx)
 	content.SniffingRequest.Enabled = true
 	content.SniffingRequest.MetadataOnly = true
 
-	link := &transport.Link{
+	link := &buf.Link{
 		Reader: &singleBufferTimeoutReader{payload: []byte("dns request")},
 		Writer: buf.Discard,
 	}

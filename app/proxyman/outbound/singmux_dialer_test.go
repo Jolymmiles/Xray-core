@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -23,11 +22,11 @@ type returningOutbound struct {
 }
 
 type controlledOutbound struct {
-	link     chan *transport.Link
+	link     chan *buf.Link
 	contexts chan context.Context
 }
 
-func (o *controlledOutbound) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+func (o *controlledOutbound) Process(ctx context.Context, link *buf.Link, _ internet.Dialer) error {
 	o.link <- link
 	if o.contexts != nil {
 		o.contexts <- ctx
@@ -36,13 +35,13 @@ func (o *controlledOutbound) Process(ctx context.Context, link *transport.Link, 
 	return ctx.Err()
 }
 
-func (o *returningOutbound) Process(context.Context, *transport.Link, internet.Dialer) error {
+func (o *returningOutbound) Process(context.Context, *buf.Link, internet.Dialer) error {
 	close(o.returned)
 	return errors.New("carrier stopped")
 }
 
 func TestSingMuxDialerIsolatesCarrierPreface(t *testing.T) {
-	outbound := &controlledOutbound{link: make(chan *transport.Link, 1)}
+	outbound := &controlledOutbound{link: make(chan *buf.Link, 1)}
 	dialer := newSMUXOutboundDialer(outbound, nil, false)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
@@ -111,7 +110,7 @@ func TestSingMuxDialerClosesConnectionWhenOutboundReturns(t *testing.T) {
 }
 
 func TestSingMuxDialerDoesNotMutateParentOutbound(t *testing.T) {
-	outbound := &controlledOutbound{link: make(chan *transport.Link, 1)}
+	outbound := &controlledOutbound{link: make(chan *buf.Link, 1)}
 	dialer := newSMUXOutboundDialer(outbound, nil, false)
 	original := X.TCPDestination(X.DomainAddress("example.com"), 443)
 	metadata := &session.Outbound{Target: original}
@@ -129,7 +128,7 @@ func TestSingMuxDialerDoesNotMutateParentOutbound(t *testing.T) {
 
 func TestSingMuxDialerPublishesPhysicalConnectionForBrutal(t *testing.T) {
 	outbound := &controlledOutbound{
-		link:     make(chan *transport.Link, 1),
+		link:     make(chan *buf.Link, 1),
 		contexts: make(chan context.Context, 1),
 	}
 	dialer := newSMUXOutboundDialer(outbound, nil, true)
@@ -208,7 +207,7 @@ func TestSingMuxDialerSetBrutalUnblocksOnDialError(t *testing.T) {
 }
 
 func TestSingMuxDialerSetBrutalUnblocksWhenCarrierCloses(t *testing.T) {
-	outbound := &controlledOutbound{link: make(chan *transport.Link, 1)}
+	outbound := &controlledOutbound{link: make(chan *buf.Link, 1)}
 	dialer := newSMUXOutboundDialer(outbound, nil, true)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
@@ -240,7 +239,10 @@ func TestHandlerDialPublishesOnlyLatestSuccessfulPhysicalConnection(t *testing.T
 	transientErr := errors.New("transient dial failure")
 	attempt := 0
 	protocol := fmt.Sprintf("smux-hook-test-%d", time.Now().UnixNano())
-	if err := internet.RegisterTransportDialer(protocol, func(context.Context, X.Destination, *internet.MemoryStreamConfig) (stat.Connection, error) {
+	if internet.Transports == nil {
+		internet.Transports = map[string]internet.Transport{}
+	}
+	internet.Transports[protocol] = internet.Transport{Dial: func(context.Context, X.Destination, *internet.MemoryStreamConfig) (stat.Connection, error) {
 		attempt++
 		switch attempt {
 		case 1:
@@ -250,9 +252,8 @@ func TestHandlerDialPublishesOnlyLatestSuccessfulPhysicalConnection(t *testing.T
 		default:
 			return physicalTwo, nil
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}}
+	t.Cleanup(func() { delete(internet.Transports, protocol) })
 
 	h := &Handler{streamSettings: &internet.MemoryStreamConfig{ProtocolName: protocol}}
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
@@ -290,7 +291,7 @@ func TestSMUXBrutalCarrierMarkerIsOptIn(t *testing.T) {
 	for _, brutal := range []bool{false, true} {
 		t.Run(fmt.Sprintf("brutal=%t", brutal), func(t *testing.T) {
 			outbound := &controlledOutbound{
-				link:     make(chan *transport.Link, 1),
+				link:     make(chan *buf.Link, 1),
 				contexts: make(chan context.Context, 1),
 			}
 			dialer := newSMUXOutboundDialer(outbound, nil, brutal)

@@ -1135,6 +1135,23 @@ guard it.
   `TestLegacyMuxVersionSkew` and `TestXUDPVersionSkew` stay: a current client
   takes Mux.Cool from `settings.multiplex`, the v26.8.15 one from its legacy
   sender field, so they check the Mux.Cool and XUDP wire both ways.
+- Upstream removed the feature registry (78275015): core builds every
+  component from fixed tables (`core/creators.go`, `core/transports.go`) and
+  hands proxies their dependencies in `proxy.Dependencies`. The fork follows
+  it. Its exact online map is `stats.ExactOnlineMap`, since upstream's
+  interface took the name `OnlineMap`. The dispatcher keeps its own fields
+  and takes its router through `routeSource`, and its presence tracker takes
+  the policy and stats through interfaces of the methods it calls, so that
+  tests give their own. `xray run` builds its server through
+  `startXrayServer`, which the shutdown tests replace, as they can no longer
+  register a feature that hangs in `Close`. The release stamp lives in
+  `common/version` with upstream's version numbers: `HHMM` next to `Major`,
+  `Minor` and `Patch` (`.claude/skills/release/SKILL.md`). Tests of packages
+  that core's tables import can no longer import core, so they wire the
+  components they need themselves (`proxy/vless/outbound/instance_test.go`)
+  and set `internet.Transports`; `TestInstanceAddFeatureSynchronizesWithClose`
+  went with `AddFeature`, and `TestTimeoutOnlySessionEndsOnItsIdleTimeout`
+  waits for an idle timeout of 1 s, since a policy holds whole seconds.
 - The maintained SMUX implementation is the in-tree stack under
   `common/singmux`. Mux-related production code must not directly import
   SagerNet, MetaCubeX, Hashicorp, or another mux implementation.

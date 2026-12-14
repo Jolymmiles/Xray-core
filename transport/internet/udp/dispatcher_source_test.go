@@ -10,7 +10,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/udp"
-	"github.com/xtls/xray-core/transport"
 	. "github.com/xtls/xray-core/transport/internet/udp"
 )
 
@@ -64,8 +63,8 @@ func TestDispatcherSourceOutlivesPacketBuffer(t *testing.T) {
 			return b
 		},
 	}}
-	dispatcher := &TestDispatcher{OnDispatch: func(context.Context, net.Destination) (*transport.Link, error) {
-		return &transport.Link{Reader: reader, Writer: discardWriter{}}, nil
+	dispatcher := &TestDispatcher{OnDispatch: func(context.Context, net.Destination) (*buf.Link, error) {
+		return &buf.Link{Reader: reader, Writer: discardWriter{}}, nil
 	}}
 
 	var mu sync.Mutex

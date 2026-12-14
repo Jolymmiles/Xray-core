@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	localsmux "github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/transport"
 )
 
 // sessionStateDispatcher performs the writes and reads the real dispatcher does
@@ -25,7 +25,7 @@ type sessionStateDispatcher struct {
 	seen       sync.Map
 }
 
-func (d *sessionStateDispatcher) DispatchLink(ctx context.Context, destination X.Destination, _ *transport.Link) error {
+func (d *sessionStateDispatcher) DispatchLink(ctx context.Context, destination X.Destination, _ *buf.Link) error {
 	defer d.dispatched.Done()
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {

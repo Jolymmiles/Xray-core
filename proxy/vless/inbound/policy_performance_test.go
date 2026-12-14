@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
+	featurepolicy "github.com/xtls/xray-core/app/policy"
 	policyapp "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
-	featurepolicy "github.com/xtls/xray-core/features/policy"
 )
 
 var (

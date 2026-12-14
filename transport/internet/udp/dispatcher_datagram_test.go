@@ -10,9 +10,8 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/common/pipe"
 	. "github.com/xtls/xray-core/transport/internet/udp"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // dialDispatcherLink returns the packet connection of DialDispatcher, as
@@ -22,8 +21,8 @@ func dialDispatcherLink(t *testing.T) (gonet.PacketConn, *pipe.Reader, *pipe.Wri
 	t.Helper()
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
-	dispatcher := &TestDispatcher{OnDispatch: func(context.Context, net.Destination) (*transport.Link, error) {
-		return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+	dispatcher := &TestDispatcher{OnDispatch: func(context.Context, net.Destination) (*buf.Link, error) {
+		return &buf.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
 	conn, err := DialDispatcher(ctx, dispatcher)
@@ -149,7 +148,7 @@ func TestDispatcherConnEmptyReadLeavesQueuedReply(t *testing.T) {
 
 func TestDispatcherConnReportsDispatchRefusal(t *testing.T) {
 	refused := errors.New("route refused")
-	router := &TestDispatcher{OnDispatch: func(context.Context, net.Destination) (*transport.Link, error) {
+	router := &TestDispatcher{OnDispatch: func(context.Context, net.Destination) (*buf.Link, error) {
 		return nil, refused
 	}}
 	conn, err := DialDispatcher(t.Context(), router)

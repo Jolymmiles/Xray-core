@@ -7,20 +7,22 @@ import (
 	"time"
 
 	dispatcherapp "github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/outbound"
 	outboundapp "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/configpb"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
-	"github.com/xtls/xray-core/transport"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/tcp"
+	"google.golang.org/protobuf/proto"
 )
 
 // enteringDispatcher reports when Process hands its link on.
@@ -29,7 +31,7 @@ type enteringDispatcher struct {
 	entered chan struct{}
 }
 
-func (d *enteringDispatcher) DispatchLink(ctx context.Context, dest X.Destination, link *transport.Link) error {
+func (d *enteringDispatcher) DispatchLink(ctx context.Context, dest X.Destination, link *buf.Link) error {
 	close(d.entered)
 	return d.Dispatcher.DispatchLink(ctx, dest, link)
 }
@@ -114,31 +116,33 @@ func TestRemoveUserEndsATCPConnectionWithoutRacingItsReader(t *testing.T) {
 		}
 	}()
 
-	instance := new(core.Instance)
-	if err := instance.AddFeature(handler.policyManager); err != nil {
-		t.Fatal(err)
+	deps := proxy.Dependencies{Policy: handler.policyManager}
+	createFreedom := func(ctx context.Context, message *serial.TypedMessage, deps proxy.Dependencies) (proxy.Outbound, proto.Message, error) {
+		config := new(freedom.Config)
+		if err := proto.Unmarshal(message.Value, config); err != nil {
+			return nil, nil, err
+		}
+		h, err := freedom.New(proxy.ContextWithDependencies(ctx, deps), config)
+		return h, config, err
 	}
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	proxy, err := outboundapp.NewHandler(ctx, &core.OutboundHandlerConfig{
+	outbound, err := outboundapp.NewHandler(context.Background(), &configpb.OutboundHandlerConfig{
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{
 			Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 			DestinationOverride: &freedom.DestinationOverride{Server: &protocol.ServerEndpoint{
 				Port: uint32(target.Addr().(*stdnet.TCPAddr).Port),
 			}},
 		}),
-	})
+	}, deps, createFreedom)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := proxy.Close(); err != nil {
+		if err := outbound.Close(); err != nil {
 			t.Error(err)
 		}
 	})
 	dispatcher := new(dispatcherapp.DefaultDispatcher)
-	if err := dispatcher.Init(&dispatcherapp.Config{}, &defaultHandlerManager{handler: proxy}, nil, handler.policyManager, nil); err != nil {
-		t.Fatal(err)
-	}
+	dispatcher.Init(&defaultHandlerManager{handler: outbound}, nil, handler.policyManager, nil, nil)
 
 	connection := startRevokeConnection(t, handler, dispatcher, victim, protocol.RequestCommandTCP, "")
 	select {
@@ -151,4 +155,12 @@ func TestRemoveUserEndsATCPConnectionWithoutRacingItsReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	connection.requireEnded(t, "TCP connection of the removed user")
+}
+
+// The transports Freedom dials with in these tests; core registers them
+// otherwise, and these tests cannot import core, which imports this package.
+func init() {
+	internet.Transports = map[string]internet.Transport{
+		"tcp": {NewConfig: func() interface{} { return new(tcp.Config) }, Dial: tcp.Dial, Listen: tcp.ListenTCP},
+	}
 }

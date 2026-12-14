@@ -11,6 +11,12 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -21,64 +27,45 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/encryption"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		var dc dns.Client
-		if err := core.RequireFeatures(ctx, func(d dns.Client) error {
-			dc = d
-			return nil
-		}); err != nil {
-			return nil, err
+func NewFromConfig(ctx context.Context, config *Config) (*Handler, error) {
+	dc := proxy.DependenciesFromContext(ctx).DNS
+
+	validator := new(vless.MemoryValidator)
+	for _, user := range config.Users {
+		u, err := user.ToMemoryUser()
+		if err != nil {
+			return nil, errors.New("failed to get VLESS user").Base(err)
 		}
-
-		c := config.(*Config)
-
-		validator := new(vless.MemoryValidator)
-		for _, user := range c.Users {
-			u, err := user.ToMemoryUser()
-			if err != nil {
-				return nil, errors.New("failed to get VLESS user").Base(err)
-			}
-			if err := validator.Add(u); err != nil {
-				return nil, errors.New("failed to initiate user").Base(err)
-			}
+		if err := validator.Add(u); err != nil {
+			return nil, errors.New("failed to initiate user").Base(err)
 		}
-		validator.Warmup()
+	}
+	validator.Warmup()
 
-		return New(ctx, c, dc, validator)
-	}))
+	return New(ctx, config, dc, validator)
 }
 
 // Handler is an inbound connection handler that handles messages in VLess protocol.
 type Handler struct {
-	policyManager          policy.Manager
+	policyManager          *policy.Instance
 	sessionPolicy          policy.Session
-	stats                  stats.Manager
+	stats                  *stats.Instance
 	validator              vless.Validator
 	decryption             *encryption.ServerInstance
 	outboundHandlerManager outbound.Manager
-	observer               features.Feature
+	observer               observatory.Observatory
 	ctx                    context.Context
 	userMu                 sync.Mutex // serializes AddUser, RemoveUser and publishing a reverse
 	connections            proxy.UserConnections
@@ -106,15 +93,14 @@ func logReceivedRequest(ctx context.Context, request *protocol.RequestHeader) {
 
 // New creates a new VLess inbound handler.
 func New(ctx context.Context, config *Config, dc dns.Client, validator vless.Validator) (*Handler, error) {
-	v := core.MustFromContext(ctx)
-	policyManager := v.GetFeature(policy.ManagerType()).(policy.Manager)
+	deps := proxy.DependenciesFromContext(ctx)
 	handler := &Handler{
-		policyManager:          policyManager,
-		sessionPolicy:          policyManager.ForLevel(0),
-		stats:                  v.GetFeature(stats.ManagerType()).(stats.Manager),
+		policyManager:          deps.Policy,
+		sessionPolicy:          deps.Policy.ForLevel(0),
+		stats:                  deps.Stats,
 		validator:              validator,
-		outboundHandlerManager: v.GetFeature(outbound.ManagerType()).(outbound.Manager),
-		observer:               v.GetFeature(extension.ObservatoryType()),
+		outboundHandlerManager: deps.Outbound,
+		observer:               deps.Observatory,
 		ctx:                    ctx,
 	}
 
@@ -745,7 +731,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return errors.New("failed to encode response header").Base(err).AtWarning()
 	}
 	clientWriter := encoding.EncodeBody(bufferWriter, request, vision, trafficState, false, ctx, connection, nil)
-	link := &transport.Link{Reader: clientReader, Writer: clientWriter}
+	link := &buf.Link{Reader: clientReader, Writer: clientWriter}
 
 	if request.Command == protocol.RequestCommandRvs {
 		r, err := h.GetReverse(ctx, request.User)
