@@ -67,9 +67,12 @@ func (t *Periodic) Start() error {
 		return nil
 	}
 	t.running = true
+	t.timer = time.AfterFunc(t.Interval, func() {
+		_ = t.checkedExecute()
+	})
 	t.access.Unlock()
 
-	return t.checkedExecute()
+	return nil
 }
 
 // Close implements common.Closable.

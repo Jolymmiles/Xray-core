@@ -191,7 +191,7 @@ func TestVLESSMuxSessionLinkRemainsUsableAfterDispatchReturns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := &Handler{policyManager: policyManager, validator: validator}
+	handler := &Handler{policyManager: policyManager, validator: validator, ctx: context.Background()}
 	dispatcher := &retainingDispatcher{
 		link: make(chan *transport.Link, 1), provider: vlessPresenceProvider{}, subject: make(chan session.PresenceSubject, 1),
 	}

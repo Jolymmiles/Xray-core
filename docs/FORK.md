@@ -53,8 +53,8 @@ guard it.
   fingerprint's ALPS for a protocol the hello no longer offers, and the
   extension with it when none is left: Chromium adds ALPS for the protocols
   it puts in ALPN, so a WebSocket or HTTPUpgrade hello that offers http/1.1
-  alone carries no ALPS, where upstream keeps ALPS for h2 next to it
-  (`TestHelloOffersALPSOnlyForItsALPN`). The `randomized` and
+  alone carries no ALPS (`TestHelloOffersALPSOnlyForItsALPN`); upstream
+  trims ALPS for that hello as well since 167a1b1a. The `randomized` and
   `randomizednoalpn` presets always offer X25519MLKEM768 with its key share
   and send key shares for X25519MLKEM768 and X25519 only; upstream draws the
   hybrid group and its key share independently, so a process could start
@@ -312,8 +312,7 @@ guard it.
   the log as `XHTTP: TLS handshake did not finish in 10s`. Keep the bound
   when an upstream sync rewrites `dialContext`. Covered by
   `Test_DialBlackholedHandshake` (one case per branch).
-- XHTTP inbounds accept Mux.Cool TCP sessions; upstream (XTLS/Xray-core#4128)
-  limits them to pure XUDP. In packet-up and stream-up the server can poke an
+- In packet-up and stream-up an XHTTP server can poke an
   idle downlink with a Mux.Cool KeepAlive (`xhttpSettings.muxKeepAliveSecs`
   and `muxKeepAliveBytes`, off by default); stream-one is never poked. Fields
   100 and 101 of the splithttp `Config` message are fork-owned: renumber them
@@ -322,10 +321,12 @@ guard it.
   100+ block so upstream's next numbers stay free. A protobuf config or API
   client built against the old numbers must be regenerated (JSON configs are
   unaffected). Upstream (e17392a9) moved the Mux.Cool server into the VLESS
-  and VMess inbounds (`proxy/vless/multiplex`) and still sets XHTTP and MASQUE
-  inbounds to XUDP only (`app/proxyman/inbound/inbound.go`); the fork keeps
-  that rule for MASQUE alone. The poke is the fork's multiplex server's
-  (`proxy/vless/multiplex/keepalive.go`); upstream's engine has none. Covered
+  and VMess inbounds (`proxy/vless/multiplex`); the poke is the fork's
+  multiplex server's (`proxy/vless/multiplex/keepalive.go`), and upstream's
+  engine has none. Mux.Cool TCP sessions over XHTTP, which the fork allowed
+  where upstream (XTLS/Xray-core#4128) limited XHTTP to XUDP, are upstream's
+  behavior again since 35805f93, which drops that limit for XHTTP and MASQUE
+  and warns the client instead. Covered
   by `proxy/vless/multiplex/fork_keepalive_test.go` and
   `common/singmux/xhttp_muxcool_integration_test.go`.
 - The TCP worker serves an accepted connection inline
@@ -368,13 +369,14 @@ guard it.
   stalls holds no more memory than it sent and one regular buffer, as with
   upstream's VLESS reader; the XUDP reader keeps its metadata buffer and the
   VMess reader its input buffer meanwhile, a second regular buffer. A
-  complete datagram holds a buffer of 32 KiB (8193 to 32768 bytes) or of
-  128 KiB (above), while the pipe limit counts bytes: a 512 KiB pipe of
-  8193-byte datagrams holds 2 MiB where upstream's held 1 MiB, less than one
-  of tiny datagrams in regular buffers holds on either. VMess chooses by the
-  encoded chunk, whose tag and padding count, so with AES-GCM and no padding a
-  payload of 8177 to 8192 bytes takes the copy into a 32 KiB buffer as well,
-  where upstream returned a regular one. With sniffing on, the dispatcher
+  complete datagram holds a `bytespool` buffer of the next power of two,
+  16, 32 or 64 KiB (since upstream's 67756b36; 32 or 128 KiB before), while
+  the pipe limit counts bytes: a 512 KiB pipe of 8193-byte datagrams holds
+  1 MiB, as upstream's did in pairs of regular buffers, less than one of tiny
+  datagrams in regular buffers holds on either. VMess chooses by the encoded
+  chunk, whose tag and padding count, so with AES-GCM and no padding a
+  payload of 8177 to 8192 bytes takes the copy into a `bytespool` buffer as
+  well, where upstream returned a regular one. With sniffing on, the dispatcher
   lends the QUIC sniffer the first buffer of a UDP flow however long
   (`cachedReader.Datagrams`), so that a datagram longer than the 32 KiB its
   payload holds ends sniffing at once, where sniffing waited out its 200 ms
@@ -692,6 +694,19 @@ guard it.
   on a loopback server with 16 such connections. The flow is routed as after
   a sniffing timeout, without waiting it out. Covered by
   `app/dispatcher/sniff_cache_bound_test.go`.
+- The TLS sniffer reads a ClientHello that the client fragments across
+  handshake records (RFC 8446, Section 5.1), as Xray's fragment mask does,
+  up to `MaxClientHelloLength`; upstream reads the first record only and
+  takes a fragmented hello for something else. Since upstream's 57134e75 the
+  sniffer refuses a record longer than 16384 bytes or of another TLS version
+  and asks for more data while the first record is incomplete, as upstream
+  does; upstream also checks the message type and the handshake version in
+  the first record, which the fork checks on the reassembled message, where
+  the first record of a fragmented hello may hold less than its header.
+  Covered by `TestSniffTLSClientHelloAcrossRecords`
+  (`common/protocol/tls/sniff_records_test.go`) and
+  `TestSniffStopsCachingOnceTheSnifferSeesNoMore`
+  (`app/dispatcher/sniff_cache_bound_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
   XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
@@ -877,9 +892,13 @@ guard it.
   the same email is added again. A VLESS reverse of a removed user is not
   published after the removal, and `RemoveUser` keeps the reverse of a tag
   another user of the same inbound still uses (upstream closes it). Users
-  without an email cannot be removed and are not tracked. Other inbounds with
-  `RemoveUser` (Shadowsocks, Shadowsocks 2022, Hysteria) still keep a removed
-  user's connections. Covered by `proxy/user_connections_test.go`,
+  without an email cannot be removed and are not tracked. Upstream closes a
+  removed user's connections too since 760df396, by a context on the user's
+  account that `Process` derives its own from; the fork keeps its tracker for
+  VLESS, Trojan and VMess, which also closes the connection itself, and does
+  not wire upstream's context there (the VLESS validator is the fork's and
+  sets none). Shadowsocks, Shadowsocks 2022, Hysteria, WireGuard and MASQUE
+  take upstream's: their connections end with the context. Covered by `proxy/user_connections_test.go`,
   `revoke_test.go` in `proxy/vless/inbound`, `proxy/trojan` and
   `proxy/vmess/inbound`, the `TestRemovedUser*` process tests in
   `common/singmux` and `TestCommanderRemoveUserClosesItsConnections`
@@ -919,7 +938,8 @@ guard it.
   readers after the dial keep Gorilla's one-reader, one-writer limit. A dial
   that completes after `Close` closes the connection it dialed instead of
   publishing it, `Close` runs once, and a deadline set before the first write
-  returns an error where upstream's panicked on the nil connection. The
+  returns an error. Upstream rewrote this connection in 9e4260f6 and applies
+  such a deadline once the dial completes; the fork keeps its own. The
   handshake and early-data bytes are upstream's. Covered by
   `TestEarlyDataConnConcurrentReadWriteClose`,
   `TestEarlyDataCloseDuringDialClosesTheDialedConnection` and
@@ -1111,7 +1131,10 @@ guard it.
   `BenchmarkServerWorkerKeepAliveFrames` with its baseline. The legacy
   reverse (app/reverse, the `reverse` config's bridges and portals), which
   upstream removed: its `bridge_internal_test.go`, `portal_internal_test.go`
-  and `portal_test.go` tests.
+  and `portal_test.go` tests and the process test `TestReverseVersionSkew`.
+  `TestLegacyMuxVersionSkew` and `TestXUDPVersionSkew` stay: a current client
+  takes Mux.Cool from `settings.multiplex`, the v26.8.15 one from its legacy
+  sender field, so they check the Mux.Cool and XUDP wire both ways.
 - The maintained SMUX implementation is the in-tree stack under
   `common/singmux`. Mux-related production code must not directly import
   SagerNet, MetaCubeX, Hashicorp, or another mux implementation.

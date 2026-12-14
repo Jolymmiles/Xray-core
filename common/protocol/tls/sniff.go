@@ -35,7 +35,14 @@ var (
 )
 
 func IsValidTLSVersion(major, minor byte) bool {
-	return major == 3
+	if major != 3 {
+		return false
+	}
+	// 1 = TLS 1.0, 4 = TLS 1.3
+	if minor < 1 || minor > 4 {
+		return false
+	}
+	return true
 }
 
 // ReadClientHello returns server name (if any) from TLS client hello message.
@@ -178,16 +185,22 @@ func SniffTLS(b []byte) (*SniffHeader, error) {
 	if len(b) < 5 {
 		return nil, common.ErrNoClue
 	}
-
-	if b[0] != 0x16 /* TLS Handshake */ {
+	// Record type: Handshake
+	if b[0] != 0x16 {
 		return nil, errNotTLS
 	}
+	// Record version
 	if !IsValidTLSVersion(b[1], b[2]) {
 		return nil, errNotTLS
 	}
 	headerLen := int(binary.BigEndian.Uint16(b[3:5]))
+	// TLS maximum record length
+	if headerLen > 16384 {
+		return nil, errNotTLS
+	}
+	// In rare cases, the record might still be incomplete after 2 read operations
 	if 5+headerLen > len(b) {
-		return nil, common.ErrNoClue
+		return nil, protocol.ErrProtoNeedMoreData
 	}
 
 	hello := b[5 : 5+headerLen]
@@ -196,6 +209,15 @@ func SniffTLS(b []byte) (*SniffHeader, error) {
 		if hello, err = reassembleClientHello(b); err != nil {
 			return nil, err
 		}
+	}
+	// The message type and the handshake version are checked on the whole
+	// message: a client may fragment it across records, as Xray's fragment
+	// mask does, so the first record can hold less than its header.
+	if hello[0] != 0x01 /* client_hello */ {
+		return nil, errNotClientHello
+	}
+	if len(hello) < 6 || !IsValidTLSVersion(hello[4], hello[5]) {
+		return nil, errNotTLS
 	}
 	domain, err := readClientHelloServerName(hello)
 	if err == nil {

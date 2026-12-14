@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"io"
 	"net/netip"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"golang.zx2c4.com/wireguard/conn"
@@ -61,10 +61,16 @@ func (d *closingDispatcher) DispatchLink(_ context.Context, _ net.Destination, l
 func TestServerKeepsConnectionOpenWhenWriterCloses(t *testing.T) {
 	conn := &stackConn{}
 	dispatcher := &closingDispatcher{conn: conn}
-	users := &sync.Map{}
+	users := &utils.TypedSyncMap[[32]byte, *protocol.MemoryUser]{}
+	userCtx, userCancel := context.WithCancel(context.Background())
+	defer userCancel()
 	users.Store([32]byte{1}, &protocol.MemoryUser{
-		Email:   "love@xray.com",
-		Account: &MemoryAccount{AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")}},
+		Email: "love@xray.com",
+		Account: &MemoryAccount{
+			AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")},
+			Ctx:        userCtx,
+			Cancel:     userCancel,
+		},
 	})
 	s := &Server{
 		ctx:        context.Background(),

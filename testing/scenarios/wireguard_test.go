@@ -43,6 +43,7 @@ func wireguardPublicKey(private string) string {
 }
 
 func TestWireguard(t *testing.T) {
+	t.Parallel()
 	tcpServer := tcp.Server{
 		MsgProcessor: xor,
 	}
@@ -75,7 +76,7 @@ func TestWireguard(t *testing.T) {
 			}),
 		}
 	}
-	serverPort := udp.PickPort()
+	serverPort := pickPort(t)
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{

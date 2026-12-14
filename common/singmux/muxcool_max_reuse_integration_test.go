@@ -172,10 +172,10 @@ func xrayMuxCoolTCPClientConfig(t *testing.T, serverPort, socksPort int, securit
 		}},
 		"outbounds": []any{map[string]any{
 			"protocol": "vless",
-			"settings": map[string]any{"vnext": []any{map[string]any{
+			"settings": map[string]any{
 				"address": "127.0.0.1", "port": serverPort,
-				"users": []any{map[string]any{"id": testUUID, "encryption": "none"}},
-			}}},
+				"id": testUUID, "encryption": "none",
+			},
 			"streamSettings": xrayVLESSTCPStreamSettings(false, security, certificate, "", ""),
 			"mux":            mux,
 		}},

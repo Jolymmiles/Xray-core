@@ -118,10 +118,7 @@ func xrayXHTTPMuxCoolConfig(t *testing.T, server bool, serverPort, socksPort int
 		config["outbounds"] = []any{map[string]any{
 			"protocol": "vless",
 			"settings": map[string]any{
-				"vnext": []any{map[string]any{
-					"address": "127.0.0.1", "port": serverPort,
-					"users": []any{map[string]any{"id": testUUID, "encryption": "none"}},
-				}},
+				"address": "127.0.0.1", "port": serverPort, "id": testUUID, "encryption": "none",
 				"multiplex": map[string]any{"concurrency": 8},
 			},
 			"streamSettings": stream,

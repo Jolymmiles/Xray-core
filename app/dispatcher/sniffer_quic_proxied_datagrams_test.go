@@ -324,7 +324,7 @@ func shadowsocks2022RoundTrip(methodName string) func(*testing.T, buf.MultiBuffe
 		common.Must2(rand.Read(psk))
 		clientCodec, err := shadowsocks_2022.NewUDPPacketCodec(method, [][]byte{psk})
 		common.Must(err)
-		serverCodec, err := shadowsocks_2022.NewUDPServerCodec(method, psk, time.Minute)
+		serverCodec, err := shadowsocks_2022.NewUDPServerCodec(method, psk, nil, time.Minute)
 		common.Must(err)
 		session, err := clientCodec.NewClientSession()
 		common.Must(err)
@@ -334,7 +334,7 @@ func shadowsocks2022RoundTrip(methodName string) func(*testing.T, buf.MultiBuffe
 		got := make([][]byte, 0, len(conn.datagrams))
 		for _, datagram := range conn.datagrams {
 			packet := receive(t, datagram)
-			decoded, err := serverCodec.DecodePacket(packet.Bytes())
+			_, decoded, err := serverCodec.DecodePacket(packet.Bytes())
 			if err != nil {
 				t.Fatalf("after datagrams of %v bytes: %v", lengths(got), err)
 			}

@@ -119,16 +119,16 @@ func tcpHalfCloseClientConfig(t testing.TB, protocol string, serverPort, socksPo
 	outbound := map[string]any{"protocol": protocol}
 	switch protocol {
 	case "vless":
-		outbound["settings"] = map[string]any{"vnext": []any{map[string]any{"address": "127.0.0.1", "port": serverPort, "users": []any{map[string]any{"id": testUUID, "encryption": "none"}}}}}
+		outbound["settings"] = map[string]any{"address": "127.0.0.1", "port": serverPort, "id": testUUID, "encryption": "none"}
 	case "trojan":
-		outbound["settings"] = map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": serverPort, "password": tcpHalfClosePassword}}}
+		outbound["settings"] = map[string]any{"address": "127.0.0.1", "port": serverPort, "password": tcpHalfClosePassword}
 		outbound["streamSettings"] = xrayTLSSettings(false, certificate, "")
 	case "vmess":
-		outbound["settings"] = map[string]any{"vnext": []any{map[string]any{"address": "127.0.0.1", "port": serverPort, "users": []any{map[string]any{"id": testUUID}}}}}
+		outbound["settings"] = map[string]any{"address": "127.0.0.1", "port": serverPort, "id": testUUID}
 	case "shadowsocks":
-		outbound["settings"] = map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": serverPort, "method": "aes-128-gcm", "password": tcpHalfClosePassword}}}
+		outbound["settings"] = map[string]any{"address": "127.0.0.1", "port": serverPort, "method": "aes-128-gcm", "password": tcpHalfClosePassword}
 	case "socks", "http":
-		outbound["settings"] = map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": serverPort}}}
+		outbound["settings"] = map[string]any{"address": "127.0.0.1", "port": serverPort}
 	default:
 		t.Fatalf("unsupported half-close protocol %q", protocol)
 	}

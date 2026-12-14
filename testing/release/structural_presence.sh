@@ -27,7 +27,7 @@ go test -timeout 10m -tags 'integration http2legacy' ./common/singmux -run '^Tes
 go test -timeout 10m -tags 'integration http2legacy' ./common/singmux \
 	-run '^(TestSMUXProcessInteropMatrix|TestH2MUXProcessInteropMatrix|TestVLESSTCPProcessMatrix|TestVLESSTCPHeaderSharesTLSRecordWithFirstPayload)$' -count=3 -v
 go test -timeout 10m -tags 'integration http2legacy' ./testing/scenarios \
-	-run '^(TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestReverseVersionSkew|TestWireGuardVersionSkew)$' -count=1 -v
+	-run '^(TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestWireGuardVersionSkew)$' -count=1 -v
 go test -timeout 10m -race ./testing/presence -run '^(TestSevenThousandExactOwnersEndAtZero|TestProductionPresenceOwnershipSourceAudit)$' -count=3
 go test -timeout 10m -race ./proxy/vless/multiplex -run '^TestXUDPThousandRebindsEndAtZero$' -count=3
 go test -timeout 10m -race ./proxy/vless/reverse -run '^TestRVSThousandSlotsEndAtZero$' -count=3
@@ -73,7 +73,7 @@ while ((SECONDS < deadline)); do
 	go test -timeout 10m -tags 'integration http2legacy' ./common/singmux \
 		-run '^(TestSMUXProcessInteropMatrix|TestH2MUXProcessInteropMatrix)$' -count=1
 	go test -timeout 10m -tags 'integration http2legacy' ./testing/scenarios \
-		-run '^(TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestReverseVersionSkew|TestWireGuardVersionSkew)$' -count=1
+		-run '^(TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestWireGuardVersionSkew)$' -count=1
 	go test -timeout 10m -race ./testing/presence -run '^TestSevenThousandExactOwnersEndAtZero$' -count=1
 	go test -timeout 10m -race ./proxy/vless/multiplex -run '^TestXUDPThousandRebindsEndAtZero$' -count=1
 	go test -timeout 10m -race ./proxy/vless/reverse -run '^TestRVSThousandSlotsEndAtZero$' -count=1

@@ -1,0 +1,47 @@
+package hysteria
+
+import (
+	"bytes"
+	"reflect"
+	"testing"
+)
+
+func TestParseUDPMessage(t *testing.T) {
+	want := &UDPMessage{PacketID: 1, FragID: 2, FragCount: 3, Addr: "example.com:443", Data: []byte("hello")}
+	msg := make([]byte, want.Size())
+	want.Serialize(msg)
+
+	got, err := ParseUDPMessage(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestParseUDPMessageInvalid(t *testing.T) {
+	msg := &UDPMessage{Addr: "example.com:443", Data: []byte("hello")}
+	buf := make([]byte, msg.Size())
+	msg.Serialize(buf)
+
+	zeroAddrLen := bytes.Clone(buf)
+	zeroAddrLen[8] = 0 // Address length varint follows the 8-byte header
+
+	noData := &UDPMessage{Addr: msg.Addr}
+	noDataBuf := make([]byte, noData.Size())
+	noData.Serialize(noDataBuf)
+
+	for _, tc := range []struct {
+		name string
+		msg  []byte
+	}{
+		{"short header", buf[:7]},
+		{"zero address length", zeroAddrLen},
+		{"no data after address", noDataBuf},
+	} {
+		if _, err := ParseUDPMessage(tc.msg); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
+	}
+}

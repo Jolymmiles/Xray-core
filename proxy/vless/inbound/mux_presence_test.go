@@ -78,7 +78,7 @@ func TestVLESSMuxXUDPFlowTakesPresenceFromTheDispatcher(t *testing.T) {
 	common.Must(validator.Add(user))
 	policyManager, err := policyapp.New(context.Background(), &policyapp.Config{})
 	common.Must(err)
-	handler := &Handler{policyManager: policyManager, validator: validator}
+	handler := &Handler{policyManager: policyManager, validator: validator, ctx: context.Background()}
 	dispatcher := &modeDispatcher{provider: vlessPresenceProvider{}, modes: make(chan session.PresenceMode, 1)}
 
 	serverPipe, client := stdnet.Pipe()
