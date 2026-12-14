@@ -963,6 +963,16 @@ guard it.
   `TestEarlyDataCloseDuringDialClosesTheDialedConnection` and
   `TestEarlyDataDeadlines` (`transport/internet/websocket/early_data_test.go`)
   and `TestReverseCloseOverWebSocketEarlyData` (`proxy/vless/outbound`).
+- A WebSocket connection with `heartbeatPeriod` stops its heartbeat only
+  after it has sent its close frame and closed the socket
+  (`connection.Close` in `transport/internet/websocket/connection.go`).
+  Upstream's b56ffef3 moved the ping to a `task.Periodic` and stops it
+  first; the fork's `task.Periodic.Close` joins a callback in progress, and a
+  ping that a peer which stopped reading holds in its write ends only when
+  the socket closes, so `Close` waited until something else closed the
+  socket, through shutdown and outbound removal too. Covered by
+  `TestCloseDoesNotWaitForAHeldHeartbeat`
+  (`transport/internet/websocket/close_heartbeat_test.go`).
 - `xray run` bounds its shutdown: after SIGINT or SIGTERM it waits at most
   10 s (`closeTimeout` in `main/run.go`) for `Instance.Close`, then prints
   `Timed out while closing Xray.` and exits 1; a `Close` error prints
