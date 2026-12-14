@@ -451,7 +451,7 @@ func checkLegacyMux(raw json.RawMessage) error {
 		return errors.New(`invalid legacy "mux" setting`).Base(err)
 	}
 	if legacy.Enabled {
-		return errors.New(`the legacy "mux" setting is no longer supported: move it to "settings.multiplex" of the VLESS or VMess outbound`)
+		return errors.New(`the legacy "mux" setting is no longer supported: move it to "settings.multiplex" of the VLESS or VMess outbound ("concurrency" is now "maxInnerConns", "xudpConcurrency" "xudpMaxInnerConns")`)
 	}
 	errors.LogWarning(context.Background(), `The legacy "mux" setting is ignored; Multiplex is configured in "settings.multiplex" of VLESS and VMess outbounds.`)
 	return nil
@@ -477,7 +477,7 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortLis
 		// Reverse opens its own multiplexed connection.
 		if account.Reverse == nil {
 			if c.Multiplex == nil {
-				c.Multiplex = &vless.Multiplex{Concurrency: 128}
+				c.Multiplex = &vless.Multiplex{MaxInnerConns: 128}
 			}
 			if c.Multiplex.XudpProxyUDP443 == "skip" {
 				return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
@@ -595,7 +595,7 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 		return nil, errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`)
 	}
 	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "splithttp" {
-		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.Concurrency != 0 {
+		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.MaxInnerConns != 0 {
 			errors.LogWarning(context.Background(), `ATTENTION: Using VLESS Multiplex over XHTTP XMUX`)
 		}
 	}

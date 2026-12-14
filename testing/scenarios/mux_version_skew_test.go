@@ -130,7 +130,7 @@ func legacyMuxVersionSkewConfigs(tcpDestination, udpDestination net.Destination,
 	sender := &proxyman.SenderConfig{}
 	outboundConfig := &outbound.Config{Receiver: &protocol.ServerEndpoint{Address: net.NewIPOrDomain(net.IPAddress(hostIP.AsSlice())), Port: uint32(serverPort), User: &protocol.User{Account: serial.ToTypedMessage(&vmess.Account{Id: userID.String(), SecuritySettings: &protocol.SecurityConfig{Type: protocol.SecurityType_AES128_GCM}})}}}
 	if currentClient {
-		outboundConfig.Multiplex = &vless.Multiplex{Concurrency: 4, XudpConcurrency: xudpConcurrency}
+		outboundConfig.Multiplex = &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: xudpConcurrency}
 	} else {
 		var legacy []byte
 		legacy = protowire.AppendTag(legacy, 1, protowire.VarintType)

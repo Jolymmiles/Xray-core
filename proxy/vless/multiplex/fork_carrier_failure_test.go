@@ -119,7 +119,7 @@ func responseFrame(id uint16, text string) buf.MultiBuffer {
 // A session ends when its connection fails. Left open, its client waits for
 // a reply that cannot come.
 func TestForkPoolEndsSessionsWhenCarrierFails(t *testing.T) {
-	pool, carriers := testPool(t, ClientStrategy{MaxConcurrency: 8})
+	pool, carriers := testPool(t, ClientStrategy{MaxInnerConns: 8})
 	input, inputWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer inputWriter.Close()
 	outputReader, output := pipe.New(pipe.WithoutSizeLimit())

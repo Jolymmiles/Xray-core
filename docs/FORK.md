@@ -341,16 +341,24 @@ guard it.
   session's goroutines stayed until the process exited. The blocked read is
   covered by `TestSplitHTTPGetClosesConnWhenRequestContextEnds`; no test runs
   a Mux.Cool session with an XUDP flow through the hook.
-- The fork's outbound `mux.maxReuseTimes` (a port of XTLS/Xray-core#4231)
-  went with the legacy `mux` block when upstream replaced it with
-  `settings.multiplex` (e17392a9); upstream adds `maxReuseTimes` there itself
-  in 7a229698, which the sync takes. A client carrier that has admitted its
-  budget closes once its last session and the ENDs it owes are gone
-  (`retireIfSpentLocked` in `proxy/vless/multiplex/carrier.go`), where
-  upstream's waits for its idle timer, 16 to 32 s, before a new session opens
-  another. Covered by `TestForkPoolReplacesAnExhaustedConnection` and
+- `settings.multiplex.maxReuseTimes` and `xudpMaxReuseTimes` are upstream's
+  (7a229698, XTLS/Xray-core#4231, which the fork had ported as
+  `mux.maxReuseTimes`): 0 or no key is 1024 from JSON, and XDRIVE takes
+  65535. A value above 65535, the session IDs one connection has, fails the
+  config, from JSON and from protobuf or the HandlerService API alike
+  (`Multiplex.ValidateConfig`, which the VLESS and VMess outbounds call);
+  upstream takes it and admits sessions until the IDs run out. A negative
+  value fails in both. A client carrier that has admitted its budget closes
+  once its last session and the ENDs it owes are gone (`retireIfSpentLocked`
+  in `proxy/vless/multiplex/carrier.go`), where upstream's waits for its idle
+  timer, 16 to 32 s, before a new session opens another. Covered by
+  `TestOutboundMultiplexConfig` (`infra/conf/xray_test.go`),
+  `TestNewRefusesAReuseBudgetAboveTheSessionIDs` (`proxy/vless/outbound`,
+  `proxy/vmess/outbound`), `TestForkPoolReplacesAnExhaustedConnection` and
   `TestForkClientWorkerLargestBudgetNeverWrapsIDs`
-  (`proxy/vless/multiplex/fork_server_test.go`).
+  (`proxy/vless/multiplex/fork_server_test.go`), and
+  `TestMuxCoolMaxReuseTimesProcess` and
+  `TestMuxCoolMaxReuseTimesOldServerProcess` (`common/singmux`, integration).
 - A UDP datagram above `buf.Size` (8 KiB) stays whole when an inbound reads
   it, up to the 65535 bytes the framing's length allows, and its size never
   ends a session or a mux connection. sing-box clients send such datagrams
@@ -1072,7 +1080,9 @@ guard it.
   fails. Upstream ignores the block. The fork runs on servers, where a
   client config that silently lost its multiplexing is the worse outcome.
   `smux` with `settings.multiplex` on one outbound also fails: both would
-  multiplex the same connections. Covered by `TestOutboundMultiplexConfig`
+  multiplex the same connections. So do `concurrency` and `xudpConcurrency`
+  in `settings.multiplex`, which upstream renamed to `maxInnerConns` and
+  `xudpMaxInnerConns` (7a229698) and ignores, leaving the pools off. Covered by `TestOutboundMultiplexConfig`
   and `TestOutboundRefusesSMuxWithMultiplex` (`infra/conf/xray_test.go`)
   and the legacy-mux cases in `infra/conf/masque_test.go` and
   `infra/conf/transport_test.go`.
@@ -1135,6 +1145,14 @@ guard it.
   `TestLegacyMuxVersionSkew` and `TestXUDPVersionSkew` stay: a current client
   takes Mux.Cool from `settings.multiplex`, the v26.8.15 one from its legacy
   sender field, so they check the Mux.Cool and XUDP wire both ways.
+- Upstream rewrote the XDRIVE client (c932fd8f) and removed its tests. The
+  fork's dial over TLS goes through `ClientHandshake` with a client config, as
+  every other dialer's (see the uTLS and certificate refresh entries above),
+  and `TestServiceClientDialsStartNoCertificateRefreshWorkers` keeps the
+  servers it dials from the removed tests. The fork's two other XDRIVE fixes,
+  an XMUX connection reserved under the pool lock (8713d6a4) and the
+  template storage's retry delay taken when it is built (62cbb7a6), are
+  upstream's behavior in the rewrite; their tests went with upstream's.
 - Upstream removed the feature registry (78275015): core builds every
   component from fixed tables (`core/creators.go`, `core/transports.go`) and
   hands proxies their dependencies in `proxy.Dependencies`. The fork follows

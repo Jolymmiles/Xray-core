@@ -217,7 +217,7 @@ func (a app) echo(t *testing.T, text string) {
 // session opens a new one. The sessions on the exhausted connection keep
 // flowing, and that connection closes once its last session ends.
 func TestForkPoolReplacesAnExhaustedConnection(t *testing.T) {
-	pool, workers := echoPool(t, ClientStrategy{MaxConcurrency: 8, MaxConnection: 2})
+	pool, workers := echoPool(t, ClientStrategy{MaxInnerConns: 8, MaxReuseTimes: 2})
 	first := pipeApp(t, pool)
 	second := pipeApp(t, pool)
 	first.echo(t, "first")

@@ -1,0 +1,37 @@
+package outbound
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/uuid"
+	"github.com/xtls/xray-core/proxy/vless"
+)
+
+// A protobuf config or a HandlerService call skips the JSON checks, so the
+// outbound refuses a reuse budget above the 65535 session IDs a connection
+// has itself (docs/FORK.md).
+func TestNewRefusesAReuseBudgetAboveTheSessionIDs(t *testing.T) {
+	id := uuid.New()
+	for _, multiplex := range []*vless.Multiplex{
+		{MaxInnerConns: 4, MaxReuseTimes: 65536},
+		{XudpMaxInnerConns: 4, XudpMaxReuseTimes: 65536},
+		{MaxInnerConns: -1},
+	} {
+		_, err := New(context.Background(), &Config{
+			Vnext: &protocol.ServerEndpoint{
+				Address: net.NewIPOrDomain(net.LocalHostIP),
+				Port:    443,
+				User:    &protocol.User{Account: serial.ToTypedMessage(&vless.Account{Id: id.String()})},
+			},
+			Multiplex: multiplex,
+		})
+		if err == nil || !strings.Contains(err.Error(), "multiplex") || strings.Contains(err.Error(), "dialer") {
+			t.Errorf("New(%v) = %v, want the multiplex settings refused", multiplex, err)
+		}
+	}
+}
