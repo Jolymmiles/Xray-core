@@ -26,6 +26,17 @@ type PresenceProviderSource interface {
 	PresenceProvider() PresenceProvider
 }
 
+// SnapshotPresenceOf returns the scope of ctx's user from the provider of
+// source, or the no-op scope when source exposes no provider.
+func SnapshotPresenceOf(ctx context.Context, source any) PresenceScope {
+	if s, ok := source.(PresenceProviderSource); ok {
+		if provider := s.PresenceProvider(); provider != nil {
+			return provider.SnapshotPresence(ctx)
+		}
+	}
+	return PresenceScope{}
+}
+
 // PresenceClaimant identifies an outbound that structurally owns selected
 // requests instead of the direct request context.
 type PresenceClaimant interface {

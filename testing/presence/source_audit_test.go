@@ -18,7 +18,9 @@ func TestProductionPresenceOwnershipSourceAudit(t *testing.T) {
 	productionRoots := []string{"app", "common", "features", "proxy", "transport"}
 	forbidden := []string{
 		"trackOnlineIP",
-		"XUDPManager",
+		// XUDPManager is back as the upstream multiplex engine's flow table
+		// (proxy/vless/multiplex/xudp.go). It owns no presence: a flow's
+		// lease lives on the flow and moves with its binding.
 		"xudpLifecycle",
 		"PresenceModeLegacy",
 		"PresenceModeStructural",

@@ -186,9 +186,9 @@ header shares a TLS record with the first payload in all four modes.
 ### SMUX
 
 ```sh
-go test ./common/singmux/... ./common/mux ./app/proxyman/outbound ./infra/conf \
+go test ./common/singmux/... ./proxy/vless/multiplex ./app/proxyman/outbound ./infra/conf \
   -timeout 300s
-go test -race ./common/singmux/... ./common/mux -timeout 300s
+go test -race ./common/singmux/... ./proxy/vless/multiplex -timeout 300s
 go test -cover ./common/singmux/internal/mplsmux -timeout 300s
 go test -tags 'integration http2legacy' ./common/singmux \
   -run '^TestSMUXProcessInteropMatrix$' -count=1 -timeout 20m -v

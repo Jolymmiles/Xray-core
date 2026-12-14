@@ -488,7 +488,7 @@ func revokeTransportClientConfig(t *testing.T, cell revokeTransportCell, victim 
 		"streamSettings": revokeTransportStreamSettings(false, cell, certificate, ""),
 	}
 	if cell.mux {
-		outbound["mux"] = map[string]any{"enabled": true, "concurrency": 8, "xudpConcurrency": 8}
+		settings["multiplex"] = map[string]any{"concurrency": 8, "xudpConcurrency": 8}
 	}
 	return revokeTransportJSON(t, map[string]any{
 		"log": map[string]any{"loglevel": "info"},

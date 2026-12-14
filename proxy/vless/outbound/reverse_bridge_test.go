@@ -210,7 +210,7 @@ func TestRemovedReverseClosesAuthenticatedBridge(t *testing.T) {
 	vlessPort, entryPort := newReversePortal(t, id.String(), echoDest)
 	relay := newBridgeRelay(t, net.TCPDestination(net.LocalHostIP, vlessPort))
 	account := &vless.Account{Id: id.String(), Reverse: &vless.Reverse{Tag: "bridged"}}
-	ohm, h := newReverseClient(t, relay.destination(), account, &internet.StreamConfig{})
+	ohm, _ := newReverseClient(t, relay.destination(), account, &internet.StreamConfig{})
 
 	// Readiness through the real path: the bridge's request has reached the
 	// portal, then the portal echoes through the bridge. The portal registers
@@ -234,7 +234,18 @@ func TestRemovedReverseClosesAuthenticatedBridge(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the removed outbound left its authenticated bridge open")
 	}
-	if err := h.reverse.Start(); err == nil {
-		t.Fatal("the removed outbound's reverse started again")
+	relay.expectNoRedial(t, 3*reverseDialInterval)
+}
+
+// expectNoRedial fails if the bridge dials the relay again within d. serve
+// took the first connection only, so the listener is free to wait here.
+func (r *bridgeRelay) expectNoRedial(t *testing.T, d time.Duration) {
+	t.Helper()
+	if err := r.listener.(*stdnet.TCPListener).SetDeadline(time.Now().Add(d)); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := r.listener.Accept(); err == nil {
+		_ = conn.Close()
+		t.Fatal("the removed outbound's reverse dialed its server again")
 	}
 }

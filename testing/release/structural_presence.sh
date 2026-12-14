@@ -29,8 +29,8 @@ go test -timeout 10m -tags 'integration http2legacy' ./common/singmux \
 go test -timeout 10m -tags 'integration http2legacy' ./testing/scenarios \
 	-run '^(TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestReverseVersionSkew|TestWireGuardVersionSkew)$' -count=1 -v
 go test -timeout 10m -race ./testing/presence -run '^(TestSevenThousandExactOwnersEndAtZero|TestProductionPresenceOwnershipSourceAudit)$' -count=3
-go test -timeout 10m -race ./common/mux \
-	-run '^(TestXUDPRuntimeThousandRebindsEndAtZero|TestRVSClientWorkerThousandSlotsEndAtZero)$' -count=3
+go test -timeout 10m -race ./proxy/vless/multiplex -run '^TestXUDPThousandRebindsEndAtZero$' -count=3
+go test -timeout 10m -race ./proxy/vless/reverse -run '^TestRVSThousandSlotsEndAtZero$' -count=3
 go test -timeout 10m -race ./proxy/wireguard -run '^TestWireGuardPresenceThousandHandoffsEndAtZero$' -count=3
 
 if [[ "$mode" != linux ]]; then
@@ -75,7 +75,8 @@ while ((SECONDS < deadline)); do
 	go test -timeout 10m -tags 'integration http2legacy' ./testing/scenarios \
 		-run '^(TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestReverseVersionSkew|TestWireGuardVersionSkew)$' -count=1
 	go test -timeout 10m -race ./testing/presence -run '^TestSevenThousandExactOwnersEndAtZero$' -count=1
-	go test -timeout 10m -race ./common/mux -run '^(TestXUDPRuntimeThousandRebindsEndAtZero|TestRVSClientWorkerThousandSlotsEndAtZero)$' -count=1
+	go test -timeout 10m -race ./proxy/vless/multiplex -run '^TestXUDPThousandRebindsEndAtZero$' -count=1
+	go test -timeout 10m -race ./proxy/vless/reverse -run '^TestRVSThousandSlotsEndAtZero$' -count=1
 	go test -timeout 10m -race ./proxy/wireguard -run '^TestWireGuardPresenceThousandHandoffsEndAtZero$' -count=1
 	cycles=$((cycles + 1))
 done

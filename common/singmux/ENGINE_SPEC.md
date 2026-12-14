@@ -94,7 +94,7 @@ invocations are not owned or claimed as joined by `Service`.
 
 Concurrent calls to `Close` are safe and observe the same terminal result.
 
-`common/mux.Server` coordinates shutdown but does not own a second carrier
-registry. Its `Close` delegates to both `singmux.Service` and the legacy mux
-runtime and preserves errors from both paths. These lifecycle rules do not
-change SMUX or H2MUX wire bytes.
+The inbound's `smuxDispatcher` (`app/proxyman/inbound/smux_dispatcher.go`)
+coordinates shutdown but does not own a second carrier registry. Its `Close`
+delegates to `singmux.Service` and preserves its error. These lifecycle rules
+do not change SMUX or H2MUX wire bytes.

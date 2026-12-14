@@ -1122,3 +1122,16 @@ func TestIntegrationPlatform(t *testing.T) {
 		t.Log("Linux is the release-gate platform; interface counter checks run in the stress suite")
 	}
 }
+
+func serverExited(server *e2eProcess) bool {
+	if server.stopped.Load() {
+		return true
+	}
+	select {
+	case <-server.done:
+		server.stopped.Store(true)
+		return true
+	default:
+		return false
+	}
+}
