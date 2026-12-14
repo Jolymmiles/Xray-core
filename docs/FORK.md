@@ -1010,7 +1010,14 @@ guard it.
   release. The VLESS inbound leaves that reader to the worker. A NEW frame
   for a session ID in use neither dispatches nor replaces the session that
   has it, and its payload is skipped; upstream's closes the owner and opens
-  the newcomer. A worker ends its sessions before it logs what ended it, so
+  the newcomer. A NEW that the dispatcher rejects ends only its own session,
+  with an END that carries the error option; upstream's also cancels the
+  connection and every other session on it, so one rejected route (or an
+  embedded SMUX service error, which the always-on dispatcher forwards) cut
+  the user's unrelated streams. Covered by
+  `TestRejectedChildEndsOnlyItsOwnSession`
+  (`proxy/vless/multiplex/fork_rejected_child_test.go`). A worker ends its
+  sessions before it logs what ended it, so
   a slow log handler does not hold them open. `Close` does not wait for a
   response write stuck on a link it cannot interrupt. Covered by
   `TestForkWorkerIsClosedOnlyAfterItInterruptedItsLink`,

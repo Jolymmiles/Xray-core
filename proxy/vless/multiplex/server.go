@@ -32,7 +32,9 @@ func NewServerWorkerWithPresence(ctx context.Context, dispatch func(context.Cont
 	return w
 }
 
-// A non-nil dispatch return rejects admission; accepted backend failures use the link.
+// A non-nil dispatch return rejects admission of this session only; accepted
+// backend failures use the link. Upstream also cancels the connection, and
+// with it every other session it carries (docs/FORK.md).
 func (w *ServerWorker) dispatchFlow(ctx context.Context, dest net.Destination, flow *inboundFlow, output buf.Writer) {
 	if err := w.dispatch(ctx, dest, &buf.Link{Reader: flow, Writer: output}); err != nil {
 		if flow.GlobalID != [8]byte{} {
@@ -42,7 +44,6 @@ func (w *ServerWorker) dispatchFlow(ctx context.Context, dest net.Destination, f
 			}
 			XUDPManager.Unlock()
 		}
-		w.cancel(err)
 		flow.Interrupt()
 		flow.finish(true)
 		errors.LogInfoInner(ctx, err, "failed to dispatch request to ", dest)
