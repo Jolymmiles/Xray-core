@@ -1,8 +1,10 @@
 package release
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -32,5 +34,39 @@ func TestReleaseBuildsUseGo1273AndHTTP2Legacy(t *testing.T) {
 		{"testing/release/structural_presence.sh", []string{"-tags=http2legacy"}},
 	} {
 		assertFileContains(t, filepath.Join(root, filepath.FromSlash(check.path)), check.required)
+	}
+}
+
+// Each `go build` of a shipped binary carries the tag, not only one of them:
+// the release workflow's build-release-only job, taken from upstream's
+// c4561418, built every 32-bit and non-Linux asset without it.
+func TestEveryShippedGoBuildUsesHTTP2Legacy(t *testing.T) {
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("source path unavailable")
+	}
+	root := filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
+	for _, path := range []string{
+		".github/workflows/release.yml",
+		".github/docker/Dockerfile",
+		".github/docker/Dockerfile.usa",
+	} {
+		content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		builds := 0
+		for number, line := range strings.Split(string(content), "\n") {
+			if !strings.Contains(line, "go build ") {
+				continue
+			}
+			builds++
+			if !strings.Contains(line, "-tags http2legacy ") {
+				t.Errorf("%s:%d builds without the http2legacy tag: %s", path, number+1, strings.TrimSpace(line))
+			}
+		}
+		if builds == 0 {
+			t.Errorf("%s has no go build", path)
+		}
 	}
 }
