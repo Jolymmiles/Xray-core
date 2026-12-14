@@ -1143,8 +1143,12 @@ guard it.
   upstream removed: its `bridge_internal_test.go`, `portal_internal_test.go`
   and `portal_test.go` tests and the process test `TestReverseVersionSkew`.
   `TestLegacyMuxVersionSkew` and `TestXUDPVersionSkew` stay: a current client
-  takes Mux.Cool from `settings.multiplex`, the v26.8.15 one from its legacy
-  sender field, so they check the Mux.Cool and XUDP wire both ways.
+  takes Mux.Cool from `settings.multiplex`, an old one from its legacy sender
+  field, so they check the Mux.Cool and XUDP wire both ways. They, with
+  `TestDirectVersionSkew` and `TestWireGuardVersionSkew`, run against the
+  fork's v26.8.15 and v26.11.10-1249 and upstream's v26.11.9, the last
+  releases before the rewrite (`versionSkewReleases` in
+  `testing/scenarios/version_skew_process_test.go`).
 - Upstream rewrote the XDRIVE client (c932fd8f) and removed its tests. The
   fork's dial over TLS goes through `ClientHandshake` with a client config, as
   every other dialer's (see the uTLS and certificate refresh entries above),

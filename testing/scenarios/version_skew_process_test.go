@@ -14,14 +14,32 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// reverseCompatibilityRevision is the old release the version-skew tests run
-// against. The name predates the legacy reverse, which upstream removed.
-const reverseCompatibilityRevision = "745404174339d5360fc912abb0710103baf00d69" // v26.8.15
+// versionSkewReleases are the old releases the version-skew tests run
+// against, each both ways: the oldest the fork keeps compatibility with, and
+// the fork's and upstream's last releases before upstream rewrote Mux.Cool and
+// reverse (e17392a9), which clients still run.
+var versionSkewReleases = []struct{ label, revision string }{
+	{"fork-v26.8.15", "745404174339d5360fc912abb0710103baf00d69"},
+	{"fork-v26.11.10-1249", "297fef3a284910ef307df67978a748a6f71be275"},
+	{"upstream-v26.11.9", "676eaf66f8f05d4d558ee7a74b4736623d3feeb9"},
+}
 
-func buildReverseCompatibilityBinary(t *testing.T) string {
+// forEachVersionSkewRelease builds each old release and runs test against it
+// in a subtest named after the release.
+func forEachVersionSkewRelease(t *testing.T, test func(t *testing.T, oldBinary string)) {
+	t.Helper()
+	for _, release := range versionSkewReleases {
+		t.Run(release.label, func(t *testing.T) {
+			test(t, buildVersionSkewBinary(t, release.revision))
+		})
+	}
+}
+
+// buildVersionSkewBinary builds ./main of revision from the local git objects.
+func buildVersionSkewBinary(t *testing.T, revision string) string {
 	t.Helper()
 	source, binary := t.TempDir(), filepath.Join(t.TempDir(), "xray-old")
-	archive := exec.Command("git", "-C", filepath.Join("..", ".."), "archive", reverseCompatibilityRevision)
+	archive := exec.Command("git", "-C", filepath.Join("..", ".."), "archive", revision)
 	extract := exec.Command("tar", "-x", "-C", source)
 	pipe, err := archive.StdoutPipe()
 	common.Must(err)
