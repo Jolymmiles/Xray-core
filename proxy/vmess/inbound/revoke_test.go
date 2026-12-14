@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -20,7 +21,6 @@ import (
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
 	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const revokeWait = 5 * time.Second
@@ -66,30 +66,27 @@ func newRevokeDispatcher() *revokeDispatcher {
 	return &revokeDispatcher{dispatched: make(chan string, 16), payloads: make(chan string, 16)}
 }
 
-func (d *revokeDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*transport.Link, error) {
-	d.dispatched <- session.InboundFromContext(ctx).User.Email
-	uplinkReader, uplinkWriter := pipe.New()
-	downlinkReader, downlinkWriter := pipe.New()
-	go func() {
-		defer downlinkWriter.Close()
-		for {
-			mb, err := uplinkReader.ReadMultiBuffer()
-			for _, b := range mb {
-				if b != nil {
-					d.payloads <- b.String()
-				}
-			}
-			buf.ReleaseMulti(mb)
-			if err != nil {
-				return
-			}
-		}
-	}()
-	return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+func (*revokeDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+	return nil, errors.New("unexpected Dispatch call")
 }
 
-func (*revokeDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return errors.New("unexpected DispatchLink call")
+// DispatchLink records the user and the payloads of a connection until its
+// uplink ends, as an outbound would, and then ends the downlink.
+func (d *revokeDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *transport.Link) error {
+	d.dispatched <- session.InboundFromContext(ctx).User.Email
+	defer common.Close(link.Writer)
+	for {
+		mb, err := link.Reader.ReadMultiBuffer()
+		for _, b := range mb {
+			if b != nil {
+				d.payloads <- b.String()
+			}
+		}
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			return nil
+		}
+	}
 }
 
 func (*revokeDispatcher) Start() error      { return nil }

@@ -53,7 +53,7 @@ func hardeningConfig() *Config {
 
 func hardeningTestDomain(t *testing.T) *Domain {
 	t.Helper()
-	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeTXT}, 0)
+	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeTXT}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,13 +167,22 @@ func TestServerKeepsFragmentsOfDifferentPacketsApart(t *testing.T) {
 // DNS over TCP prefixes every message with its length as a big-endian uint16
 // (RFC 1035 section 4.2.2).
 func TestTCPResolverFramesMessagesWithLength(t *testing.T) {
-	client, server := stdnet.Pipe()
-	defer server.Close()
-	resolver := &TCPResolver{conn: client, closeCh: make(chan struct{})}
-	defer client.Close()
+	dialer := newPipeDialer()
+	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(resolver.Close)
 
 	message := []byte("dns message")
-	go resolver.Send(message)
+	resolver.Send(message)
+	var server stdnet.Conn
+	select {
+	case server = <-dialer.peers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resolver did not dial for its first message")
+	}
+	defer server.Close()
 
 	_ = server.SetReadDeadline(time.Now().Add(5 * time.Second))
 	frame := make([]byte, 2+len(message))
@@ -476,21 +485,26 @@ func (c *resolverPipeConn) Write(p []byte) (int, error) {
 }
 
 // A DNS server that stops reading must not keep Close from tearing the
-// resolver down: Close has to interrupt the stalled write.
+// resolver down: Close has to interrupt a worker's stalled write.
 func TestTCPResolverCloseInterruptsStalledSend(t *testing.T) {
 	dialer := newPipeDialer()
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53"}, dialer.dialer())
+	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := <-dialer.peers
-	t.Cleanup(func() { _ = peer.Close() })
 
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
 		resolver.Send([]byte("query"))
 	}()
+	var peer stdnet.Conn
+	select {
+	case peer = <-dialer.peers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resolver never dialed")
+	}
+	t.Cleanup(func() { _ = peer.Close() })
 	select {
 	case <-dialer.write:
 	case <-time.After(5 * time.Second):
@@ -505,28 +519,40 @@ func TestTCPResolverCloseInterruptsStalledSend(t *testing.T) {
 	select {
 	case <-closed:
 	case <-time.After(5 * time.Second):
-		t.Fatal("Close blocked behind a Send stalled on an unread TCP conn")
+		t.Fatal("Close blocked behind a write stalled on an unread TCP conn")
 	}
 	<-sent
 }
 
-// Addr runs on the client's receive loop while Send may redial after the
+// Addr runs on the client's receive loop while a worker redials after its
 // previous conn failed; the address published by a redial must be read
 // without a data race.
 func TestTCPResolverRedialPublishesAddressSafely(t *testing.T) {
 	dialer := newPipeDialer()
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53"}, dialer.dialer())
+	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = (<-dialer.peers).Close()
 
-	var drains sync.WaitGroup
+	// Each peer takes one query and hangs up, so that the worker's read
+	// fails and its next query dials again.
+	received := make(chan struct{}, 8)
+	var peers sync.WaitGroup
 	draining := make(chan struct{})
 	go func() {
 		defer close(draining)
 		for peer := range dialer.peers {
-			drains.Go(func() { _, _ = io.Copy(io.Discard, peer) })
+			peers.Go(func() {
+				defer peer.Close()
+				var length [2]byte
+				if _, err := io.ReadFull(peer, length[:]); err != nil {
+					return
+				}
+				if _, err := io.CopyN(io.Discard, peer, int64(int(length[0])<<8|int(length[1]))); err != nil {
+					return
+				}
+				received <- struct{}{}
+			})
 		}
 	}()
 	stop := make(chan struct{})
@@ -543,7 +569,7 @@ func TestTCPResolverRedialPublishesAddressSafely(t *testing.T) {
 			}
 		}
 	}()
-	// Closing the resolver closes the client ends, which ends every drain;
+	// Closing the resolver closes the client ends, which ends every peer;
 	// no dial can follow, so the peers channel can be closed.
 	t.Cleanup(func() {
 		stopReading()
@@ -551,15 +577,18 @@ func TestTCPResolverRedialPublishesAddressSafely(t *testing.T) {
 		resolver.Close()
 		close(dialer.peers)
 		<-draining
-		drains.Wait()
+		peers.Wait()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for dialer.dialCount() < 2 {
-		if time.Now().After(deadline) {
-			t.Fatal("resolver did not redial after its conn failed")
-		}
+	// The worker publishes a conn's address before it writes the query on
+	// it, so the second query's arrival follows the redial's address.
+	for range 2 {
 		resolver.Send([]byte("query"))
+		select {
+		case <-received:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the resolver did not deliver a query on a fresh conn")
+		}
 	}
 	stopReading()
 	<-reading
@@ -625,7 +654,7 @@ func TestUDPResolverCloseInterruptsStalledSend(t *testing.T) {
 // two-byte pointer.
 func cnameTestDomain(t *testing.T) *Domain {
 	t.Helper()
-	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeCNAME}, 0)
+	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeCNAME}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -686,7 +715,7 @@ func TestClientDropsCNAMEPayloadLargerThanDecodeBuffer(t *testing.T) {
 // report a length beyond it: a payload of exactly len(buffer) fits, one more
 // byte is rejected.
 func TestRespDecodeRejectsPayloadThatDoesNotFit(t *testing.T) {
-	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeCNAME, TypeTXT}, 0)
+	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeCNAME, TypeTXT}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +772,7 @@ func TestNewDomainNormalisesName(t *testing.T) {
 		{"bücher.example.", "xn--bcher-kva.example."},
 		{"xn--bcher-kva.example.", "xn--bcher-kva.example."},
 	} {
-		domain, err := NewDomain(tc.configured, 255, 63, []uint16{TypeTXT}, 0)
+		domain, err := NewDomain(tc.configured, 255, 63, []uint16{TypeTXT}, 0, "")
 		if err != nil {
 			t.Errorf("NewDomain(%q): %v", tc.configured, err)
 			continue
@@ -785,7 +814,7 @@ func TestNewDomainRejectsNamesThatCannotBePacked(t *testing.T) {
 		strings.Repeat("a", 64) + ".example",
 		strings.Repeat("a.", 127) + "example",
 	} {
-		domain, err := NewDomain(configured, 255, 63, []uint16{TypeTXT}, 0)
+		domain, err := NewDomain(configured, 255, 63, []uint16{TypeTXT}, 0, "")
 		if err == nil {
 			t.Errorf("NewDomain(%q) = %q, want an error", configured, domain.name.String())
 			continue
@@ -810,7 +839,7 @@ func TestNewDomainLimitErrorsNameTheDomain(t *testing.T) {
 		{"t.example", 5, "lenLimit 5"},
 		{"t.example", 20, "fewer than 17"},
 	} {
-		_, err := NewDomain(tc.configured, tc.lenLimit, 63, []uint16{TypeTXT}, 0)
+		_, err := NewDomain(tc.configured, tc.lenLimit, 63, []uint16{TypeTXT}, 0, "")
 		if err == nil {
 			t.Errorf("NewDomain(%q) with lenLimit %d succeeded, want an error", tc.configured, tc.lenLimit)
 			continue

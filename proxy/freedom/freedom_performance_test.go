@@ -10,7 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-var finalRuleBenchmarkSink bool
+var firewallBenchmarkSink bool
 
 type warningDiscardLogHandler struct{}
 
@@ -23,7 +23,7 @@ func init() {
 	log.RegisterHandler(warningDiscardLogHandler{})
 }
 
-func BenchmarkFinalRuleDirectIPv4(b *testing.B) {
+func BenchmarkFirewallDirectIPv4(b *testing.B) {
 	rules, err := geodata.ParseIPRules([]string{"192.0.2.0/24"})
 	if err != nil {
 		b.Fatal(err)
@@ -32,12 +32,12 @@ func BenchmarkFinalRuleDirectIPv4(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	rule := &FinalRule{network: allNetworks, ip: matcher}
+	rule := &Firewall{network: allNetworks, ip: matcher}
 	address := net.IPv4Address([4]byte{192, 0, 2, 1})
 
 	b.ReportAllocs()
 	for b.Loop() {
-		finalRuleBenchmarkSink = rule.Apply(net.Network_TCP, address, 443)
+		firewallBenchmarkSink = rule.Apply(net.Network_TCP, address, 443)
 	}
 }
 

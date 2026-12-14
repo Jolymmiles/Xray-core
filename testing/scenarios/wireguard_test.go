@@ -71,7 +71,7 @@ func TestWireguard(t *testing.T) {
 						Port:    uint32(dest.Port),
 					},
 				},
-				FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+				Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 			}),
 		}
 	}
@@ -278,7 +278,7 @@ func runWireguardScenario(t *testing.T, clientNoKernelTun bool, whileConnected f
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 				SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{}),
 			},

@@ -39,7 +39,7 @@ func TestNewHandlerCreatesSingMuxClient(t *testing.T) {
 			},
 		}),
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{
-			FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+			Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 		}),
 	})
 	if err != nil {
@@ -82,7 +82,7 @@ func TestNewHandlerMapsSingMuxBrutalRates(t *testing.T) {
 			},
 		}),
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{
-			FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+			Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 		}),
 	})
 	if err == nil {

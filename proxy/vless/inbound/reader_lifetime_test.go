@@ -118,7 +118,7 @@ func TestRemoveUserEndsATCPConnectionWithoutRacingItsReader(t *testing.T) {
 	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
 	proxy, err := outboundapp.NewHandler(ctx, &core.OutboundHandlerConfig{
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{
-			FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+			Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 			DestinationOverride: &freedom.DestinationOverride{Server: &protocol.ServerEndpoint{
 				Port: uint32(target.Addr().(*stdnet.TCPAddr).Port),
 			}},

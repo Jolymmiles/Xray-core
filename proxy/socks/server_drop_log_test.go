@@ -115,7 +115,7 @@ func TestHandleUDPPayloadLogsSocketTooLongDrop(t *testing.T) {
 		closeCh: make(chan struct{}),
 	}
 	ctx := xctx.ContextWithID(context.Background(), 7001)
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{Name: "socks"})
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Name: "socks", User: &protocol.MemoryUser{}})
 
 	done := make(chan error, 1)
 	go func() {

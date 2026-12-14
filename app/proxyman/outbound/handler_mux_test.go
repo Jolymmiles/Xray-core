@@ -53,8 +53,8 @@ func muxStrategy(t *testing.T, manager *mux.ClientManager) mux.ClientStrategy {
 
 // maxReuseTimes is the lifetime session budget of a carrier in the main
 // Mux.Cool pool. That pool also carries UDP when no separate XUDP pool is
-// configured; the XUDP pool keeps its budget of 1024. Upstream raises a
-// concurrency of 0-128 to 128.
+// configured; the XUDP pool keeps its budget of 1024. Upstream turns a
+// concurrency of 0 into 8, and raises one below 128 to 128 only for XDRIVE.
 func TestNewHandlerAppliesMuxMaxReuseTimes(t *testing.T) {
 	for _, test := range []struct {
 		name            string
@@ -80,7 +80,7 @@ func TestNewHandlerAppliesMuxMaxReuseTimes(t *testing.T) {
 					},
 				}),
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			})
 			if err != nil {
@@ -89,8 +89,8 @@ func TestNewHandlerAppliesMuxMaxReuseTimes(t *testing.T) {
 			t.Cleanup(func() { _ = handler.Close() })
 
 			concrete := handler.(*Handler)
-			if got := muxStrategy(t, concrete.mux); got.MaxConnection != test.want || got.MaxConcurrency != 128 {
-				t.Fatalf("mux strategy = %+v, want MaxConnection %d and MaxConcurrency 128", got, test.want)
+			if got := muxStrategy(t, concrete.mux); got.MaxConnection != test.want || got.MaxConcurrency != 8 {
+				t.Fatalf("mux strategy = %+v, want MaxConnection %d and MaxConcurrency 8", got, test.want)
 			}
 			if test.xudpConcurrency == 0 {
 				if concrete.xudp != nil {
@@ -145,7 +145,7 @@ func TestNewHandlerRejectedMuxBudgetRegistersNoCounters(t *testing.T) {
 				MultiplexSettings: &proxyman.MultiplexingConfig{Enabled: true, MaxReuseTimes: -1},
 			}),
 			ProxySettings: serial.ToTypedMessage(&freedom.Config{
-				FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+				Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 			}),
 		})
 		if err == nil {
