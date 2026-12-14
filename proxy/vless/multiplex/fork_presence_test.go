@@ -14,11 +14,10 @@ import (
 	presencefixture "github.com/xtls/xray-core/testing/presence"
 )
 
-// Ported from the fork's common/mux stats_service_presence_test.go. An XUDP
-// flow counts its user online while a session is bound to it, with the IP of
-// the connection that holds it: a rebind moves the IP without a gap, and a
-// flow left without a binding, cached for its client's return, counts no
-// one. Plain sessions leave presence to the dispatcher.
+// Ported from the fork's common/mux stats_service_presence_test.go. The worker
+// holds a presence lease for each plain session until it ends and for each
+// XUDP flow while bound. A rebind moves the lease to the new connection's IP
+// without a gap. A cached flow with no binding counts no one.
 
 type presenceDispatch struct {
 	mode session.PresenceMode
