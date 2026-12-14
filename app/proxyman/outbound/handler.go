@@ -21,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/common/singmux"
 	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"google.golang.org/protobuf/proto"
@@ -102,6 +103,9 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 	if h.senderSettings != nil && h.senderSettings.SmuxSettings != nil {
 		config := h.senderSettings.SmuxSettings
 		if config.Enabled {
+			if m, ok := proxyConfig.(interface{ GetMultiplex() *vless.Multiplex }); ok && m.GetMultiplex() != nil {
+				return nil, errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`).Base(common.Close(proxyHandler))
+			}
 			var brutal singmux.BrutalOptions
 			if config.Brutal != nil {
 				brutal = singmux.BrutalOptions{
