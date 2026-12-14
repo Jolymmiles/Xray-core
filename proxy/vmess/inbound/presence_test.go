@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"errors"
 	stdnet "net"
 	"net/netip"
 	"testing"
@@ -18,7 +19,6 @@ import (
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
 	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type vmessPresenceConn struct {
@@ -42,17 +42,22 @@ func (d *vmessPresenceDispatcher) PresenceProvider() session.PresenceProvider {
 	return d.provider
 }
 
-func (d *vmessPresenceDispatcher) Dispatch(ctx context.Context, _ corenet.Destination) (*transport.Link, error) {
-	d.subject <- d.provider.SnapshotPresence(ctx).Subject()
-	responseReader, responseWriter := pipe.New()
-	_ = responseWriter.Close()
-	requestReader, requestWriter := pipe.New()
-	_ = requestReader
-	return &transport.Link{Reader: responseReader, Writer: requestWriter}, nil
+func (*vmessPresenceDispatcher) Dispatch(context.Context, corenet.Destination) (*transport.Link, error) {
+	return nil, errors.New("unexpected Dispatch call")
 }
 
-func (*vmessPresenceDispatcher) DispatchLink(context.Context, corenet.Destination, *transport.Link) error {
-	return nil
+// DispatchLink reports the presence subject of the connection and then reads
+// its uplink to the end, as an outbound would, before ending the downlink.
+func (d *vmessPresenceDispatcher) DispatchLink(ctx context.Context, _ corenet.Destination, link *transport.Link) error {
+	d.subject <- d.provider.SnapshotPresence(ctx).Subject()
+	defer common.Close(link.Writer)
+	for {
+		mb, err := link.Reader.ReadMultiBuffer()
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			return nil
+		}
+	}
 }
 
 type vmessPresenceProvider struct{}

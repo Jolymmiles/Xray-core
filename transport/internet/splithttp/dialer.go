@@ -262,8 +262,9 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 				tr, clientTLSConfig := internet.PrepareQUICClient(pktConn, cfg, tlsCfg, quicParams)
 				conn, err := tr.DialEarly(ctx, udpAddr, clientTLSConfig, cfg)
 				if err != nil {
-					_ = tr.Close()
+					// pktConn first: tr.Close() waits for the read from it to return, which with dialerProxy has no deadline
 					_ = pktConn.Close()
+					_ = tr.Close()
 					return nil, err
 				}
 				context.AfterFunc(conn.Context(), func() {

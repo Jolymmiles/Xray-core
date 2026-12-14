@@ -354,8 +354,7 @@ type udpWorker struct {
 	activeConn map[connID]*udpConn
 	closed     bool // no new sessions once Close has run
 
-	ctx  context.Context
-	cone bool
+	ctx context.Context
 }
 
 // getConnection returns the session of id, opening it if needed together
@@ -406,9 +405,6 @@ func (w *udpWorker) callback(b *buf.Buffer, source, originalDest, physicalPeer n
 		src: source,
 	}
 	if originalDest.IsValid() {
-		if !w.cone {
-			id.dest = originalDest
-		}
 		b.UDP = &originalDest
 	}
 	conn, ctx, existing := w.getConnection(id)
@@ -525,8 +521,6 @@ func (w *udpWorker) Start() error {
 	if err != nil {
 		return err
 	}
-
-	w.cone = w.ctx.Value("cone").(bool)
 
 	w.checker = &task.Periodic{
 		Interval: time.Minute,

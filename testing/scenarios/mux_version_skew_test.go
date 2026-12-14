@@ -105,7 +105,7 @@ func legacyMuxVersionSkewConfigs(tcpDestination, udpDestination net.Destination,
 				Account: serial.ToTypedMessage(&vmess.Account{Id: userID.String()}),
 			}}}),
 		}},
-		Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}}})}},
+		Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}})}},
 	}
 	if commandPort != 0 {
 		enableVersionSkewStats(server, commandPort)

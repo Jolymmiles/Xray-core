@@ -733,6 +733,17 @@ guard it.
   that mutex to close the resolvers, waits forever behind a resolver write
   that blocks until close. Covered by `TestClientCloseReleasesStalledWrite`
   in `transport/internet/finalmask/xdns/hardening_test.go`.
+- The XDNS TCP resolver keeps upstream's pool of `worker` connections
+  (`14df0738`, 32 by default), each sending a query and reading its answer.
+  Upstream's `Close` only signals the workers, so a worker stalled on a DNS
+  server that stops reading or answering kept its connection and goroutine,
+  and readers of the resolver waited forever. Here the resolver tracks each
+  worker's live connection, `Close` closes them and returns once every
+  worker has returned, and a redial publishes its address atomically.
+  Covered by `TestTCPResolverCloseInterruptsStalledSend`,
+  `TestTCPResolverRedialPublishesAddressSafely` and
+  `TestTCPResolverFramesMessagesWithLength` in
+  `transport/internet/finalmask/xdns/hardening_test.go`.
 - The XDNS server reassembles upload fragments by client ID, fragment ID
   and the 3-byte nonce the client repeats in every fragment of one packet;
   upstream keys by client ID and fragment ID only. That one-byte ID repeats
@@ -950,7 +961,11 @@ guard it.
   worker that ended no longer interrupted its link: the client's carrier and
   the inbound copying a server worker's responses waited for their own
   timeouts. Covered by `TestWorkerEndInterruptsWrappedWriter`
-  (`common/mux/mutex_writer_test.go`).
+  (`common/mux/mutex_writer_test.go`). Upstream later replaced `MutexWriter`
+  with an unbuffered `buf.BufferedWriter` (`c43ee98e`); the fork keeps
+  `MutexWriter`, because `BufferedWriter.Close` flushes under the lock that a
+  write stalled on a full pipe holds, so closing a worker would wait behind
+  that write.
 - A Mux.Cool client worker made by `DialingWorkerFactory` ends its sessions
   when its carrier returns, and delivers first what the carrier had written.
   The factory closes the carrier's end of the downlink and interrupts the

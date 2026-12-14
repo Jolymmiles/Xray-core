@@ -113,7 +113,7 @@ func wireGuardVersionSkewConfigs(destination net.Destination, hostIP netip.Addr,
 				Users: []*protocol.User{{Email: "wireguard@example.com", Account: serial.ToTypedMessage(&wireguard.PeerConfig{PublicKey: clientPublic, AllowedIps: []string{"10.0.0.2/32"}})}},
 			}),
 		}},
-		Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}}})}},
+		Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}})}},
 	}
 	if commandPort != 0 {
 		enableVersionSkewStats(server, commandPort)

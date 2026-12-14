@@ -144,7 +144,7 @@ func reverseVersionSkewConfigs(destination net.Destination, userID *protocol.ID,
 			}}),
 		},
 		Outbound: []*core.OutboundHandlerConfig{
-			{Tag: "freedom", ProxySettings: serial.ToTypedMessage(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}}})},
+			{Tag: "freedom", ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}})},
 			{Tag: "reverse", ProxySettings: serial.ToTypedMessage(&outbound.Config{Receiver: &protocol.ServerEndpoint{Address: net.NewIPOrDomain(net.IPAddress(hostIP.AsSlice())), Port: uint32(reversePort), User: &protocol.User{Account: serial.ToTypedMessage(&vmess.Account{Id: userID.String(), SecuritySettings: &protocol.SecurityConfig{Type: protocol.SecurityType_AES128_GCM}})}}})},
 		},
 	}
