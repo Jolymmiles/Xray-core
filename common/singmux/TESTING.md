@@ -78,8 +78,9 @@ XRAY_E2E_YT_INTERFACE=yt XRAY_E2E_YT_IPV6=fd00:7872:6179::1 \
 ```
 
 ```sh
-go test ./common/singmux/... ./common/mux ./app/proxyman/inbound ./app/proxyman/outbound ./infra/conf
-go test -race ./common/singmux/... ./common/mux
+export GOFLAGS=-tags=http2legacy
+go test ./common/singmux/... ./proxy/vless/multiplex ./proxy/vless/reverse ./app/proxyman/inbound ./app/proxyman/outbound ./infra/conf -count=1 -timeout 300s
+go test -race ./common/singmux/... ./proxy/vless/multiplex ./proxy/vless/reverse -count=1 -timeout 300s
 go test -gcflags=all=-d=checkptr=2 ./common/singmux ./app/proxyman/inbound
 go test -cover ./common/singmux/internal/mplsmux
 go test ./common/singmux/... -count=50
