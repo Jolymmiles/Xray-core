@@ -32,6 +32,13 @@ var (
 	errSniffingPastView = errors.New("sniffing needs more data than the cache shows")
 )
 
+// Native readers own attempted-input accounting, timeout and interruption.
+type nativeReader interface {
+	buf.TimeoutReader
+	common.Interruptible
+	SetUplinkCounter(stats.Counter)
+}
+
 type cachedReader struct {
 	sync.Mutex
 	reader  buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
@@ -162,9 +169,7 @@ func (r *cachedReader) Interrupt() {
 		r.scratch = nil
 	}
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
-	}
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
@@ -415,23 +420,13 @@ func wrapLinkWithInbound(ctx context.Context, policyManager policy.Manager, stat
 		user = sessionInbound.User
 	}
 
-	var timeoutReader *buf.TimeoutWrapperReader
-	if needTimeout {
-		timeoutReader = &buf.TimeoutWrapperReader{Reader: link.Reader}
-		link.Reader = timeoutReader
-	}
+	var uplinkCounter stats.Counter
 
 	if user != nil && len(user.Email) > 0 {
 		p := policyManager.ForLevel(user.Level)
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
-			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
-				if timeoutReader == nil {
-					timeoutReader = &buf.TimeoutWrapperReader{Reader: link.Reader}
-					link.Reader = timeoutReader
-				}
-				timeoutReader.Counter = c
-			}
+			uplinkCounter, _ = statsManager.GetOrRegisterCounter(name)
 		}
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
@@ -444,6 +439,11 @@ func wrapLinkWithInbound(ctx context.Context, policyManager policy.Manager, stat
 		}
 	}
 
+	if reader, ok := link.Reader.(nativeReader); ok {
+		reader.SetUplinkCounter(uplinkCounter)
+	} else if needTimeout || uplinkCounter != nil {
+		link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Counter: uplinkCounter}
+	}
 	return link
 }
 

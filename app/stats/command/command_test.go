@@ -3,39 +3,58 @@ package command_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/xtls/xray-core/app/stats"
 	. "github.com/xtls/xray-core/app/stats/command"
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/mux"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/proxy/vless/reverse"
 	presencefixture "github.com/xtls/xray-core/testing/presence"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
+// A reverse data session counts its bridge's user online while it lasts: the
+// public endpoint takes the presence scope of the bridge's connection.
 func TestRVSDataSlotIsVisibleThroughStatsService(t *testing.T) {
 	fixture := presencefixture.New(t)
 	scope := fixture.Scope(t, "reverse@example.com", "192.0.2.44")
+	endpoint := reverse.NewPublicEndpoint("reverse", nil)
+	defer endpoint.Close()
 	carrierReader, carrierWriter := pipe.New(pipe.WithoutSizeLimit())
-	worker, err := mux.NewClientWorkerWithPresence(transport.Link{Reader: carrierReader, Writer: carrierWriter}, mux.ClientStrategy{}, scope)
-	common.Must(err)
-	defer worker.Close()
+	_, peerWriter := pipe.New(pipe.WithoutSizeLimit())
+	defer common.Close(carrierWriter)
+	go func() {
+		_ = endpoint.AcceptWithPresence(context.Background(), &transport.Link{Reader: carrierReader, Writer: peerWriter}, scope)
+	}()
+	fixture.AssertIPs(t, "reverse@example.com")
+
 	requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
 	_, responseWriter := pipe.New(pipe.WithoutSizeLimit())
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: X.TCPDestination(X.DomainAddress("public.example"), 443),
 	}})
-	if !worker.DispatchRVS(ctx, &transport.Link{Reader: requestReader, Writer: responseWriter}) {
-		t.Fatal("RVS data session was rejected")
-	}
+	dispatched := make(chan error, 1)
+	go func() {
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			err := endpoint.HandleConnection(ctx, &transport.Link{Reader: requestReader, Writer: responseWriter})
+			if err == nil || time.Now().After(deadline) {
+				dispatched <- err
+				return
+			}
+		}
+	}()
 
-	fixture.AssertIPs(t, "reverse@example.com", "192.0.2.44")
+	fixture.WaitIPs(t, "reverse@example.com", "192.0.2.44")
 	common.Must(requestWriter.Close())
 	fixture.WaitIPs(t, "reverse@example.com")
+	if err := <-dispatched; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestGetStats(t *testing.T) {

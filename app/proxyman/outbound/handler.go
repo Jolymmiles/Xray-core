@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
@@ -61,10 +60,7 @@ type Handler struct {
 	streamSettings  *internet.MemoryStreamConfig
 	proxyConfig     proto.Message
 	proxy           proxy.Outbound
-	mux             *mux.ClientManager
-	xudp            *mux.ClientManager
 	smux            *singmux.Client
-	udp443          string
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 }
@@ -91,16 +87,6 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 			h.streamSettings = mss
 		default:
 			return nil, errors.New("settings is not SenderConfig")
-		}
-	}
-
-	// Checked before the counters and the proxy exist: protobuf configs skip
-	// the JSON check, and a rejected handler must not leave counters behind.
-	var muxMaxReuseTimes uint32
-	if h.senderSettings != nil && h.senderSettings.MultiplexSettings != nil {
-		var err error
-		if muxMaxReuseTimes, err = h.senderSettings.MultiplexSettings.ResolveMaxReuseTimes(); err != nil {
-			return nil, err
 		}
 	}
 
@@ -131,9 +117,6 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 	if h.senderSettings != nil && h.senderSettings.SmuxSettings != nil {
 		config := h.senderSettings.SmuxSettings
 		if config.Enabled {
-			if h.senderSettings.MultiplexSettings != nil && h.senderSettings.MultiplexSettings.Enabled {
-				return nil, errors.New("mux and smux cannot be enabled on the same outbound")
-			}
 			var brutal singmux.BrutalOptions
 			if config.Brutal != nil {
 				brutal = singmux.BrutalOptions{
@@ -156,57 +139,6 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 			if err != nil {
 				return nil, errors.New("failed to create SMUX client").Base(err)
 			}
-		}
-	}
-
-	if h.senderSettings != nil && h.senderSettings.MultiplexSettings != nil {
-		if config := h.senderSettings.MultiplexSettings; config.Enabled {
-			if config.Concurrency < 0 {
-				h.mux = &mux.ClientManager{Enabled: false}
-			}
-			if config.Concurrency == 0 {
-				config.Concurrency = 8 // same as before
-			}
-			if config.Concurrency > 0 && config.Concurrency < 128 && h.streamSettings != nil && h.streamSettings.ProtocolName == "xdrive" {
-				config.Concurrency = 128
-			}
-			if config.Concurrency > 0 {
-				h.mux = &mux.ClientManager{
-					Enabled: true,
-					Picker: &mux.IncrementalWorkerPicker{
-						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
-							Strategy: mux.ClientStrategy{
-								MaxConcurrency: uint32(config.Concurrency),
-								MaxConnection:  muxMaxReuseTimes,
-							},
-						},
-					},
-				}
-			}
-			if config.XudpConcurrency < 0 {
-				h.xudp = &mux.ClientManager{Enabled: false}
-			}
-			if config.XudpConcurrency == 0 {
-				h.xudp = nil // same as before
-			}
-			if config.XudpConcurrency > 0 {
-				h.xudp = &mux.ClientManager{
-					Enabled: true,
-					Picker: &mux.IncrementalWorkerPicker{
-						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
-							Strategy: mux.ClientStrategy{
-								MaxConcurrency: uint32(config.XudpConcurrency),
-								MaxConnection:  1024,
-							},
-						},
-					},
-				}
-			}
-			h.udp443 = config.XudpProxyUDP443
 		}
 	}
 
@@ -248,6 +180,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 			}
 		}
 	}
+	reader, writer := link.Reader, link.Writer
 	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
 		link.Reader = &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
 		link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
@@ -266,39 +199,13 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 		common.Close(link.Writer)
 		return
 	}
-	if h.mux != nil {
-		test := func(err error) {
-			if err != nil {
-				err := errors.New("failed to process mux outbound traffic").Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				errors.LogInfo(ctx, err.Error())
-				common.Interrupt(link.Writer)
-				common.Interrupt(link.Reader)
-			}
-		}
-		if ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 {
-			switch h.udp443 {
-			case "reject":
-				test(errors.New("XUDP rejected UDP/443 traffic"))
-				return
-			case "skip":
-				goto out
-			}
-		}
-		if h.xudp != nil && ob.Target.Network == net.Network_UDP {
-			if !h.xudp.Enabled {
-				goto out
-			}
-			test(h.xudp.Dispatch(ctx, link))
-			return
-		}
-		if h.mux.Enabled {
-			test(h.mux.Dispatch(ctx, link))
-			return
-		}
-	}
-out:
 	err := h.proxy.Process(ctx, link, h)
+	var completion interface{ DeferWriterClose() bool }
+	if goerrors.As(err, &completion) && completion.DeferWriterClose() {
+		go common.Close(writer)
+		common.Interrupt(reader)
+		return
+	}
 	var errC error
 	if err != nil {
 		errC = errors.Cause(err)
@@ -311,15 +218,15 @@ out:
 		err := errors.New("failed to process outbound traffic").Base(err)
 		session.SubmitOutboundErrorToOriginator(ctx, err)
 		errors.LogInfo(ctx, err.Error())
-		common.Interrupt(link.Writer)
+		common.Interrupt(writer)
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
-			common.Interrupt(link.Writer)
+			common.Interrupt(writer)
 		} else {
-			common.Close(link.Writer)
+			common.Close(writer)
 		}
 	}
-	common.Interrupt(link.Reader)
+	common.Interrupt(reader)
 }
 
 func (h *Handler) DestIpAddress() net.IP {
@@ -398,7 +305,6 @@ func (h *Handler) Start() error {
 
 // Close implements common.Closable.
 func (h *Handler) Close() error {
-	common.Close(h.mux)
 	if h.smux != nil {
 		common.Close(h.smux)
 	}

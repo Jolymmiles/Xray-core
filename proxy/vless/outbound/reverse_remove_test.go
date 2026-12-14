@@ -175,22 +175,25 @@ func waitCarrierEnded(t *testing.T, c *carrier) {
 // every 2 s for the life of the process.
 func TestRemovedReverseClosesItsBridge(t *testing.T) {
 	server := newCarrierListener(t)
-	ohm, h := newReverseClient(t, server.destination(), reverseAccount(), &internet.StreamConfig{})
+	ohm, _ := newReverseClient(t, server.destination(), reverseAccount(), &internet.StreamConfig{})
 	c := server.waitCarrier(t)
 
 	closeWithin(t, removeBridge(ohm), 10*time.Second)
 	waitCarrierEnded(t, c)
 
-	if err := h.reverse.Start(); err == nil {
-		t.Fatal("the removed outbound's reverse started again")
-	}
-	if err := h.reverse.monitor(); err != nil {
-		t.Fatal(err)
-	}
-	h.reverse.mu.Lock()
-	workers := len(h.reverse.workers)
-	h.reverse.mu.Unlock()
-	if workers != 0 {
-		t.Fatalf("the removed outbound's reverse admitted %d bridge workers", workers)
+	server.expectNoCarrier(t, 3*reverseDialInterval)
+}
+
+// reverseDialInterval is how often a reverse checks its carriers and dials
+// another (reverse.StartIntranet).
+const reverseDialInterval = 2 * time.Second
+
+// expectNoCarrier fails if a carrier connects within d.
+func (l *carrierListener) expectNoCarrier(t *testing.T, d time.Duration) {
+	t.Helper()
+	select {
+	case <-l.accepted:
+		t.Fatal("the removed outbound's reverse dialed another carrier")
+	case <-time.After(d):
 	}
 }

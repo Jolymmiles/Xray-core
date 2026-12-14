@@ -11,16 +11,13 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
-	"github.com/xtls/xray-core/app/reverse"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/retry"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
@@ -28,7 +25,6 @@ import (
 	"github.com/xtls/xray-core/features"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/extension"
-	feature_inbound "github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
@@ -37,6 +33,8 @@ import (
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/encryption"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
+	"github.com/xtls/xray-core/proxy/vless/reverse"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -73,7 +71,6 @@ func init() {
 
 // Handler is an inbound connection handler that handles messages in VLess protocol.
 type Handler struct {
-	inboundHandlerManager  feature_inbound.Manager
 	policyManager          policy.Manager
 	sessionPolicy          policy.Session
 	stats                  stats.Manager
@@ -81,7 +78,6 @@ type Handler struct {
 	decryption             *encryption.ServerInstance
 	outboundHandlerManager outbound.Manager
 	observer               features.Feature
-	defaultDispatcher      routing.Dispatcher
 	ctx                    context.Context
 	userMu                 sync.Mutex // serializes AddUser, RemoveUser and publishing a reverse
 	connections            proxy.UserConnections
@@ -112,14 +108,12 @@ func New(ctx context.Context, config *Config, dc dns.Client, validator vless.Val
 	v := core.MustFromContext(ctx)
 	policyManager := v.GetFeature(policy.ManagerType()).(policy.Manager)
 	handler := &Handler{
-		inboundHandlerManager:  v.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager),
 		policyManager:          policyManager,
 		sessionPolicy:          policyManager.ForLevel(0),
 		stats:                  v.GetFeature(stats.ManagerType()).(stats.Manager),
 		validator:              validator,
 		outboundHandlerManager: v.GetFeature(outbound.ManagerType()).(outbound.Manager),
 		observer:               v.GetFeature(extension.ObservatoryType()),
-		defaultDispatcher:      v.GetFeature(routing.DispatcherType()).(routing.Dispatcher),
 		ctx:                    ctx,
 	}
 
@@ -214,7 +208,7 @@ func isMuxAndNotXUDP(request *protocol.RequestHeader, first *buf.Buffer) bool {
 
 // GetReverse returns the reverse outbound of user, an authenticated reverse
 // bridge, and publishes it on first use. It fails once user is removed.
-func (h *Handler) GetReverse(ctx context.Context, u *protocol.MemoryUser) (*Reverse, error) {
+func (h *Handler) GetReverse(ctx context.Context, u *protocol.MemoryUser) (*reverse.PublicEndpoint, error) {
 	h.reverseLifecycleMu.Lock()
 	if h.reverseClosed {
 		h.reverseLifecycleMu.Unlock()
@@ -258,17 +252,16 @@ func (h *Handler) GetReverse(ctx context.Context, u *protocol.MemoryUser) (*Reve
 	}
 	r := h.outboundHandlerManager.GetHandler(a.Reverse.Tag)
 	if r == nil {
-		picker, _ := reverse.NewStaticMuxPicker()
-		r = &Reverse{tag: a.Reverse.Tag, picker: picker, client: &mux.ClientManager{Picker: picker}}
+		r = reverse.NewPublicEndpoint(a.Reverse.Tag, h.observer)
 		if err := h.outboundHandlerManager.AddHandler(h.ctx, r); err != nil {
 			_ = r.Close()
 			return nil, err
 		}
 	}
-	if r, ok := r.(*Reverse); ok {
+	if r, ok := r.(*reverse.PublicEndpoint); ok {
 		return r, nil
 	}
-	return nil, errors.New("reverse: outbound " + a.Reverse.Tag + " is not type Reverse")
+	return nil, errors.New("reverse: outbound " + a.Reverse.Tag + " is not type PublicEndpoint")
 }
 
 func (h *Handler) RemoveReverse(u *protocol.MemoryUser) {
@@ -753,7 +746,16 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 			return err
 		}
 		releaseReader = false
-		return r.NewMux(ctx, dispatcher.WrapLink(ctx, h.policyManager, h.stats, link), h.observer, dispatch)
+		return r.AcceptWithPresence(ctx, dispatcher.WrapLink(ctx, h.policyManager, h.stats, link), session.SnapshotPresenceOf(ctx, dispatch))
+	}
+
+	if request.Command == protocol.RequestCommandMux {
+		// The worker's reader can still be in a read when WaitClosed returns
+		// (it is not interrupted from below), so the reader is the worker's.
+		releaseReader = false
+		worker := multiplex.NewServerWorkerWithPresence(ctx, dispatch.DispatchLink, link, session.SnapshotPresenceOf(ctx, dispatch))
+		<-worker.WaitClosed()
+		return nil
 	}
 
 	releaseReader = false
@@ -785,66 +787,4 @@ func flowDoesNotSupportUDPError(flow string) *errors.Error {
 
 func forwardProxyNotAllowedError(id *protocol.ID) *errors.Error {
 	return errors.New("for safety reasons, user ", id.String(), " is not allowed to use forward proxy")
-}
-
-type Reverse struct {
-	tag    string
-	picker *reverse.StaticMuxPicker
-	client *mux.ClientManager
-}
-
-func (r *Reverse) Tag() string {
-	return r.tag
-}
-
-func (r *Reverse) NewMux(ctx context.Context, link *transport.Link, observer features.Feature, dispatcher routing.Dispatcher) error {
-	scope := session.PresenceScope{}
-	if source, ok := dispatcher.(session.PresenceProviderSource); ok && source.PresenceProvider() != nil {
-		scope = source.PresenceProvider().SnapshotPresence(ctx)
-	}
-	muxClient, err := mux.NewClientWorkerWithPresence(*link, mux.ClientStrategy{}, scope)
-	if err != nil {
-		return errors.New("failed to create mux client worker").Base(err)
-	}
-	worker, err := reverse.NewPortalWorker(muxClient)
-	if err != nil {
-		return errors.New("failed to create portal worker").Base(err)
-	}
-	r.picker.AddWorker(worker)
-	if burstObs, ok := observer.(extension.BurstObservatory); ok {
-		go burstObs.Check([]string{r.Tag()})
-	}
-	select {
-	case <-ctx.Done():
-	case <-muxClient.WaitClosed():
-	}
-	return nil
-}
-
-func (r *Reverse) Dispatch(ctx context.Context, link *transport.Link) {
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
-	if ob != nil {
-		if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
-			link.Reader = &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
-			link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
-		}
-		r.client.DispatchRVS(session.ContextWithIsReverseMux(ctx, true), link)
-	}
-}
-
-func (r *Reverse) Start() error {
-	return nil
-}
-
-func (r *Reverse) Close() error {
-	return r.picker.Close()
-}
-
-func (r *Reverse) SenderSettings() *serial.TypedMessage {
-	return nil
-}
-
-func (r *Reverse) ProxySettings() *serial.TypedMessage {
-	return nil
 }

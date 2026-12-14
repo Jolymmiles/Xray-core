@@ -8,7 +8,8 @@ import (
 
 	dispatcherapp "github.com/xtls/xray-core/app/dispatcher"
 	outboundapp "github.com/xtls/xray-core/app/proxyman/outbound"
-	"github.com/xtls/xray-core/common/mux"
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
@@ -17,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/transport"
 	_ "github.com/xtls/xray-core/transport/internet/tcp"
 )
@@ -32,34 +34,35 @@ func (d *enteringDispatcher) DispatchLink(ctx context.Context, dest X.Destinatio
 	return d.Dispatcher.DispatchLink(ctx, dest, link)
 }
 
+// muxOpening is a Mux.Cool frame that opens a TCP session with data.
+func muxOpening() string {
+	frame := buf.New()
+	defer frame.Release()
+	common.Must((multiplex.FrameMetadata{
+		SessionID: 1, SessionStatus: multiplex.SessionStatusNew, Option: multiplex.OptionData,
+		Target: X.TCPDestination(X.DomainAddress("example.com"), 443),
+	}).WriteTo(frame))
+	common.Must2(frame.Write([]byte{0, 1, 'x'}))
+	return frame.String()
+}
+
 // TestRemoveUserEndsAMuxCarrierWithoutRacingItsReader removes the user of a
-// Mux.Cool carrier served by a real mux.Server. Process returns on the
-// canceled context while the server's worker can still read through
-// Process's reader; -race reports it if Process releases that reader's
-// buffers.
+// Mux.Cool carrier that the VLESS inbound serves with the multiplex engine.
+// Process returns on the canceled context while the engine can still read
+// through Process's reader; -race reports it if Process releases that
+// reader's buffers.
 func TestRemoveUserEndsAMuxCarrierWithoutRacingItsReader(t *testing.T) {
 	validator := new(vless.MemoryValidator)
 	handler := newRevokeHandler(t, validator, &revokeOutboundManager{})
 	victim := newRevokeUser(t, "victim@example.com", "")
 	addRevokeUsers(t, handler, victim)
-	instance := new(core.Instance)
-	if err := instance.AddFeature(newRevokeDispatcher()); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	server := mux.NewServer(ctx)
-	t.Cleanup(func() {
-		if err := server.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	dispatcher := &enteringDispatcher{Dispatcher: server, entered: make(chan struct{})}
+	dispatcher := &enteringDispatcher{Dispatcher: newRevokeDispatcher(), entered: make(chan struct{})}
 
-	connection := startRevokeConnection(t, handler, dispatcher, victim, protocol.RequestCommandMux, "")
+	connection := startRevokeConnection(t, handler, dispatcher, victim, protocol.RequestCommandMux, muxOpening())
 	select {
 	case <-dispatcher.entered:
 	case <-time.After(revokeWait):
-		t.Fatal("Process did not hand the carrier to the mux server")
+		t.Fatal("the carrier's session was not dispatched")
 	}
 	if err := handler.RemoveUser(context.Background(), victim.Email); err != nil {
 		t.Fatal(err)

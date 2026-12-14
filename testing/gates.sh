@@ -98,7 +98,7 @@ step() {
 
 # Steps shared by a tier and by the race tier.
 race_vless() { step "race vless" go test -race ./transport/internet/reality ./proxy ./proxy/vless/... -count=1 -timeout 300s; }
-race_smux() { step "race smux" go test -race ./common/singmux/... ./common/mux -count=1 -timeout 300s; }
+race_smux() { step "race smux" go test -race ./common/singmux/... ./proxy/vless/multiplex -count=1 -timeout 300s; }
 race_xhttp() { step "race splithttp" go test -race ./transport/internet/splithttp -count=1 -timeout 30m; }
 
 tier_unit() {
@@ -117,7 +117,7 @@ tier_vless() {
 }
 
 tier_smux() {
-	step "test" go test ./common/singmux/... ./common/mux ./app/proxyman/inbound ./app/proxyman/outbound ./infra/conf -count=1 -timeout 300s
+	step "test" go test ./common/singmux/... ./proxy/vless/multiplex ./app/proxyman/inbound ./app/proxyman/outbound ./infra/conf -count=1 -timeout 300s
 	race_smux
 	step "checkptr" go test -gcflags=all=-d=checkptr=2 ./common/singmux ./app/proxyman/inbound -count=1 -timeout 300s
 	step "coverage mplsmux" go test -cover ./common/singmux/internal/mplsmux -count=1 -timeout 300s
@@ -125,7 +125,7 @@ tier_smux() {
 }
 
 tier_xhttp() {
-	step "test" go test ./transport/internet/splithttp ./common/mux -count=1 -timeout 30m
+	step "test" go test ./transport/internet/splithttp ./proxy/vless/multiplex -count=1 -timeout 30m
 	race_xhttp
 	step "vet" go vet ./transport/internet/splithttp
 	# sing-box has no XHTTP client; BASELINE.md stubs it out so it is not built.

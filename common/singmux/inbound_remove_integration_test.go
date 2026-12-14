@@ -456,7 +456,7 @@ func removeInboundXrayClientConfig(t *testing.T, cell removeInboundCell, serverP
 		outbound["smux"] = map[string]any{"enabled": true, "protocol": "smux", "maxConnections": 1, "padding": false}
 	case "muxcool":
 		// Concurrency 8 lets the readiness check and every flow share one carrier.
-		outbound["mux"] = map[string]any{"enabled": true, "concurrency": 8}
+		settings["multiplex"] = map[string]any{"concurrency": 8}
 	default:
 		t.Fatalf("%s: unknown carrier %q", cell.name(), cell.carrier)
 	}

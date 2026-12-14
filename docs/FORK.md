@@ -321,7 +321,12 @@ guard it.
   then gave 30 to `h2Params`, and the fork moved its splithttp fields to the
   100+ block so upstream's next numbers stay free. A protobuf config or API
   client built against the old numbers must be regenerated (JSON configs are
-  unaffected). Covered by `common/mux/server_test.go` and
+  unaffected). Upstream (e17392a9) moved the Mux.Cool server into the VLESS
+  and VMess inbounds (`proxy/vless/multiplex`) and still sets XHTTP and MASQUE
+  inbounds to XUDP only (`app/proxyman/inbound/inbound.go`); the fork keeps
+  that rule for MASQUE alone. The poke is the fork's multiplex server's
+  (`proxy/vless/multiplex/keepalive.go`); upstream's engine has none. Covered
+  by `proxy/vless/multiplex/fork_keepalive_test.go` and
   `common/singmux/xhttp_muxcool_integration_test.go`.
 - The TCP worker serves an accepted connection inline
   (`tcpWorker.handleConnection`, `aa7aaf17`); upstream starts a goroutine per
@@ -335,33 +340,16 @@ guard it.
   session's goroutines stayed until the process exited. The blocked read is
   covered by `TestSplitHTTPGetClosesConnWhenRequestContextEnds`; no test runs
   a Mux.Cool session with an XUDP flow through the hook.
-- Outbound `mux.maxReuseTimes` sets how many sessions one Mux.Cool
-  connection of the main pool admits over its lifetime before new sessions
-  open another connection. The main pool also carries UDP when
-  `xudpConcurrency` is 0; the XUDP pool keeps upstream's fixed 1024. It
-  ports the option of XTLS/Xray-core#4231 (head `a0bf239fc1`, not merged
-  upstream) with these differences: 0 or no key keeps upstream's fixed
-  budget, 1024 since v26.11.9 (`bb335c6b`, 128 before), where the PR raises
-  the default to 60000 and so keeps connections alive longer;
-  a value outside 0-60000 fails the config, from JSON and from protobuf or
-  the HandlerService API alike, where the PR clamps values above 60000 and
-  lets a negative one through; `ClientStrategy.MaxConnection` keeps its
-  name. The PR's `CopyChunk` frame copy, its per-session log line and its
-  benchmark are not ported: the fork already drains a frame whose session
-  write fails and keeps the connection, while the PR's server
-  `handleStatusNew` would end it. Upstream v26.11.9 also raises a
-  `concurrency` of 0-128 to 128, kept here. The budget counts admissions, not age: one
-  long session keeps its connection open, and an exhausted connection closes
-  once its last session ends. Field 30 of `MultiplexingConfig` is fork-owned;
-  if upstream claims it or ships the option under another number or type,
-  migrate persisted protobuf configs and API clients rather than renumber
-  silently. Covered by `TestMuxConfigBuildMaxReuseTimes`,
-  `TestNewHandlerAppliesMuxMaxReuseTimes`,
-  `TestNewHandlerRejectsInvalidMuxMaxReuseTimes`,
-  `TestClientManagerReplacesExhaustedCarrier`,
-  `TestClientSessionManagerLargestBudgetNeverWrapsIDs`,
-  `TestMuxCoolMaxReuseTimesProcess` and
-  `TestMuxCoolMaxReuseTimesOldServerProcess`.
+- The fork's outbound `mux.maxReuseTimes` (a port of XTLS/Xray-core#4231)
+  went with the legacy `mux` block when upstream replaced it with
+  `settings.multiplex` (e17392a9); upstream adds `maxReuseTimes` there itself
+  in 7a229698, which the sync takes. A client carrier that has admitted its
+  budget closes once its last session and the ENDs it owes are gone
+  (`retireIfSpentLocked` in `proxy/vless/multiplex/carrier.go`), where
+  upstream's waits for its idle timer, 16 to 32 s, before a new session opens
+  another. Covered by `TestForkPoolReplacesAnExhaustedConnection` and
+  `TestForkClientWorkerLargestBudgetNeverWrapsIDs`
+  (`proxy/vless/multiplex/fork_server_test.go`).
 - A UDP datagram above `buf.Size` (8 KiB) stays whole when an inbound reads
   it, up to the 65535 bytes the framing's length allows, and its size never
   ends a session or a mux connection. sing-box clients send such datagrams
@@ -463,12 +451,13 @@ guard it.
   (`proxy/vmess/encoding`), `TestPacketReaderKeepsLargeDatagramsWhole`,
   `TestPacketReaderTakesMemoryAsTheDatagramArrives` and
   `TestPacketWriterSendsWhatReadersTake` (`proxy/trojan`),
-  `TestPacketReaderKeepsLargePacketsWhole`,
-  `TestPacketReaderTakesMemoryAsThePacketArrives`,
-  `TestServerWorkerKeepsLargePacketsWhole`,
-  `TestWriterDropsPacketsOlderReadersRefuse`,
-  `TestWriterSendsThePacketAfterADroppedFirstOneToItsDestination` and
-  `TestWriterKeepsTheSessionTargetForThePacketsOfItsAddress` (`common/mux`),
+  `TestForkPacketReaderKeepsLargePacketsWhole`,
+  `TestForkPacketReaderTakesMemoryAsThePacketArrives`,
+  `TestForkServerWorkerKeepsLargePacketsWhole`,
+  `TestForkWriterDropsPacketsOlderReadersRefuse`,
+  `TestForkWriterSendsThePacketAfterADroppedFirstOneToItsDestination` and
+  `TestForkWriterKeepsTheSessionTargetForThePacketsOfItsAddress`
+  (`proxy/vless/multiplex`),
   `TestPacketReaderKeepsLargePacketsWhole`,
   `TestPacketReaderTakesMemoryAsThePacketArrives`,
   `TestPacketWriterSendsTheDatagramAfterASkippedFirstOneToItsDestination` and
@@ -955,109 +944,174 @@ guard it.
   `TestShutdownSignalEndsProxyingWhenCloseHangs` and
   `TestShutdownSignalClosesRelayingXray`
   (`testing/scenarios/shutdown_test.go`).
-- `mux.MutexWriter`, which upstream v26.11.9 (`5745dea2`) puts in front of
-  a Mux.Cool worker's link writer, forwards `Interrupt` and `Close` to that
-  writer without taking its lock. Upstream's embeds only `buf.Writer`, so a
-  worker that ended no longer interrupted its link: the client's carrier and
-  the inbound copying a server worker's responses waited for their own
-  timeouts. Covered by `TestWorkerEndInterruptsWrappedWriter`
-  (`common/mux/mutex_writer_test.go`). Upstream later replaced `MutexWriter`
-  with an unbuffered `buf.BufferedWriter` (`c43ee98e`); the fork keeps
-  `MutexWriter`, because `BufferedWriter.Close` flushes under the lock that a
-  write stalled on a full pipe holds, so closing a worker would wait behind
-  that write.
-- A Mux.Cool client worker made by `DialingWorkerFactory` ends its sessions
-  when its carrier returns, and delivers first what the carrier had written.
-  The factory closes the carrier's end of the downlink and interrupts the
-  uplink. The worker's reader then reads the downlink to its end and
-  finishes the worker; if it is held on a write to a session whose
-  application does not read, the factory takes the downlink over
-  (`common/mux/client_downlink.go`): nothing more will arrive and what is
-  left is bounded, so it is sorted by session, each session with something
-  left gets it from a goroutine of its own, after the write that was under
-  way if that was its own, and is closed after it, and every other session
-  is closed at once. No session waits for another's application to read;
-  closing a session interrupts its input and closes its output, and one
-  that waits for its peer still holds the closes after it, or the takeover
-  while a live END or a failed write closes it, as `main`'s cleanup does.
-  Pipes and the connection writers of the inbounds that hand theirs over
-  do not wait; an SMUX inbound's stream can, until its own carrier takes
-  its CLOSE or HALF_CLOSE frame, with no bound on the whole close. The
-  taken worker keeps no session, frame or unread bytes, interrupts the
-  downlink, and is not idle while a session is still handed its reply. With a
-  live carrier the downlink's order stands, Mux.Cool having no flow control
-  of its own, and the reader gives the downlink up only for the time of a
-  write or a log line, one lock per write; a write that meets the end of
-  its output stops that frame and leaves the session open, as `buf.Copy`
-  did. The end of an upload ends its session as it
-  does under a live carrier, Mux.Cool having no half-close, and so does an
-  upload that fails to be read, and one the uplink refuses while the
-  worker is open. An upload the uplink refuses on a closed worker does not:
-  the application ended nothing, and its reply may still be on its way.
-  Such an upload is read on and dropped for as long as its session lasts,
-  since left unread it would hold an application that sends before it
-  reads and hide one that goes away. The factory reports the carrier's
-  error only after all of the above, so that a slow log handler does not
-  hold up the end of the sessions; for the same reason a session reports
-  what stopped its upload after it has dropped the rest of that upload and
-  been closed or kept. Upstream closes the sessions and
-  interrupts the link in `monitor` as soon as the carrier returns, which
-  drops a response already received. The fork moved that cleanup out of
-  `monitor` in `4f01e31b`, after which a failed carrier left its sessions
-  open and silent. When syncing `common/mux/client.go`, do not take
-  upstream's `monitor` cleanup in place of this. Covered by
-  `TestDialingWorkerEndsSessionsWhenCarrierFails`,
-  `TestDialingWorkerDeliversWhatItsCarrierWroteBeforeEnding`
-  (`common/mux/client_carrier_failure_test.go`),
-  `TestDialingWorkerDrainsPastAFullUplinkWhenCarrierFails`
-  (`common/mux/client_carrier_uplink_test.go`),
-  `TestDialingWorkerEndsSiblingsOfASessionThatDoesNotRead`,
-  `TestClientWorkerKeepsTheDownlinkInOrderWhileItsCarrierLives`,
+- Upstream replaced common/mux and app/reverse with the multiplex engine
+  of `proxy/vless/multiplex` and the VLESS reverse of `proxy/vless/reverse`
+  (e17392a9). The fork's Mux.Cool behavior is ported onto that engine; its
+  old engine's tests are ported where the property survives and listed below
+  where it does not. A worker that ends interrupts its link's reader and
+  writer before `WaitClosed` returns (`carrier.shutdown`), so a caller that
+  waited may release what the link reads; upstream's `WaitClosed` returned on
+  the context while the interrupt ran after it, and a VLESS inbound that
+  returned its pooled body reader then had it read and interrupted after the
+  release. The VLESS inbound leaves that reader to the worker. A NEW frame
+  for a session ID in use neither dispatches nor replaces the session that
+  has it, and its payload is skipped; upstream's closes the owner and opens
+  the newcomer. A worker ends its sessions before it logs what ended it, so
+  a slow log handler does not hold them open. `Close` does not wait for a
+  response write stuck on a link it cannot interrupt. Covered by
+  `TestForkWorkerIsClosedOnlyAfterItInterruptedItsLink`,
+  `TestForkServerWorkerDoneMeansLinkIsFullyReleased`,
+  `TestForkWorkerEndInterruptsItsWriter`,
+  `TestForkServerDuplicateSessionDoesNotDispatchOrReplaceItsOwner`,
+  `TestForkServerWorkerCloseDoesNotWaitForAStuckResponseWrite` and
+  `TestForkClientSkipsKeepAlivePadding`
+  (`proxy/vless/multiplex/fork_server_test.go`,
+  `proxy/vless/multiplex/fork_link_interrupt_test.go`),
+  `TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader` and
+  `TestForkClientClosesASessionBeforeItReportsItsFailedUpload`
+  (`proxy/vless/multiplex/fork_client_lifecycle_test.go`), and
+  `TestRemoveUserEndsAMuxCarrierWithoutRacingItsReader`
+  (`proxy/vless/inbound/reader_lifetime_test.go`).
+- An XUDP flow belongs to its user's ID and its global ID: a session of
+  another user, of the same or another inbound, that names the same global
+  ID gets a flow of its own, and the same user's session rebinds the flow
+  through any inbound. Without a user, a flow belongs to its connection.
+  Upstream keys the flow table by the global ID alone, so any client that
+  learns or guesses one takes the flow and its replies over; its fix for
+  that (XTLS/Xray-core#7642, the fork's port) was closed. A rebind that
+  names another target than the flow's is refused and leaves the flow and
+  its binding alone, where upstream rebinds the flow and keeps sending to
+  its first target. Covered by `TestForkXUDPIsolatesTheFlowsOfDifferentUsers`,
+  `TestForkXUDPRebindsTheFlowOfTheSameUserThroughAnotherInbound`,
+  `TestForkXUDPIsolatesTheFlowsOfConnectionsWithoutAUser` and
+  `TestForkXUDPRefusesARebindToAnotherTarget`
+  (`proxy/vless/multiplex/fork_xudp_test.go`).
+- Structural presence (`testing/presence`) on the multiplex engine: the
+  VLESS and VMess inbounds give the server worker the connection user's scope
+  (`NewServerWorkerWithPresence`, `session.SnapshotPresenceOf`). A plain
+  session counts its user online while it lasts and an XUDP flow while a
+  session is bound to it, at the IP of that session's connection: a rebind
+  hands the lease over without a gap, and a flow kept for its client's
+  return counts no one. Both are dispatched with external presence. Left to
+  the dispatcher, a plain session's lease would last as long as the
+  connection's context, one for each session the connection ever carried. A
+  reverse data session counts the bridge's user at the IP of the connection
+  that carries it; the control session counts no one. `XUDPManager` is the
+  upstream flow table and owns no presence, so the source audit no longer
+  bans the name. Covered by `TestForkXUDPPresenceFollowsTheBindingOfItsFlow`,
+  `TestForkPlainSessionsCountTheirUserWhileTheyLast`,
+  `TestForkUntrackedSessionsLeavePresenceToTheDispatcher`,
+  `TestForkXUDPConcurrentRebindsLeaveOneBinding` and
+  `TestXUDPThousandRebindsEndAtZero`
+  (`proxy/vless/multiplex/fork_presence_test.go`),
+  `TestVLESSMuxXUDPFlowTakesPresenceFromTheDispatcher`
+  (`proxy/vless/inbound/mux_presence_test.go`),
+  `TestVMessMuxXUDPFlowTakesPresenceFromTheDispatcher`
+  (`proxy/vmess/inbound/mux_presence_test.go`),
+  `TestRVSThousandSlotsEndAtZero` and `TestRVSSlotCountsTheIPOfItsCarrier`
+  (`proxy/vless/reverse/presence_test.go`) and
+  `TestRVSDataSlotIsVisibleThroughStatsService` (`app/stats/command`).
+- A client worker (the reverse's public endpoint on the server, and the
+  VLESS and VMess outbounds) ends its sessions when its connection ends and
+  delivers what it had read first; the end of an upload ends its session,
+  Mux.Cool having no half-close, and a failed upload marks its END as an
+  error after the last batch is sent. Unlike the old engine, which read its
+  carrier through a pipe the outbound filled and took that pipe over when
+  the outbound returned, the upstream engine reads the connection itself:
+  what it has read is delivered already and what it has not is still in the
+  socket. Two old guarantees do not hold on it. A connection that dies
+  under a session whose application does not read, with the reader held on
+  that session's write, is noticed only by a write or the outbound's idle
+  timeout, where the old engine noticed it while the pipe had room; the
+  siblings of such a session end when the outbound gives the connection up.
+  And there is no takeover to deliver a reply the reader had not reached.
+  Covered by `TestForkPoolEndsSessionsWhenCarrierFails`,
+  `TestForkPoolDeliversWhatItsCarrierWroteBeforeEnding`
+  (`proxy/vless/multiplex/fork_carrier_failure_test.go`),
+  `TestForkClientKeepsTheDownlinkInOrderWhileItsCarrierLives`,
+  `TestForkClientEndsSiblingsOfASessionThatDoesNotRead`,
+  `TestForkClientClosesASessionWhoseOutputFailsAndGoesOn`,
+  `TestForkClientEndsASessionWithItsUpload`,
+  `TestForkClientSendsTheLastBatchAndMarksAFailedUpload` and
+  `TestForkClientEndsItsSessionsPastAFullUplink`
+  (`proxy/vless/multiplex/fork_client_lifecycle_test.go`).
+- SMUX carriers reach an inbound as a dispatch to singmux's destination.
+  Upstream dropped the inbound-level mux server that intercepted Mux.Cool
+  and SMUX this way, so the fork wraps every always-on inbound's dispatcher
+  in `smuxDispatcher` (`app/proxyman/inbound/smux_dispatcher.go`), which
+  serves SMUX, passes the dispatcher's presence provider on, and closes the
+  inbound's SMUX carriers on `Close`. A Mux.Cool carrier is served only by a
+  VLESS or VMess inbound, from its own request command, so a UDP packet to
+  `v1.mux.cool`, for example over Hysteria, is an ordinary destination and
+  Mux.Cool over Hysteria, Trojan or Shadowsocks no longer exists. Covered by
+  `app/proxyman/inbound/smux_dispatcher_test.go` and the SMUX process
+  matrices in `common/singmux`.
+- An outbound with the legacy `mux` block enabled fails the config and names
+  `settings.multiplex` of the VLESS or VMess outbound, its upstream
+  replacement; a disabled block only logs a warning, and an unparsable one
+  fails. Upstream ignores the block. The fork runs on servers, where a
+  client config that silently lost its multiplexing is the worse outcome.
+  `smux` with `settings.multiplex` on one outbound also fails: both would
+  multiplex the same connections. Covered by `TestOutboundMultiplexConfig`
+  and `TestOutboundRefusesSMuxWithMultiplex` (`infra/conf/xray_test.go`)
+  and the legacy-mux cases in `infra/conf/masque_test.go` and
+  `infra/conf/transport_test.go`.
+- Old-engine tests with no counterpart on the multiplex engine, by reason.
+  The pipe takeover and its sorting, which the engine has no pipe for:
   `TestDialingWorkerDeliversTheRestOfAFrameItWasWriting`,
   `TestDialingWorkerSortsWhatItsCarrierLeft`,
   `TestDialingWorkerSortsTheFramesItHandsNothingOutOf`,
   `TestDialingWorkerKeepsDatagramsApartBehindASessionThatDoesNotRead`,
   `TestDialingWorkerEndsAWaitingSessionWhenItsWriteFailsOrTheWorkerCloses`,
   `TestDialingWorkerDropsWhatFollowsAWriteThatFailed`,
-  `TestClientWorkerClosesASessionWhoseOutputFailsAndGoesOn`,
   `TestDialingWorkerIsNotIdleWhileASessionWaitsForItsReply`,
   `TestDialingWorkerHandsTheDownlinkOutWhileAFailedWriteIsReported`,
-  `TestClientWorkerLeavesASessionWhoseOutputEnded`,
-  `TestClientWorkerFinishesBeforeItReportsWhatEndedItsReader`,
-  `TestDialingWorkerReportsAFailedWriteAtItsFramesEnd`,
   `TestDialingWorkerHandsTheDownlinkOutBeforeItReportsItsCarrier`,
-  `TestDialingWorkerHandsOutTheRestBeforeItClosesTheOthers` and
-  `TestDialingWorkerLeavesTheDownlinkAloneAfterItWasTaken`
-  (`common/mux/client_carrier_siblings_test.go`),
-  `TestSessionRegistryClosedAroundAKeptSessionAdmitsNothing`
-  (`common/mux/registry_test.go`),
+  `TestDialingWorkerReportsAFailedWriteAtItsFramesEnd`,
+  `TestDialingWorkerHandsOutTheRestBeforeItClosesTheOthers`,
+  `TestDialingWorkerLeavesTheDownlinkAloneAfterItWasTaken`,
+  `TestClientWorkerLeavesASessionWhoseOutputEnded`,
   `TestTakeoverReleasesTheDownlinkAndKeepsALateReaderOut`,
   `TestTakeoverLeavesAReaderThatStoppedAlone`,
-  `TestClientWorkerReleasesWhatItsReaderHeldWhenItEnds` and
-  `TestTailReportsAFailedWriteAfterItsSessionCloses`
-  (`common/mux/client_downlink_test.go`),
-  `TestDialingWorkerKeepsQueuedReplyWhenUploadIsRefusedAfterCarrierFails`,
+  `TestClientWorkerReleasesWhatItsReaderHeldWhenItEnds`,
+  `TestTailReportsAFailedWriteAfterItsSessionCloses` and
+  `BenchmarkClientWorkerDownlink`. Uploads refused by a closed worker, which
+  the engine does not refuse (a session's input is read by the engine and
+  ends with it): `TestDialingWorkerKeepsQueuedReplyWhenUploadIsRefusedAfterCarrierFails`,
   `TestDialingWorkerEndsAnAbandonedSessionWhileItsReplyWaits`,
-  `TestDialingWorkerEndsASessionWithItsUploadWhileCarrierLives`,
   `TestDialingWorkerEndsASessionWhoseInputFailsOnce`,
   `TestDialingWorkerStopsReadingAnInputOnceItsSessionEnded`,
   `TestDialingWorkerDropsARefusedUploadBeforeItReportsIt`,
   `TestDialingWorkerReleasesTheUploadItDrops`,
   `TestDialingWorkerEndsASessionRefusedWhileOpenThoughItsCarrierReturnsMeanwhile`,
   `TestDialingWorkerKeepsQueuedReplyWhenTheRefusedBatchIsTheLast`,
-  `TestClientWorkerSendsTheLastBatchAndMarksAFailedUpload`
-  and `TestDialingWorkerClosesBeforeItReportsItsCarrier`
-  (`common/mux/client_carrier_upload_test.go`),
   `TestDialingWorkerKeepsQueuedReplyWhenFirstUploadIsCutShort`,
   `TestDialingWorkerEndsASessionWhoseOpeningFrameIsRefused`,
+  `TestClientWorkerEndsASessionWhoseUploadIsRefusedWhileOpen`,
   `TestDialingWorkerEndsAnUnansweredSessionWhenCarrierFails`,
-  `TestDialingWorkerEndsASessionWhoseRefusalReturnsAfterItsCarrier` and
-  `TestClientWorkerEndsASessionWhoseUploadIsRefusedWhileOpen`
-  (`common/mux/client_carrier_first_batch_test.go`),
+  `TestDialingWorkerEndsASessionWhoseRefusalReturnsAfterItsCarrier`,
   `TestDialingWorkerEndsASessionWhoseFirstPayloadIsRefusedWhileOpen`,
   `TestDialingWorkerDropsTheRestOfACutFirstPayload` and
-  `TestClientWorkerMarksTheEndAfterAFailedFirstRead`
-  (`common/mux/client_carrier_first_payload_test.go`).
+  `TestClientWorkerMarksTheEndAfterAFailedFirstRead`. The old session
+  registry, XUDP runtime and response sink, which the engine replaces with
+  its carrier and flow table: the `registry_test.go`, `runtime_test.go`,
+  `response_sink_shutdown_test.go` and `xudp_runtime_test.go` tests not named
+  above, `TestClientSessionManagerLargestBudgetNeverWrapsIDs` excepted, and
+  `TestRVSClientWorkerOwnsOnlyDataSessions`, whose property
+  `TestRVSDataSlotIsVisibleThroughStatsService` checks. `MutexWriter`, which
+  the engine does not have: `TestWorkerEndInterruptsWrappedWriter`, whose
+  property `TestForkWorkerEndInterruptsItsWriter` checks. Mux.Cool started
+  by the dispatcher, which the engine does not do:
+  `TestServerDoesNotStartMuxCoolOverUDP`,
+  `TestServerCloseStartsBothOwnersBeforeWaiting`,
+  `TestServerCloseShutsDownSMUXServiceAndLegacyRuntime` and the process test
+  `TestHysteriaMuxCoolServerSurvivesCarrierTeardown`. The old server's
+  benchmarks: `BenchmarkServerWorkerFinishLifecycle`,
+  `BenchmarkServerWorkerCloseIdempotent` and
+  `BenchmarkServerWorkerKeepAliveFrames` with its baseline. The legacy
+  reverse (app/reverse, the `reverse` config's bridges and portals), which
+  upstream removed: its `bridge_internal_test.go`, `portal_internal_test.go`
+  and `portal_test.go` tests.
 - The maintained SMUX implementation is the in-tree stack under
   `common/singmux`. Mux-related production code must not directly import
   SagerNet, MetaCubeX, Hashicorp, or another mux implementation.

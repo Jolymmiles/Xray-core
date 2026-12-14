@@ -80,7 +80,7 @@ Pointers only; the commands live in the cited places. Always `export GOFLAGS=-ta
 | Changed area | Run |
 | --- | --- |
 | `proxy/vless`, `transport/internet/reality`, `third_party/reality`, `infra/conf` | `AGENTS.md` "Required test tiers" > "VLESS TCP and REALITY", including the 36-cell process matrix |
-| `common/singmux`, `common/mux`, `app/proxyman/outbound` | "SMUX" tier; plus stress, reconnect, performance and 50-cycle commands in `common/singmux/TESTING.md` when production mux code changed |
+| `common/singmux`, `proxy/vless/multiplex`, `proxy/vless/reverse`, `app/proxyman/outbound` | "SMUX" tier; plus stress, reconnect, performance and 50-cycle commands in `common/singmux/TESTING.md` when production mux code changed |
 | `transport/internet/splithttp` (XHTTP) | `go test ./transport/internet/splithttp/... -short -count=1 -timeout 300s` while iterating (about a minute), a full run for the verdict; process gates in `transport/internet/splithttp/BASELINE.md` ("Process gates") and `TestXHTTPMuxCoolProcess` in `common/singmux/TESTING.md` |
 | `transport/internet/finalmask/...` | `go test ./transport/internet/finalmask/... -count=1 -timeout 300s`, then `-race`, then `go vet` on the same |
 | `.github/workflows`, `testing/release`, `core` | `go test ./testing/release ./core -count=1 -timeout 300s` |

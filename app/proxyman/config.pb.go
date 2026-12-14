@@ -336,14 +336,13 @@ func (*OutboundConfig) Descriptor() ([]byte, []int) {
 type SenderConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Send traffic through the given IP. Only IP is allowed.
-	Via               *net.IPOrDomain         `protobuf:"bytes,1,opt,name=via,proto3" json:"via,omitempty"`
-	StreamSettings    *internet.StreamConfig  `protobuf:"bytes,2,opt,name=stream_settings,json=streamSettings,proto3" json:"stream_settings,omitempty"`
-	MultiplexSettings *MultiplexingConfig     `protobuf:"bytes,4,opt,name=multiplex_settings,json=multiplexSettings,proto3" json:"multiplex_settings,omitempty"`
-	ViaCidr           string                  `protobuf:"bytes,5,opt,name=via_cidr,json=viaCidr,proto3" json:"via_cidr,omitempty"`
-	TargetStrategy    internet.DomainStrategy `protobuf:"varint,6,opt,name=target_strategy,json=targetStrategy,proto3,enum=xray.transport.internet.DomainStrategy" json:"target_strategy,omitempty"`
-	SmuxSettings      *SmuxConfig             `protobuf:"bytes,7,opt,name=smux_settings,json=smuxSettings,proto3" json:"smux_settings,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	Via            *net.IPOrDomain         `protobuf:"bytes,1,opt,name=via,proto3" json:"via,omitempty"`
+	StreamSettings *internet.StreamConfig  `protobuf:"bytes,2,opt,name=stream_settings,json=streamSettings,proto3" json:"stream_settings,omitempty"`
+	ViaCidr        string                  `protobuf:"bytes,5,opt,name=via_cidr,json=viaCidr,proto3" json:"via_cidr,omitempty"`
+	TargetStrategy internet.DomainStrategy `protobuf:"varint,6,opt,name=target_strategy,json=targetStrategy,proto3,enum=xray.transport.internet.DomainStrategy" json:"target_strategy,omitempty"`
+	SmuxSettings   *SmuxConfig             `protobuf:"bytes,7,opt,name=smux_settings,json=smuxSettings,proto3" json:"smux_settings,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SenderConfig) Reset() {
@@ -390,13 +389,6 @@ func (x *SenderConfig) GetStreamSettings() *internet.StreamConfig {
 	return nil
 }
 
-func (x *SenderConfig) GetMultiplexSettings() *MultiplexingConfig {
-	if x != nil {
-		return x.MultiplexSettings
-	}
-	return nil
-}
-
 func (x *SenderConfig) GetViaCidr() string {
 	if x != nil {
 		return x.ViaCidr
@@ -416,89 +408,6 @@ func (x *SenderConfig) GetSmuxSettings() *SmuxConfig {
 		return x.SmuxSettings
 	}
 	return nil
-}
-
-type MultiplexingConfig struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Whether or not Mux is enabled.
-	Enabled bool `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
-	// Max number of concurrent connections that one Mux connection can handle.
-	Concurrency int32 `protobuf:"varint,2,opt,name=concurrency,proto3" json:"concurrency,omitempty"`
-	// Transport XUDP in another Mux.
-	XudpConcurrency int32 `protobuf:"varint,3,opt,name=xudpConcurrency,proto3" json:"xudpConcurrency,omitempty"`
-	// "reject" (default), "allow" or "skip".
-	XudpProxyUDP443 string `protobuf:"bytes,4,opt,name=xudpProxyUDP443,proto3" json:"xudpProxyUDP443,omitempty"`
-	// Sessions one Mux.Cool connection admits over its lifetime before new ones
-	// open another connection; XUDP keeps 128. 0 means 128, at most 60000.
-	// Field 30 is fork-owned (docs/FORK.md).
-	MaxReuseTimes int32 `protobuf:"varint,30,opt,name=maxReuseTimes,proto3" json:"maxReuseTimes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *MultiplexingConfig) Reset() {
-	*x = MultiplexingConfig{}
-	mi := &file_app_proxyman_config_proto_msgTypes[6]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MultiplexingConfig) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MultiplexingConfig) ProtoMessage() {}
-
-func (x *MultiplexingConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_app_proxyman_config_proto_msgTypes[6]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MultiplexingConfig.ProtoReflect.Descriptor instead.
-func (*MultiplexingConfig) Descriptor() ([]byte, []int) {
-	return file_app_proxyman_config_proto_rawDescGZIP(), []int{6}
-}
-
-func (x *MultiplexingConfig) GetEnabled() bool {
-	if x != nil {
-		return x.Enabled
-	}
-	return false
-}
-
-func (x *MultiplexingConfig) GetConcurrency() int32 {
-	if x != nil {
-		return x.Concurrency
-	}
-	return 0
-}
-
-func (x *MultiplexingConfig) GetXudpConcurrency() int32 {
-	if x != nil {
-		return x.XudpConcurrency
-	}
-	return 0
-}
-
-func (x *MultiplexingConfig) GetXudpProxyUDP443() string {
-	if x != nil {
-		return x.XudpProxyUDP443
-	}
-	return ""
-}
-
-func (x *MultiplexingConfig) GetMaxReuseTimes() int32 {
-	if x != nil {
-		return x.MaxReuseTimes
-	}
-	return 0
 }
 
 type SmuxConfig struct {
@@ -522,7 +431,7 @@ type SmuxConfig struct {
 
 func (x *SmuxConfig) Reset() {
 	*x = SmuxConfig{}
-	mi := &file_app_proxyman_config_proto_msgTypes[7]
+	mi := &file_app_proxyman_config_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -534,7 +443,7 @@ func (x *SmuxConfig) String() string {
 func (*SmuxConfig) ProtoMessage() {}
 
 func (x *SmuxConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_app_proxyman_config_proto_msgTypes[7]
+	mi := &file_app_proxyman_config_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -547,7 +456,7 @@ func (x *SmuxConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SmuxConfig.ProtoReflect.Descriptor instead.
 func (*SmuxConfig) Descriptor() ([]byte, []int) {
-	return file_app_proxyman_config_proto_rawDescGZIP(), []int{7}
+	return file_app_proxyman_config_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *SmuxConfig) GetEnabled() bool {
@@ -631,7 +540,7 @@ type BrutalConfig struct {
 
 func (x *BrutalConfig) Reset() {
 	*x = BrutalConfig{}
-	mi := &file_app_proxyman_config_proto_msgTypes[8]
+	mi := &file_app_proxyman_config_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -643,7 +552,7 @@ func (x *BrutalConfig) String() string {
 func (*BrutalConfig) ProtoMessage() {}
 
 func (x *BrutalConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_app_proxyman_config_proto_msgTypes[8]
+	mi := &file_app_proxyman_config_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -656,7 +565,7 @@ func (x *BrutalConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BrutalConfig.ProtoReflect.Descriptor instead.
 func (*BrutalConfig) Descriptor() ([]byte, []int) {
-	return file_app_proxyman_config_proto_rawDescGZIP(), []int{8}
+	return file_app_proxyman_config_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *BrutalConfig) GetEnabled() bool {
@@ -705,20 +614,13 @@ const file_app_proxyman_config_proto_rawDesc = "" +
 	"\x03tag\x18\x01 \x01(\tR\x03tag\x12M\n" +
 	"\x11receiver_settings\x18\x02 \x01(\v2 .xray.common.serial.TypedMessageR\x10receiverSettings\x12G\n" +
 	"\x0eproxy_settings\x18\x03 \x01(\v2 .xray.common.serial.TypedMessageR\rproxySettings\"\x10\n" +
-	"\x0eOutboundConfig\"\x9a\x03\n" +
+	"\x0eOutboundConfig\"\xde\x02\n" +
 	"\fSenderConfig\x12-\n" +
 	"\x03via\x18\x01 \x01(\v2\x1b.xray.common.net.IPOrDomainR\x03via\x12N\n" +
-	"\x0fstream_settings\x18\x02 \x01(\v2%.xray.transport.internet.StreamConfigR\x0estreamSettings\x12T\n" +
-	"\x12multiplex_settings\x18\x04 \x01(\v2%.xray.app.proxyman.MultiplexingConfigR\x11multiplexSettings\x12\x19\n" +
+	"\x0fstream_settings\x18\x02 \x01(\v2%.xray.transport.internet.StreamConfigR\x0estreamSettings\x12\x19\n" +
 	"\bvia_cidr\x18\x05 \x01(\tR\aviaCidr\x12P\n" +
 	"\x0ftarget_strategy\x18\x06 \x01(\x0e2'.xray.transport.internet.DomainStrategyR\x0etargetStrategy\x12B\n" +
-	"\rsmux_settings\x18\a \x01(\v2\x1d.xray.app.proxyman.SmuxConfigR\fsmuxSettingsJ\x04\b\x03\x10\x04\"\xca\x01\n" +
-	"\x12MultiplexingConfig\x12\x18\n" +
-	"\aenabled\x18\x01 \x01(\bR\aenabled\x12 \n" +
-	"\vconcurrency\x18\x02 \x01(\x05R\vconcurrency\x12(\n" +
-	"\x0fxudpConcurrency\x18\x03 \x01(\x05R\x0fxudpConcurrency\x12(\n" +
-	"\x0fxudpProxyUDP443\x18\x04 \x01(\tR\x0fxudpProxyUDP443\x12$\n" +
-	"\rmaxReuseTimes\x18\x1e \x01(\x05R\rmaxReuseTimes\"\x83\x03\n" +
+	"\rsmux_settings\x18\a \x01(\v2\x1d.xray.app.proxyman.SmuxConfigR\fsmuxSettingsJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x12multiplex_settings\"\x83\x03\n" +
 	"\n" +
 	"SmuxConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1a\n" +
@@ -752,7 +654,7 @@ func file_app_proxyman_config_proto_rawDescGZIP() []byte {
 	return file_app_proxyman_config_proto_rawDescData
 }
 
-var file_app_proxyman_config_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_app_proxyman_config_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_app_proxyman_config_proto_goTypes = []any{
 	(*InboundConfig)(nil),         // 0: xray.app.proxyman.InboundConfig
 	(*SniffingConfig)(nil),        // 1: xray.app.proxyman.SniffingConfig
@@ -760,38 +662,36 @@ var file_app_proxyman_config_proto_goTypes = []any{
 	(*InboundHandlerConfig)(nil),  // 3: xray.app.proxyman.InboundHandlerConfig
 	(*OutboundConfig)(nil),        // 4: xray.app.proxyman.OutboundConfig
 	(*SenderConfig)(nil),          // 5: xray.app.proxyman.SenderConfig
-	(*MultiplexingConfig)(nil),    // 6: xray.app.proxyman.MultiplexingConfig
-	(*SmuxConfig)(nil),            // 7: xray.app.proxyman.SmuxConfig
-	(*BrutalConfig)(nil),          // 8: xray.app.proxyman.BrutalConfig
-	(*geodata.DomainRule)(nil),    // 9: xray.common.geodata.DomainRule
-	(*geodata.IPRule)(nil),        // 10: xray.common.geodata.IPRule
-	(*net.PortList)(nil),          // 11: xray.common.net.PortList
-	(*net.IPOrDomain)(nil),        // 12: xray.common.net.IPOrDomain
-	(*internet.StreamConfig)(nil), // 13: xray.transport.internet.StreamConfig
-	(*serial.TypedMessage)(nil),   // 14: xray.common.serial.TypedMessage
-	(internet.DomainStrategy)(0),  // 15: xray.transport.internet.DomainStrategy
+	(*SmuxConfig)(nil),            // 6: xray.app.proxyman.SmuxConfig
+	(*BrutalConfig)(nil),          // 7: xray.app.proxyman.BrutalConfig
+	(*geodata.DomainRule)(nil),    // 8: xray.common.geodata.DomainRule
+	(*geodata.IPRule)(nil),        // 9: xray.common.geodata.IPRule
+	(*net.PortList)(nil),          // 10: xray.common.net.PortList
+	(*net.IPOrDomain)(nil),        // 11: xray.common.net.IPOrDomain
+	(*internet.StreamConfig)(nil), // 12: xray.transport.internet.StreamConfig
+	(*serial.TypedMessage)(nil),   // 13: xray.common.serial.TypedMessage
+	(internet.DomainStrategy)(0),  // 14: xray.transport.internet.DomainStrategy
 }
 var file_app_proxyman_config_proto_depIdxs = []int32{
-	9,  // 0: xray.app.proxyman.SniffingConfig.domains_excluded:type_name -> xray.common.geodata.DomainRule
-	10, // 1: xray.app.proxyman.SniffingConfig.ips_excluded:type_name -> xray.common.geodata.IPRule
-	11, // 2: xray.app.proxyman.ReceiverConfig.port_list:type_name -> xray.common.net.PortList
-	12, // 3: xray.app.proxyman.ReceiverConfig.listen:type_name -> xray.common.net.IPOrDomain
-	13, // 4: xray.app.proxyman.ReceiverConfig.stream_settings:type_name -> xray.transport.internet.StreamConfig
+	8,  // 0: xray.app.proxyman.SniffingConfig.domains_excluded:type_name -> xray.common.geodata.DomainRule
+	9,  // 1: xray.app.proxyman.SniffingConfig.ips_excluded:type_name -> xray.common.geodata.IPRule
+	10, // 2: xray.app.proxyman.ReceiverConfig.port_list:type_name -> xray.common.net.PortList
+	11, // 3: xray.app.proxyman.ReceiverConfig.listen:type_name -> xray.common.net.IPOrDomain
+	12, // 4: xray.app.proxyman.ReceiverConfig.stream_settings:type_name -> xray.transport.internet.StreamConfig
 	1,  // 5: xray.app.proxyman.ReceiverConfig.sniffing_settings:type_name -> xray.app.proxyman.SniffingConfig
-	7,  // 6: xray.app.proxyman.ReceiverConfig.smux_settings:type_name -> xray.app.proxyman.SmuxConfig
-	14, // 7: xray.app.proxyman.InboundHandlerConfig.receiver_settings:type_name -> xray.common.serial.TypedMessage
-	14, // 8: xray.app.proxyman.InboundHandlerConfig.proxy_settings:type_name -> xray.common.serial.TypedMessage
-	12, // 9: xray.app.proxyman.SenderConfig.via:type_name -> xray.common.net.IPOrDomain
-	13, // 10: xray.app.proxyman.SenderConfig.stream_settings:type_name -> xray.transport.internet.StreamConfig
-	6,  // 11: xray.app.proxyman.SenderConfig.multiplex_settings:type_name -> xray.app.proxyman.MultiplexingConfig
-	15, // 12: xray.app.proxyman.SenderConfig.target_strategy:type_name -> xray.transport.internet.DomainStrategy
-	7,  // 13: xray.app.proxyman.SenderConfig.smux_settings:type_name -> xray.app.proxyman.SmuxConfig
-	8,  // 14: xray.app.proxyman.SmuxConfig.brutal:type_name -> xray.app.proxyman.BrutalConfig
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	6,  // 6: xray.app.proxyman.ReceiverConfig.smux_settings:type_name -> xray.app.proxyman.SmuxConfig
+	13, // 7: xray.app.proxyman.InboundHandlerConfig.receiver_settings:type_name -> xray.common.serial.TypedMessage
+	13, // 8: xray.app.proxyman.InboundHandlerConfig.proxy_settings:type_name -> xray.common.serial.TypedMessage
+	11, // 9: xray.app.proxyman.SenderConfig.via:type_name -> xray.common.net.IPOrDomain
+	12, // 10: xray.app.proxyman.SenderConfig.stream_settings:type_name -> xray.transport.internet.StreamConfig
+	14, // 11: xray.app.proxyman.SenderConfig.target_strategy:type_name -> xray.transport.internet.DomainStrategy
+	6,  // 12: xray.app.proxyman.SenderConfig.smux_settings:type_name -> xray.app.proxyman.SmuxConfig
+	7,  // 13: xray.app.proxyman.SmuxConfig.brutal:type_name -> xray.app.proxyman.BrutalConfig
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_app_proxyman_config_proto_init() }
@@ -805,7 +705,7 @@ func file_app_proxyman_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_proxyman_config_proto_rawDesc), len(file_app_proxyman_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
