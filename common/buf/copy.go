@@ -99,6 +99,9 @@ func copyInternal(reader Reader, writer Writer, handler *copyHandler) error {
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return writeError{werr}
 			}
+		} else {
+			// A batch of empty buffers goes back to the pool (docs/FORK.md).
+			ReleaseMulti(buffer)
 		}
 
 		if err != nil {

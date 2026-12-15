@@ -50,3 +50,25 @@ func TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError(t *testing.T) {
 		t.Fatalf("CopyOnceTimeout() = %v and kept a buffer of capacity %d, want io.EOF and the buffer released", err, b.Cap())
 	}
 }
+
+type emptyLastBatchReader struct{ mb MultiBuffer }
+
+func (r *emptyLastBatchReader) ReadMultiBuffer() (MultiBuffer, error) {
+	mb := r.mb
+	r.mb = nil
+	return mb, io.EOF
+}
+
+// Copy releases a batch of empty buffers that a read returns with an error:
+// no writer takes it (docs/FORK.md).
+func TestCopyReleasesAnEmptyBatchReadWithAnError(t *testing.T) {
+	b := New()
+	defer b.Release()
+	writer := &collectWriter{}
+	if err := Copy(&emptyLastBatchReader{mb: MultiBuffer{b}}, writer); err != nil {
+		t.Fatalf("Copy() = %v, want nil at EOF", err)
+	}
+	if b.Cap() != 0 {
+		t.Fatalf("Copy kept a buffer of capacity %d, want it released", b.Cap())
+	}
+}

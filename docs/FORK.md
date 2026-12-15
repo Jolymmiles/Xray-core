@@ -1197,7 +1197,8 @@ guard it.
   timed read keeps that guarantee: `buf.CopyOnceTimeout` writes a batch
   that a read returns with an error before it returns the error, and
   releases a batch of empty buffers, where upstream's drops either
-  unreleased. A first read that ends with EOF ends the request normally
+  unreleased; `buf.Copy` releases such an empty batch too
+  (`TestCopyReleasesAnEmptyBatchReadWithAnError`). A first read that ends with EOF ends the request normally
   without another read, its last batch sent: in the Mux.Cool client (a
   clean END) and in the Trojan, Shadowsocks and VMess clients, which flush
   their header and that batch, where upstream's return the EOF as an error
