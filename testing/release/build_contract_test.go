@@ -34,7 +34,7 @@ func TestReleaseBuildsUseGo1275(t *testing.T) {
 	} {
 		assertFileContains(t, filepath.Join(root, filepath.FromSlash(check.path)), check.required)
 	}
-	var module struct{ Toolchain *struct{ Name string } }
+	var module struct{ Toolchain string }
 	edit := exec.Command("go", "mod", "edit", "-json")
 	edit.Dir = root
 	output, err := edit.Output()
@@ -44,8 +44,8 @@ func TestReleaseBuildsUseGo1275(t *testing.T) {
 	if err := json.Unmarshal(output, &module); err != nil {
 		t.Fatal(err)
 	}
-	if module.Toolchain != nil {
-		t.Errorf("go.mod names toolchain %s, want only its go version", module.Toolchain.Name)
+	if module.Toolchain != "" {
+		t.Errorf("go.mod names toolchain %s, want only its go version", module.Toolchain)
 	}
 	for _, path := range buildFiles(t, root) {
 		lines := strings.Split(string(readFile(t, filepath.Join(root, filepath.FromSlash(path)))), "\n")
