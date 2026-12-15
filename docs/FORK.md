@@ -302,7 +302,12 @@ guard it.
     miss net/http's pool redial with no delay and no retry limit; x/net's own
     retry loop delayed them by 1 to 32 seconds. No test pins the pacing.
   - H2MUX and DoH run on net/http's HTTP/2 server and client. The XHTTP
-    server always ran on net/http and does not change.
+    server always ran on net/http and does not change: it advertises
+    `MAX_FRAME_SIZE` 1048576, or 16384 with the h2Flow governor
+    (`xhttpSettings.extra.h2Flow`). The H2MUX server advertises
+    `smux.h2muxMaxReadFrameSize`, 1048576 when unset, with the tag or
+    without it. A server's frame size sizes the per-stream upload buffers
+    of Go clients, which an iOS network extension's memory limit can hit.
   Before the change, the H2MUX (24/24), SMUX (24/24), VLESS (36/36) and XHTTP
   Mux.Cool (6/6) process matrices, the SMUX 50-cycle stress (300/300) and the
   unit and race tests of DoH, SMUX/H2MUX, XHTTP and MASQUE ran without the
