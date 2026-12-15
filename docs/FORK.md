@@ -959,7 +959,14 @@ guard it.
   UDP sessions on it from the moment `RemoveUser` returns
   (`transport/internet/hysteria/hub.go`); upstream's left it open and served
   every new stream (`TestRemoveUserClosesTheUsersQUICConnection`,
-  `proxy/hysteria/remove_user_quic_test.go`). Hysteria and
+  `proxy/hysteria/remove_user_quic_test.go`). A Shadowsocks UDP session
+  checks its user's context at each packet and ends at the first one after
+  the removal, which it does not forward; upstream's decodes the session's
+  later packets with a validator of its own and kept forwarding them. The
+  Shadowsocks validator accepts an email twice, as upstream's does, and
+  `RemoveUser` removes and cancels every entry with it, where upstream's
+  took the first only (`TestRemoveUserEndsTheUsersTraffic`,
+  `proxy/shadowsocks/remove_user_traffic_test.go`). Hysteria and
   WireGuard replace a user whose auth or key is already in use instead of
   refusing it, as a panel sync re-adds its users; the replacement keeps the
   displaced entry's context, where upstream's gets one of its own, so the
