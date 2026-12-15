@@ -1,6 +1,10 @@
 package release
 
 import (
+	"bytes"
+	"encoding/json"
+	"go/scanner"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,8 +18,9 @@ import (
 // longer pass -tags http2legacy (docs/FORK.md): x/net wraps net/http for
 // HTTP/2 since Go 1.27, as in upstream builds, and since v0.60.0 its client
 // shares one pending dial again while a TLS handshake hangs, which the tag
-// was added for (XTLS/Xray-core#6797). Every setup-go step of the workflows
-// takes the version from go.mod, so no job builds with another toolchain.
+// was added for (XTLS/Xray-core#6797). Every workflow job that runs go sets
+// it up from go.mod, go.mod names no other toolchain, and nothing that builds
+// or gates a release sets GOTOOLCHAIN.
 func TestReleaseBuildsUseGo1275(t *testing.T) {
 	root := repositoryRoot(t)
 	for _, check := range []struct {
@@ -29,85 +34,200 @@ func TestReleaseBuildsUseGo1275(t *testing.T) {
 	} {
 		assertFileContains(t, filepath.Join(root, filepath.FromSlash(check.path)), check.required)
 	}
-	if regexp.MustCompile(`(?m)^toolchain `).Match(readFile(t, filepath.Join(root, "go.mod"))) {
-		t.Error("go.mod names a toolchain other than its go version")
-	}
-	workflows, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.yml"))
+	var module struct{ Toolchain *struct{ Name string } }
+	edit := exec.Command("go", "mod", "edit", "-json")
+	edit.Dir = root
+	output, err := edit.Output()
 	if err != nil {
+		t.Fatalf("go mod edit -json: %v", err)
+	}
+	if err := json.Unmarshal(output, &module); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range workflows {
-		lines := strings.Split(string(readFile(t, path)), "\n")
+	if module.Toolchain != nil {
+		t.Errorf("go.mod names toolchain %s, want only its go version", module.Toolchain.Name)
+	}
+	for _, path := range buildFiles(t, root) {
+		lines := strings.Split(string(readFile(t, filepath.Join(root, filepath.FromSlash(path)))), "\n")
 		for i, line := range lines {
-			name := filepath.Base(path)
+			if strings.Contains(line, "GOTOOLCHAIN") {
+				t.Errorf("%s:%d sets GOTOOLCHAIN: %s", path, i+1, strings.TrimSpace(line))
+			}
 			if strings.Contains(line, "go-version:") {
-				t.Errorf("%s:%d sets a Go version instead of go.mod's: %s", name, i+1, strings.TrimSpace(line))
+				t.Errorf("%s:%d sets a Go version instead of go.mod's: %s", path, i+1, strings.TrimSpace(line))
 			}
-			if !strings.Contains(line, "uses: actions/setup-go") {
-				continue
-			}
-			found := false
-			for _, next := range lines[i+1 : min(i+6, len(lines))] {
-				if strings.Contains(next, "go-version-file: go.mod") {
-					found = true
-					break
+		}
+		if isWorkflow(path) {
+			for _, job := range workflowJobs(lines) {
+				if job.runsGo && !job.setsUpGoFromMod {
+					t.Errorf("%s: job %s runs go without actions/setup-go and go-version-file: go.mod", path, job.name)
 				}
-			}
-			if !found {
-				t.Errorf("%s:%d sets up Go without go-version-file: go.mod", name, i+1)
 			}
 		}
 	}
 }
 
+type workflowJob struct {
+	name                    string
+	runsGo, setsUpGoFromMod bool
+}
+
+var goCommand = regexp.MustCompile(`\bgo (build|test|vet|run|mod|list|install|generate)\b`)
+
+// workflowJobs splits a workflow's jobs section by its two-space job keys.
+func workflowJobs(lines []string) []workflowJob {
+	var jobs []workflowJob
+	inJobs := false
+	for i, line := range lines {
+		if strings.HasPrefix(line, "jobs:") {
+			inJobs = true
+			continue
+		}
+		if !inJobs {
+			continue
+		}
+		if match := regexp.MustCompile(`^  ([A-Za-z0-9_-]+):\s*$`).FindStringSubmatch(line); match != nil {
+			jobs = append(jobs, workflowJob{name: match[1]})
+			continue
+		}
+		if len(jobs) == 0 {
+			continue
+		}
+		job := &jobs[len(jobs)-1]
+		if goCommand.MatchString(line) {
+			job.runsGo = true
+		}
+		if strings.Contains(line, "uses: actions/setup-go") {
+			for _, next := range lines[i+1 : min(i+6, len(lines))] {
+				if strings.Contains(next, "go-version-file: go.mod") {
+					job.setsUpGoFromMod = true
+				}
+			}
+		}
+	}
+	return jobs
+}
+
 // x/net v0.60.0 is the first whose wrapped HTTP/2 client coalesces the dials
 // of requests that wait on one hung TLS handshake; an older one would bring
 // the XHTTP connection burst back without the http2legacy tag
-// (TestHTTP2ClientSharesOneDialWhileHandshakeHangs). The version checked is
-// the one the build selects, a replace directive included.
+// (TestHTTP2ClientSharesOneDialWhileHandshakeHangs). The module checked is
+// the one the build selects, a replace directive included, and it must be
+// golang.org/x/net itself at a release, not a prerelease, of v0.60.0 or later.
 func TestXNetCoalescesHTTP2Dials(t *testing.T) {
-	command := exec.Command("go", "list", "-m", "-f", "{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}", "golang.org/x/net")
+	command := exec.Command("go", "list", "-m", "-json", "golang.org/x/net")
 	command.Dir = repositoryRoot(t)
 	output, err := command.Output()
 	if err != nil {
 		t.Fatalf("go list golang.org/x/net: %v", err)
 	}
-	version := strings.TrimSpace(string(output))
-	match := regexp.MustCompile(`^v0\.(\d+)\.`).FindStringSubmatch(version)
+	var selected struct {
+		Version string
+		Replace *struct{ Path, Version string }
+	}
+	if err := json.Unmarshal(output, &selected); err != nil {
+		t.Fatal(err)
+	}
+	version := selected.Version
+	if selected.Replace != nil {
+		if selected.Replace.Path != "golang.org/x/net" {
+			t.Fatalf("the build replaces golang.org/x/net with %s, want golang.org/x/net itself", selected.Replace.Path)
+		}
+		version = selected.Replace.Version
+	}
+	match := regexp.MustCompile(`^v0\.(\d+)\.(\d+)$`).FindStringSubmatch(version)
 	if match == nil {
-		t.Fatalf("the build selects golang.org/x/net %q, want v0.60.0 or later", version)
+		t.Fatalf("the build selects golang.org/x/net %q, want a release v0.60.0 or later", version)
 	}
 	if minor, _ := strconv.Atoi(match[1]); minor < 60 {
 		t.Fatalf("the build selects golang.org/x/net %s, want v0.60.0 or later", version)
 	}
 }
 
-// Nothing that builds, tests or gates a release passes the http2legacy tag,
-// by flag or GOFLAGS: binaries of one release use one HTTP/2 stack and one
+// Nothing that builds, tests or gates a release passes the http2legacy tag:
+// no workflow, Dockerfile or script names it, and no Go source names it in a
+// string, which is how the process tests pass flags to the go build of the
+// Xray binary they run. Binaries of one release use one HTTP/2 stack and one
 // client fingerprint, and the gates test that stack.
 func TestShippedBuildsUseOneHTTP2Stack(t *testing.T) {
 	root := repositoryRoot(t)
-	paths := []string{
-		".github/docker/Dockerfile",
-		".github/docker/Dockerfile.usa",
-		"testing/gates.sh",
-		"testing/release/structural_presence.sh",
-	}
-	workflows, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range workflows {
-		rel, _ := filepath.Rel(root, path)
-		paths = append(paths, filepath.ToSlash(rel))
-	}
-	for _, path := range paths {
+	for _, path := range buildFiles(t, root) {
 		for number, line := range strings.Split(string(readFile(t, filepath.Join(root, filepath.FromSlash(path)))), "\n") {
 			if strings.Contains(line, "http2legacy") {
 				t.Errorf("%s:%d passes the http2legacy tag: %s", path, number+1, strings.TrimSpace(line))
 			}
 		}
 	}
+	for _, path := range trackedFiles(t, root) {
+		if !strings.HasSuffix(path, ".go") || strings.HasPrefix(path, "third_party/") || stringFixtureFiles[path] {
+			continue
+		}
+		content := readFile(t, filepath.Join(root, filepath.FromSlash(path)))
+		if !bytes.Contains(content, []byte("http2legacy")) {
+			continue
+		}
+		var source scanner.Scanner
+		files := token.NewFileSet()
+		file := files.AddFile(path, files.Base(), len(content))
+		source.Init(file, content, nil, 0)
+		for {
+			position, kind, literal := source.Scan()
+			if kind == token.EOF {
+				break
+			}
+			if kind == token.STRING && strings.Contains(literal, "http2legacy") {
+				t.Errorf("%s:%d names the http2legacy tag in a string: %s", path, files.Position(position).Line, literal)
+			}
+		}
+	}
+}
+
+// stringFixtureFiles hold the tag's name as test data, not as a flag.
+var stringFixtureFiles = map[string]bool{
+	"testing/release/agents_doc_test.go":     true, // path parser fixtures
+	"testing/release/build_contract_test.go": true, // this test
+}
+
+// buildFiles are the tracked workflows, Dockerfiles and shell scripts.
+func buildFiles(t *testing.T, root string) []string {
+	t.Helper()
+	var paths []string
+	for _, path := range trackedFiles(t, root) {
+		base := filepath.Base(path)
+		switch {
+		case strings.HasPrefix(path, "third_party/"):
+		case isWorkflow(path), strings.HasPrefix(base, "Dockerfile"), strings.HasSuffix(path, ".sh"):
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) == 0 {
+		t.Fatal("found no workflow, Dockerfile or script")
+	}
+	return paths
+}
+
+func isWorkflow(path string) bool {
+	return strings.HasPrefix(path, ".github/workflows/") && (strings.HasSuffix(path, ".yml") || strings.HasSuffix(path, ".yaml"))
+}
+
+// trackedFiles lists the files git tracks plus the untracked files it does not
+// ignore, as slash-separated paths relative to root.
+func trackedFiles(t *testing.T, root string) []string {
+	t.Helper()
+	command := exec.Command("git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("list tracked files: %v", err)
+	}
+	var paths []string
+	for _, path := range strings.Split(string(output), "\x00") {
+		if path != "" {
+			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(path))); err == nil {
+				paths = append(paths, path)
+			}
+		}
+	}
+	return paths
 }
 
 func readFile(t *testing.T, path string) []byte {
