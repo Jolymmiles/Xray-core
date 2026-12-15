@@ -290,7 +290,7 @@ guard it.
   client dialed once per waiting request while a TLS handshake hung, which
   defeated XHTTP `xmux.maxConnections` and made the connection burst a
   censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
-  again, and `go.mod` requires v0.63.0. What changes without the tag:
+  again, and `go.mod` requires v0.65.0. What changes without the tag:
   - The first SETTINGS frame of every HTTP/2 client that leaves the frame
     size at its default advertises `MAX_FRAME_SIZE` 1048576 instead of
     16384: XHTTP, H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH
