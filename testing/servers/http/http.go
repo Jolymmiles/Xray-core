@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	stdnet "net"
 	"net/http"
 
 	"github.com/xtls/xray-core/common/net"
@@ -26,12 +27,19 @@ func (s *Server) ServeHTTP(resp http.ResponseWriter, req *http.Request) {
 	}
 }
 
+// Start listens before it returns, so a request sent right after it reaches
+// the server: under load, a listener opened in the serving goroutine was not
+// there yet, and a proxied request got "connection refused".
 func (s *Server) Start() (net.Destination, error) {
 	s.server = &http.Server{
 		Addr:    "127.0.0.1:" + s.Port.String(),
 		Handler: s,
 	}
-	go s.server.ListenAndServe()
+	listener, err := stdnet.Listen("tcp", s.server.Addr)
+	if err != nil {
+		return net.Destination{}, err
+	}
+	go s.server.Serve(listener)
 	return net.TCPDestination(net.LocalHostIP, s.Port), nil
 }
 
