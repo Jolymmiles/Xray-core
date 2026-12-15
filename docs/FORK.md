@@ -1242,14 +1242,18 @@ guard it.
   its timeout wrapper leaves pending when the request fails before its copy:
   `TestClientSettlesItsFirstRead`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
   `proxy/vless/outbound`), and the dispatcher's sniffing keeps a batch it
-  reads with EOF for the outbound instead of dropping it, with the error
-  that ended the input, which a read returns with the cached bytes instead
-  of reading past it, and releases an empty batch
+  reads with EOF for the outbound instead of dropping it, then the error
+  that ended the input, which a read returns once the cached bytes are read
+  instead of reading past it (not with them: the DNS proxy's reader and the
+  UDP endpoint override drop a batch that comes with an error), and
+  releases an empty batch
   (`TestSniffCacheKeepsABatchReadWithEOF`,
   `app/dispatcher/sniff_terminal_batch_test.go`;
   `TestSniffCacheKeepsTheErrorThatEndedTheInput` and
   `TestSniffCacheReleasesAnEmptyBatch`,
-  `app/dispatcher/sniff_terminal_state_test.go`) (also
+  `app/dispatcher/sniff_terminal_state_test.go`;
+  `TestSniffCacheHandsOverADatagramBeforeTheEnd`,
+  `app/dispatcher/sniff_terminal_udp_test.go`) (also
   `TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`
   and `TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError`,
   `common/buf/copy_once_timeout_test.go`;

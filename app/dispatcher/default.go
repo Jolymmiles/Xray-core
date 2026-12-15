@@ -47,8 +47,8 @@ type cachedReader struct {
 	// on its own: the datagrams of a UDP flow.
 	datagrams [][]byte
 	// ended is the error, such as io.EOF, that ended the input during
-	// sniffing; a read returns it with the cache, and then on its own,
-	// instead of reading the input past its end (docs/FORK.md).
+	// sniffing; a read returns it once the cache is read, instead of reading
+	// the input past its end (docs/FORK.md).
 	ended error
 }
 
@@ -146,8 +146,8 @@ func (r *cachedReader) readInternal() buf.MultiBuffer {
 	return mb
 }
 
-// readCached returns the cache and, once the input ended during sniffing,
-// the error that ended it; done reports that either is set.
+// readCached returns the cache, or once it is read and the input ended
+// during sniffing, the error that ended it; done reports that either is set.
 func (r *cachedReader) readCached() (mb buf.MultiBuffer, err error, done bool) {
 	r.Lock()
 	defer r.Unlock()
@@ -160,7 +160,10 @@ func (r *cachedReader) readCached() (mb buf.MultiBuffer, err error, done bool) {
 			r.scratch.Release()
 			r.scratch = nil
 		}
-		return mb, r.ended, true
+		// The bytes come first, on their own: readers such as the DNS
+		// proxy's and EndpointOverrideReader drop a batch that comes with
+		// an error. The error follows on the next read.
+		return mb, nil, true
 	}
 	return nil, r.ended, r.ended != nil
 }

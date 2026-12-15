@@ -34,10 +34,9 @@ func (s *collectSink) WriteMultiBuffer(m buf.MultiBuffer) error {
 	return nil
 }
 
-// The error that ended the input during sniffing reaches the outbound with
+// The error that ended the input during sniffing reaches the outbound after
 // the cached bytes, and the outbound does not read the input past it
-// (docs/FORK.md): the cache returned the bytes with no error, so the first
-// read did not report the end, the copy read again, and a reset was lost.
+// (docs/FORK.md): the copy read the input again, and a reset was lost.
 // Sniffers still judge only what came before the error.
 func TestSniffCacheKeepsTheErrorThatEndedTheInput(t *testing.T) {
 	for _, tc := range []string{"first", "copy", "reset", "empty"} {
@@ -56,8 +55,12 @@ func TestSniffCacheKeepsTheErrorThatEndedTheInput(t *testing.T) {
 			_, _ = r.Cache(time.Second)
 			out := new(collectSink)
 			if tc == "first" || tc == "empty" {
+				// The cached bytes come first, the end on the next read.
 				ended, err := buf.CopyFirstTimeout(r, out, time.Second)
-				if !ended || err != nil || out.payload != s.payload || s.read != 1 {
+				if err == nil && !ended {
+					err = buf.Copy(r, out)
+				}
+				if err != nil || out.payload != s.payload || s.read != 1 {
 					t.Errorf("ended=%v payload=%q reads=%d err=%v", ended, out.payload, s.read, err)
 				}
 			} else {
