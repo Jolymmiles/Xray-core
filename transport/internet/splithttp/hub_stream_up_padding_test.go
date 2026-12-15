@@ -63,9 +63,11 @@ func TestStreamUpResponsePadsAtOnce(t *testing.T) {
 		cancel()
 		select {
 		case <-served:
+			// The handler has returned: its status is safe to read.
+			t.Fatalf("the stream-up response (status %d) wrote no padding within 5 s of its headers", recorder.Code)
 		case <-time.After(5 * time.Second):
+			t.Fatal("the stream-up response wrote no padding within 5 s, and ServeHTTP did not return")
 		}
-		t.Fatalf("the stream-up response (status %d) wrote no padding within 5 s of its headers", recorder.Code)
 	}
 	cancel()
 	select {
