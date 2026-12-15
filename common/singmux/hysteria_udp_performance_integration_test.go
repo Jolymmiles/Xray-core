@@ -52,7 +52,9 @@ func TestHysteriaUDPPerformanceAgainstBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Both servers are built as the release is, whatever GOFLAGS says.
+	// Both servers are built with the same flags; a GOFLAGS in the
+	// environment reaches both builds, so leave it unset to build as the
+	// release does.
 	releaseBuild := []string{"-trimpath", "-buildvcs=false"}
 	candidateBinary := buildE2EBinary(t, "XRAY_E2E_BIN", filepath.Join(workDir, "xray-candidate"), xrayRoot, "./main", releaseBuild...)
 	revision := hysteriaUDPPerformanceRevision

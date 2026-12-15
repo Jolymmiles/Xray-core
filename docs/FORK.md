@@ -303,12 +303,19 @@ guard it.
   Mux.Cool (6/6) process matrices, the SMUX 50-cycle stress (300/300) and the
   unit and race tests of DoH, SMUX/H2MUX, XHTTP and MASQUE ran without the
   tag. To return to x/net's own stack, for example if a later x/net brings
-  the dial burst back or the fingerprint matters: build with
-  `-tags http2legacy` again (`go build`, `GOFLAGS` in CI, the Dockerfiles and
-  `testing/gates.sh`); `h2flow_transport_legacy.go` (`t2.ConnPool = nil`
-  under `//go:build http2legacy`) and the 16 KiB `wantClientMaxFrameSize`
-  in `http2_preface_test.go` come back from b98f8a0a..db919dcf, and
-  `TestShippedBuildsUseOneHTTP2Stack` must then require the tag instead.
+  the dial burst back or the fingerprint matters, restore the pair from
+  db919dcf: `h2flow_transport_legacy.go` in `transport/internet/splithttp`
+  (`//go:build !go1.27 || http2legacy`, `t2.ConnPool = nil`) and the
+  constraint `//go:build go1.27 && !http2legacy` on what is now
+  `h2flow_transport_unlink.go`, and `http2_preface_legacy_test.go` and
+  `http2_preface_wrap_test.go` in place of the 1 MiB
+  `wantClientMaxFrameSize` in `http2_preface_test.go`. Then pass the tag
+  to every build and test: the release `go build` lines, `GOFLAGS` in the
+  CI, pre-release and test jobs, the Dockerfiles, and every command that
+  names its own `-tags` (CI vet, `testing/gates.sh`,
+  `testing/release/structural_presence.sh`, AGENTS.md and TESTING.md),
+  since an explicit `-tags` replaces the tags in `GOFLAGS`; and turn
+  `TestShippedBuildsUseOneHTTP2Stack` around to require the tag.
   Covered by `transport/internet/splithttp/http2_dial_test.go` (one dial while
   a handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
   (the client's SETTINGS) and `testing/release/build_contract_test.go` (Go
