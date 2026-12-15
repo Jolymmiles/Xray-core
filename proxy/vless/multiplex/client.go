@@ -227,6 +227,12 @@ func writeFirstPayload(s *Session) error {
 	if err == buf.ErrNotTimeoutReader || err == buf.ErrReadTimeout {
 		return s.WriteMultiBuffer(nil)
 	}
+	if errors.Cause(err) == io.EOF {
+		// The input ended with or without a first batch; CopyOnceTimeout
+		// sent the batch, and the copy that follows sees the EOF and ends
+		// the session normally (docs/FORK.md).
+		return nil
+	}
 	return err
 }
 

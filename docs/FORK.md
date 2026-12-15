@@ -1170,7 +1170,15 @@ guard it.
   `TestForkClientEndsASessionWithItsUpload`,
   `TestForkClientSendsTheLastBatchAndMarksAFailedUpload` and
   `TestForkClientEndsItsSessionsPastAFullUplink`
-  (`proxy/vless/multiplex/fork_client_lifecycle_test.go`).
+  (`proxy/vless/multiplex/fork_client_lifecycle_test.go`). The first,
+  timed read keeps that guarantee: `buf.CopyOnceTimeout` writes a batch
+  that a read returns with an error before it returns the error, where
+  upstream's drops it unreleased (also on the Trojan, Shadowsocks and VMess
+  clients' first payload), and a first batch read with EOF ends the
+  session normally (`TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`,
+  `common/buf/copy_once_timeout_test.go`;
+  `TestForkClientSendsAFirstBatchReadWithEOF`,
+  `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool
   and SMUX this way, so the fork wraps every always-on inbound's dispatcher
