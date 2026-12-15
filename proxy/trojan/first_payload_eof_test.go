@@ -129,7 +129,19 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 					wire.Write(p)
 					t.Logf("write %d bytes", len(p))
 				case err := <-done:
-					t.Fatalf("process exited before expected writes: %v", err)
+					if mode != "reset" {
+						t.Fatalf("process exited before expected writes: %v", err)
+					}
+					// A reset request ends right after its flush: the
+					// write may already be queued. Keep the result for the
+					// check below and take the write.
+					done <- err
+					select {
+					case p := <-c.data:
+						wire.Write(p)
+					case <-ctx.Done():
+						t.Fatalf("the reset request ended with %v and wrote nothing", err)
+					}
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())
 				}

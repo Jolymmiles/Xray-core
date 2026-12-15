@@ -7,6 +7,7 @@ import (
 	"io"
 	n "net"
 	stdhttp "net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,9 +67,19 @@ func TestClientHandsTheTimeoutWrapperToItsCopy(t *testing.T) {
 	if _, err := io.WriteString(b, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
+	// The pending read's batch reaches the tunnel: a wrapper abandoned
+	// before the copy took it would have dropped it.
+	upload := make([]byte, len("request"))
+	if _, err := io.ReadFull(br, upload); err != nil || string(upload) != "request" {
+		t.Fatalf("the tunnel got %q (%v), want the pending upload", upload, err)
+	}
 	select {
 	case err := <-result:
-		t.Log(err)
+		// The read that returned the batch failed, and the request ends
+		// with that error once the batch is out.
+		if err == nil || !strings.Contains(err.Error(), "terminal input failure") {
+			t.Fatalf("Process() = %v, want the pending read's error", err)
+		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("no result")
 	}
