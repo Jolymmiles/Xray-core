@@ -89,6 +89,9 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 		}
 		switch s := senderSettings.(type) {
 		case *proxyman.SenderConfig:
+			if err := checkLegacyMultiplex(s); err != nil {
+				return nil, err
+			}
 			h.senderSettings = s
 			mss, err := internet.ToMemoryStreamConfig(s.StreamSettings)
 			if err != nil {

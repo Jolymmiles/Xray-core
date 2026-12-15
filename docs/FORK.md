@@ -1161,7 +1161,13 @@ guard it.
   replacement; a disabled block only logs a warning, and an unparsable one
   fails. Upstream ignores the block. The fork runs on servers, where a
   client config that silently lost its multiplexing is the worse outcome.
-  Enabling `smux` alongside `settings.multiplex` would multiplex the same
+  A saved protobuf sender or a HandlerService AddOutbound gets the same
+  answer: `NewHandler` reads the removed `SenderConfig.multiplex_settings`
+  (field 4, now reserved) from the message's unknown fields and refuses it
+  when enabled, warns when disabled
+  (`app/proxyman/outbound/legacy_mux.go`,
+  `TestNewHandlerRefusesAnEnabledLegacyMultiplexSender`); upstream builds
+  such a sender without multiplexing. Enabling `smux` alongside `settings.multiplex` would multiplex the same
   connections twice. Both the JSON builder and `NewHandler` reject this
   combination, including protobuf and HandlerService configs
   (`TestNewHandlerRefusesSMuxWithMultiplex` in
