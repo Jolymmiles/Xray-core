@@ -1055,7 +1055,14 @@ guard it.
   hands the lease over without a gap once its binding opens (the previous
   binding's lease stays on the flow while the new one starts, since a
   rebind that finds a binding still starting is refused), and a flow kept
-  for its client's return counts no one. Both are dispatched with external presence. Left to
+  for its client's return counts no one. A plain session counts from its
+  admission, not from an accepted dispatch: `DispatchLink` returns only when
+  the session's outbound ends, so no earlier acceptance exists to wait for.
+  A session that the dispatcher rejects at once (an invalid destination, an
+  embedded SMUX service error) counts its already authenticated user until
+  its END, which follows at once; the old engine, whose dispatch returned
+  on acceptance, activated after it (`TestLegacyMuxPresenceDoesNotActivateFailedDispatch`,
+  dropped). Both are dispatched with external presence. Left to
   the dispatcher, a plain session's lease would last as long as the
   connection's context, one for each session the connection ever carried. A
   reverse data session counts the bridge's user at the IP of the connection
