@@ -23,7 +23,18 @@ func TestRejectedXUDPChildEndsOnlyItsOwnSession(t *testing.T) {
 	start := startFlowDispatch
 	startFlowDispatch = func(dispatch func()) { dispatch() }
 	t.Cleanup(func() { startFlowDispatch = start })
+	// Cleanups run in reverse: the worker finishes, a sweep ends the
+	// sibling's flow, and the sibling's backend then stops reading.
+	siblingDone := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-siblingDone:
+		case <-time.After(5 * time.Second):
+			t.Error("the sibling's backend still read its flow after the cleanup")
+		}
+	})
 	t.Cleanup(func() { sweepXUDP(time.Now().Add(2 * time.Minute)) })
+	siblingData := make(chan string, 4)
 
 	serverUplink, client := forkLinkPair()
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
@@ -33,9 +44,32 @@ func TestRejectedXUDPChildEndsOnlyItsOwnSession(t *testing.T) {
 		if dest.Port == 54 {
 			return errors.New("xudp child admission rejected")
 		}
-		return noopDispatch(ctx, dest, link)
+		// The sibling's backend reports what it reads; startFlowDispatch
+		// runs this at once, so it reads in a goroutine.
+		go func() {
+			defer close(siblingDone)
+			for {
+				mb, err := link.Reader.ReadMultiBuffer()
+				if !mb.IsEmpty() {
+					siblingData <- mb.String()
+				}
+				buf.ReleaseMulti(mb)
+				if err != nil {
+					return
+				}
+			}
+		}()
+		return nil
 	}, serverUplink)
-	defer w.Close()
+	t.Cleanup(func() {
+		common.Close(client.Writer)
+		w.Close()
+		select {
+		case <-w.WaitClosed():
+		case <-time.After(5 * time.Second):
+			t.Error("the worker did not finish")
+		}
+	})
 
 	frames := make(chan FrameMetadata, 16)
 	go func() {
@@ -62,8 +96,10 @@ func TestRejectedXUDPChildEndsOnlyItsOwnSession(t *testing.T) {
 	}()
 
 	sibling := newGlobalID()
-	common.Must(client.Writer.WriteMultiBuffer(xudpOpening(1, sibling, net.UDPDestination(net.LocalHostIP, 53), "ok")))
+	siblingTarget := net.UDPDestination(net.LocalHostIP, 53)
+	common.Must(client.Writer.WriteMultiBuffer(xudpOpening(1, sibling, siblingTarget, "ok")))
 	waitXUDPBindings(t, sibling, "the sibling flow", openOn(w, 1))
+	expectSiblingData(t, siblingData, "ok")
 	siblingFlow := flowOf(t, sibling, w)
 
 	common.Must(client.Writer.WriteMultiBuffer(xudpOpening(2, newGlobalID(), net.UDPDestination(net.LocalHostIP, 54), "reject-me")))
@@ -78,9 +114,27 @@ func TestRejectedXUDPChildEndsOnlyItsOwnSession(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("the rejected session got no END (closed %v, %v)", w.Closed(), w.Err())
 	}
-	// The sibling keeps its flow and its binding on the live connection.
+	// The sibling keeps its flow and its binding on the live connection,
+	// and its backend still gets its packets.
 	waitXUDPBindings(t, sibling, "the sibling after the rejection", sameFlow(openOn(w, 1), siblingFlow))
+	keep := buf.New()
+	common.Must((FrameMetadata{SessionID: 1, SessionStatus: SessionStatusKeep, Option: OptionData, Target: siblingTarget}).WriteTo(keep))
+	common.Must2(keep.Write([]byte{0, 4}))
+	common.Must(client.Writer.WriteMultiBuffer(buf.MultiBuffer{keep, buf.FromBytes([]byte("next"))}))
+	expectSiblingData(t, siblingData, "next")
 	if w.Closed() {
 		t.Fatalf("the connection closed: %v", w.Err())
+	}
+}
+
+func expectSiblingData(t *testing.T, data chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-data:
+		if got != want {
+			t.Fatalf("the sibling's backend read %q, want %q", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the sibling's backend did not read %q", want)
 	}
 }

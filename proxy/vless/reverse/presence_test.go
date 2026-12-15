@@ -68,6 +68,24 @@ func TestRVSThousandSlotsEndAtZero(t *testing.T) {
 		t.Fatalf("the bridge's connection ended: %v", err)
 	default:
 	}
+	// The bridge closes its connection: the endpoint serves it to a clean end.
+	common.Must(carrierWriter.Close())
+	expectBridgesEnd(t, accepted, 1)
+}
+
+// expectBridgesEnd waits for n bridge connections to end without an error.
+func expectBridgesEnd(t *testing.T, accepted chan error, n int) {
+	t.Helper()
+	for range n {
+		select {
+		case err := <-accepted:
+			if err != nil {
+				t.Fatalf("a bridge's connection ended with %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a bridge's connection did not end after the bridge closed it")
+		}
+	}
 }
 
 // registrations is an observatory that the endpoint asks to check its
@@ -93,10 +111,12 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 	// The endpoint gives a session to the connection with the fewest, the
 	// first registered on a tie.
 	accepted := make(chan error, 2)
+	var carrierWriters []*pipe.Writer
 	for _, ip := range []string{"192.0.2.10", "198.51.100.20"} {
 		carrierReader, carrierWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, peerWriter := pipe.New(pipe.WithoutSizeLimit())
 		defer common.Close(carrierWriter)
+		carrierWriters = append(carrierWriters, carrierWriter)
 		scope := fixture.Scope(t, email, ip)
 		go func() {
 			accepted <- endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, scope)
@@ -144,4 +164,8 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 		t.Fatalf("a bridge's connection ended: %v", err)
 	default:
 	}
+	for _, w := range carrierWriters {
+		common.Must(w.Close())
+	}
+	expectBridgesEnd(t, accepted, 2)
 }

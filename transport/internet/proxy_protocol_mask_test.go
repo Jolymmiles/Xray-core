@@ -57,10 +57,19 @@ func TestProxyProtocolMaskKeepsProvenanceAndHalfClose(t *testing.T) {
 		conn stdnet.Conn
 		err  error
 	}
-	acceptDone := make(chan acceptResult, 1)
+	// The handoff is unbuffered: a connection accepted after the test gave
+	// up is closed by the goroutine that accepted it.
+	acceptDone := make(chan acceptResult)
+	gaveUp := make(chan struct{})
 	go func() {
 		conn, err := listener.Accept()
-		acceptDone <- acceptResult{conn, err}
+		select {
+		case acceptDone <- acceptResult{conn, err}:
+		case <-gaveUp:
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
 	}()
 	var conn stdnet.Conn
 	select {
@@ -70,6 +79,7 @@ func TestProxyProtocolMaskKeepsProvenanceAndHalfClose(t *testing.T) {
 		}
 		conn = result.conn
 	case <-time.After(5 * time.Second):
+		close(gaveUp)
 		_ = listener.Close()
 		t.Fatal("the listener accepted no connection")
 	}

@@ -25,8 +25,17 @@ func TestXUDPRebindPublishesPresenceOnlyOnceOpen(t *testing.T) {
 	)
 	fixture := presencefixture.New(t)
 	globalID := newGlobalID()
-	// A closed session leaves its flow for a minute, in case its client
-	// returns; sweeping past that ends the flow and the backend's read.
+	// Cleanups run in reverse: the workers close and finish, the backend's
+	// gate opens, and a sweep past the minute a closed session leaves its
+	// flow for ends the flow; the backend's read then returns.
+	backendDone := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-backendDone:
+		case <-time.After(5 * time.Second):
+			t.Error("the backend still read its flow after the cleanup")
+		}
+	})
 	t.Cleanup(func() { sweepXUDP(time.Now().Add(2 * time.Minute)) })
 
 	dispatched := make(chan struct{}, 1)
@@ -44,6 +53,7 @@ func TestXUDPRebindPublishesPresenceOnlyOnceOpen(t *testing.T) {
 		// the backend to read.
 		ctx = policy.ContextWithBufferPolicy(ctx, policy.Buffer{PerConnection: 0})
 		w := NewServerWorkerWithPresence(ctx, func(ctx context.Context, dest net.Destination, link *buf.Link) error {
+			defer close(backendDone) // one flow, dispatched once
 			dispatched <- struct{}{}
 			<-releaseReader
 			for {
@@ -54,7 +64,15 @@ func TestXUDPRebindPublishesPresenceOnlyOnceOpen(t *testing.T) {
 				}
 			}
 		}, serverUplink, fixture.Scope(t, email, ip))
-		t.Cleanup(func() { common.Close(serverDownlink.Writer); w.Close() })
+		t.Cleanup(func() {
+			common.Close(serverDownlink.Writer)
+			w.Close()
+			select {
+			case <-w.WaitClosed():
+			case <-time.After(5 * time.Second):
+				t.Error("a worker did not finish")
+			}
+		})
 		return w, serverDownlink
 	}
 	first, firstLink := newWorker("192.0.2.10")

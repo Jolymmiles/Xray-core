@@ -108,3 +108,99 @@ func TestStartIntranetStopWaitsForItsWorkers(t *testing.T) {
 		t.Fatal("stop stuck")
 	}
 }
+
+// endingLink is a carrier link whose read ends when end closes and whose
+// interrupt then holds until release closes.
+type endingLink struct{ reading, end, interrupting, release chan struct{} }
+
+func newEndingLink() *endingLink {
+	return &endingLink{make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})}
+}
+
+func (r *endingLink) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	select {
+	case <-r.reading:
+	default:
+		close(r.reading)
+	}
+	<-r.end
+	return nil, io.EOF
+}
+
+func (r *endingLink) Interrupt() {
+	select {
+	case <-r.interrupting:
+	default:
+		close(r.interrupting)
+	}
+	<-r.release
+}
+
+// Stop waits too for a worker that is no longer counted as active: one whose
+// carrier ended and whose link's interrupt still holds, which the loop has
+// already replaced (docs/FORK.md).
+func TestStartIntranetStopWaitsForAReplacedWorker(t *testing.T) {
+	links := make(chan *endingLink, 8)
+	stop := StartIntranet(t.Context(), func(context.Context, net.Destination, *buf.Link) error { return nil },
+		func(ctx context.Context) (context.Context, *buf.Link, error) {
+			r := newEndingLink()
+			links <- r
+			return ctx, &buf.Link{Reader: r, Writer: buf.Discard}, nil
+		})
+	var opened []*endingLink
+	defer func() {
+		for _, r := range opened {
+			for _, c := range []chan struct{}{r.end, r.release} {
+				select {
+				case <-c:
+				default:
+					close(c)
+				}
+			}
+		}
+		stop()
+	}()
+	next := func(what string) *endingLink {
+		t.Helper()
+		select {
+		case r := <-links:
+			opened = append(opened, r)
+			select {
+			case <-r.reading:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s did not read its link", what)
+			}
+			return r
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the loop opened no %s", what)
+			return nil
+		}
+	}
+	replaced := next("first worker")
+	// Its carrier ends: the worker closes, and its link's interrupt holds.
+	close(replaced.end)
+	select {
+	case <-replaced.interrupting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ended worker did not interrupt its link")
+	}
+	replacement := next("replacement")
+	// The replacement finishes at once when stop interrupts it; only the
+	// replaced worker holds.
+	close(replacement.release)
+	close(replacement.end)
+
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while the replaced worker's interrupt still held")
+	case <-time.After(time.Second):
+	}
+	close(replaced.release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop did not return after the replaced worker finished")
+	}
+}

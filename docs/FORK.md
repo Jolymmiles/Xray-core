@@ -919,8 +919,9 @@ guard it.
   started to finish, its link interrupted; upstream's returns a bare
   cancellation, so `Close` returned while an admitted dial or a carrier's
   shutdown still ran (covered by
-  `TestStartIntranetStopWaitsForAnOpenInProgress` and
-  `TestStartIntranetStopWaitsForItsWorkers`,
+  `TestStartIntranetStopWaitsForAnOpenInProgress`,
+  `TestStartIntranetStopWaitsForItsWorkers` and
+  `TestStartIntranetStopWaitsForAReplacedWorker`,
   `proxy/vless/reverse/intranet_stop_test.go`).
   Cancellation stops the dial loop, cancels pending dials and interrupts
   established connections through `context.AfterFunc` in

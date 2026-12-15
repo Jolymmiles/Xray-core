@@ -68,6 +68,16 @@ func TestRVSDataSlotIsVisibleThroughStatsService(t *testing.T) {
 		t.Fatalf("the bridge's connection ended: %v", err)
 	default:
 	}
+	// The bridge closes its connection: the endpoint serves it to a clean end.
+	common.Must(carrierWriter.Close())
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatalf("the bridge's connection ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bridge's connection did not end after the bridge closed it")
+	}
 }
 
 // registrations is an observatory that the endpoint asks to check its
