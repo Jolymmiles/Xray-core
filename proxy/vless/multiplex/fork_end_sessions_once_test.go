@@ -40,7 +40,8 @@ func TestForkCarrierEndsItsSessionsOnceForBothEnds(t *testing.T) {
 			fixture := presence.New(t)
 			const email = "end@example.org"
 			scope := fixture.Scope(t, email, "192.0.2.23")
-			held, releaseLog := holdLog(t, "failed to process multiplex frame")
+			// A status no other test sends picks this carrier's report.
+			held, releaseLog := holdLog(t, "unknown status: 124")
 			defer releaseLog()
 			pr, pw := pipe.New(pipe.WithoutSizeLimit())
 			defer common.Close(pw)
@@ -69,7 +70,7 @@ func TestForkCarrierEndsItsSessionsOnceForBothEnds(t *testing.T) {
 			unlock := sync.OnceFunc(s.flow.access.Unlock)
 			defer unlock()
 			if first == "reader" {
-				put(0x7f)
+				put(0x7c)
 			} else {
 				releaseInterrupt()
 				w.Close()
@@ -86,7 +87,7 @@ func TestForkCarrierEndsItsSessionsOnceForBothEnds(t *testing.T) {
 				releaseInterrupt()
 				ch = w.WaitClosed()
 			} else {
-				put(0x7f)
+				put(0x7c)
 				ch = held.entered
 			}
 			select {

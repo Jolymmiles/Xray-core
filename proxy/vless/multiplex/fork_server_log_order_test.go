@@ -16,7 +16,9 @@ import (
 // report used to start as soon as the connection was cancelled, while the
 // sessions were still registered.
 func TestForkServerEndsItsSessionsBeforeItReportsWhatEndedItsReader(t *testing.T) {
-	log, releaseLog := holdLog(t, "failed to process multiplex frame")
+	// The handler is global: a status no other test sends picks this
+	// carrier's report out of those of carriers that earlier tests left.
+	log, releaseLog := holdLog(t, "unknown status: 125")
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	held := &heldInterruptReader{Reader: reader, entered: make(chan struct{}), release: make(chan struct{})}
 	dispatched := make(chan struct{}, 1)
@@ -46,7 +48,7 @@ func TestForkServerEndsItsSessionsBeforeItReportsWhatEndedItsReader(t *testing.T
 	case <-time.After(5 * time.Second):
 		t.Fatal("the session was not dispatched")
 	}
-	put(FrameMetadata{SessionID: 1, SessionStatus: 0x7f})
+	put(FrameMetadata{SessionID: 1, SessionStatus: 0x7d})
 	select {
 	case <-log.entered:
 		if n := w.ActiveConnections(); n != 0 {
