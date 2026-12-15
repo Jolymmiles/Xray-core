@@ -66,7 +66,7 @@ func TestXUDPRebindPublishesPresenceOnlyOnceOpen(t *testing.T) {
 	fixture.WaitIPs(t, email, "192.0.2.10")
 
 	common.Must(secondLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "b")))
-	waitXUDPBindings(t, globalID, "the rebind to the second carrier", xudpBinding{second.carrier, 1, outputStarting})
+	waitXUDPBindings(t, globalID, "the rebind to the second carrier", xudpBinding{carrier: second.carrier, session: 1, phase: outputStarting})
 	fixture.AssertIPs(t, email, "192.0.2.10")
 
 	released = true
