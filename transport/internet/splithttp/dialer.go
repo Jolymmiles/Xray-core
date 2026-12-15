@@ -267,9 +267,10 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 					_ = tr.Close()
 					return nil, err
 				}
+				// pktConn first, as on a failed dial: tr.Close() waits for the read from it.
 				context.AfterFunc(conn.Context(), func() {
-					_ = tr.Close()
 					_ = pktConn.Close()
+					_ = tr.Close()
 				})
 
 				switch quicParams.Congestion {
