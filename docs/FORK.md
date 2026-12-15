@@ -987,7 +987,8 @@ guard it.
   `RemoveUser` removes and cancels every one of them, where upstream's
   removed the one its email index held, or the first it found, and left
   the others authenticating; when one auth moves to another email, Hysteria's
-  email lookup stays on an auth that keeps the old one
+  email lookup stays on an auth that keeps the old one, which replaces the
+  index entry in one store, so a concurrent lookup never misses it
   (`TestValidatorKeepsTheEmailOfARemainingAuth`,
   `TestValidatorRemovesEveryAuthOfAnEmail`,
   `TestRemoveUserRemovesEveryPeerOfAnEmail`).

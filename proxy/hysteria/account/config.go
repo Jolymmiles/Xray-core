@@ -112,16 +112,23 @@ func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 	if !loaded {
 		v.count.Add(1)
 	} else if previousUser := previous.(*protocol.MemoryUser); previousUser.Email != user.Email {
-		if v.emails.CompareAndDelete(previousUser.Email, previousUser) {
-			// Another auth may keep the old email: the index points to it
-			// (docs/FORK.md).
+		if indexed, ok := v.emails.Load(previousUser.Email); ok && indexed == previousUser {
+			// Another auth may keep the old email: the index moves to it
+			// in one store, so a lookup meanwhile never misses it; with
+			// none, the email leaves the index (docs/FORK.md).
+			var keeper *protocol.MemoryUser
 			v.users.Range(func(_, value any) bool {
 				if other := value.(*protocol.MemoryUser); other.Email == previousUser.Email {
-					v.emails.Store(other.Email, other)
+					keeper = other
 					return false
 				}
 				return true
 			})
+			if keeper != nil {
+				v.emails.Store(keeper.Email, keeper)
+			} else {
+				v.emails.CompareAndDelete(previousUser.Email, previousUser)
+			}
 		}
 	}
 	v.emails.Store(user.Email, user)
