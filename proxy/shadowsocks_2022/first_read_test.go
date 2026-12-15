@@ -27,6 +27,7 @@ type firstReadInput struct {
 func (r *firstReadInput) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
 	return r.mb, r.err
 }
+
 func (r *firstReadInput) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	r.again.Store(true)
 	return nil, fmt.Errorf("read past first")
