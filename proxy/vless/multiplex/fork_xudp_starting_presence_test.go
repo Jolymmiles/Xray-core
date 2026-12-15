@@ -25,6 +25,9 @@ func TestXUDPRebindPublishesPresenceOnlyOnceOpen(t *testing.T) {
 	)
 	fixture := presencefixture.New(t)
 	globalID := newGlobalID()
+	// A closed session leaves its flow for a minute, in case its client
+	// returns; sweeping past that ends the flow and the backend's read.
+	t.Cleanup(func() { sweepXUDP(time.Now().Add(2 * time.Minute)) })
 
 	dispatched := make(chan struct{}, 1)
 	releaseReader := make(chan struct{})

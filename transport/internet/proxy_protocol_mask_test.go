@@ -39,28 +39,44 @@ func TestProxyProtocolMaskKeepsProvenanceAndHalfClose(t *testing.T) {
 	}
 	defer func() { _ = listener.Close() }()
 
-	clientDone := make(chan stdnet.Conn, 1)
-	go func() {
-		conn, err := stdnet.Dial("tcp", listener.Addr().String())
-		if err == nil {
-			if _, werr := io.WriteString(conn, "PROXY TCP4 198.51.100.7 203.0.113.1 12345 443\r\nx"); werr != nil {
-				_ = conn.Close()
-				conn = nil
-			}
-		}
-		clientDone <- conn
-	}()
-
-	conn, err := listener.Accept()
+	// The kernel completes the connection before Accept, so the client
+	// dials and writes first; every wait below has a deadline.
+	client, err := stdnet.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = conn.Close() }()
-	client := <-clientDone
-	if client == nil {
-		t.Fatal("client failed to connect")
-	}
 	defer func() { _ = client.Close() }()
+	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(client, "PROXY TCP4 198.51.100.7 203.0.113.1 12345 443\r\nx"); err != nil {
+		t.Fatal(err)
+	}
+
+	type acceptResult struct {
+		conn stdnet.Conn
+		err  error
+	}
+	acceptDone := make(chan acceptResult, 1)
+	go func() {
+		conn, err := listener.Accept()
+		acceptDone <- acceptResult{conn, err}
+	}()
+	var conn stdnet.Conn
+	select {
+	case result := <-acceptDone:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		conn = result.conn
+	case <-time.After(5 * time.Second):
+		_ = listener.Close()
+		t.Fatal("the listener accepted no connection")
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 
 	buf := make([]byte, 1)
 	if _, err := conn.Read(buf); err != nil || buf[0] != 'x' {

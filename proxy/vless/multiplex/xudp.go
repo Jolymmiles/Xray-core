@@ -290,6 +290,10 @@ func (c *carrier) responseTurn(id uint16, s *Session) (buf.MultiBuffer, bool) {
 	return data, false
 }
 
+// startFlowDispatch runs a fresh flow's dispatch. A test runs it at once,
+// to order a rejection before the binding's admission.
+var startFlowDispatch = func(dispatch func()) { go dispatch() }
+
 func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
 	data, err := readPacket(reader, meta.Target)
 	if err != nil {
@@ -374,7 +378,7 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		x.access.Unlock()
 		XUDPManager.Unlock()
 		if fresh {
-			go w.dispatchFlow(ctx, meta.Target, x, &flowOutput{x})
+			startFlowDispatch(func() { w.dispatchFlow(ctx, meta.Target, x, &flowOutput{x}) })
 		}
 		err = x.accept(data, s)
 

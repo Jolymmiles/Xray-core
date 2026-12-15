@@ -92,13 +92,14 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 	defer endpoint.Close()
 	// The endpoint gives a session to the connection with the fewest, the
 	// first registered on a tie.
+	accepted := make(chan error, 2)
 	for _, ip := range []string{"192.0.2.10", "198.51.100.20"} {
 		carrierReader, carrierWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, peerWriter := pipe.New(pipe.WithoutSizeLimit())
 		defer common.Close(carrierWriter)
 		scope := fixture.Scope(t, email, ip)
 		go func() {
-			_ = endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, scope)
+			accepted <- endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, scope)
 		}()
 		select {
 		case <-registered:
@@ -110,14 +111,27 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: X.TCPDestination(X.DomainAddress("public.example"), 443),
 	}})
+	// open starts a data session and returns a function that ends it and
+	// checks that it ended without an error.
 	open := func(want ...string) func() {
 		requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, responseWriter := pipe.New(pipe.WithoutSizeLimit())
+		handled := make(chan error, 1)
 		go func() {
-			_ = endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
+			handled <- endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
 		}()
 		fixture.WaitIPs(t, email, want...)
-		return func() { common.Must(requestWriter.Close()) }
+		return func() {
+			common.Must(requestWriter.Close())
+			select {
+			case err := <-handled:
+				if err != nil {
+					t.Fatalf("the data session ended with %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the data session did not end")
+			}
+		}
 	}
 	closeFirst := open("192.0.2.10")
 	closeSecond := open("192.0.2.10", "198.51.100.20")
@@ -125,4 +139,9 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 	fixture.WaitIPs(t, email, "198.51.100.20")
 	closeSecond()
 	fixture.WaitIPs(t, email)
+	select {
+	case err := <-accepted:
+		t.Fatalf("a bridge's connection ended: %v", err)
+	default:
+	}
 }

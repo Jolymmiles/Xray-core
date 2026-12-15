@@ -98,7 +98,7 @@ func (c *ssPacketStreamConn) SetWriteDeadline(time.Time) error { return nil }
 // keep forwarding with a validator of its own, and Del removed only the
 // first entry.
 func TestRemoveUserEndsTheUsersTraffic(t *testing.T) {
-	t.Run("duplicate Add leaves second user active after RemoveUser", func(t *testing.T) {
+	t.Run("removing an email removes and cancels every account with it", func(t *testing.T) {
 		v := new(Validator)
 		acc1, err := (&Account{Password: "pass-1", CipherType: CipherType_AES_128_GCM}).AsAccount()
 		if err != nil {
@@ -113,12 +113,19 @@ func TestRemoveUserEndsTheUsersTraffic(t *testing.T) {
 		if err := v.Add(u1); err != nil {
 			t.Fatal(err)
 		}
-		if err := v.Add(u2); err == nil {
-			if err := v.Del("alice@example.com"); err != nil {
-				t.Fatal(err)
-			}
-			if got := v.GetByEmail("alice@example.com"); got != nil {
-				t.Errorf("GetByEmail still returned %v (ctxErr=%v) after Del", got.Email, got.Account.(*MemoryAccount).Ctx.Err())
+		// The validator accepts an email twice, as upstream's does.
+		if err := v.Add(u2); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Del("alice@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if got := v.GetByEmail("alice@example.com"); got != nil {
+			t.Errorf("GetByEmail still returned %v (ctxErr=%v) after Del", got.Email, got.Account.(*MemoryAccount).Ctx.Err())
+		}
+		for i, u := range []*protocol.MemoryUser{u1, u2} {
+			if u.Account.(*MemoryAccount).Ctx.Err() == nil {
+				t.Errorf("account %d of the removed email was not canceled", i+1)
 			}
 		}
 	})

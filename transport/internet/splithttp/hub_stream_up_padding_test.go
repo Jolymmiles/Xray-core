@@ -19,7 +19,10 @@ type paddingRecorder struct {
 }
 
 func (r *paddingRecorder) Write(b []byte) (int, error) {
-	r.writes <- len(b)
+	select {
+	case r.writes <- len(b):
+	default: // the test has its answer and reads no more
+	}
 	return len(b), nil
 }
 
@@ -58,7 +61,10 @@ func TestStreamUpResponsePadsAtOnce(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		cancel()
-		<-served
+		select {
+		case <-served:
+		case <-time.After(5 * time.Second):
+		}
 		t.Fatalf("the stream-up response (status %d) wrote no padding within 5 s of its headers", recorder.Code)
 	}
 	cancel()

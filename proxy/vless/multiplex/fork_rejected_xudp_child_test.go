@@ -5,9 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"runtime"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,32 +18,18 @@ import (
 // as a plain one does (TestRejectedChildEndsOnlyItsOwnSession,
 // docs/FORK.md). When the rejection removed the flow before bindXUDP took the
 // manager lock again, bindXUDP returned an error, which ends the connection.
-// Spinning goroutines make that order likely; 999 rejections run each time,
-// which catch it in most runs under -race.
+// The dispatch runs at once here, so the rejection always comes first.
 func TestRejectedXUDPChildEndsOnlyItsOwnSession(t *testing.T) {
-	var stopSpin atomic.Bool
-	var spinWG sync.WaitGroup
-	for range runtime.GOMAXPROCS(0) {
-		spinWG.Add(1)
-		go func() {
-			defer spinWG.Done()
-			for !stopSpin.Load() {
-				runtime.Gosched()
-			}
-		}()
-	}
-	t.Cleanup(func() {
-		stopSpin.Store(true)
-		spinWG.Wait()
-	})
+	start := startFlowDispatch
+	startFlowDispatch = func(dispatch func()) { dispatch() }
+	t.Cleanup(func() { startFlowDispatch = start })
+	t.Cleanup(func() { sweepXUDP(time.Now().Add(2 * time.Minute)) })
 
 	serverUplink, client := forkLinkPair()
-	dispatched := make(chan net.Port, 1024)
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
 		User: vlessUser("alice", "44444444-4444-4444-4444-444444444444"),
 	})
 	w := NewServerWorker(ctx, func(ctx context.Context, dest net.Destination, link *buf.Link) error {
-		dispatched <- dest.Port
 		if dest.Port == 54 {
 			return errors.New("xudp child admission rejected")
 		}
@@ -54,7 +37,7 @@ func TestRejectedXUDPChildEndsOnlyItsOwnSession(t *testing.T) {
 	}, serverUplink)
 	defer w.Close()
 
-	frames := make(chan FrameMetadata, 256)
+	frames := make(chan FrameMetadata, 16)
 	go func() {
 		reader := &buf.BufferedReader{Reader: client.Reader}
 		for {
@@ -78,34 +61,26 @@ func TestRejectedXUDPChildEndsOnlyItsOwnSession(t *testing.T) {
 		}
 	}()
 
-	// 1. Open valid XUDP flow 1 on port 53.
-	gid1 := newGlobalID()
-	common.Must(client.Writer.WriteMultiBuffer(xudpOpening(1, gid1, net.UDPDestination(net.LocalHostIP, 53), "ok")))
+	sibling := newGlobalID()
+	common.Must(client.Writer.WriteMultiBuffer(xudpOpening(1, sibling, net.UDPDestination(net.LocalHostIP, 53), "ok")))
+	waitXUDPBindings(t, sibling, "the sibling flow", openOn(w, 1))
+	siblingFlow := flowOf(t, sibling, w)
+
+	common.Must(client.Writer.WriteMultiBuffer(xudpOpening(2, newGlobalID(), net.UDPDestination(net.LocalHostIP, 54), "reject-me")))
 	select {
-	case got := <-dispatched:
-		if got != 53 {
-			t.Fatalf("dispatched port %d, want 53", got)
+	case meta, ok := <-frames:
+		if !ok {
+			t.Fatalf("the connection closed after a rejected XUDP session: %v", w.Err())
+		}
+		if meta.SessionID != 2 || meta.SessionStatus != SessionStatusEnd || !meta.Option.Has(OptionError) {
+			t.Fatalf("got frame %+v, want an END with the error option for session 2", meta)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("session 1 was not dispatched")
+		t.Fatalf("the rejected session got no END (closed %v, %v)", w.Closed(), w.Err())
 	}
-
-	// 2. Send rejected XUDP openings on the same carrier while flow 1 is active.
-	for id := uint16(2); id <= 1000; id++ {
-		gid := newGlobalID()
-		if err := client.Writer.WriteMultiBuffer(xudpOpening(id, gid, net.UDPDestination(net.LocalHostIP, 54), "reject-me")); err != nil {
-			t.Fatalf("attempt %d write failed because carrier died: err=%v, active=%d", id, w.Err(), w.ActiveConnections())
-		}
-		select {
-		case meta, ok := <-frames:
-			if !ok {
-				t.Fatalf("attempt %d: carrier closed after a rejected XUDP session: err=%v, active=%d", id, w.Err(), w.ActiveConnections())
-			}
-			if meta.SessionID != id || meta.SessionStatus != SessionStatusEnd || !meta.Option.Has(OptionError) {
-				t.Fatalf("attempt %d: got frame %+v, want END|OptionError for XUDP session %d", id, meta, id)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("attempt %d: rejected XUDP session got no END (carrier closed=%v err=%v)", id, w.Closed(), w.Err())
-		}
+	// The sibling keeps its flow and its binding on the live connection.
+	waitXUDPBindings(t, sibling, "the sibling after the rejection", sameFlow(openOn(w, 1), siblingFlow))
+	if w.Closed() {
+		t.Fatalf("the connection closed: %v", w.Err())
 	}
 }

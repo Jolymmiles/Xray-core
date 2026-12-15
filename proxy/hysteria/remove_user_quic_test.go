@@ -125,15 +125,26 @@ func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
 	runCtx := session.ContextWithRunningCheck(context.Background(), func() bool { return true })
 
 	// 1. Authenticate one QUIC connection before RemoveUser.
+	// This stream stays open: the removal must end its QUIC connection.
 	preStream, err := hysteriatransport.Dial(hysteriatransport.ContextWithDatagram(runCtx, false), serverDest, clientSettings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = preStream.Close()
+	defer preStream.Close()
 
 	// 2. Remove alice@example.com.
 	if err := server.RemoveUser(context.Background(), "alice@example.com"); err != nil {
 		t.Fatal(err)
+	}
+	// The stream opened before the removal ends with its connection, not at
+	// its read deadline.
+	if err := preStream.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := preStream.Read(make([]byte, 1)); err == nil {
+		t.Fatal("a stream of the removed user's connection read data after the removal")
+	} else if netErr, ok := err.(stdnet.Error); ok && netErr.Timeout() {
+		t.Fatal("the removed user's QUIC connection stayed open")
 	}
 
 	// 3. Open a new TCP stream on the already-authenticated QUIC connection.
