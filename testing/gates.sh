@@ -136,7 +136,7 @@ tier_race() {
 }
 
 echo "logs: $log_dir"
-echo "GOFLAGS=$GOFLAGS"
+echo "GOFLAGS=${GOFLAGS-}"
 results=()
 overall=0
 for tier in "${tiers[@]}"; do
