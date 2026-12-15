@@ -1179,13 +1179,19 @@ guard it.
   `TestForkClientEndsItsSessionsPastAFullUplink`
   (`proxy/vless/multiplex/fork_client_lifecycle_test.go`). The first,
   timed read keeps that guarantee: `buf.CopyOnceTimeout` writes a batch
-  that a read returns with an error before it returns the error, where
-  upstream's drops it unreleased (also on the Trojan, Shadowsocks and VMess
-  clients' first payload), and a first batch read with EOF ends the
-  session normally (`TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`,
+  that a read returns with an error before it returns the error, and
+  releases a batch of empty buffers, where upstream's drops either
+  unreleased. A first read that ends with EOF ends the request normally
+  without another read, its last batch sent: in the Mux.Cool client (a
+  clean END) and in the Trojan, Shadowsocks and VMess clients, which flush
+  their header and that batch, where upstream's return the EOF as an error
+  before flushing (`TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`
+  and `TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError`,
   `common/buf/copy_once_timeout_test.go`;
   `TestForkClientSendsAFirstBatchReadWithEOF`,
-  `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
+  `proxy/vless/multiplex/fork_first_batch_eof_test.go`;
+  `TestClientSendsAFirstPayloadReadWithEOF`,
+  `proxy/trojan/first_payload_eof_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool
   and SMUX this way, so the fork wraps every always-on inbound's dispatcher

@@ -39,3 +39,14 @@ func TestCopyOnceTimeoutDeliversTheBatchReadWithAnError(t *testing.T) {
 		t.Fatalf("delivered %q, want the last batch", writer.got)
 	}
 }
+
+// A batch of empty buffers read with an error goes back to the pool: no
+// writer takes it.
+func TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError(t *testing.T) {
+	b := New()
+	defer b.Release()
+	err := CopyOnceTimeout(&lastBatchReader{mb: MultiBuffer{b}}, &collectWriter{}, time.Second)
+	if err != io.EOF || b.Cap() != 0 {
+		t.Fatalf("CopyOnceTimeout() = %v and kept a buffer of capacity %d, want io.EOF and the buffer released", err, b.Cap())
+	}
+}

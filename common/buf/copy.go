@@ -131,10 +131,10 @@ func CopyOnceTimeout(reader Reader, writer Writer, timeout time.Duration) error 
 	if err != nil {
 		// A read may return its last batch with the error, such as EOF:
 		// the batch goes out before the error (docs/FORK.md).
-		if !mb.IsEmpty() {
-			if werr := writer.WriteMultiBuffer(mb); werr != nil {
-				return werr
-			}
+		if mb.IsEmpty() {
+			ReleaseMulti(mb)
+		} else if werr := writer.WriteMultiBuffer(mb); werr != nil {
+			return werr
 		}
 		return err
 	}
