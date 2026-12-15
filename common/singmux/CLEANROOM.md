@@ -43,7 +43,6 @@ The focused verification commands are:
 
 ```sh
 gofmt -w common/singmux/client.go common/singmux/packet.go common/singmux/padding.go common/singmux/protocol.go common/singmux/retry_conn.go common/singmux/service.go
-export GOFLAGS=-tags=http2legacy
 go test ./common/singmux/... ./proxy/vless/multiplex ./proxy/vless/reverse -count=1 -timeout 300s
 go test -race ./common/singmux/... ./proxy/vless/multiplex ./proxy/vless/reverse -count=1 -timeout 300s
 ```

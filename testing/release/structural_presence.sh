@@ -10,10 +10,6 @@ standard | linux) ;;
 	;;
 esac
 
-# Every build and test below matches the release: http2legacy keeps x/net's
-# HTTP/2 connection pool (XTLS/Xray-core#6797).
-export GOFLAGS="${GOFLAGS:+${GOFLAGS} }-tags=http2legacy"
-
 GOFUMPT_VERSION=v0.11.0
 if ! command -v gofumpt >/dev/null 2>&1 || [[ "$(gofumpt -version 2>/dev/null)" != "${GOFUMPT_VERSION} "* ]]; then
 	go install "mvdan.cc/gofumpt@${GOFUMPT_VERSION}"
@@ -23,10 +19,10 @@ go vet ./...
 go test -timeout 2h ./...
 go test -timeout 2h -race ./...
 go test -timeout 2h -gcflags=all=-d=checkptr=2 ./...
-go test -timeout 10m -tags 'integration http2legacy' ./common/singmux -run '^TestFreeTCPUDPPort' -count=1
-go test -timeout 10m -tags 'integration http2legacy' ./common/singmux \
+go test -timeout 10m -tags 'integration' ./common/singmux -run '^TestFreeTCPUDPPort' -count=1
+go test -timeout 10m -tags 'integration' ./common/singmux \
 	-run '^(TestSMUXProcessInteropMatrix|TestH2MUXProcessInteropMatrix|TestVLESSTCPProcessMatrix|TestVLESSTCPHeaderSharesTLSRecordWithFirstPayload)$' -count=3 -v
-go test -timeout 10m -tags 'integration http2legacy' ./testing/scenarios \
+go test -timeout 10m -tags 'integration' ./testing/scenarios \
 	-run '^(TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestWireGuardVersionSkew)$' -count=1 -v
 go test -timeout 10m -race ./testing/presence -run '^(TestSevenThousandExactOwnersEndAtZero|TestProductionPresenceOwnershipSourceAudit)$' -count=3
 go test -timeout 10m -race ./proxy/vless/multiplex -run '^TestXUDPThousandRebindsEndAtZero$' -count=3
@@ -57,22 +53,22 @@ if ((XRAY_STRUCTURAL_SOAK_SECONDS < 1800)); then
 	exit 1
 fi
 
-XRAY_SMUX_STRESS_CYCLES= XRAY_SMUX_STRESS_TCP_STREAMS= go test -timeout=45m -tags 'integration stress http2legacy' ./common/singmux \
+XRAY_SMUX_STRESS_CYCLES= XRAY_SMUX_STRESS_TCP_STREAMS= go test -timeout=45m -tags 'integration stress' ./common/singmux \
 	-run '^TestSMUXProcessStressAndReconnect$' -count=1 -v
-XRAY_SMUX_STRESS_CYCLES=50 XRAY_SMUX_STRESS_TCP_STREAMS=16 go test -timeout=45m -tags 'integration stress http2legacy' ./common/singmux \
+XRAY_SMUX_STRESS_CYCLES=50 XRAY_SMUX_STRESS_TCP_STREAMS=16 go test -timeout=45m -tags 'integration stress' ./common/singmux \
 	-run '^TestSMUXProcessStressAndReconnect$' -count=1 -v
-go test -timeout=45m -tags 'integration stress performance http2legacy' ./common/singmux \
+go test -timeout=45m -tags 'integration stress performance' ./common/singmux \
 	-run '^TestCandidatePerformanceAgainstPreviousRelease$' -count=3 -v
-go test -timeout 10m -tags 'integration remnanode_release http2legacy' ./common/singmux \
+go test -timeout 10m -tags 'integration remnanode_release' ./common/singmux \
 	-run '^(TestRemnaNodeLinuxReleaseEnvironment|TestRemnaNodeProductionConfigContract|TestRemnaNodeConfigRejectsLiteralNoneFlow|TestRemnaNodeConfigProcessE2E)$' -count=1 -v
 
 deadline=$((SECONDS + XRAY_STRUCTURAL_SOAK_SECONDS))
 cycles=0
 while ((SECONDS < deadline)); do
 	echo "mixed-path soak cycle $((cycles + 1))"
-	go test -timeout 10m -tags 'integration http2legacy' ./common/singmux \
+	go test -timeout 10m -tags 'integration' ./common/singmux \
 		-run '^(TestSMUXProcessInteropMatrix|TestH2MUXProcessInteropMatrix)$' -count=1
-	go test -timeout 10m -tags 'integration http2legacy' ./testing/scenarios \
+	go test -timeout 10m -tags 'integration' ./testing/scenarios \
 		-run '^(TestDirectVersionSkew|TestLegacyMuxVersionSkew|TestXUDPVersionSkew|TestWireGuardVersionSkew)$' -count=1
 	go test -timeout 10m -race ./testing/presence -run '^TestSevenThousandExactOwnersEndAtZero$' -count=1
 	go test -timeout 10m -race ./proxy/vless/multiplex -run '^TestXUDPThousandRebindsEndAtZero$' -count=1

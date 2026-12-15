@@ -282,25 +282,37 @@ guard it.
   a redirect to another host no longer starts a second HTTP/2 session on it,
   which the site rejected. Covered by
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
-- Every shipped and release-tested build uses Go 1.27.3 (`go.mod`) and
-  `-tags http2legacy`, which keeps x/net's own `http2.Transport` and
-  `http2.Server` (the XHTTP client, H2MUX and DoH among them; MASQUE uses only
-  x/net's framer). Without the tag, Go 1.27's x/net wraps net/http. Before
-  x/net v0.60.0 the wrapped client dialed once per waiting request while a
-  TLS handshake hung, defeating XHTTP `xmux.maxConnections`
-  (XTLS/Xray-core#6797); v0.60.0 coalesces those dials again. Dropping the tag
-  still changes what a TLS terminator such as a CDN sees: the XHTTP client's
-  first SETTINGS frame advertises `MAX_FRAME_SIZE` 1048576 instead of 16384.
-  It also changes redial pacing when a fresh connection dies right after its
-  handshake. Both modes then open about one connection per waiting request,
-  the first ones back to back; with the tag HTTP/2's retry loop delays the
-  rest by 1 to 32 seconds, while without it requests that miss net/http's
-  pool redial with no delay and no retry limit. Covered by
-  `transport/internet/splithttp/http2_dial_test.go` (one dial while a
-  handshake hangs), `transport/internet/splithttp/http2_preface_test.go` (the
-  client's SETTINGS with and without the tag) and
-  `testing/release/build_contract_test.go` (release builds pass the tag). No
-  test pins the redial pacing.
+- Every shipped and release-tested build uses Go 1.27.3 (`go.mod`) and, as
+  upstream's do, no `http2legacy` tag: x/net's `http2.Transport` and
+  `http2.Server` wrap net/http (the XHTTP client, H2MUX and DoH among them;
+  MASQUE uses only x/net's framer). From b98f8a0a until this sync the fork
+  built with the tag, which keeps x/net's own HTTP/2 stack: Go 1.27's wrapped
+  client dialed once per waiting request while a TLS handshake hung, which
+  defeated XHTTP `xmux.maxConnections` and made the connection burst a
+  censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
+  again, and `go.mod` requires v0.63.0. What changes without the tag:
+  - The XHTTP client's first SETTINGS frame advertises `MAX_FRAME_SIZE`
+    1048576 instead of 16384, which a TLS terminator such as a CDN sees; it
+    is what upstream's builds send.
+  - When a fresh connection dies right after its handshake, requests that
+    miss net/http's pool redial with no delay and no retry limit; x/net's own
+    retry loop delayed them by 1 to 32 seconds. No test pins the pacing.
+  - H2MUX and DoH run on net/http's HTTP/2 server and client. The XHTTP
+    server always ran on net/http and does not change.
+  Before the change, the H2MUX (24/24), SMUX (24/24), VLESS (36/36) and XHTTP
+  Mux.Cool (6/6) process matrices, the SMUX 50-cycle stress (300/300) and the
+  unit and race tests of DoH, SMUX/H2MUX, XHTTP and MASQUE ran without the
+  tag. To return to x/net's own stack, for example if a later x/net brings
+  the dial burst back or the fingerprint matters: build with
+  `-tags http2legacy` again (`go build`, `GOFLAGS` in CI, the Dockerfiles and
+  `testing/gates.sh`); `h2flow_transport_legacy.go` (`t2.ConnPool = nil`
+  under `//go:build http2legacy`) and the 16 KiB `wantClientMaxFrameSize`
+  in `http2_preface_test.go` come back from b98f8a0a..db919dcf, and
+  `TestShippedBuildsUseOneHTTP2Stack` must then require the tag instead.
+  Covered by `transport/internet/splithttp/http2_dial_test.go` (one dial while
+  a handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
+  (the client's SETTINGS) and `testing/release/build_contract_test.go` (Go
+  1.27.3, x/net v0.60.0 or later, no build passes the tag).
 - The XHTTP client bounds its TLS and REALITY handshake to 10 s
   (`handshakeTimeout` in `transport/internet/splithttp/dialer.go`), over
   HTTP/1.1 and HTTP/2; HTTP/3 keeps quic-go's own timeouts. Upstream closed

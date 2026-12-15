@@ -27,7 +27,7 @@ cp "$MAIN"/resources/geo{ip,site}.dat /tmp/review/pr<N>-<HEAD7>/resources/
 
 `geoip.dat`/`geosite.dat` are gitignored; without them `infra/conf` tests panic. They are copied, not set up with `testing/setup-worktree.sh`, because a PR head may predate that script. Fetching by SHA also works for fork PR heads.
 
-Each Bash call restarts in the original directory, so write `cd /tmp/review/pr<N>-<HEAD7> && export GOFLAGS=-tags=http2legacy && ...` every time; a bare command runs in the live checkout.
+Each Bash call restarts in the original directory, so write `cd /tmp/review/pr<N>-<HEAD7> && ...` every time; a bare command runs in the live checkout.
 
 Done when `git -C /tmp/review/pr<N>-<HEAD7> rev-parse HEAD` equals `head` and `resources/geoip.dat` exists there. Finish with `git worktree remove /tmp/review/pr<N>-<HEAD7>` (`--force` only after saving a repro).
 
@@ -75,7 +75,7 @@ A suspicion you could not confirm goes under "Unverified" in the report, not in 
 
 ## Gates
 
-Pointers only; the commands live in the cited places. Always `export GOFLAGS=-tags=http2legacy`; an explicit `-tags` must include `http2legacy`. Every `go test` carries `-timeout`. `-short` is for iteration; the verdict uses a full run of the changed packages.
+Pointers only; the commands live in the cited places. Every `go test` carries `-timeout`. `-short` is for iteration; the verdict uses a full run of the changed packages.
 
 | Changed area | Run |
 | --- | --- |

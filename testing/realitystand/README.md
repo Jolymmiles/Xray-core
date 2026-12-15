@@ -52,9 +52,8 @@ $archives = 'C:/path/to/stand/dl'
 docker build --build-context "archives=$archives" -t xray-realitystand:local ./testing/realitystand
 ```
 
-Create a container and copy in the Linux amd64 Xray binaries. The
-`http2legacy` build tag matches the native stand. `compat` and `edge`
-also use `xray-old`.
+Create a container and copy in the Linux amd64 Xray binaries, built as
+the release is. `compat` and `edge` also use `xray-old`.
 
 ```powershell
 docker create --name realitystand-local --init --network none --shm-size 512m `

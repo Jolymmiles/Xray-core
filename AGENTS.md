@@ -145,9 +145,6 @@ gain a permanent regression test before the fix.
 ## Required test tiers
 
 Run the narrowest applicable tier after every edit, then expand before handoff.
-Export `GOFLAGS=-tags=http2legacy` first so tests, and the binaries they build,
-match the release. An explicit `-tags` replaces the tags in `GOFLAGS`, so add
-`http2legacy` to it.
 
 Give every `go test` an explicit `-timeout`; a hang otherwise costs 5-10
 minutes. While iterating, add `-short` where the package supports it (the
@@ -172,9 +169,9 @@ go test -gcflags=all=-d=checkptr=2 \
   ./transport/internet/reality ./proxy ./proxy/vless/inbound \
   ./proxy/vless/outbound -count=1 -timeout 300s
 go vet ./transport/internet/reality ./proxy ./proxy/vless/...
-go test -tags 'integration http2legacy' ./common/singmux \
+go test -tags integration ./common/singmux \
   -run '^TestVLESSTCPProcessMatrix/' -count=3 -timeout 20m -v
-go test -tags 'integration http2legacy' ./common/singmux \
+go test -tags integration ./common/singmux \
   -run '^TestVLESSTCPHeaderSharesTLSRecordWithFirstPayload$' -count=1 \
   -timeout 10m -v
 ```
@@ -190,7 +187,7 @@ go test ./common/singmux/... ./proxy/vless/multiplex ./app/proxyman/outbound ./i
   -timeout 300s
 go test -race ./common/singmux/... ./proxy/vless/multiplex -timeout 300s
 go test -cover ./common/singmux/internal/mplsmux -timeout 300s
-go test -tags 'integration http2legacy' ./common/singmux \
+go test -tags integration ./common/singmux \
   -run '^TestSMUXProcessInteropMatrix$' -count=1 -timeout 20m -v
 ```
 
@@ -210,8 +207,8 @@ Run the stress, reconnect, performance, and 50-cycle hardening commands from
 
 ## Linux server and network gates
 
-- Build Linux/amd64 with `CGO_ENABLED=0`, `GOAMD64=v1`, `-trimpath`,
-  `-tags http2legacy`, and the release linker flags. Verify `file`,
+- Build Linux/amd64 with `CGO_ENABLED=0`, `GOAMD64=v1`, `-trimpath`, and
+  the release linker flags. Verify `file`,
   `sha256sum`, and `go version -m`.
 - For load work, test TLS/no-flow, TLS/Vision, REALITY/no-flow, and
   REALITY/Vision independently. Record throughput, p50/p95/p99 latency, CPU,
