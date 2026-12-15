@@ -33,34 +33,47 @@ type TimeoutReader interface {
 type TimeoutWrapperReader struct {
 	Reader
 	stats.Counter
-	mb   MultiBuffer
-	err  error
+	// done is set while a read that a timeout left pending runs; only the
+	// reading goroutine uses it.
 	done chan struct{}
 
-	// abandon guards abandoned against the read that a timeout left pending.
+	// abandon guards the pending read's result and abandoned: Abandon may
+	// run on another goroutine than the reads (docs/FORK.md).
 	abandon   sync.Mutex
+	mb        MultiBuffer
+	err       error
 	abandoned bool
+}
+
+// take returns the result of the pending read once it has ended.
+func (r *TimeoutWrapperReader) take() (MultiBuffer, error) {
+	r.done = nil
+	r.abandon.Lock()
+	mb, err := r.mb, r.err
+	r.mb, r.err = nil, nil
+	r.abandon.Unlock()
+	if r.Counter != nil {
+		r.Counter.Add(int64(mb.Len()))
+	}
+	return mb, err
 }
 
 func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
 	if r.done != nil {
 		<-r.done
-		r.done = nil
-		if r.Counter != nil {
-			r.Counter.Add(int64(r.mb.Len()))
-		}
-		return r.mb, r.err
+		return r.take()
 	}
-	r.mb, r.err = r.Reader.ReadMultiBuffer()
+	mb, err := r.Reader.ReadMultiBuffer()
 	if r.Counter != nil {
-		r.Counter.Add(int64(r.mb.Len()))
+		r.Counter.Add(int64(mb.Len()))
 	}
-	return r.mb, r.err
+	return mb, err
 }
 
 func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (MultiBuffer, error) {
 	if r.done == nil {
-		r.done = make(chan struct{})
+		done := make(chan struct{})
+		r.done = done
 		go func() {
 			mb, err := r.Reader.ReadMultiBuffer()
 			r.abandon.Lock()
@@ -70,7 +83,7 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 			r.mb, r.err = mb, err
 			// Closed under the lock, so Abandon sees either a read that
 			// has ended or one that will see abandoned.
-			close(r.done)
+			close(done)
 			r.abandon.Unlock()
 		}()
 	}
@@ -78,31 +91,21 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 	defer timer.Stop()
 	select {
 	case <-r.done:
-		r.done = nil
-		if r.Counter != nil {
-			r.Counter.Add(int64(r.mb.Len()))
-		}
-		return r.mb, r.err
+		return r.take()
 	case <-timer.C:
 		return nil, ErrReadTimeout
 	}
 }
 
-// Abandon tells the reader that its owner reads no more. It does not wait: a
-// read that a timeout left pending releases what it returns when it ends, and
-// one that has ended is released now.
+// Abandon tells the reader that its owner reads no more. It does not wait,
+// and it may run while another goroutine reads: a read that a timeout left
+// pending releases what it returns when it ends, and the result of one that
+// has ended and was not taken is released now.
 func (r *TimeoutWrapperReader) Abandon() {
-	if r.done == nil {
-		return
-	}
 	r.abandon.Lock()
 	defer r.abandon.Unlock()
 	r.abandoned = true
-	select {
-	case <-r.done:
-		r.mb = ReleaseMulti(r.mb)
-	default:
-	}
+	r.mb = ReleaseMulti(r.mb)
 }
 
 // Writer extends io.Writer with MultiBuffer.

@@ -178,3 +178,41 @@ func TestTimeoutWrapperReaderAbandonReleasesFinishedRead(t *testing.T) {
 		}
 	})
 }
+
+// Abandon may run while the owner's goroutine reads: a reader whose owner
+// stops it from another goroutine, as the sniff cache's Interrupt does while
+// an outbound copy may still read, does not race (run with -race).
+func TestTimeoutWrapperAbandonsWhileItIsRead(t *testing.T) {
+	source := MultiBufferContainer{}
+	for range 64 {
+		b := New()
+		b.WriteString("x")
+		source.MultiBuffer = append(source.MultiBuffer, MultiBuffer{b}...)
+	}
+	wrapper := &TimeoutWrapperReader{Reader: &onePerRead{&source}}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for {
+			mb, err := wrapper.ReadMultiBufferTimeout(time.Millisecond)
+			ReleaseMulti(mb)
+			if err != nil && err != ErrReadTimeout {
+				return
+			}
+		}
+	}()
+	wrapper.Abandon()
+	<-finished
+}
+
+// onePerRead hands on one buffer a read, then io.EOF.
+type onePerRead struct{ source *MultiBufferContainer }
+
+func (r *onePerRead) ReadMultiBuffer() (MultiBuffer, error) {
+	if r.source.MultiBuffer.IsEmpty() {
+		return nil, io.EOF
+	}
+	rest, b := SplitFirst(r.source.MultiBuffer)
+	r.source.MultiBuffer = rest
+	return MultiBuffer{b}, nil
+}

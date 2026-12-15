@@ -1276,6 +1276,20 @@ guard it.
   `common/buf/copy_once_timeout_test.go`;
   `TestForkClientSendsAFirstBatchReadWithEOF`,
   `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
+- Data read for a link and left unread returns to the buffer pool when the
+  link ends early; upstream leaves it to the garbage collector. Interrupting
+  the sniff cache abandons a read its timeout left pending, and
+  `buf.TimeoutWrapperReader.Abandon` may run while another goroutine reads
+  (`TestSniffCacheInterruptAbandonsAPendingRead`,
+  `app/dispatcher/sniff_pending_interrupt_test.go`;
+  `TestTimeoutWrapperAbandonsWhileItIsRead`, `common/buf/io_test.go`). The
+  UDP endpoint override wrappers pass `Interrupt` and `Close` on, which a
+  failed SMUX open called on the wrappers alone
+  (`TestEndpointOverrideEndsWhatItWraps`,
+  `common/buf/override_lifecycle_test.go`). A DNS proxy request that ends on
+  a refused reply or a failed write releases the queries it had read and not
+  answered (`TestRequestReleasesQueriesReadWithAFailedOne`,
+  `proxy/dns/unread_release_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool
   and SMUX this way, so the fork wraps every always-on inbound's dispatcher
