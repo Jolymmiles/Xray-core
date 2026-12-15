@@ -353,8 +353,13 @@ guard it.
   a Mux.Cool session with an XUDP flow through the hook.
 - `settings.multiplex.maxReuseTimes` and `xudpMaxReuseTimes` are upstream's
   (7a229698, XTLS/Xray-core#4231, which the fork had ported as
-  `mux.maxReuseTimes`): 0 or no key is 1024 from JSON, and XDRIVE takes
-  65535. A value above 65535, the session IDs one connection has, fails the
+  `mux.maxReuseTimes`): 0 or no key is 1024, and XDRIVE takes 65535. The
+  fork applies the 1024 in `NewClient` (`proxy/vless/multiplex/client.go`),
+  so a protobuf config or a HandlerService AddOutbound gets it too; upstream
+  applies it from JSON only, and a zero budget from protobuf admits sessions
+  until the 65535 IDs of a connection run out
+  (`TestNewClientAppliesTheDefaultReuseBudget`,
+  `proxy/vless/multiplex/fork_reuse_default_test.go`). A value above 65535, the session IDs one connection has, fails the
   config, from JSON and from protobuf or the HandlerService API alike
   (`Multiplex.ValidateConfig`, which the VLESS and VMess outbounds call);
   upstream takes it and admits sessions until the IDs run out. A negative

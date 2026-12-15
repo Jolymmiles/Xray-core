@@ -29,6 +29,10 @@ func NewClient(ctx context.Context, config *vless.Multiplex, network string, ope
 		if network == "xdrive" {
 			maxInnerConns = max(maxInnerConns, 128)
 			maxReuseTimes = 65535
+		} else if maxReuseTimes == 0 {
+			// JSON applies this default too; a protobuf config or a
+			// HandlerService call arrives without it (docs/FORK.md).
+			maxReuseTimes = 1024
 		}
 		return NewPool(ctx, ClientStrategy{MaxInnerConns: uint32(maxInnerConns), MaxReuseTimes: uint32(maxReuseTimes)}, open)
 	}
