@@ -112,7 +112,17 @@ func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 	if !loaded {
 		v.count.Add(1)
 	} else if previousUser := previous.(*protocol.MemoryUser); previousUser.Email != user.Email {
-		v.emails.CompareAndDelete(previousUser.Email, previousUser)
+		if v.emails.CompareAndDelete(previousUser.Email, previousUser) {
+			// Another auth may keep the old email: the index points to it
+			// (docs/FORK.md).
+			v.users.Range(func(_, value any) bool {
+				if other := value.(*protocol.MemoryUser); other.Email == previousUser.Email {
+					v.emails.Store(other.Email, other)
+					return false
+				}
+				return true
+			})
+		}
 	}
 	v.emails.Store(user.Email, user)
 	if id, ok := parseAuthUUID(auth); ok {

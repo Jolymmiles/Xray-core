@@ -985,7 +985,10 @@ guard it.
   also accept one email under several auths or keys, as upstream's do, and
   `RemoveUser` removes and cancels every one of them, where upstream's
   removed the one its email index held, or the first it found, and left
-  the others authenticating (`TestValidatorRemovesEveryAuthOfAnEmail`,
+  the others authenticating; when one auth moves to another email, Hysteria's
+  email lookup stays on an auth that keeps the old one
+  (`TestValidatorKeepsTheEmailOfARemainingAuth`,
+  `TestValidatorRemovesEveryAuthOfAnEmail`,
   `TestRemoveUserRemovesEveryPeerOfAnEmail`).
   Covered by `TestValidatorReplacementSharesTheRemovalLifetime`
   (`proxy/hysteria/account/lifetime_test.go`),
