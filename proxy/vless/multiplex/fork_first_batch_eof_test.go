@@ -2,12 +2,14 @@ package multiplex
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // timedLast returns its only batch together with EOF from the timed first
@@ -60,5 +62,40 @@ func TestForkClientSendsAFirstBatchReadWithEOF(t *testing.T) {
 	}
 	if r.again.Load() {
 		t.Fatal("the session read its input again after EOF")
+	}
+}
+
+// refusingWriter refuses every write with err.
+type refusingWriter struct{ err error }
+
+func (w *refusingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return w.err
+}
+
+// A first write that the connection refuses, with an error wrapping EOF, is
+// the write's failure, not the end of the session's input (docs/FORK.md):
+// writeFirstPayload took it for a clean end.
+func TestForkClientTellsAFailedFirstWriteFromTheEnd(t *testing.T) {
+	in, inWriter := pipe.New(pipe.WithoutSizeLimit())
+	defer inWriter.Close()
+	refused := &refusingWriter{err: fmt.Errorf("first batch refused: %w", io.EOF)}
+	ctx := tcpOutboundContext()
+	worker := NewClientWorker(ctx, buf.Link{Reader: in, Writer: refused}, ClientStrategy{})
+	defer func() {
+		worker.Close()
+		select {
+		case <-worker.WaitClosed():
+		case <-time.After(5 * time.Second):
+			t.Error("the worker did not close")
+		}
+	}()
+	s := NewSession(ctx, &buf.Link{Reader: &timedLast{b: buf.FromBytes([]byte("last"))}, Writer: buf.Discard})
+	if !worker.TryAdmit(ctx, s) {
+		t.Fatal("the session was not admitted")
+	}
+	ended, err := writeFirstPayload(s)
+	if ended || err != refused.err {
+		t.Fatalf("writeFirstPayload() = %v, %v, want the refused write's error", ended, err)
 	}
 }

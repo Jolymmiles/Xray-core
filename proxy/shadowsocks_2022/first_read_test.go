@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	n "net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -116,13 +117,15 @@ func TestClientFirstReadEndsTheRequest(t *testing.T) {
 	}
 }
 
-// A first payload too long for the request header goes as body data: the
-// header's length field would wrap (docs/FORK.md). Early data and body
-// together hold the payload either way.
+// A first buffer of up to buf.Size bytes goes in the request header as
+// early data; a longer one goes as body data, since early data, address and
+// padding share the header's 16-bit length (docs/FORK.md). Checked at the
+// boundary with a domain target, whose address takes the most room; the
+// payload arrives whole either way.
 func TestClientSendsALongFirstPayload(t *testing.T) {
-	for _, tc := range []string{"fit", "one-more"} {
-		t.Run(tc, func(t *testing.T) {
-			dest := net.TCPDestination(net.LocalHostIP, 80)
+	for _, size := range []int{buf.Size, buf.Size + 1, 65535} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			dest := net.TCPDestination(net.DomainAddress(strings.Repeat("d", 200)+".example"), 80)
 			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
 			defer cancel()
 			m, err := GetCipherMethod(MethodAES128GCM)
@@ -139,30 +142,13 @@ func TestClientSendsALongFirstPayload(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want := strings.Repeat("x", 65535-9)
-			if tc == "one-more" {
-				want += "x"
-			}
-			if tc == "empty" || tc == "empty-slice" {
-				want = ""
-			}
+			want := strings.Repeat("x", size)
 			first := buf.NewWithSize(int32(len(want)))
 			if _, err := first.WriteString(want); err != nil {
 				t.Fatal(err)
 			}
 			defer first.Release()
 			r := &firstReadInput{mb: buf.MultiBuffer{first}, err: io.EOF}
-			if tc == "empty-slice" {
-				r.mb = nil
-			}
-			if tc == "reset" {
-				r.err = fmt.Errorf("reset on input")
-			}
-			tail := buf.New()
-			defer tail.Release()
-			if tc == "trailing" {
-				r.mb = append(r.mb, tail)
-			}
 			done := make(chan error, 1)
 			go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a}) }()
 			salt := make([]byte, m.KeySaltLength)
@@ -182,6 +168,13 @@ func TestClientSendsALongFirstPayload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			wantEarly := size
+			if size > buf.Size {
+				wantEarly = 0
+			}
+			if len(h.EarlyData) != wantEarly {
+				t.Fatalf("the header carries %d bytes of early data, want %d", len(h.EarlyData), wantEarly)
+			}
 			got := string(h.EarlyData)
 			for len(got) < len(want) {
 				mb, err := stream.ReadMultiBuffer()
@@ -193,16 +186,12 @@ func TestClientSendsALongFirstPayload(t *testing.T) {
 			}
 			reply := NewServerStreamWriter(b, m, key, salt)
 			if err := reply.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("ok"))}); err != nil {
-				t.Logf("reply %v", err)
+				t.Fatal(err)
 			}
 			b.Close()
 			select {
 			case err := <-done:
-				bad := err != nil
-				if tc == "reset" {
-					bad = err == nil || !strings.Contains(err.Error(), "reset on input")
-				}
-				if bad || got != want || r.again.Load() {
+				if err != nil || got != want || r.again.Load() {
 					t.Errorf("got %d bytes, want %d; reread=%t Process=%v", len(got), len(want), r.again.Load(), err)
 				}
 			case <-ctx.Done():

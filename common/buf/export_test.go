@@ -1,8 +1,8 @@
 package buf
 
-// BufferReleasedForTest reports whether w holds no buffer.
-func (w *BufferedWriter) BufferReleasedForTest() bool {
+// BufferForTest returns the buffer w holds, nil for none.
+func (w *BufferedWriter) BufferForTest() *Buffer {
 	w.Lock()
 	defer w.Unlock()
-	return w.buffer == nil
+	return w.buffer
 }

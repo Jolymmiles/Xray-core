@@ -83,11 +83,15 @@ func TestBufferedWriterReleasesAnEmptyBufferOnFlush(t *testing.T) {
 	if _, err := w.Write(nil); err != nil {
 		t.Fatal(err)
 	}
+	b := w.BufferForTest()
+	if b == nil {
+		t.Fatal("the writer allocated no buffer")
+	}
 	if err := w.SetBuffered(false); err != nil {
 		t.Fatal(err)
 	}
-	if !w.BufferReleasedForTest() {
-		t.Fatal("the empty buffer was kept after the flush")
+	if w.BufferForTest() != nil || b.Cap() != 0 {
+		t.Fatalf("after the flush the writer holds %p and the buffer has capacity %d, want none and a released buffer", w.BufferForTest(), b.Cap())
 	}
 }
 

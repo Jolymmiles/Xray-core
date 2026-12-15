@@ -95,6 +95,10 @@ func NewValidator() *Validator {
 	return &Validator{}
 }
 
+// beforeEmailMove runs while Add moves the email index off an auth that left
+// the email; a test checks there that a lookup still finds the email.
+var beforeEmailMove = func() {}
+
 func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 	v.mu.Lock()
 	warmed := v.snapshot.Load() != nil
@@ -124,6 +128,7 @@ func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 				}
 				return true
 			})
+			beforeEmailMove()
 			if keeper != nil {
 				v.emails.Store(keeper.Email, keeper)
 			} else {

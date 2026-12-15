@@ -32,10 +32,16 @@ func TestDirectRequestEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := new(eofDirectEOF)
 		f, id := startFirstPayloadRequest(t, v, "", false, func(buf.Reader) buf.Reader { return r })
+		// Every exit, a failed assertion too, ends the exchange.
+		defer func() {
+			f.closeConn()
+			<-f.processed
+			<-f.peer.done
+		}()
 		synctest.Wait()
 		select {
 		case err := <-f.processed:
-			f.processed <- err
+			f.processed <- err // for the deferred cleanup
 			t.Fatalf("Process returned %v before the response, want it to wait for one", err)
 		default:
 		}
@@ -46,8 +52,5 @@ func TestDirectRequestEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 		if len(got) < 17 || !bytes.Equal(got[1:17], id.Bytes()) || !bytes.HasSuffix(got, []byte("last")) {
 			t.Fatalf("the peer got %x, want the VLESS header and the payload", got)
 		}
-		f.closeConn()
-		<-f.processed
-		<-f.peer.done
 	})
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -23,12 +24,16 @@ import (
 
 type lastInput struct {
 	n     int
+	err   error // instead of io.EOF
 	again atomic.Bool
 }
 
 func (r *lastInput) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
 	if r.n != 0 {
 		return buf.MultiBuffer{buf.FromBytes(bytes.Repeat([]byte("x"), r.n))}, nil
+	}
+	if r.err != nil {
+		return buf.MultiBuffer{buf.FromBytes([]byte("last"))}, r.err
 	}
 	return buf.MultiBuffer{buf.FromBytes([]byte("last"))}, io.EOF
 }
@@ -72,7 +77,9 @@ func (c *recordingConn) CloseWrite() error { c.half.Store(true); return nil }
 // request (docs/FORK.md). The client returned the EOF as an error before
 // flushing.
 func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
-	for _, mode := range []string{"last", "termination", "writeEOF"} {
+	// reset: the first read returns the payload with another error; the
+	// request and payload still go out before the request ends with it.
+	for _, mode := range []string{"last", "termination", "writeEOF", "reset"} {
 		t.Run(mode, func(t *testing.T) {
 			dest := net.TCPDestination(net.LocalHostIP, 80)
 			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
@@ -101,6 +108,9 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 			}
 			c := &recordingConn{Conn: a, data: make(chan []byte, 8), fail: mode == "writeEOF"}
 			r := &lastInput{}
+			if mode == "reset" {
+				r.err = errors.New("reset on input")
+			}
 			if c.fail {
 				r.n = 4 * buf.Size // more than the buffered writer holds: it writes during the first copy
 			}
@@ -181,7 +191,9 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if reply.Len() != 0 {
+			// After a reset the client has ended its request with the
+			// error and closed the connection; there is no one to reply to.
+			if reply.Len() != 0 && mode != "reset" {
 				if _, err := b.Write(reply.Bytes()); err != nil {
 					t.Fatal(err)
 				}
@@ -189,6 +201,15 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 			b.Close()
 			select {
 			case err := <-done:
+				if mode == "reset" {
+					if err == nil || !strings.Contains(err.Error(), "reset on input") {
+						t.Errorf("Process() = %v, want the read error", err)
+					}
+					if r.again.Load() || c.writes.Load() != want {
+						t.Fatalf("reread=%v writes=%d want=%d", r.again.Load(), c.writes.Load(), want)
+					}
+					return
+				}
 				if err != nil {
 					t.Error(err)
 				}
