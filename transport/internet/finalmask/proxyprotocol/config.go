@@ -4,6 +4,7 @@ import (
 	"github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 )
 
@@ -26,6 +27,13 @@ func (c *Config) WrapConnClient(conn net.Conn, dest *net.Destination, dialer *fi
 	return conn, nil
 }
 
+// WrapConnServer requires a PROXY header as sockopt acceptProxyProtocol does,
+// with the fork's wrapper: upstream's bare proxyproto.Conn reports no accepted
+// peer and cannot half-close (docs/FORK.md).
 func (c *Config) WrapConnServer(conn net.Conn) (net.Conn, error) {
-	return proxyproto.NewConn(conn, proxyproto.WithPolicy(proxyproto.REQUIRE)), nil
+	return internet.AcceptProxyProtocol(conn), nil
 }
+
+// AcceptsProxyProtocol marks the mask for the inbound, which then takes the
+// header's source as the connection's peer.
+func (c *Config) AcceptsProxyProtocol() bool { return true }

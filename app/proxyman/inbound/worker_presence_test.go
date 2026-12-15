@@ -11,6 +11,8 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet/finalmask/proxyprotocol"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -319,5 +321,31 @@ func TestTCPWorkerUsesTrustedXForwardedForForAuthenticatedSnapshot(t *testing.T)
 	subject := provider.subject
 	if subject.Email != "alice@example.com" || subject.IP != netip.MustParseAddr("203.0.113.99") {
 		t.Fatalf("authenticated trusted-XFF worker snapshot = %+v", subject)
+	}
+}
+
+// A "proxy-protocol" TCP mask reads the PROXY header as sockopt
+// acceptProxyProtocol does, so the inbound takes the header's source as the
+// connection's peer, and none when the header carried none, not the proxy's
+// own address (docs/FORK.md).
+func TestPhysicalPeerFromConnTrustsTheProxyProtocolMask(t *testing.T) {
+	stream := &internet.MemoryStreamConfig{
+		FinalMask: finalmask.NewFinalMask([]finalmask.TCPMask{&proxyprotocol.Config{}}, nil, nil, nil, nil, nil),
+	}
+	conn := presenceConnection(t,
+		&net.TCPAddr{IP: net.ParseIP("192.0.2.9"), Port: 54321},
+		netip.MustParseAddr("198.51.100.7"),
+		&net.TCPAddr{IP: net.ParseIP("198.51.100.7"), Port: 12345},
+	)
+	if got := physicalPeerFromConn(conn, stream); got != netip.MustParseAddr("198.51.100.7") {
+		t.Fatalf("presence peer = %s, want the PROXY source 198.51.100.7", got)
+	}
+	local := presenceConnection(t,
+		&net.TCPAddr{IP: net.ParseIP("192.0.2.9"), Port: 54321},
+		netip.Addr{},
+		&net.TCPAddr{IP: net.ParseIP("192.0.2.9"), Port: 54321},
+	)
+	if got := physicalPeerFromConn(local, stream); got.IsValid() {
+		t.Fatalf("a connection without a PROXY source counted the proxy's address %s", got)
 	}
 }

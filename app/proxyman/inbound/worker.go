@@ -64,8 +64,16 @@ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyM
 	return s.SocketSettings.Tproxy
 }
 
+// acceptsProxyProtocol reports whether the inbound reads a PROXY header, by
+// sockopt acceptProxyProtocol or by a "proxy-protocol" TCP mask.
 func acceptsProxyProtocol(s *internet.MemoryStreamConfig) bool {
-	return s != nil && s.SocketSettings != nil && s.SocketSettings.AcceptProxyProtocol
+	if s == nil {
+		return false
+	}
+	if s.SocketSettings != nil && s.SocketSettings.AcceptProxyProtocol {
+		return true
+	}
+	return s.FinalMask.AcceptsProxyProtocol()
 }
 
 func trustsXForwardedFor(stream *internet.MemoryStreamConfig) bool {

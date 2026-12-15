@@ -835,6 +835,20 @@ guard it.
   bytes it had acknowledged. Covered by
   `TestTCPSegmentPutTogetherWithSegments` in
   `proxy/tun/fragment_kept_test.go`.
+- The server side of the `proxy-protocol` TCP mask (upstream's 7daa8e4b)
+  reads the PROXY header with the fork's wrapper, the one behind sockopt
+  `acceptProxyProtocol` (`internet.AcceptProxyProtocol`), where upstream
+  returns a bare `proxyproto.Conn`. That type has no `CloseWrite`, so under
+  another mask (`fragment`, `custom`, `xmc`, `sudoku`) REALITY's half-close
+  of a failed probe sent no FIN, and no accepted peer, so the inbound
+  counted the user online at the reverse proxy's address. The mask listener
+  carries the header's source past the masks wrapped around it, and the
+  inbound trusts that source when a mask reads the header as it does for
+  sockopt `acceptProxyProtocol`. Covered by
+  `TestProxyProtocolMaskKeepsProvenanceAndHalfClose`
+  (`transport/internet/proxy_protocol_mask_test.go`) and
+  `TestPhysicalPeerFromConnTrustsTheProxyProtocolMask`
+  (`app/proxyman/inbound/worker_presence_test.go`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
   carry the same bytes and chunk lengths must match the split every sender
