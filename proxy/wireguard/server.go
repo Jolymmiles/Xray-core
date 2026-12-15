@@ -171,7 +171,14 @@ func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
 	if err != nil {
 		return err
 	}
-	peer.Ctx, peer.Cancel = context.WithCancel(context.Background())
+	if previous, ok := s.users.Load(peer.Pub); ok {
+		// An update keeps the displaced entry's lifetime: its accepted
+		// connections keep running, and a removal ends them too.
+		displaced := previous.Account.(*MemoryAccount)
+		peer.Ctx, peer.Cancel = displaced.Ctx, displaced.Cancel
+	} else {
+		peer.Ctx, peer.Cancel = context.WithCancel(context.Background())
+	}
 	s.users.Store(peer.Pub, user)
 	s.presence.Allow(peer.Pub)
 	return nil

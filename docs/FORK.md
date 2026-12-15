@@ -922,7 +922,15 @@ guard it.
   VLESS, Trojan and VMess, which also closes the connection itself, and does
   not wire upstream's context there (the VLESS validator is the fork's and
   sets none). Shadowsocks, Shadowsocks 2022, Hysteria, WireGuard and MASQUE
-  take upstream's: their connections end with the context. Covered by `proxy/user_connections_test.go`,
+  take upstream's: their connections end with the context. Hysteria and
+  WireGuard replace a user whose auth or key is already in use instead of
+  refusing it, as a panel sync re-adds its users; the replacement keeps the
+  displaced entry's context, where upstream's gets one of its own, so the
+  displaced entry's connections kept running after a later removal.
+  Covered by `TestValidatorReplacementSharesTheRemovalLifetime`
+  (`proxy/hysteria/account/lifetime_test.go`),
+  `TestAddUserUpdateSharesTheRemovalLifetime`
+  (`proxy/wireguard/user_lifetime_test.go`), `proxy/user_connections_test.go`,
   `revoke_test.go` in `proxy/vless/inbound`, `proxy/trojan` and
   `proxy/vmess/inbound`, the `TestRemovedUser*` process tests in
   `common/singmux` and `TestCommanderRemoveUserClosesItsConnections`

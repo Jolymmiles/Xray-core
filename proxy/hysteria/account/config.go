@@ -99,8 +99,15 @@ func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 	v.mu.Lock()
 	warmed := v.snapshot.Load() != nil
 	a := user.Account.(*MemoryAccount)
-	a.Ctx, a.Cancel = context.WithCancel(context.Background())
 	auth := a.Auth
+	if previous, ok := v.users.Load(auth); ok {
+		// A replacement keeps the displaced entry's lifetime: its accepted
+		// connections keep running, and a removal ends them too.
+		displaced := previous.(*protocol.MemoryUser).Account.(*MemoryAccount)
+		a.Ctx, a.Cancel = displaced.Ctx, displaced.Cancel
+	} else {
+		a.Ctx, a.Cancel = context.WithCancel(context.Background())
+	}
 	previous, loaded := v.users.Swap(auth, user)
 	if !loaded {
 		v.count.Add(1)

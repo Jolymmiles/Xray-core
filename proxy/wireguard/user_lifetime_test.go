@@ -1,0 +1,49 @@
+package wireguard
+
+import (
+	"context"
+	"net/netip"
+	"testing"
+
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/utils"
+)
+
+// Adding a peer whose key is already in use updates it, as a panel sync
+// does, and keeps its cancellation lifetime: connections accepted for the
+// displaced entry keep running, and removing the peer ends them too
+// (docs/FORK.md). The update used to get a context of its own, so a later
+// removal left the displaced entry's connections alive.
+func TestAddUserUpdateSharesTheRemovalLifetime(t *testing.T) {
+	pub := [32]byte{7}
+	s := &Server{
+		ctx:      context.Background(),
+		users:    &utils.TypedSyncMap[[32]byte, *protocol.MemoryUser]{},
+		dev:      authenticatedTestDevice(t, [32]byte{1}, "198.51.100.10:51820", "10.0.0.2/32"),
+		presence: newWireGuardPresence(),
+	}
+	user := func() *protocol.MemoryUser {
+		return &protocol.MemoryUser{Email: "peer@example.test", Account: &MemoryAccount{
+			Pub: pub, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.0.0.7/32")},
+		}}
+	}
+	if err := s.AddUser(context.Background(), user()); err != nil {
+		t.Fatal(err)
+	}
+	displaced, _ := s.users.Load(pub)
+	displacedCtx := displaced.Account.(*MemoryAccount).Ctx
+	if err := s.AddUser(context.Background(), user()); err != nil {
+		t.Fatal(err)
+	}
+	current, _ := s.users.Load(pub)
+	currentCtx := current.Account.(*MemoryAccount).Ctx
+	if displacedCtx.Err() != nil {
+		t.Fatal("updating the peer ended the displaced entry's lifetime")
+	}
+	if err := s.RemoveUser(context.Background(), "peer@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if displacedCtx.Err() == nil || currentCtx.Err() == nil {
+		t.Fatalf("after removal displaced=%v current=%v, want both canceled", displacedCtx.Err(), currentCtx.Err())
+	}
+}
