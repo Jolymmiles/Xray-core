@@ -907,10 +907,12 @@ guard it.
   the fork now uses upstream's `reverse.StartIntranet` in
   `proxy/vless/reverse/intranet.go`. The outbound's `Close` calls the returned
   stop function (`h.closeReverse`), which in the fork cancels and then waits
-  for the dial loop to end, with a dial in progress, and closes its
-  carriers' workers; upstream's returns a bare cancellation, so `Close`
-  returned while an admitted dial still owned its cleanup (covered by
-  `TestStartIntranetStopWaitsForAnOpenInProgress`,
+  for the dial loop to end, with a dial in progress, and for every worker it
+  started to finish, its link interrupted; upstream's returns a bare
+  cancellation, so `Close` returned while an admitted dial or a carrier's
+  shutdown still ran (covered by
+  `TestStartIntranetStopWaitsForAnOpenInProgress` and
+  `TestStartIntranetStopWaitsForItsWorkers`,
   `proxy/vless/reverse/intranet_stop_test.go`).
   Cancellation stops the dial loop, cancels pending dials and interrupts
   established connections through `context.AfterFunc` in
