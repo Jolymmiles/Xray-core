@@ -368,7 +368,9 @@ guard it.
   counters it registered (`getStatCounter` in
   `app/proxyman/outbound/handler.go`), as the fork's handler did before the
   check moved into the outbounds, unless a handler built with the same tag
-  meanwhile took them, and closes the proxy it built; upstream leaves the
+  meanwhile took them and was accepted, and closes the proxy it built; the
+  claims that track this end with construction
+  (`TestCounterClaimsEndWithConstruction`); upstream leaves the
   counters, and a failed SMUX client left the proxy open
   (`TestNewHandlerRejectedRegistersNoCounters`,
   `app/proxyman/outbound/handler_counters_test.go`;

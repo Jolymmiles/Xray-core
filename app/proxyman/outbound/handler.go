@@ -28,39 +28,47 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// counterClaims counts, per stats manager and counter name, the outbound
-// handlers that use the counter: those being built and those accepted. A
-// rejected handler unregisters a counter only when it registered it and no
-// other handler claims it, also one built with the same tag meanwhile
+// counterClaims tracks, per stats manager and counter name, the outbound
+// handlers being built that use the counter. When the last of them is done
+// the entry goes, so it holds no manager past construction; the counter is
+// unregistered then only if those handlers created it and none of them was
+// accepted, also when several with one tag were built at once
 // (docs/FORK.md).
 var counterClaims = struct {
 	sync.Mutex
-	count map[counterClaim]int
-}{count: make(map[counterClaim]int)}
+	entries map[counterClaim]*counterClaimEntry
+}{entries: make(map[counterClaim]*counterClaimEntry)}
 
 type counterClaim struct {
 	stats *stats.Instance
 	name  string
 }
 
+type counterClaimEntry struct {
+	building int
+	created  bool // the counter did not exist when the first claim began
+	accepted bool
+}
+
 // getStatCounter returns the handler's traffic counters and a function that
-// a rejected handler calls to give them up.
-func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter, func()) {
+// the handler calls once it is accepted (true) or rejected (false).
+func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter, func(accepted bool)) {
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
-	type claimed struct {
-		claim      counterClaim
-		registered bool
-	}
-	var claims []claimed
+	var claims []counterClaim
 	counterClaims.Lock()
 	counter := func(name string) stats.Counter {
 		existed := statsManager.GetCounter(name) != nil
 		c, _ := statsManager.GetOrRegisterCounter(name)
 		if c != nil {
 			claim := counterClaim{statsManager, name}
-			counterClaims.count[claim]++
-			claims = append(claims, claimed{claim, !existed})
+			entry := counterClaims.entries[claim]
+			if entry == nil {
+				entry = &counterClaimEntry{created: !existed}
+				counterClaims.entries[claim] = entry
+			}
+			entry.building++
+			claims = append(claims, claim)
 		}
 		return c
 	}
@@ -77,17 +85,19 @@ func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance
 	}
 	counterClaims.Unlock()
 
-	return uplinkCounter, downlinkCounter, func() {
+	return uplinkCounter, downlinkCounter, func(accepted bool) {
 		counterClaims.Lock()
 		defer counterClaims.Unlock()
-		for _, c := range claims {
-			counterClaims.count[c.claim]--
-			if counterClaims.count[c.claim] > 0 {
+		for _, claim := range claims {
+			entry := counterClaims.entries[claim]
+			entry.building--
+			entry.accepted = entry.accepted || accepted
+			if entry.building > 0 {
 				continue
 			}
-			delete(counterClaims.count, c.claim)
-			if c.registered {
-				_ = c.claim.stats.UnregisterCounter(c.claim.name)
+			delete(counterClaims.entries, claim)
+			if entry.created && !entry.accepted {
+				_ = claim.stats.UnregisterCounter(claim.name)
 			}
 		}
 	}
@@ -135,14 +145,10 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 		}
 	}
 
-	var releaseCounters func()
-	h.uplinkCounter, h.downlinkCounter, releaseCounters = getStatCounter(deps.Policy, deps.Stats, config.Tag)
+	var settleCounters func(accepted bool)
+	h.uplinkCounter, h.downlinkCounter, settleCounters = getStatCounter(deps.Policy, deps.Stats, config.Tag)
 	accepted := false
-	defer func() {
-		if !accepted {
-			releaseCounters()
-		}
-	}()
+	defer func() { settleCounters(accepted) }()
 
 	ctx = session.ContextWithFullHandler(ctx, h)
 	if h.streamSettings != nil {
