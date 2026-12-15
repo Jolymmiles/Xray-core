@@ -953,7 +953,13 @@ guard it.
   VLESS, Trojan and VMess, which also closes the connection itself, and does
   not wire upstream's context there (the VLESS validator is the fork's and
   sets none). Shadowsocks, Shadowsocks 2022, Hysteria, WireGuard and MASQUE
-  take upstream's: their connections end with the context. Hysteria and
+  take upstream's: their connections end with the context. Hysteria
+  authenticates once per QUIC connection, so the fork also closes that
+  connection when its user's context ends, and refuses new TCP streams and
+  UDP sessions on it from the moment `RemoveUser` returns
+  (`transport/internet/hysteria/hub.go`); upstream's left it open and served
+  every new stream (`TestRemoveUserClosesTheUsersQUICConnection`,
+  `proxy/hysteria/remove_user_quic_test.go`). Hysteria and
   WireGuard replace a user whose auth or key is already in use instead of
   refusing it, as a panel sync re-adds its users; the replacement keeps the
   displaced entry's context, where upstream's gets one of its own, so the

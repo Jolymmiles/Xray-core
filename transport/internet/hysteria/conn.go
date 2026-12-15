@@ -318,7 +318,7 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
 	}
 	m.RUnlock()
 
-	if m.addConn == nil {
+	if m.addConn == nil || userRemoved(m.user) {
 		return
 	}
 

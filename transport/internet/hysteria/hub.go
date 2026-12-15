@@ -70,6 +70,17 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 			h.user = user
 
 			conn := h.conn
+			if user != nil {
+				// The connection is authenticated once, so a removal of
+				// its user closes it (docs/FORK.md). The registration ends
+				// with the connection.
+				if a, isAccount := user.Account.(*account.MemoryAccount); isAccount && a.Ctx != nil {
+					stop := context.AfterFunc(a.Ctx, func() {
+						_ = conn.CloseWithError(0, "")
+					})
+					context.AfterFunc(conn.Context(), func() { stop() })
+				}
+			}
 			quicParams := h.quicParams
 			switch quicParams.Congestion {
 			case "reno":
@@ -125,6 +136,12 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 	if err != nil || !h.auth {
 		return false, nil
 	}
+	if userRemoved(h.user) {
+		// The removal closes the connection; until then it opens nothing.
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		return true, nil
+	}
 
 	switch ft {
 	case FrameTypeTCPRequest:
@@ -145,6 +162,16 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 	default:
 		return false, nil
 	}
+}
+
+// userRemoved reports whether user was removed after it authenticated the
+// connection: RemoveUser cancels its account's context.
+func userRemoved(user *protocol.MemoryUser) bool {
+	if user == nil {
+		return false
+	}
+	a, ok := user.Account.(*account.MemoryAccount)
+	return ok && a.Ctx != nil && a.Ctx.Err() != nil
 }
 
 var readStatelessResetKey = func(key []byte) error {
