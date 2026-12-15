@@ -1208,7 +1208,12 @@ guard it.
   their header and that batch, where upstream's return the EOF as an error
   before flushing. `buf.CopyFirstTimeout`, which these clients use, reports
   the end of input apart from its error, so a first write that fails, also
-  with an error wrapping EOF, still fails the request
+  with an error wrapping EOF, still fails the request, and marks another
+  read error as one (`buf.IsReadError`): the clients then flush the request
+  and the data read with the error before they return it, where they left
+  both in the buffer; a buffered writer releases an empty buffer when it
+  flushes (`TestCopyFirstTimeoutMarksAReadError` and
+  `TestBufferedWriterReleasesAnEmptyBufferOnFlush`)
   (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/trojan`,
   `proxy/shadowsocks` and `proxy/vmess/outbound`). The Shadowsocks 2022,
   direct VLESS and HTTP clients read their first payload themselves and

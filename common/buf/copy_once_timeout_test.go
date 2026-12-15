@@ -1,6 +1,7 @@
 package buf_test
 
 import (
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -71,4 +72,44 @@ func TestCopyReleasesAnEmptyBatchReadWithAnError(t *testing.T) {
 	if b.Cap() != 0 {
 		t.Fatalf("Copy kept a buffer of capacity %d, want it released", b.Cap())
 	}
+}
+
+// A buffered writer that allocated its buffer and holds nothing returns the
+// buffer to the pool when it flushes (docs/FORK.md): the Trojan client's
+// header writer did so on a request that ended with an empty first read.
+func TestBufferedWriterReleasesAnEmptyBufferOnFlush(t *testing.T) {
+	w := NewBufferedWriter(&collectWriter{})
+	if _, err := w.Write(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetBuffered(false); err != nil {
+		t.Fatal(err)
+	}
+	if !w.BufferReleasedForTest() {
+		t.Fatal("the empty buffer was kept after the flush")
+	}
+}
+
+// A read error other than EOF comes as a read error, after its batch was
+// written, so that a client tells it from a failed write (docs/FORK.md).
+func TestCopyFirstTimeoutMarksAReadError(t *testing.T) {
+	writer := &collectWriter{}
+	reset := errors.New("reset")
+	ended, err := CopyFirstTimeout(&lastBatchReaderErr{mb: MultiBuffer{FromBytes([]byte("last"))}, err: reset}, writer, time.Second)
+	if ended || !IsReadError(err) || !errors.Is(err, reset) || writer.got != "last" {
+		t.Fatalf("ended=%v err=%v (read error %v) wrote %q", ended, err, IsReadError(err), writer.got)
+	}
+}
+
+type lastBatchReaderErr struct {
+	mb  MultiBuffer
+	err error
+}
+
+func (r *lastBatchReaderErr) ReadMultiBuffer() (MultiBuffer, error) { return nil, r.err }
+
+func (r *lastBatchReaderErr) ReadMultiBufferTimeout(time.Duration) (MultiBuffer, error) {
+	mb := r.mb
+	r.mb = nil
+	return mb, r.err
 }

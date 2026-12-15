@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	n "net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -20,12 +22,16 @@ import (
 
 type lastInput struct {
 	n     int
+	err   error // instead of io.EOF
 	again atomic.Bool
 }
 
 func (r *lastInput) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
 	if r.n != 0 {
 		return buf.MultiBuffer{buf.FromBytes(bytes.Repeat([]byte("x"), r.n))}, nil
+	}
+	if r.err != nil {
+		return buf.MultiBuffer{buf.FromBytes([]byte("last"))}, r.err
 	}
 	return buf.MultiBuffer{buf.FromBytes([]byte("last"))}, io.EOF
 }
@@ -69,7 +75,9 @@ func (c *recordingConn) CloseWrite() error { c.half.Store(true); return nil }
 // fails the request (docs/FORK.md). The client returned the EOF as an error
 // before flushing, and then took a failed write for the end of input.
 func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
-	for _, mode := range []string{"last", "writeEOF"} {
+	// reset: the first read returns the payload with another error, which
+	// the request ends with once the header and payload went out.
+	for _, mode := range []string{"last", "writeEOF", "reset"} {
 		t.Run(mode, func(t *testing.T) {
 			dest := net.TCPDestination(net.LocalHostIP, 80)
 			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
@@ -88,6 +96,9 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 			}
 			c := &recordingConn{Conn: a, data: make(chan []byte, 8), fail: mode == "writeEOF"}
 			r := &lastInput{}
+			if mode == "reset" {
+				r.err = errors.New("reset on input")
+			}
 			if c.fail {
 				r.n = buf.Size
 			}
@@ -140,6 +151,15 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 			b.Close()
 			select {
 			case err := <-done:
+				if mode == "reset" {
+					if err == nil || !strings.Contains(err.Error(), "reset on input") {
+						t.Errorf("Process() = %v, want the read error", err)
+					}
+					if r.again.Load() || c.writes.Load() != want {
+						t.Fatalf("reread=%v writes=%d want=%d", r.again.Load(), c.writes.Load(), want)
+					}
+					return
+				}
 				if err != nil {
 					t.Error(err)
 				}
