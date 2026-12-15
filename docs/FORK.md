@@ -729,7 +729,8 @@ guard it.
   takes a fragmented hello for something else. Since upstream's 57134e75 the
   sniffer refuses a record longer than 16384 bytes or of another TLS version
   and asks for more data while the first record is incomplete, as upstream
-  does; upstream also checks the message type and the handshake version in
+  does; the fork applies the length bound to every record it reassembles
+  (`TestSniffTLSRefusesAnOverlongContinuationRecord`); upstream also checks the message type and the handshake version in
   the first record, which the fork checks on the reassembled message, where
   the first record of a fragmented hello may hold less than its header.
   Covered by `TestSniffTLSClientHelloAcrossRecords`

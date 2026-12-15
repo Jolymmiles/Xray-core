@@ -100,3 +100,18 @@ func TestSniffTLSClientHelloEndsAtItsLastRecord(t *testing.T) {
 		t.Errorf("ClientHello interrupted by another record: SniffTLS() = (%v, %v), want a rejection", header, err)
 	}
 }
+
+// Every record of a reassembled ClientHello is bound to 16384 bytes, as the
+// first one is (docs/FORK.md): a 16385-byte continuation record is not TLS.
+func TestSniffTLSRefusesAnOverlongContinuationRecord(t *testing.T) {
+	record := readTLSCorpus(t, "tls-chrome153.bin")
+	// The first record carries one byte of the message, the second the rest,
+	// padded to one byte over the record limit.
+	data := append([]byte{22, 3, 1, 0, 1}, record[5])
+	data = append(data, 22, 3, 1, 0x40, 0x01) // 16385
+	data = append(data, record[6:]...)
+	data = append(data, make([]byte, 16385-(len(record)-6))...)
+	if header, err := SniffTLS(data); err == nil {
+		t.Fatalf("accepted a 16385-byte continuation record, domain %q", header.Domain())
+	}
+}
