@@ -1214,7 +1214,12 @@ guard it.
   direct VLESS and HTTP clients read their first payload themselves and
   end the same way, without another read
   (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/shadowsocks_2022`
-  and `proxy/http`, `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
+  and `proxy/http`; the Shadowsocks 2022 client also ends on an empty EOF,
+  sends data that a failing first read returned before the error, releases
+  an empty remainder and sends a first buffer longer than `buf.Size` as
+  body data, where upstream's put it in the header, whose 16-bit length
+  wrapped: `TestClientFirstReadEndsTheRequest` and
+  `TestClientSendsALongFirstPayload`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
   `proxy/vless/outbound`), and the dispatcher's sniffing keeps a batch it
   reads with EOF for the outbound instead of dropping it, with the error
   that ended the input, which a read returns with the cached bytes instead
