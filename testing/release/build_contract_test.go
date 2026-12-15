@@ -9,21 +9,21 @@ import (
 	"testing"
 )
 
-// Every shipped or release-tested binary is built with Go 1.27.3. Builds no
+// Every shipped or release-tested binary is built with Go 1.27.5. Builds no
 // longer pass -tags http2legacy (docs/FORK.md): x/net wraps net/http for
 // HTTP/2 since Go 1.27, as in upstream builds, and since v0.60.0 its client
 // shares one pending dial again while a TLS handshake hangs, which the tag
 // was added for (XTLS/Xray-core#6797).
-func TestReleaseBuildsUseGo1273(t *testing.T) {
+func TestReleaseBuildsUseGo1275(t *testing.T) {
 	root := repositoryRoot(t)
 	for _, check := range []struct {
 		path     string
 		required []string
 	}{
-		{"go.mod", []string{"\ngo 1.27.3\n"}},
+		{"go.mod", []string{"\ngo 1.27.5\n"}},
 		{".github/workflows/test.yml", []string{"check-vet:", "run: go vet ./..."}},
-		{".github/docker/Dockerfile", []string{"golang:1.27.3 "}},
-		{".github/docker/Dockerfile.usa", []string{"golang:1.27.3 "}},
+		{".github/docker/Dockerfile", []string{"golang:1.27.5 "}},
+		{".github/docker/Dockerfile.usa", []string{"golang:1.27.5 "}},
 	} {
 		assertFileContains(t, filepath.Join(root, filepath.FromSlash(check.path)), check.required)
 	}

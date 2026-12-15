@@ -282,7 +282,7 @@ guard it.
   a redirect to another host no longer starts a second HTTP/2 session on it,
   which the site rejected. Covered by
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
-- Every shipped and release-tested build uses Go 1.27.3 (`go.mod`) and, as
+- Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and, as
   upstream's do, no `http2legacy` tag: x/net's `http2.Transport` and
   `http2.Server` wrap net/http (the XHTTP client, H2MUX and DoH among them;
   MASQUE uses only x/net's framer). From b98f8a0a until this sync the fork
@@ -312,7 +312,7 @@ guard it.
   Covered by `transport/internet/splithttp/http2_dial_test.go` (one dial while
   a handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
   (the client's SETTINGS) and `testing/release/build_contract_test.go` (Go
-  1.27.3, x/net v0.60.0 or later, no build passes the tag).
+  1.27.5, x/net v0.60.0 or later, no build passes the tag).
 - The XHTTP client bounds its TLS and REALITY handshake to 10 s
   (`handshakeTimeout` in `transport/internet/splithttp/dialer.go`), over
   HTTP/1.1 and HTTP/2; HTTP/3 keeps quic-go's own timeouts. Upstream closed
