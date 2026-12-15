@@ -33,6 +33,9 @@ type carrier struct {
 	// waited for it may release the link's reader (VLESS returns its pooled
 	// body reader to the pool), which an interrupt after that would touch.
 	done chan struct{}
+	// ended makes endSessions run once: a second caller waits until the
+	// first has ended every session.
+	ended sync.Once
 }
 
 func newCarrier(parent context.Context, link buf.Link, idle time.Duration, client bool) *carrier {
@@ -207,6 +210,10 @@ func (c *carrier) shutdown() {
 // work is done: run calls it before it reports what ended the reader, and
 // shutdown, whose interrupt of the link may take its time, after that.
 func (c *carrier) endSessions() {
+	c.ended.Do(c.endSessionsOnce)
+}
+
+func (c *carrier) endSessionsOnce() {
 	c.Lock()
 	c.timer.Stop()
 	c.ready = nil

@@ -387,7 +387,13 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		retry := restart && live && (current == x || current == nil)
 		admitted := live && current == x
 		if restart {
-			s.closeLocked(x, false, false)
+			if live && !retry {
+				// Another flow holds the key now: this binding is not
+				// retried, and its peer is owed an END (docs/FORK.md).
+				s.closeLocked(x, true, true)
+			} else {
+				s.closeLocked(x, false, false)
+			}
 			if retry {
 				x.responseErr = io.ErrClosedPipe
 				x.response = buf.ReleaseMulti(x.response)

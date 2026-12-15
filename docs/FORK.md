@@ -965,7 +965,8 @@ guard it.
   authenticates once per QUIC connection, so the fork also closes that
   connection when its user's context ends, and refuses new TCP streams and
   UDP sessions on it from the moment `RemoveUser` returns
-  (`transport/internet/hysteria/hub.go`); upstream's left it open and served
+  (`transport/internet/hysteria/hub.go`; a stream reads the connection's
+  authentication under the handler's lock, `TestStreamDispatcherReadsTheAuthUnderTheLock`); upstream's left it open and served
   every new stream (`TestRemoveUserClosesTheUsersQUICConnection`,
   `proxy/hysteria/remove_user_quic_test.go`). A Shadowsocks UDP session
   checks its user's context at each packet and ends at the first one after
@@ -1076,13 +1077,17 @@ guard it.
   for a session ID in use neither dispatches nor replaces the session that
   has it, and its payload is skipped; upstream's closes the owner and opens
   the newcomer. A NEW that the dispatcher rejects ends only its own session,
-  with an END that carries the error option; upstream's also cancels the
+  with an END that carries the error option (a clean one when the
+  dispatch closed the session's writer before it failed, as an embedded
+  SMUX service does); upstream's also cancels the
   connection and every other session on it, so one rejected route (or an
   embedded SMUX service error, which the always-on dispatcher forwards) cut
   the user's unrelated streams. The same holds for a fresh XUDP flow, whose
   rejection may remove the flow before `bindXUDP` admits its binding: the
   binding then ends its own session instead of returning an error to the
-  reader. A connection without a user whose inbound has a source opens
+  reader, and so does a rebind whose flow failed while it started when
+  another flow holds the key by then: it is not retried, and it sends its
+  END (`TestXUDPRebindReplacedDuringItsRestartSendsItsEND`). A connection without a user whose inbound has a source opens
   sessions too; upstream reads the missing user's email for the access log
   and panics. Covered by
   `TestRejectedChildEndsOnlyItsOwnSession`
@@ -1093,7 +1098,10 @@ guard it.
   (`fork_userless_source_test.go`). A worker ends its
   sessions before it logs what ended it, also while the interrupt of its
   link takes its time (`carrier.endSessions`, which `run` calls before the
-  report), so a slow log handler does not hold them open. `Close` does not wait for a
+  report), so a slow log handler does not hold them open. `endSessions`
+  runs once; `run` or `shutdown`, whichever calls it second, waits until
+  every session has ended and closed its lease
+  (`TestForkCarrierEndsItsSessionsOnceForBothEnds`). `Close` does not wait for a
   response write stuck on a link it cannot interrupt. Covered by
   `TestForkWorkerIsClosedOnlyAfterItInterruptedItsLink`,
   `TestForkServerWorkerDoneMeansLinkIsFullyReleased`,

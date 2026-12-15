@@ -133,10 +133,14 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if err != nil || !h.auth {
+	// AuthHTTP sets both under the lock, in a handler of another stream.
+	h.Lock()
+	authenticated, user := h.auth, h.user
+	h.Unlock()
+	if err != nil || !authenticated {
 		return false, nil
 	}
-	if userRemoved(h.user) {
+	if userRemoved(user) {
 		// The removal closes the connection; until then it opens nothing.
 		stream.CancelRead(0)
 		stream.CancelWrite(0)
@@ -155,7 +159,7 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			remote:       h.conn.RemoteAddr(),
 			physicalPeer: h.conn.RemoteAddr(),
 
-			user: h.user,
+			user: user,
 			lock: make(chan struct{}, 1),
 		})
 		return true, nil
