@@ -3,6 +3,7 @@ package multiplex
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	stdnet "net"
 	"sync/atomic"
 	"testing"
@@ -139,20 +140,43 @@ func TestForkClientSkipsKeepAlivePadding(t *testing.T) {
 	buf.ReleaseMulti(mb)
 }
 
-// stuckWriter holds every write and ignores interrupts: a VLESS writer whose
-// client stopped reading.
-type stuckWriter struct{ entered chan struct{} }
+// stuckWriter is a VLESS writer whose client stopped reading: it holds its
+// first write, ignoring interrupts, until release closes, and reports when
+// that write returned. The carrier writes from one goroutine.
+type stuckWriter struct {
+	entered, release, returned chan struct{}
+}
 
-func (w stuckWriter) WriteMultiBuffer(buf.MultiBuffer) error {
+func newStuckWriter() stuckWriter {
+	return stuckWriter{entered: make(chan struct{}), release: make(chan struct{}), returned: make(chan struct{})}
+}
+
+func (w stuckWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	select {
+	case <-w.entered:
+		return io.ErrClosedPipe
+	default:
+	}
 	close(w.entered)
-	select {}
+	<-w.release
+	close(w.returned)
+	return io.ErrClosedPipe
 }
 
 // Closing a worker must not wait for a response write stuck on its link: the
 // connection closes only after the worker has finished.
 func TestForkServerWorkerCloseDoesNotWaitForAStuckResponseWrite(t *testing.T) {
 	serverReader, peerWriter := pipe.New(pipe.WithoutSizeLimit())
-	out := stuckWriter{entered: make(chan struct{})}
+	out := newStuckWriter()
+	t.Cleanup(func() {
+		close(out.release)
+		select {
+		case <-out.returned:
+		case <-time.After(5 * time.Second):
+			t.Error("the stuck write did not return after its release")
+		}
+	})
 	worker := NewServerWorker(context.Background(), func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 		go func() { _ = link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("reply"))}) }()
 		return noopDispatch(ctx, dest, link)
