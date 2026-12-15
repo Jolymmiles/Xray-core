@@ -1246,8 +1246,9 @@ guard it.
   wrapped: `TestClientFirstReadEndsTheRequest` and
   `TestClientSendsALongFirstPayload`; the HTTP client likewise returns a
   failing first read's error after sending its data, and releases the read
-  its timeout wrapper leaves pending when the request fails before its copy:
-  `TestClientSettlesItsFirstRead`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
+  its timeout wrapper leaves pending when the request fails before its copy,
+  which owns the wrapper once it starts: `TestClientSettlesItsFirstRead`,
+  `TestClientHandsTheTimeoutWrapperToItsCopy`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
   `proxy/vless/outbound`), and the dispatcher's sniffing keeps a batch it
   reads with EOF for the outbound instead of dropping it, then the error
   that ended the input, which a read returns once the cached bytes are read
