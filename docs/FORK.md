@@ -1056,8 +1056,9 @@ guard it.
   the user's unrelated streams. Covered by
   `TestRejectedChildEndsOnlyItsOwnSession`
   (`proxy/vless/multiplex/fork_rejected_child_test.go`). A worker ends its
-  sessions before it logs what ended it, so
-  a slow log handler does not hold them open. `Close` does not wait for a
+  sessions before it logs what ended it, also while the interrupt of its
+  link takes its time (`carrier.endSessions`, which `run` calls before the
+  report), so a slow log handler does not hold them open. `Close` does not wait for a
   response write stuck on a link it cannot interrupt. Covered by
   `TestForkWorkerIsClosedOnlyAfterItInterruptedItsLink`,
   `TestForkServerWorkerDoneMeansLinkIsFullyReleased`,
@@ -1067,6 +1068,8 @@ guard it.
   `TestForkClientSkipsKeepAlivePadding`
   (`proxy/vless/multiplex/fork_server_test.go`,
   `proxy/vless/multiplex/fork_link_interrupt_test.go`),
+  `TestForkServerEndsItsSessionsBeforeItReportsWhatEndedItsReader`
+  (`proxy/vless/multiplex/fork_server_log_order_test.go`),
   `TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader` and
   `TestForkClientClosesASessionBeforeItReportsItsFailedUpload`
   (`proxy/vless/multiplex/fork_client_lifecycle_test.go`), and

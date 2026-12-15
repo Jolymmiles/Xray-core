@@ -199,6 +199,14 @@ func (c *carrier) Close() error {
 func (c *carrier) shutdown() {
 	defer close(c.done)
 	common.Interrupt(c.link.Reader)
+	c.endSessions()
+	common.Interrupt(c.link.Writer)
+}
+
+// endSessions ends every session of a cancelled carrier. It runs once its
+// work is done: run calls it before it reports what ended the reader, and
+// shutdown, whose interrupt of the link may take its time, after that.
+func (c *carrier) endSessions() {
 	c.Lock()
 	c.timer.Stop()
 	c.ready = nil
@@ -209,7 +217,6 @@ func (c *carrier) shutdown() {
 	for _, s := range sessions {
 		s.abort()
 	}
-	common.Interrupt(c.link.Writer)
 }
 
 func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader, accept func(context.Context, *FrameMetadata, *buf.BufferedReader) error) error {
@@ -254,8 +261,11 @@ func (c *carrier) run(ctx context.Context, accept func(context.Context, *FrameMe
 	var err error
 	defer func() {
 		// The sessions end before the report: a log handler takes its time
-		// and must not hold them open (docs/FORK.md).
+		// and must not hold them open (docs/FORK.md). The shutdown that the
+		// cancel starts runs in its own goroutine, after the link's
+		// interrupt, so run ends them itself.
 		c.cancel(err)
+		c.endSessions()
 		if err != nil {
 			errors.LogInfoInner(ctx, err, "failed to process multiplex frame")
 		}
