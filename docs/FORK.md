@@ -358,7 +358,13 @@ guard it.
   config, from JSON and from protobuf or the HandlerService API alike
   (`Multiplex.ValidateConfig`, which the VLESS and VMess outbounds call);
   upstream takes it and admits sessions until the IDs run out. A negative
-  value fails in both. A client carrier that has admitted its budget closes
+  value fails in both. A handler that `NewHandler` rejects this way, or for
+  any other reason after it registered its traffic counters, unregisters the
+  counters it registered (`getStatCounter` in
+  `app/proxyman/outbound/handler.go`), as the fork's handler did before the
+  check moved into the outbounds; upstream leaves them
+  (`TestNewHandlerRejectedRegistersNoCounters`,
+  `app/proxyman/outbound/handler_counters_test.go`). A client carrier that has admitted its budget closes
   once its last session and the ENDs it owes are gone (`retireIfSpentLocked`
   in `proxy/vless/multiplex/carrier.go`), where upstream's waits for its idle
   timer, 16 to 32 s, before a new session opens another. Covered by

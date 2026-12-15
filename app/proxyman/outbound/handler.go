@@ -27,26 +27,38 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter) {
+// getStatCounter returns the handler's traffic counters and a function that
+// unregisters those this call registered, for a handler that is rejected
+// after them (docs/FORK.md).
+func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter, func()) {
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
+	var registered []string
+	counter := func(name string) stats.Counter {
+		existed := statsManager.GetCounter(name) != nil
+		c, _ := statsManager.GetOrRegisterCounter(name)
+		if c != nil && !existed {
+			registered = append(registered, name)
+		}
+		return c
+	}
 
 	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundUplink {
-		name := "outbound>>>" + tag + ">>>traffic>>>uplink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
+		if c := counter("outbound>>>" + tag + ">>>traffic>>>uplink"); c != nil {
 			uplinkCounter = c
 		}
 	}
 	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundDownlink {
-		name := "outbound>>>" + tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
+		if c := counter("outbound>>>" + tag + ">>>traffic>>>downlink"); c != nil {
 			downlinkCounter = c
 		}
 	}
 
-	return uplinkCounter, downlinkCounter
+	return uplinkCounter, downlinkCounter, func() {
+		for _, name := range registered {
+			_ = statsManager.UnregisterCounter(name)
+		}
+	}
 }
 
 // Handler implements outbound.Handler.
@@ -88,7 +100,14 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 		}
 	}
 
-	h.uplinkCounter, h.downlinkCounter = getStatCounter(deps.Policy, deps.Stats, config.Tag)
+	var releaseCounters func()
+	h.uplinkCounter, h.downlinkCounter, releaseCounters = getStatCounter(deps.Policy, deps.Stats, config.Tag)
+	accepted := false
+	defer func() {
+		if !accepted {
+			releaseCounters()
+		}
+	}()
 
 	ctx = session.ContextWithFullHandler(ctx, h)
 	if h.streamSettings != nil {
@@ -133,6 +152,7 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 
 	h.proxy = proxyHandler
 	h.proxyConfig = proxyConfig
+	accepted = true
 	return h, nil
 }
 
