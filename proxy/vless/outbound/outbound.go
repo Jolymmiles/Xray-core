@@ -78,8 +78,18 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			return nil, err
 		}
 	}
+	network := ""
+	if settings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
+		network = settings.ProtocolName
+	}
+	// XDRIVE multiplexes every client connection, also when a protobuf config
+	// or a HandlerService call names no multiplex (docs/FORK.md).
+	xdrivePool := network == "xdrive" && a.Reverse == nil
+	if xdrivePool && config.Multiplex.GetXudpProxyUDP443() == "skip" {
+		return nil, errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
+	}
 	dialer, _ := session.FullHandlerFromContext(ctx).(internet.Dialer)
-	if dialer == nil && (a.Reverse != nil || config.Multiplex != nil) {
+	if dialer == nil && (a.Reverse != nil || config.Multiplex != nil || xdrivePool) {
 		return nil, errors.New("VLESS Reverse or multiplex requires an outbound dialer")
 	}
 
@@ -133,13 +143,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			})
 	}
 
-	network := ""
-	if settings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
-		network = settings.ProtocolName
-	}
-	// XDRIVE multiplexes every client connection, also when a protobuf config
-	// or a HandlerService call names no multiplex (docs/FORK.md).
-	if config.Multiplex != nil || (network == "xdrive" && a.Reverse == nil) {
+	if config.Multiplex != nil || xdrivePool {
 		m := config.Multiplex
 		if m == nil {
 			m = &vless.Multiplex{}

@@ -367,9 +367,15 @@ guard it.
   any other reason after it registered its traffic counters, unregisters the
   counters it registered (`getStatCounter` in
   `app/proxyman/outbound/handler.go`), as the fork's handler did before the
-  check moved into the outbounds; upstream leaves them
+  check moved into the outbounds, unless a handler built with the same tag
+  meanwhile took them, and closes the proxy it built; upstream leaves the
+  counters, and a failed SMUX client left the proxy open
   (`TestNewHandlerRejectedRegistersNoCounters`,
-  `app/proxyman/outbound/handler_counters_test.go`). A client carrier that has admitted its budget closes
+  `app/proxyman/outbound/handler_counters_test.go`;
+  `TestNewHandlerRejectedKeepsACounterAnotherHandlerTook`,
+  `TestNewHandlerClosesTheProxyItRejects` and
+  `TestNewHandlerRefusesSMuxNextToTheXDrivePool`,
+  `app/proxyman/outbound/handler_rejection_test.go`). A client carrier that has admitted its budget closes
   once its last session and the ENDs it owes are gone (`retireIfSpentLocked`
   in `proxy/vless/multiplex/carrier.go`), where upstream's waits for its idle
   timer, 16 to 32 s, before a new session opens another. Covered by
@@ -1330,7 +1336,8 @@ guard it.
   XDRIVE adds, from JSON and in `NewHandler`, where upstream checks before
   the pool exists. A protobuf config or a HandlerService call without a
   multiplex gets the pool too (`proxy/vless/outbound/outbound.go`), where
-  upstream's dials without multiplexing. Covered by
+  upstream's dials without multiplexing; that path also needs the
+  handler's dialer and refuses `"skip"`. Covered by
   `TestXDriveChecksItsEffectiveMultiplex` (`infra/conf/xdrive_multiplex_test.go`)
   and `TestNewGivesXDriveAPoolWithoutAMultiplexConfig`
   (`proxy/vless/outbound/multiplex_config_test.go`).

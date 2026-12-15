@@ -6,6 +6,7 @@ import (
 	goerrors "errors"
 	"io"
 	"math/big"
+	"sync"
 
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
@@ -27,18 +28,39 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// counterClaims counts, per stats manager and counter name, the outbound
+// handlers that use the counter: those being built and those accepted. A
+// rejected handler unregisters a counter only when it registered it and no
+// other handler claims it, also one built with the same tag meanwhile
+// (docs/FORK.md).
+var counterClaims = struct {
+	sync.Mutex
+	count map[counterClaim]int
+}{count: make(map[counterClaim]int)}
+
+type counterClaim struct {
+	stats *stats.Instance
+	name  string
+}
+
 // getStatCounter returns the handler's traffic counters and a function that
-// unregisters those this call registered, for a handler that is rejected
-// after them (docs/FORK.md).
+// a rejected handler calls to give them up.
 func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter, func()) {
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
-	var registered []string
+	type claimed struct {
+		claim      counterClaim
+		registered bool
+	}
+	var claims []claimed
+	counterClaims.Lock()
 	counter := func(name string) stats.Counter {
 		existed := statsManager.GetCounter(name) != nil
 		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil && !existed {
-			registered = append(registered, name)
+		if c != nil {
+			claim := counterClaim{statsManager, name}
+			counterClaims.count[claim]++
+			claims = append(claims, claimed{claim, !existed})
 		}
 		return c
 	}
@@ -53,10 +75,20 @@ func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance
 			downlinkCounter = c
 		}
 	}
+	counterClaims.Unlock()
 
 	return uplinkCounter, downlinkCounter, func() {
-		for _, name := range registered {
-			_ = statsManager.UnregisterCounter(name)
+		counterClaims.Lock()
+		defer counterClaims.Unlock()
+		for _, c := range claims {
+			counterClaims.count[c.claim]--
+			if counterClaims.count[c.claim] > 0 {
+				continue
+			}
+			delete(counterClaims.count, c.claim)
+			if c.registered {
+				_ = c.claim.stats.UnregisterCounter(c.claim.name)
+			}
 		}
 	}
 }
@@ -150,7 +182,9 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 				Brutal:           brutal,
 			})
 			if err != nil {
-				return nil, errors.New("failed to create SMUX client").Base(err)
+				// The proxy is not handed over: close it, as the conflict
+				// above does; a VLESS reverse has started dialing.
+				return nil, errors.New("failed to create SMUX client").Base(errors.New(err).Base(common.Close(proxyHandler)))
 			}
 		}
 	}
