@@ -1245,8 +1245,9 @@ guard it.
     by `TestForkServerWorkerDoneMeansLinkIsFullyReleased`.
   - `TestLegacyMuxPresenceDoesNotActivateFailedDispatch` assumed synchronous
     dispatch before activation. The worker now activates the lease on
-    admission, then dispatches asynchronously. A dispatch error cancels the
-    carrier and ends the flow, releasing the lease.
+    admission, then dispatches asynchronously. A dispatch error ends only
+    that session and its flow, which releases the lease; the carrier stays
+    up (`TestRejectedChildEndsOnlyItsOwnSession`).
   - `TestLegacyMuxPresenceOwnsOnlyPublishedDataSessions` is covered for TCP
     and UDP by `TestForkPlainSessionsCountTheirUserWhileTheyLast`, which
     checks external presence and lease release while the carrier stays open.

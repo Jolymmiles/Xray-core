@@ -28,15 +28,18 @@ func TestNewHandlerRefusesAnEnabledLegacyMultiplexSender(t *testing.T) {
 		Address: net.NewIPOrDomain(net.LocalHostIP), Port: 443,
 		User: &protocol.User{Account: serial.ToTypedMessage(&vless.Account{Id: id.String()})},
 	}})
-	newHandler := func(field4 []byte) error {
+	newSender := func(value []byte) error {
 		sender := serial.ToTypedMessage(&proxyman.SenderConfig{})
-		sender.Value = append([]byte{0x22, byte(len(field4))}, field4...)
+		sender.Value = value
 		h, err := NewHandler(t.Context(), &core.OutboundHandlerConfig{SenderSettings: sender, ProxySettings: settings},
 			proxy.Dependencies{Policy: &policy.Instance{}}, core.NewOutboundProxy)
 		if h != nil {
 			_ = h.Close()
 		}
 		return err
+	}
+	newHandler := func(field4 []byte) error {
+		return newSender(append([]byte{0x22, byte(len(field4))}, field4...))
 	}
 	// enabled=true, concurrency=4, maxReuseTimes (field 30)=16, as f145e427
 	// wrote it.
@@ -50,5 +53,13 @@ func TestNewHandlerRefusesAnEnabledLegacyMultiplexSender(t *testing.T) {
 	// No enabled field at all: proto3 omits false.
 	if err := newHandler([]byte{16, 4}); err != nil {
 		t.Fatalf("a legacy multiplex sender without enabled: %v", err)
+	}
+	// The field twice merges as one message: a later explicit false wins,
+	// and a later occurrence without enabled keeps an earlier true.
+	if err := newSender([]byte{0x22, 2, 8, 1, 0x22, 2, 8, 0}); err != nil {
+		t.Fatalf("a legacy multiplex sender disabled by its last occurrence: %v", err)
+	}
+	if err := newSender([]byte{0x22, 2, 8, 1, 0x22, 2, 16, 4}); err == nil {
+		t.Fatal("a legacy multiplex sender enabled by its first occurrence was accepted")
 	}
 }

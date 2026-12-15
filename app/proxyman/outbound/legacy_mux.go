@@ -35,11 +35,16 @@ func checkLegacyMultiplex(sender *proxyman.SenderConfig) error {
 				return errors.New("invalid legacy multiplex settings").Base(protowire.ParseError(m))
 			}
 			found = true
-			on, err := legacyMultiplexIsEnabled(value)
+			// Occurrences of the field merge as one message: an enabled
+			// that a later one sets replaces an earlier one, and one it
+			// omits keeps it.
+			on, set, err := legacyMultiplexIsEnabled(value)
 			if err != nil {
 				return err
 			}
-			enabled = enabled || on
+			if set {
+				enabled = on
+			}
 			unknown = unknown[m:]
 			continue
 		}
@@ -58,29 +63,30 @@ func checkLegacyMultiplex(sender *proxyman.SenderConfig) error {
 	return nil
 }
 
-func legacyMultiplexIsEnabled(message []byte) (bool, error) {
-	enabled := false
+// legacyMultiplexIsEnabled returns the enabled field of one encoded
+// MultiplexingConfig and whether the message sets it.
+func legacyMultiplexIsEnabled(message []byte) (enabled, set bool, err error) {
 	for len(message) > 0 {
 		number, kind, n := protowire.ConsumeTag(message)
 		if n < 0 {
-			return false, errors.New("invalid legacy multiplex settings").Base(protowire.ParseError(n))
+			return false, false, errors.New("invalid legacy multiplex settings").Base(protowire.ParseError(n))
 		}
 		message = message[n:]
 		if number == legacyMultiplexEnabled && kind == protowire.VarintType {
 			value, m := protowire.ConsumeVarint(message)
 			if m < 0 {
-				return false, errors.New("invalid legacy multiplex settings").Base(protowire.ParseError(m))
+				return false, false, errors.New("invalid legacy multiplex settings").Base(protowire.ParseError(m))
 			}
 			// The last value wins, as protobuf decodes a repeated scalar.
-			enabled = value != 0
+			enabled, set = value != 0, true
 			message = message[m:]
 			continue
 		}
 		m := protowire.ConsumeFieldValue(number, kind, message)
 		if m < 0 {
-			return false, errors.New("invalid legacy multiplex settings").Base(protowire.ParseError(m))
+			return false, false, errors.New("invalid legacy multiplex settings").Base(protowire.ParseError(m))
 		}
 		message = message[m:]
 	}
-	return enabled, nil
+	return enabled, set, nil
 }
