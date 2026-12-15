@@ -894,7 +894,12 @@ guard it.
   when ported. Removal closes the handler's SMUX sessions. For VLESS reverse,
   the fork now uses upstream's `reverse.StartIntranet` in
   `proxy/vless/reverse/intranet.go`. The outbound's `Close` calls the returned
-  cancellation function (`h.closeReverse`) without waiting for bridges.
+  stop function (`h.closeReverse`), which in the fork cancels and then waits
+  for the dial loop to end, with a dial in progress, and closes its
+  carriers' workers; upstream's returns a bare cancellation, so `Close`
+  returned while an admitted dial still owned its cleanup (covered by
+  `TestStartIntranetStopWaitsForAnOpenInProgress`,
+  `proxy/vless/reverse/intranet_stop_test.go`).
   Cancellation stops the dial loop, cancels pending dials and interrupts
   established connections through `context.AfterFunc` in
   `proxy/vless/outbound/outbound.go`. The old `TestReverseStartRejectsAfterClose`

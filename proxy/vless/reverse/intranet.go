@@ -14,15 +14,25 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// StartIntranet maintains Reverse carriers until the returned cancellation function is called.
+// StartIntranet maintains Reverse carriers until the returned stop function is called.
 // The opener derives each physical connection's context from the supplied context.
+// Stop returns once the loop has ended, with an open in progress, and has
+// closed its carriers' workers; upstream returns a bare cancellation
+// (docs/FORK.md).
 func StartIntranet(ctx context.Context, dispatch func(context.Context, net.Destination, *buf.Link) error, open func(context.Context) (context.Context, *buf.Link, error)) func() {
 	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		const interval = 2 * time.Second
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
 		var workers []*intranetWorker
+		defer func() {
+			for _, w := range workers {
+				w.worker.Close()
+			}
+		}()
 		for ; ; timer.Reset(interval) {
 			select {
 			case <-ctx.Done():
@@ -55,7 +65,10 @@ func StartIntranet(ctx context.Context, dispatch func(context.Context, net.Desti
 			workers = append(workers, w)
 		}
 	}()
-	return cancel
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 type intranetWorker struct {
