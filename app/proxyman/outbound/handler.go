@@ -125,7 +125,9 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 	if h.senderSettings != nil && h.senderSettings.SmuxSettings != nil {
 		config := h.senderSettings.SmuxSettings
 		if config.Enabled {
-			if m, ok := proxyConfig.(interface{ GetMultiplex() *vless.Multiplex }); ok && m.GetMultiplex() != nil {
+			m, ok := proxyConfig.(interface{ GetMultiplex() *vless.Multiplex })
+			xdrive := h.streamSettings != nil && h.streamSettings.ProtocolName == "xdrive"
+			if ok && (m.GetMultiplex().HasPool() || xdrive) {
 				return nil, errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`).Base(common.Close(proxyHandler))
 			}
 			var brutal singmux.BrutalOptions

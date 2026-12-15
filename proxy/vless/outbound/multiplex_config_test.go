@@ -8,8 +8,10 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // A protobuf config or a HandlerService call skips the JSON checks, so the
@@ -33,5 +35,26 @@ func TestNewRefusesAReuseBudgetAboveTheSessionIDs(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "multiplex") || strings.Contains(err.Error(), "dialer") {
 			t.Errorf("New(%v) = %v, want the multiplex settings refused", multiplex, err)
 		}
+	}
+}
+
+// An XDRIVE outbound multiplexes every connection, also when a protobuf
+// config or a HandlerService call names no multiplex, which the JSON loader
+// would have added (docs/FORK.md).
+func TestNewGivesXDriveAPoolWithoutAMultiplexConfig(t *testing.T) {
+	v := newTestInstance(t, nil, nil, nil)
+	id := uuid.New()
+	ctx := session.ContextWithStreamSettings(v.handlerContext(), &internet.MemoryStreamConfig{ProtocolName: "xdrive"})
+	h, err := New(ctx, &Config{Vnext: &protocol.ServerEndpoint{
+		Address: net.NewIPOrDomain(net.LocalHostIP),
+		Port:    443,
+		User:    &protocol.User{Account: serial.ToTypedMessage(&vless.Account{Id: id.String()})},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if h.multiplex == nil {
+		t.Fatal("an XDRIVE outbound without a multiplex config opened no pool")
 	}
 }

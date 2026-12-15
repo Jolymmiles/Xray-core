@@ -1278,6 +1278,19 @@ guard it.
   the delay while a reader was still retrying. The delay is now a constant
   in both trees. `TestTemplateBackoffIsTakenAtBuild` was dropped with the old
   template tests and has no replacement.
+- XDRIVE puts native multiplex on every non-reverse VLESS client connection,
+  and the fork checks the config it ends up with. A `settings.multiplex`
+  block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool
+  of 128 to it, so `"allow"` stays allowed and `"skip"` fails as it does
+  with a pool size; upstream drops a block without a pool size before
+  XDRIVE adds its pool, losing the policy. `smux` fails next to the pool
+  XDRIVE adds, from JSON and in `NewHandler`, where upstream checks before
+  the pool exists. A protobuf config or a HandlerService call without a
+  multiplex gets the pool too (`proxy/vless/outbound/outbound.go`), where
+  upstream's dials without multiplexing. Covered by
+  `TestXDriveChecksItsEffectiveMultiplex` (`infra/conf/xdrive_multiplex_test.go`)
+  and `TestNewGivesXDriveAPoolWithoutAMultiplexConfig`
+  (`proxy/vless/outbound/multiplex_config_test.go`).
 - Upstream removed the feature registry (78275015): core builds every
   component from fixed tables (`core/creators.go`, `core/transports.go`) and
   hands proxies their dependencies in `proxy.Dependencies`. The fork follows

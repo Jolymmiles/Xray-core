@@ -477,7 +477,10 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortLis
 		// Reverse opens its own multiplexed connection.
 		if account.Reverse == nil {
 			if c.Multiplex == nil {
-				c.Multiplex = &vless.Multiplex{MaxInnerConns: 128}
+				c.Multiplex = &vless.Multiplex{}
+			}
+			if c.Multiplex.MaxInnerConns == 0 {
+				c.Multiplex.MaxInnerConns = 128
 			}
 			if c.Multiplex.XudpProxyUDP443 == "skip" {
 				return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
@@ -590,10 +593,6 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 	if err != nil {
 		return nil, errors.New("failed to build outbound handler for protocol ", c.Protocol).Base(err)
 	}
-	if m, ok := ts.(interface{ GetMultiplex() *vless.Multiplex }); ok && m.GetMultiplex() != nil &&
-		c.SMuxSettings != nil && c.SMuxSettings.Enabled {
-		return nil, errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`)
-	}
 	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "splithttp" {
 		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.MaxInnerConns != 0 {
 			errors.LogWarning(context.Background(), `ATTENTION: Using VLESS Multiplex over XHTTP XMUX`)
@@ -601,6 +600,11 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 	}
 	if err := validateXDrive(ts, senderSettings.StreamSettings, nil); err != nil {
 		return nil, err
+	}
+	// After validateXDrive, which adds XDRIVE's pool.
+	if m, ok := ts.(interface{ GetMultiplex() *vless.Multiplex }); ok && m.GetMultiplex().HasPool() &&
+		c.SMuxSettings != nil && c.SMuxSettings.Enabled {
+		return nil, errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`)
 	}
 	if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {
 		return nil, err

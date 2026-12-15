@@ -133,12 +133,18 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			})
 	}
 
-	if config.Multiplex != nil {
-		network := ""
-		if settings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
-			network = settings.ProtocolName
+	network := ""
+	if settings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
+		network = settings.ProtocolName
+	}
+	// XDRIVE multiplexes every client connection, also when a protobuf config
+	// or a HandlerService call names no multiplex (docs/FORK.md).
+	if config.Multiplex != nil || (network == "xdrive" && a.Reverse == nil) {
+		m := config.Multiplex
+		if m == nil {
+			m = &vless.Multiplex{}
 		}
-		handler.multiplex = multiplex.NewClient(handler.ctx, config.Multiplex, network,
+		handler.multiplex = multiplex.NewClient(handler.ctx, m, network,
 			func(ctx context.Context) (context.Context, *buf.Link, error) {
 				return handler.process(ctx, nil, dialer, protocol.RequestCommandMux)
 			})

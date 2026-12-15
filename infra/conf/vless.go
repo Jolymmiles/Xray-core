@@ -220,13 +220,23 @@ func (c *MultiplexConfig) Build() (*vless.Multiplex, error) {
 	if udp443 == "" {
 		udp443 = "reject"
 	}
-	return (&vless.Multiplex{
+	m := &vless.Multiplex{
 		MaxInnerConns:     int32(c.MaxInnerConns),
 		XudpMaxInnerConns: int32(c.XudpMaxInnerConns),
 		XudpProxyUDP443:   udp443,
 		MaxReuseTimes:     c.MaxReuseTimes,
 		XudpMaxReuseTimes: c.XudpMaxReuseTimes,
-	}).NormalizeConfig()
+	}
+	if c.MaxInnerConns == 0 && c.XudpMaxInnerConns == 0 && c.XudpProxyUDP443 != "" {
+		// A block with a UDP/443 policy and no pool size is kept: XDRIVE
+		// adds a pool to it, and the policy applies there (docs/FORK.md).
+		// Elsewhere it opens no pool.
+		if err := m.ValidateConfig(); err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	return m.NormalizeConfig()
 }
 
 type VLessOutboundConfig struct {
