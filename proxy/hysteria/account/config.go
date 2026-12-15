@@ -128,30 +128,41 @@ func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 	return
 }
 
+// DelByEmail removes every user with email and cancels their connections.
+// Add accepts one email under several auths; a removal that took only the
+// one the email index held left the others authenticating (docs/FORK.md).
 func (v *Validator) DelByEmail(email string) (err error) {
 	v.mu.Lock()
-	warmed := v.snapshot.Load() != nil
-	if user := v.GetByEmail(email); user != nil {
+	defer v.mu.Unlock()
+	var removed []*protocol.MemoryUser
+	v.users.Range(func(key, value any) bool {
+		if user := value.(*protocol.MemoryUser); user.Email == email {
+			removed = append(removed, user)
+		}
+		return true
+	})
+	if len(removed) == 0 {
+		return
+	}
+	for _, user := range removed {
 		a := user.Account.(*MemoryAccount)
-		auth := a.Auth
-		if _, loaded := v.users.LoadAndDelete(auth); loaded {
+		if _, loaded := v.users.LoadAndDelete(a.Auth); loaded {
 			v.count.Add(-1)
 		}
-		v.emails.CompareAndDelete(user.Email, user)
-		if id, ok := parseAuthUUID(auth); ok {
+		if id, ok := parseAuthUUID(a.Auth); ok {
 			id[6] = 0
 			id[7] = 0
-			v.ids.Delete(id)
-		}
-		generation := v.generation.Add(1)
-		if warmed {
-			v.rebuildSnapshotLocked(generation)
+			v.ids.CompareAndDelete(id, user)
 		}
 		if a.Cancel != nil {
 			a.Cancel()
 		}
 	}
-	v.mu.Unlock()
+	v.emails.Delete(email)
+	generation := v.generation.Add(1)
+	if v.snapshot.Load() != nil {
+		v.rebuildSnapshotLocked(generation)
+	}
 	return
 }
 

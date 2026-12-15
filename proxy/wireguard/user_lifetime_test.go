@@ -47,3 +47,34 @@ func TestAddUserUpdateSharesTheRemovalLifetime(t *testing.T) {
 		t.Fatalf("after removal displaced=%v current=%v, want both canceled", displacedCtx.Err(), currentCtx.Err())
 	}
 }
+
+// Removing an email removes every peer added under it and ends their
+// connections (docs/FORK.md): the removal took the first peer it found and
+// left the others registered.
+func TestRemoveUserRemovesEveryPeerOfAnEmail(t *testing.T) {
+	s := &Server{
+		ctx:      context.Background(),
+		users:    &utils.TypedSyncMap[[32]byte, *protocol.MemoryUser]{},
+		dev:      authenticatedTestDevice(t, [32]byte{1}, "198.51.100.10:51820", "10.0.0.2/32"),
+		presence: newWireGuardPresence(),
+	}
+	var accounts []*MemoryAccount
+	for i, ip := range []string{"10.0.0.7/32", "10.0.0.8/32"} {
+		a := &MemoryAccount{Pub: [32]byte{byte(7 + i)}, AllowedIPs: []netip.Prefix{netip.MustParsePrefix(ip)}}
+		if err := s.AddUser(context.Background(), &protocol.MemoryUser{Email: "same@example.test", Account: a}); err != nil {
+			t.Fatal(err)
+		}
+		accounts = append(accounts, a)
+	}
+	if err := s.RemoveUser(context.Background(), "same@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if u := s.GetUser(context.Background(), "same@example.test"); u != nil {
+		t.Fatal("a peer of the removed email is still registered")
+	}
+	for i, a := range accounts {
+		if a.Ctx.Err() == nil {
+			t.Fatalf("peer %d of the removed email was not canceled", i)
+		}
+	}
+}

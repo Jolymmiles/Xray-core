@@ -190,8 +190,16 @@ func (s *Server) RemoveUser(ctx context.Context, email string) error {
 	if s.dev == nil {
 		return errors.New("too early")
 	}
-	if user := s.GetUser(ctx, email); user != nil {
-		peer := user.Account.(*MemoryAccount)
+	// AddUser accepts one email under several keys: every peer of the email
+	// goes, where upstream removes the first one it finds (docs/FORK.md).
+	var peers []*MemoryAccount
+	s.users.Range(func(_ [32]byte, user *protocol.MemoryUser) bool {
+		if user.Email == email {
+			peers = append(peers, user.Account.(*MemoryAccount))
+		}
+		return true
+	})
+	for _, peer := range peers {
 		err := s.dev.IpcSet("public_key=" + hex.EncodeToString(peer.Pub[:]) + "\nremove=true\n")
 		if err != nil {
 			return err

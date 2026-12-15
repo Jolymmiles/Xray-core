@@ -39,3 +39,31 @@ func TestValidatorReplacementSharesTheRemovalLifetime(t *testing.T) {
 		}
 	}
 }
+
+// Removing an email removes every auth added under it, and ends their
+// connections (docs/FORK.md): the removal took only the auth the email index
+// held, and the others kept authenticating.
+func TestValidatorRemovesEveryAuthOfAnEmail(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		v := NewValidator()
+		first := &MemoryAccount{Auth: "first"}
+		second := &MemoryAccount{Auth: "second"}
+		for _, a := range []*MemoryAccount{first, second} {
+			if err := v.Add(&protocol.MemoryUser{Email: "u@example.test", Account: a}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if warm {
+			v.Warmup()
+		}
+		if err := v.DelByEmail("u@example.test"); err != nil {
+			t.Fatal(err)
+		}
+		if v.Get("first") != nil || v.Get("second") != nil || v.GetCount() != 0 {
+			t.Fatalf("warm=%v: after removal first=%v second=%v count=%d", warm, v.Get("first") != nil, v.Get("second") != nil, v.GetCount())
+		}
+		if first.Ctx.Err() == nil || second.Ctx.Err() == nil {
+			t.Fatalf("warm=%v: after removal first=%v second=%v, want both canceled", warm, first.Ctx.Err(), second.Ctx.Err())
+		}
+	}
+}

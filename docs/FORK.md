@@ -970,7 +970,12 @@ guard it.
   WireGuard replace a user whose auth or key is already in use instead of
   refusing it, as a panel sync re-adds its users; the replacement keeps the
   displaced entry's context, where upstream's gets one of its own, so the
-  displaced entry's connections kept running after a later removal.
+  displaced entry's connections kept running after a later removal. Both
+  also accept one email under several auths or keys, as upstream's do, and
+  `RemoveUser` removes and cancels every one of them, where upstream's
+  removed the one its email index held, or the first it found, and left
+  the others authenticating (`TestValidatorRemovesEveryAuthOfAnEmail`,
+  `TestRemoveUserRemovesEveryPeerOfAnEmail`).
   Covered by `TestValidatorReplacementSharesTheRemovalLifetime`
   (`proxy/hysteria/account/lifetime_test.go`),
   `TestAddUserUpdateSharesTheRemovalLifetime`
