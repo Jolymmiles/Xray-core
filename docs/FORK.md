@@ -1216,9 +1216,14 @@ guard it.
   (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/shadowsocks_2022`
   and `proxy/http`, `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
   `proxy/vless/outbound`), and the dispatcher's sniffing keeps a batch it
-  reads with EOF for the outbound instead of dropping it
+  reads with EOF for the outbound instead of dropping it, with the error
+  that ended the input, which a read returns with the cached bytes instead
+  of reading past it, and releases an empty batch
   (`TestSniffCacheKeepsABatchReadWithEOF`,
-  `app/dispatcher/sniff_terminal_batch_test.go`) (also
+  `app/dispatcher/sniff_terminal_batch_test.go`;
+  `TestSniffCacheKeepsTheErrorThatEndedTheInput` and
+  `TestSniffCacheReleasesAnEmptyBatch`,
+  `app/dispatcher/sniff_terminal_state_test.go`) (also
   `TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`
   and `TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError`,
   `common/buf/copy_once_timeout_test.go`;

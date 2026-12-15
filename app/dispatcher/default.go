@@ -46,6 +46,10 @@ type cachedReader struct {
 	// datagrams holds the cached buffers the last payload concatenates, each
 	// on its own: the datagrams of a UDP flow.
 	datagrams [][]byte
+	// ended is the error, such as io.EOF, that ended the input during
+	// sniffing; a read returns it with the cache, and then on its own,
+	// instead of reading the input past its end (docs/FORK.md).
+	ended error
 }
 
 func newCachedReader(reader buf.TimeoutReader) *cachedReader {
@@ -56,28 +60,18 @@ func (r *cachedReader) Cache(deadline time.Duration) ([]byte, error) {
 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
 	if err != nil {
 		// A read may return its last batch with the error, such as EOF: it
-		// stays in the cache for the outbound (docs/FORK.md).
-		if mb.IsEmpty() {
-			buf.ReleaseMulti(mb)
-		} else {
-			r.Lock()
-			if r.cache.IsEmpty() {
-				r.cache = mb
-			} else {
-				r.cache, _ = buf.MergeMulti(r.cache, mb)
-			}
-			r.Unlock()
+		// stays in the cache for the outbound, and the error with it
+		// (docs/FORK.md).
+		r.Lock()
+		r.cacheLocked(mb)
+		if err != buf.ErrReadTimeout {
+			r.ended = err
 		}
+		r.Unlock()
 		return nil, err
 	}
 	r.Lock()
-	if !mb.IsEmpty() {
-		if r.cache.IsEmpty() {
-			r.cache = mb
-		} else {
-			r.cache, _ = buf.MergeMulti(r.cache, mb)
-		}
-	}
+	r.cacheLocked(mb)
 	if len(r.cache) == 1 && r.cache[0] != nil {
 		payload := r.cache[0].Bytes()
 		r.Unlock()
@@ -92,6 +86,19 @@ func (r *cachedReader) Cache(deadline time.Duration) ([]byte, error) {
 	r.scratch.Resize(0, int32(n))
 	r.Unlock()
 	return r.scratch.Bytes(), nil
+}
+
+// cacheLocked adds mb to the cache; a batch of empty buffers goes back to
+// the pool.
+func (r *cachedReader) cacheLocked(mb buf.MultiBuffer) {
+	switch {
+	case mb.IsEmpty():
+		buf.ReleaseMulti(mb)
+	case r.cache.IsEmpty():
+		r.cache = mb
+	default:
+		r.cache, _ = buf.MergeMulti(r.cache, mb)
+	}
 }
 
 // Datagrams returns the buffers the payload the last Cache returned
@@ -135,36 +142,40 @@ func (r *cachedReader) holdsMoreThan(payload []byte) bool {
 }
 
 func (r *cachedReader) readInternal() buf.MultiBuffer {
+	mb, _, _ := r.readCached()
+	return mb
+}
+
+// readCached returns the cache and, once the input ended during sniffing,
+// the error that ended it; done reports that either is set.
+func (r *cachedReader) readCached() (mb buf.MultiBuffer, err error, done bool) {
 	r.Lock()
 	defer r.Unlock()
 
 	if r.cache != nil && !r.cache.IsEmpty() {
-		mb := r.cache
+		mb = r.cache
 		r.cache = nil
 		r.datagrams = nil
 		if r.scratch != nil {
 			r.scratch.Release()
 			r.scratch = nil
 		}
-		return mb
+		return mb, r.ended, true
 	}
-
-	return nil
+	return nil, r.ended, r.ended != nil
 }
 
 func (r *cachedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	mb := r.readInternal()
-	if mb != nil {
-		return mb, nil
+	if mb, err, done := r.readCached(); done {
+		return mb, err
 	}
 
 	return r.reader.ReadMultiBuffer()
 }
 
 func (r *cachedReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
-	mb := r.readInternal()
-	if mb != nil {
-		return mb, nil
+	if mb, err, done := r.readCached(); done {
+		return mb, err
 	}
 
 	return r.reader.ReadMultiBufferTimeout(timeout)
