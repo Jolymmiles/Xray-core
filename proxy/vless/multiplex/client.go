@@ -227,14 +227,11 @@ func (c *ClientWorker) TotalConnections() uint32 {
 // has sent its last batch, and the session ends normally without another
 // read (docs/FORK.md).
 func writeFirstPayload(s *Session) (ended bool, err error) {
-	err = buf.CopyOnceTimeout(s.input, s, time.Millisecond*100)
+	ended, err = buf.CopyFirstTimeout(s.input, s, time.Millisecond*100)
 	if err == buf.ErrNotTimeoutReader || err == buf.ErrReadTimeout {
 		return false, s.WriteMultiBuffer(nil)
 	}
-	if errors.Cause(err) == io.EOF {
-		return true, nil
-	}
-	return false, err
+	return ended, err
 }
 
 func fetchInput(ctx context.Context, s *Session) {

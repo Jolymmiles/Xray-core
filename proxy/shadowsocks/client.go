@@ -2,7 +2,6 @@ package shadowsocks
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
@@ -122,14 +121,11 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 				return errors.New("failed to write request").Base(err)
 			}
 
-			ended := false
-			if err = buf.CopyOnceTimeout(link.Reader, bodyWriter, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
-				if errors.Cause(err) != io.EOF {
-					return errors.New("failed to write A request payload").Base(err)
-				}
-				// The request ended with its first payload, which the
-				// flush below sends (docs/FORK.md).
-				ended = true
+			// A request may end with its first payload, which the flush
+			// below sends (docs/FORK.md).
+			ended, err := buf.CopyFirstTimeout(link.Reader, bodyWriter, time.Millisecond*100)
+			if err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
+				return errors.New("failed to write A request payload").Base(err)
 			}
 
 			if err := bufferedWriter.SetBuffered(false); err != nil {

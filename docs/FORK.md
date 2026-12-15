@@ -1201,13 +1201,16 @@ guard it.
   without another read, its last batch sent: in the Mux.Cool client (a
   clean END) and in the Trojan, Shadowsocks and VMess clients, which flush
   their header and that batch, where upstream's return the EOF as an error
-  before flushing (`TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`
+  before flushing. `buf.CopyFirstTimeout`, which these clients use, reports
+  the end of input apart from its error, so a first write that fails, also
+  with an error wrapping EOF, still fails the request
+  (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/trojan`,
+  `proxy/shadowsocks` and `proxy/vmess/outbound`;
+  `TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`
   and `TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError`,
   `common/buf/copy_once_timeout_test.go`;
   `TestForkClientSendsAFirstBatchReadWithEOF`,
-  `proxy/vless/multiplex/fork_first_batch_eof_test.go`;
-  `TestClientSendsAFirstPayloadReadWithEOF`,
-  `proxy/trojan/first_payload_eof_test.go`).
+  `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool
   and SMUX this way, so the fork wraps every always-on inbound's dispatcher

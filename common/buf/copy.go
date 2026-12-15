@@ -122,6 +122,29 @@ func Copy(reader Reader, writer Writer, options ...CopyOption) error {
 
 var ErrNotTimeoutReader = errors.New("not a TimeoutReader")
 
+// CopyFirstTimeout copies what reader has within timeout, as the first
+// payload of a request. ended reports an input that ended (io.EOF) with that
+// read, its batch written; err is then nil. A write error is returned as is,
+// never as ended, also when it wraps io.EOF (docs/FORK.md).
+func CopyFirstTimeout(reader Reader, writer Writer, timeout time.Duration) (ended bool, err error) {
+	timeoutReader, ok := reader.(TimeoutReader)
+	if !ok {
+		return false, ErrNotTimeoutReader
+	}
+	mb, readErr := timeoutReader.ReadMultiBufferTimeout(timeout)
+	if readErr == nil || !mb.IsEmpty() {
+		if err := writer.WriteMultiBuffer(mb); err != nil {
+			return false, err
+		}
+	} else {
+		ReleaseMulti(mb)
+	}
+	if readErr != nil && errors.Cause(readErr) == io.EOF {
+		return true, nil
+	}
+	return false, readErr
+}
+
 func CopyOnceTimeout(reader Reader, writer Writer, timeout time.Duration) error {
 	timeoutReader, ok := reader.(TimeoutReader)
 	if !ok {

@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"hash/crc64"
-	"io"
 	"sync/atomic"
 	"time"
 
@@ -207,21 +206,18 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		if singleXUDP {
 			stream = xudp.NewPacketWriter(bodyWriter, target, xudp.GetGlobalID(ctx))
 		}
-		ended := false
-		if err := buf.CopyOnceTimeout(link.Reader, stream, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
-			if errors.Cause(err) != io.EOF {
-				return errors.New("failed to write first payload").Base(err)
-			}
-			// The request ended with its first payload: it is flushed
-			// and terminated below, without another read (docs/FORK.md).
-			ended = true
+		// A request may end with its first payload: it is flushed and
+		// terminated below, without another read (docs/FORK.md).
+		ended, err := buf.CopyFirstTimeout(link.Reader, stream, time.Millisecond*100)
+		if err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
+			return errors.New("failed to write first payload").Base(err)
 		}
 
 		if err := writer.SetBuffered(false); err != nil {
 			return err
 		}
 
-		var err error
+		err = nil // a first read that timed out is not an error
 		if !ended {
 			err = buf.Copy(link.Reader, stream, buf.UpdateActivity(timer))
 		}

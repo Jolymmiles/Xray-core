@@ -3,8 +3,10 @@ package trojan
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
-	stdnet "net"
+	n "net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,53 +18,137 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-// lastPayloadReader returns its only payload with EOF from the timed first
-// read.
-type lastPayloadReader struct{}
+type lastInput struct {
+	n     int
+	again atomic.Bool
+}
 
-func (lastPayloadReader) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
+func (r *lastInput) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
+	if r.n != 0 {
+		return buf.MultiBuffer{buf.FromBytes(bytes.Repeat([]byte("x"), r.n))}, nil
+	}
 	return buf.MultiBuffer{buf.FromBytes([]byte("last"))}, io.EOF
 }
-func (lastPayloadReader) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, io.EOF }
 
-type pipeDialer struct{ conn stat.Connection }
-
-func (d pipeDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
-	return d.conn, nil
+func (r *lastInput) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	r.again.Store(true)
+	return nil, fmt.Errorf("read past first")
 }
-func (pipeDialer) DestIpAddress() net.IP                                 { return nil }
-func (pipeDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+
+type connDialer struct{ c stat.Connection }
+
+func (d connDialer) Dial(context.Context, net.Destination) (stat.Connection, error) { return d.c, nil }
+func (d connDialer) DestIpAddress() net.IP                                          { return nil }
+func (d connDialer) SetOutboundGateway(context.Context, *session.Outbound)          {}
+
+type recordingConn struct {
+	n.Conn
+	fail   bool
+	writes atomic.Int32
+	half   atomic.Bool
+	data   chan []byte
+}
+
+func (c *recordingConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	if c.fail {
+		return 0, fmt.Errorf("send failed: %w", io.EOF)
+	}
+	select {
+	case c.data <- bytes.Clone(p):
+		return len(p), nil
+	default:
+		return 0, fmt.Errorf("too many writes")
+	}
+}
+func (c *recordingConn) CloseWrite() error { c.half.Store(true); return nil }
 
 // A request whose first read returns its last payload with EOF sends the
-// header and that payload and ends normally (docs/FORK.md). The client
-// returned the EOF as an error before it flushed either.
-func TestClientSendsAFirstPayloadReadWithEOF(t *testing.T) {
-	dest := net.TCPDestination(net.LocalHostIP, 80)
-	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}})
-	c := &Client{server: protocol.NewServerSpec(dest, &protocol.MemoryUser{Account: &MemoryAccount{Key: hexSha224("test")}}), policyManager: &policy.Instance{}}
-	a, b := stdnet.Pipe()
-	defer a.Close()
-	defer b.Close()
-	for _, conn := range []stdnet.Conn{a, b} {
-		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- c.Process(ctx, &buf.Link{Reader: lastPayloadReader{}, Writer: buf.Discard}, pipeDialer{a})
-	}()
-	got, err := io.ReadAll(b)
-	if err != nil && !bytes.HasSuffix(got, []byte("last")) {
-		t.Error(err)
-	}
-	b.Close()
-	select {
-	case e := <-done:
-		if !bytes.HasSuffix(got, []byte("last")) {
-			t.Fatalf("got %d bytes, missing terminal payload, process error = %v", len(got), e)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no completion")
+// header and that payload in one write, half-closes and ends without
+// another read; a first write that fails, even with an error wrapping EOF,
+// fails the request (docs/FORK.md). The client returned the EOF as an error
+// before flushing, and then took a failed write for the end of input.
+func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
+	for _, mode := range []string{"last", "writeEOF"} {
+		t.Run(mode, func(t *testing.T) {
+			dest := net.TCPDestination(net.LocalHostIP, 80)
+			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+			defer cancel()
+
+			user := &protocol.MemoryUser{Account: &MemoryAccount{Key: hexSha224("test")}}
+			client := &Client{server: protocol.NewServerSpec(dest, user), policyManager: &policy.Instance{}}
+
+			a, b := n.Pipe()
+			defer a.Close()
+			defer b.Close()
+			for _, c := range []n.Conn{a, b} {
+				if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := &recordingConn{Conn: a, data: make(chan []byte, 8), fail: mode == "writeEOF"}
+			r := &lastInput{}
+			if c.fail {
+				r.n = buf.Size
+			}
+			done := make(chan error, 1)
+			go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{c}) }()
+			if c.fail {
+				b.Close()
+				select {
+				case err := <-done:
+					if err == nil {
+						t.Errorf("Process succeeded despite rejected write, writes=%d, half-close=%v", c.writes.Load(), c.half.Load())
+					} else {
+						t.Logf("rejected write returned %v", err)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				return
+			}
+			var wire, reply bytes.Buffer
+			want := int32(1)
+			if mode == "termination" {
+				want = 2
+			}
+			for range want {
+				select {
+				case p := <-c.data:
+					wire.Write(p)
+					t.Logf("write %d bytes", len(p))
+				case err := <-done:
+					t.Fatalf("process exited before expected writes: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+
+			header := &ConnReader{Reader: &wire}
+			if err := header.ParseHeader(); err != nil {
+				t.Fatal(err)
+			}
+			if header.Target != dest || wire.String() != "last" {
+				t.Fatalf("target=%v payload=%q", header.Target, wire.String())
+			}
+
+			if reply.Len() != 0 {
+				if _, err := b.Write(reply.Bytes()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.Close()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if r.again.Load() || c.writes.Load() != want || c.half.Load() != true {
+				t.Fatalf("reread=%v writes=%d want=%d half=%v", r.again.Load(), c.writes.Load(), want, c.half.Load())
+			}
+		})
 	}
 }
