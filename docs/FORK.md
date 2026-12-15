@@ -1066,9 +1066,18 @@ guard it.
   with an END that carries the error option; upstream's also cancels the
   connection and every other session on it, so one rejected route (or an
   embedded SMUX service error, which the always-on dispatcher forwards) cut
-  the user's unrelated streams. Covered by
+  the user's unrelated streams. The same holds for a fresh XUDP flow, whose
+  rejection may remove the flow before `bindXUDP` admits its binding: the
+  binding then ends its own session instead of returning an error to the
+  reader. A connection without a user whose inbound has a source opens
+  sessions too; upstream reads the missing user's email for the access log
+  and panics. Covered by
   `TestRejectedChildEndsOnlyItsOwnSession`
-  (`proxy/vless/multiplex/fork_rejected_child_test.go`). A worker ends its
+  (`proxy/vless/multiplex/fork_rejected_child_test.go`),
+  `TestRejectedXUDPChildEndsOnlyItsOwnSession`
+  (`fork_rejected_xudp_child_test.go`) and
+  `TestServerWorkerServesAConnectionWithoutAUser`
+  (`fork_userless_source_test.go`). A worker ends its
   sessions before it logs what ended it, also while the interrupt of its
   link takes its time (`carrier.endSessions`, which `run` calls before the
   report), so a slow log handler does not hold them open. `Close` does not wait for a

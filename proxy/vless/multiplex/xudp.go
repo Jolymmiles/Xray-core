@@ -432,8 +432,15 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 			x.expire()
 		}
 		if restart || !admitted {
-			s.abort()
-			return errors.New("failed to add new session")
+			if w.Closed() {
+				s.abort()
+				return errors.New("failed to add new session")
+			}
+			// A binding that the dispatcher rejected, or another took over,
+			// ends its own session only; an error would end the connection
+			// and its other sessions (docs/FORK.md).
+			s.seal(true, true)
+			return nil
 		}
 		return nil
 	}
