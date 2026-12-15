@@ -291,9 +291,13 @@ guard it.
   defeated XHTTP `xmux.maxConnections` and made the connection burst a
   censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
   again, and `go.mod` requires v0.63.0. What changes without the tag:
-  - The XHTTP client's first SETTINGS frame advertises `MAX_FRAME_SIZE`
-    1048576 instead of 16384, which a TLS terminator such as a CDN sees; it
-    is what upstream's builds send.
+  - The first SETTINGS frame of every HTTP/2 client that leaves the frame
+    size at its default advertises `MAX_FRAME_SIZE` 1048576 instead of
+    16384: XHTTP, H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH
+    config fetches and REALITY's HTTP/2 client. The HTTP/2 peer sees it,
+    a TLS terminator such as a CDN for XHTTP, even under a uTLS handshake;
+    an observer outside the encryption does not. It is what upstream's
+    builds send.
   - When a fresh connection dies right after its handshake, requests that
     miss net/http's pool redial with no delay and no retry limit; x/net's own
     retry loop delayed them by 1 to 32 seconds. No test pins the pacing.
