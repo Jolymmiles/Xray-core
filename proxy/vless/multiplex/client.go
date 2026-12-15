@@ -223,7 +223,7 @@ func (c *ClientWorker) TotalConnections() uint32 {
 }
 
 // writeFirstPayload sends the NEW frame with what the input has within
-// 100 ms. ended reports an input that ended with that read: CopyOnceTimeout
+// 100 ms. ended reports an input that ended with that read: CopyFirstTimeout
 // has sent its last batch, and the session ends normally without another
 // read (docs/FORK.md).
 func writeFirstPayload(s *Session) (ended bool, err error) {

@@ -2,6 +2,7 @@ package buf_test
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -112,4 +113,48 @@ func (r *lastBatchReaderErr) ReadMultiBufferTimeout(time.Duration) (MultiBuffer,
 	mb := r.mb
 	r.mb = nil
 	return mb, r.err
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) WriteMultiBuffer(mb MultiBuffer) error {
+	ReleaseMulti(mb)
+	return w.err
+}
+
+type timeoutReader struct{}
+
+func (timeoutReader) ReadMultiBuffer() (MultiBuffer, error) { return nil, io.EOF }
+
+func (timeoutReader) ReadMultiBufferTimeout(time.Duration) (MultiBuffer, error) {
+	return nil, ErrReadTimeout
+}
+
+// CopyFirstTimeout, the first read of the Trojan, Shadowsocks, VMess and
+// Mux.Cool clients, releases an empty batch read with EOF and reports the
+// end, passes a timeout on, and returns a write error that comes with EOF as
+// the write error it is (docs/FORK.md).
+func TestCopyFirstTimeoutOutcomes(t *testing.T) {
+	t.Run("empty EOF", func(t *testing.T) {
+		b := New()
+		defer b.Release()
+		writer := &collectWriter{}
+		ended, err := CopyFirstTimeout(&lastBatchReader{mb: MultiBuffer{b}}, writer, time.Second)
+		if !ended || err != nil || writer.got != "" || b.Cap() != 0 {
+			t.Fatalf("ended=%v err=%v wrote %q kept capacity %d", ended, err, writer.got, b.Cap())
+		}
+	})
+	t.Run("timeout", func(t *testing.T) {
+		ended, err := CopyFirstTimeout(timeoutReader{}, &collectWriter{}, time.Millisecond)
+		if ended || err != ErrReadTimeout {
+			t.Fatalf("ended=%v err=%v, want ErrReadTimeout", ended, err)
+		}
+	})
+	t.Run("write error with EOF", func(t *testing.T) {
+		rejected := fmt.Errorf("upload rejected: %w", io.EOF)
+		ended, err := CopyFirstTimeout(&lastBatchReader{mb: MultiBuffer{FromBytes([]byte("last"))}}, failingWriter{rejected}, time.Second)
+		if ended || err != rejected || IsReadError(err) {
+			t.Fatalf("ended=%v err=%v, want the write error", ended, err)
+		}
+	})
 }

@@ -2,6 +2,7 @@ package multiplex
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"sync"
 	"testing"
@@ -40,8 +41,13 @@ func TestForkCarrierEndsItsSessionsOnceForBothEnds(t *testing.T) {
 			fixture := presence.New(t)
 			const email = "end@example.org"
 			scope := fixture.Scope(t, email, "192.0.2.23")
-			// A status no other test sends picks this carrier's report.
-			held, releaseLog := holdLog(t, "unknown status: 124")
+			// A status no other test, nor the other subtest, sends picks
+			// this carrier's report.
+			bad := byte(0x7c) // "unknown status: 124"
+			if first == "shutdown" {
+				bad = 0x7a // "unknown status: 122"
+			}
+			held, releaseLog := holdLog(t, fmt.Sprintf("unknown status: %d", bad))
 			defer releaseLog()
 			pr, pw := pipe.New(pipe.WithoutSizeLimit())
 			defer common.Close(pw)
@@ -70,7 +76,7 @@ func TestForkCarrierEndsItsSessionsOnceForBothEnds(t *testing.T) {
 			unlock := sync.OnceFunc(s.flow.access.Unlock)
 			defer unlock()
 			if first == "reader" {
-				put(0x7c)
+				put(SessionStatus(bad))
 			} else {
 				releaseInterrupt()
 				w.Close()
@@ -87,7 +93,7 @@ func TestForkCarrierEndsItsSessionsOnceForBothEnds(t *testing.T) {
 				releaseInterrupt()
 				ch = w.WaitClosed()
 			} else {
-				put(0x7c)
+				put(SessionStatus(bad))
 				ch = held.entered
 			}
 			select {

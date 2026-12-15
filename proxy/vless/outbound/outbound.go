@@ -468,7 +468,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		}
 		multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
 		// A client that half-closes before any payload still sends the
-		// header; the copy below meets the same end of the request. Data that
+		// header, and the upload then ends without another read. Data that
 		// comes with a read error is sent before the error ends the request,
 		// as buf.Copy does.
 		readErr := err1 != nil && err1 != buf.ErrReadTimeout && errors.Cause(err1) != io.EOF

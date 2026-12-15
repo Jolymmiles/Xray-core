@@ -716,7 +716,7 @@ guard it.
   pending releases its buffers when it ends. The
   Shadowsocks 2022 outbound does not wrap: its zero timeout takes only data a
   pipe already holds, and a wrapper started with a zero timeout almost never
-  has the first read done, as in upstream. Callers of `buf.CopyOnceTimeout`
+  has the first read done, as in upstream. Callers of `buf.CopyFirstTimeout`
   (Trojan, VMess, Shadowsocks, Mux.Cool) still skip their 100 ms wait on a
   plain reader. Covered by `TestHTTPOutboundServerFirst`
   (`testing/scenarios/http_test.go`) and

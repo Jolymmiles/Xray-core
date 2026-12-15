@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"sync/atomic"
@@ -23,22 +24,30 @@ func (r *eofDirectEOF) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 // A direct VLESS request whose first read returns its last payload with EOF
-// sends the header and that payload and ends without another read
-// (docs/FORK.md).
+// sends the header and that payload, ends its upload without another read,
+// and still waits for the response (docs/FORK.md): an upload error instead
+// of the clean end would have ended Process at once.
 func TestDirectRequestEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	v := newTestpreInstance(t)
 	synctest.Test(t, func(t *testing.T) {
 		r := new(eofDirectEOF)
-		f, _ := startFirstPayloadRequest(t, v, "", false, func(buf.Reader) buf.Reader { return r })
-		defer f.closeConn()
+		f, id := startFirstPayloadRequest(t, v, "", false, func(buf.Reader) buf.Reader { return r })
 		synctest.Wait()
-		if r.again.Load() {
-			select {
-			case err := <-f.processed:
-				t.Fatalf("reread with %d wire bytes, result=%v", len(f.peer.bytes()), err)
-			case <-time.After(time.Second):
-				t.Fatal("reread after EOF")
-			}
+		select {
+		case err := <-f.processed:
+			f.processed <- err
+			t.Fatalf("Process returned %v before the response, want it to wait for one", err)
+		default:
 		}
+		if r.again.Load() {
+			t.Fatal("the request read its input again after EOF")
+		}
+		got := f.peer.bytes()
+		if len(got) < 17 || !bytes.Equal(got[1:17], id.Bytes()) || !bytes.HasSuffix(got, []byte("last")) {
+			t.Fatalf("the peer got %x, want the VLESS header and the payload", got)
+		}
+		f.closeConn()
+		<-f.processed
+		<-f.peer.done
 	})
 }

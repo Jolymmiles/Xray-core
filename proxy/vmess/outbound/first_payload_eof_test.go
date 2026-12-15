@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	n "net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -71,7 +72,7 @@ func (c *recordingConn) CloseWrite() error { c.half.Store(true); return nil }
 // request (docs/FORK.md). The client returned the EOF as an error before
 // flushing.
 func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
-	for _, mode := range []string{"last", "termination"} {
+	for _, mode := range []string{"last", "termination", "writeEOF"} {
 		t.Run(mode, func(t *testing.T) {
 			dest := net.TCPDestination(net.LocalHostIP, 80)
 			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
@@ -101,18 +102,19 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 			c := &recordingConn{Conn: a, data: make(chan []byte, 8), fail: mode == "writeEOF"}
 			r := &lastInput{}
 			if c.fail {
-				r.n = buf.Size
+				r.n = 4 * buf.Size // more than the buffered writer holds: it writes during the first copy
 			}
 			done := make(chan error, 1)
 			go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{c}) }()
 			if c.fail {
-				b.Close()
+				// The peer stays open: the request fails on its own write.
+				defer b.Close()
 				select {
 				case err := <-done:
-					if err == nil {
-						t.Errorf("Process succeeded despite rejected write, writes=%d, half-close=%v", c.writes.Load(), c.half.Load())
-					} else {
-						t.Logf("rejected write returned %v", err)
+					// The upload's own failure, not the download's end when
+					// the peer closes.
+					if err == nil || !strings.Contains(err.Error(), "payload") {
+						t.Errorf("Process() = %v, want the rejected payload write; writes=%d, half-close=%v", err, c.writes.Load(), c.half.Load())
 					}
 				case <-ctx.Done():
 					t.Fatal(ctx.Err())

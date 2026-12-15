@@ -73,19 +73,17 @@ func (r *heldInterruptLink) Interrupt() { close(r.interrupting); <-r.release; cl
 func TestStartIntranetStopWaitsForItsWorkers(t *testing.T) {
 	r := &heldInterruptLink{make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})}
 	release := sync.OnceFunc(func() { close(r.release) })
-	stop := StartIntranet(t.Context(), func(context.Context, net.Destination, *buf.Link) error { return nil },
+	stop := boundedStop(t, StartIntranet(t.Context(), func(context.Context, net.Destination, *buf.Link) error { return nil },
 		func(ctx context.Context) (context.Context, *buf.Link, error) {
 			return ctx, &buf.Link{Reader: r, Writer: buf.Discard}, nil
-		})
-	defer stop()
-	defer release()
+		}))
+	t.Cleanup(release) // runs before the bounded stop's wait
 	select {
 	case <-r.reading:
 	case <-time.After(6 * time.Second):
 		t.Fatal("no worker")
 	}
-	stopped := make(chan struct{})
-	go func() { stop(); close(stopped) }()
+	stopped := stop()
 	select {
 	case <-r.interrupting:
 	case <-time.After(2 * time.Second):
@@ -141,14 +139,15 @@ func (r *endingLink) Interrupt() {
 // already replaced (docs/FORK.md).
 func TestStartIntranetStopWaitsForAReplacedWorker(t *testing.T) {
 	links := make(chan *endingLink, 8)
-	stop := StartIntranet(t.Context(), func(context.Context, net.Destination, *buf.Link) error { return nil },
+	stop := boundedStop(t, StartIntranet(t.Context(), func(context.Context, net.Destination, *buf.Link) error { return nil },
 		func(ctx context.Context) (context.Context, *buf.Link, error) {
 			r := newEndingLink()
 			links <- r
 			return ctx, &buf.Link{Reader: r, Writer: buf.Discard}, nil
-		})
+		}))
 	var opened []*endingLink
-	defer func() {
+	// Runs before the bounded stop's wait: every link admitted ends.
+	t.Cleanup(func() {
 		for _, r := range opened {
 			for _, c := range []chan struct{}{r.end, r.release} {
 				select {
@@ -158,8 +157,7 @@ func TestStartIntranetStopWaitsForAReplacedWorker(t *testing.T) {
 				}
 			}
 		}
-		stop()
-	}()
+	})
 	next := func(what string) *endingLink {
 		t.Helper()
 		select {
@@ -190,8 +188,7 @@ func TestStartIntranetStopWaitsForAReplacedWorker(t *testing.T) {
 	close(replacement.release)
 	close(replacement.end)
 
-	stopped := make(chan struct{})
-	go func() { stop(); close(stopped) }()
+	stopped := stop()
 	select {
 	case <-stopped:
 		t.Fatal("stop returned while the replaced worker's interrupt still held")
@@ -203,4 +200,26 @@ func TestStartIntranetStopWaitsForAReplacedWorker(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("stop did not return after the replaced worker finished")
 	}
+}
+
+// boundedStop runs stop once, in its own goroutine, and returns a function
+// that starts it if needed and gives the channel closed when it returned; a
+// cleanup waits for that with a deadline instead of calling stop again.
+func boundedStop(t *testing.T, stop func()) func() <-chan struct{} {
+	start := sync.OnceValue(func() <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			stop()
+			close(done)
+		}()
+		return done
+	})
+	t.Cleanup(func() {
+		select {
+		case <-start():
+		case <-time.After(5 * time.Second):
+			t.Error("stop did not return")
+		}
+	})
+	return start
 }
