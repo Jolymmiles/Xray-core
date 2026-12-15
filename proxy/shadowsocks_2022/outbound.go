@@ -125,10 +125,17 @@ func (o *Outbound) Process(ctx context.Context, link *buf.Link, dialer internet.
 			var initialPayload []byte
 			var firstBuf *buf.Buffer
 			var remainingMB buf.MultiBuffer
+			ended := false
 			if timeoutReader, ok := link.Reader.(buf.TimeoutReader); ok {
-				if mb, err := timeoutReader.ReadMultiBufferTimeout(0); err == nil && !mb.IsEmpty() {
+				mb, err := timeoutReader.ReadMultiBufferTimeout(0)
+				// A request may end with its first payload: it is sent,
+				// and the request ends without another read (docs/FORK.md).
+				if !mb.IsEmpty() && (err == nil || errors.Cause(err) == io.EOF) {
 					remainingMB, firstBuf = buf.SplitFirst(mb)
 					initialPayload = firstBuf.Bytes()
+					ended = err != nil
+				} else {
+					buf.ReleaseMulti(mb)
 				}
 			}
 
@@ -145,6 +152,9 @@ func (o *Outbound) Process(ctx context.Context, link *buf.Link, dialer internet.
 				if err := bodyWriter.WriteMultiBuffer(remainingMB); err != nil {
 					return err
 				}
+			}
+			if ended {
+				return nil
 			}
 
 			return buf.Copy(link.Reader, bodyWriter, buf.UpdateActivity(timer))

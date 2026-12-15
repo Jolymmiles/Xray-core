@@ -55,6 +55,19 @@ func newCachedReader(reader buf.TimeoutReader) *cachedReader {
 func (r *cachedReader) Cache(deadline time.Duration) ([]byte, error) {
 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
 	if err != nil {
+		// A read may return its last batch with the error, such as EOF: it
+		// stays in the cache for the outbound (docs/FORK.md).
+		if mb.IsEmpty() {
+			buf.ReleaseMulti(mb)
+		} else {
+			r.Lock()
+			if r.cache.IsEmpty() {
+				r.cache = mb
+			} else {
+				r.cache, _ = buf.MergeMulti(r.cache, mb)
+			}
+			r.Unlock()
+		}
 		return nil, err
 	}
 	r.Lock()

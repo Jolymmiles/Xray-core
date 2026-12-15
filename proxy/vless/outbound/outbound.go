@@ -499,6 +499,11 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		if readErr {
 			return err1
 		}
+		if errors.Cause(err1) == io.EOF {
+			// The request ended with its first payload, sent above; it ends
+			// without another read (docs/FORK.md).
+			return nil
+		}
 
 		err := buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))
 		if err != nil {

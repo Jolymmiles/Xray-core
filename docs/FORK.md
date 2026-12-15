@@ -1205,7 +1205,15 @@ guard it.
   the end of input apart from its error, so a first write that fails, also
   with an error wrapping EOF, still fails the request
   (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/trojan`,
-  `proxy/shadowsocks` and `proxy/vmess/outbound`;
+  `proxy/shadowsocks` and `proxy/vmess/outbound`). The Shadowsocks 2022,
+  direct VLESS and HTTP clients read their first payload themselves and
+  end the same way, without another read
+  (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/shadowsocks_2022`
+  and `proxy/http`, `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
+  `proxy/vless/outbound`), and the dispatcher's sniffing keeps a batch it
+  reads with EOF for the outbound instead of dropping it
+  (`TestSniffCacheKeepsABatchReadWithEOF`,
+  `app/dispatcher/sniff_terminal_batch_test.go`) (also
   `TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`
   and `TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError`,
   `common/buf/copy_once_timeout_test.go`;
