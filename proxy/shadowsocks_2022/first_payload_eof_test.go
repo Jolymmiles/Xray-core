@@ -78,9 +78,16 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The server answers and ends the connection, so the download ends on
+	// its own.
+	reply := NewServerStreamWriter(b, m, key, salt)
+	if err := reply.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("ok"))}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
 	select {
 	case err := <-done:
-		if string(h.EarlyData) != "last" || r.again.Load() {
+		if string(h.EarlyData) != "last" || r.again.Load() || err != nil {
 			t.Errorf("decoded payload=%q reread=%v result=%v", h.EarlyData, r.again.Load(), err)
 		}
 	case <-ctx.Done():

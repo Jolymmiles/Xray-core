@@ -91,12 +91,21 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 	// ends inside the wrapper, so the request is copied through it as well.
 	reader, ok := link.Reader.(buf.TimeoutReader)
 	if !ok {
-		reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+		wrapper := &buf.TimeoutWrapperReader{Reader: link.Reader}
+		// The copy below takes every read but the one an early return
+		// leaves pending; Abandon releases that one when it ends.
+		defer wrapper.Abandon()
+		reader = wrapper
 	}
 	mbuf, firstErr := reader.ReadMultiBufferTimeout(time.Millisecond * 500)
 	// A request may end with its first payload, which goes with the
-	// request header: the copy below then has nothing to read (docs/FORK.md).
+	// request header, or its first read may fail after it returned data,
+	// which goes too: the copy below then reads no more (docs/FORK.md).
 	ended := errors.Cause(firstErr) == io.EOF
+	var readErr error
+	if firstErr != nil && firstErr != buf.ErrReadTimeout && !ended {
+		readErr = firstErr
+	}
 	len := mbuf.Len()
 	firstPayload := bytespool.Alloc(len)
 	mbuf, _ = buf.SplitBytes(mbuf, firstPayload)
@@ -153,6 +162,9 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 
 	requestFunc := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
+		if readErr != nil {
+			return readErr
+		}
 		if ended {
 			return nil
 		}

@@ -73,9 +73,11 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	if _, err := io.ReadFull(br, payload[:]); err != nil {
 		t.Fatal(err)
 	}
+	// The peer ends the tunnel, so the download ends on its own.
+	b.Close()
 	select {
 	case err := <-done:
-		if r.again.Load() {
+		if string(payload[:]) != "last" || r.again.Load() || err != nil {
 			t.Errorf("payload=%q reread=%v result=%v", payload, r.again.Load(), err)
 		}
 	case <-ctx.Done():

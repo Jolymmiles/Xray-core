@@ -1219,7 +1219,10 @@ guard it.
   an empty remainder and sends a first buffer longer than `buf.Size` as
   body data, where upstream's put it in the header, whose 16-bit length
   wrapped: `TestClientFirstReadEndsTheRequest` and
-  `TestClientSendsALongFirstPayload`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
+  `TestClientSendsALongFirstPayload`; the HTTP client likewise returns a
+  failing first read's error after sending its data, and releases the read
+  its timeout wrapper leaves pending when the request fails before its copy:
+  `TestClientSettlesItsFirstRead`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
   `proxy/vless/outbound`), and the dispatcher's sniffing keeps a batch it
   reads with EOF for the outbound instead of dropping it, with the error
   that ended the input, which a read returns with the cached bytes instead
