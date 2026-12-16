@@ -725,8 +725,10 @@ guard it.
   client ends the link when one copy is done while the other may still
   write a reply, so `Close` ranged over the map as a failed write changed
   it, and closed that socket twice. Each socket is closed once, and a write
-  after `Close` ends with `io.ErrClosedPipe`; upstream has the same race
-  (`TestPacketWriterClosesWhileAReplyIsWritten`,
+  after `Close` ends with `io.ErrClosedPipe`, also of a reply without an IP
+  source, which goes to the writer's own socket; upstream has the same race
+  (`TestPacketWriterClosesWhileAReplyIsWritten` and
+  `TestPacketWriterRefusesRepliesWithoutAnIPAfterClose`,
   `proxy/dokodemo/packet_writer_close_test.go`).
 - Packet buffers keep a UDP packet's address in their own pooled slab
   (`buf.SetManagedUDPIPv4`, `SetManagedUDPIPv6`, `SetManagedUDPDomain`; since
