@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"maps"
+	"math"
 	"math/big"
 	"net/netip"
 	"net/url"
@@ -806,7 +807,13 @@ func (b Bandwidth) Bps() (uint64, error) {
 		return 0, errors.New("unsupported unit: " + unit)
 	}
 
-	return uint64(val*float64(mul)) / 8, nil
+	// Converting a float at or past 2^64 to uint64 gives an arbitrary value:
+	// such a rate is a config error, as in Hysteria 2.14.1.
+	bits := val * float64(mul)
+	if bits >= math.MaxUint64 {
+		return 0, errors.New("bandwidth out of range: " + string(b))
+	}
+	return uint64(bits) / 8, nil
 }
 
 type Masquerade struct {

@@ -1,0 +1,30 @@
+package conf
+
+import "testing"
+
+// A bandwidth whose bytes per second do not fit in a uint64 is a config error,
+// as in Hysteria 2.14.1 (apernet/hysteria#1746): converting the overflowing
+// float gave an arbitrary rate for Brutal instead.
+func TestBandwidthRejectsOverflow(t *testing.T) {
+	for _, test := range []struct {
+		value Bandwidth
+		want  uint64
+		fail  bool
+	}{
+		{"100 mbps", 100 * Megabyte / 8, false},
+		{"16777215 tbps", 16777215 * Terabyte / 8, false},
+		{"16777216 tbps", 0, true},
+		{"99999999999999999999 bps", 0, true},
+	} {
+		got, err := test.value.Bps()
+		if test.fail {
+			if err == nil {
+				t.Errorf("%q = %d, want an error", test.value, got)
+			}
+			continue
+		}
+		if err != nil || got != test.want {
+			t.Errorf("%q = %d (%v), want %d", test.value, got, err, test.want)
+		}
+	}
+}
