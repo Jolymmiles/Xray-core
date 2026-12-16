@@ -933,11 +933,13 @@ guard it.
   queues proxy data for the next game tick (upstream's 919d0ae8), so the
   half-close first writes the queued data, under the tick stream's write
   lock, then shuts the write side; no tick, keep-alive or answer goes out
-  after the FIN, and reading goes on. Forwarding the half-close alone sent
-  the FIN before the last record REALITY had written
+  after the FIN, and reading goes on; a tick that failed to write the data
+  it took makes the half-close report that error. Forwarding the half-close
+  alone sent the FIN before the last record REALITY had written
   (`TestServerConnKeepsCloseWrite`, `conn_closewrite_test.go`, and
-  `TestCloseWriteSendsTheQueuedDataBeforeTheFIN`,
-  `closewrite_drain_test.go`, in `transport/internet/finalmask/xmc`).
+  `TestCloseWriteSendsTheQueuedDataBeforeTheFIN` and
+  `TestCloseWriteReportsAFailedTick`, `closewrite_drain_test.go`, in
+  `transport/internet/finalmask/xmc`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
   carry the same bytes and chunk lengths must match the split every sender
