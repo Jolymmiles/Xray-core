@@ -699,12 +699,27 @@ guard it.
   a dial that was already canceled. A rejected authentication closes the
   QUIC connection with H3_GENERAL_PROTOCOL_ERROR (0x101) before it closes
   the response body and the HTTP/3 transport, as the official Hysteria
-  client (v2.13.0, unchanged in v2.14.0) closes it; upstream closes the
-  transport first, which ends the connection with code 0, after closing the
-  unread body, which can send a stream cancellation first. Covered by
+  client v2.13.0 to v2.14.0 closes it; upstream closes the transport first,
+  which ends the connection with code 0, after closing the unread body,
+  which can send a stream cancellation first. The official client v2.14.1
+  closes the body first too (apernet/hysteria#1697, to release it); the
+  fork keeps the connection's close first, which releases the body as well
+  and sends no cancellation before the protocol error. These frames are
+  inside QUIC's encryption, so only the server sees the order. Covered by
   `TestCanceledDialGetsNoConnection` and
   `TestRejectedAuthenticationClosesWithProtocolError` in
   `transport/internet/hysteria/dial_cancel_test.go`.
+- From Hysteria 2.14.1 (apernet/hysteria#1744) the string and file
+  masquerades answer CONNECT with 405 Method Not Allowed, as a web server
+  that is no forward proxy does; their 200 read as an open tunnel to a
+  prober. The default 404 masquerade and the proxy masquerade keep their
+  answers, the latter the site's own. Upstream Xray answers 200
+  (`TestMasqueradeRefusesConnect`,
+  `transport/internet/hysteria/masquerade_connect_test.go`). From the same
+  release (apernet/hysteria#1746) a `brutalUp` or `brutalDown` whose bytes
+  per second exceed a uint64 is a config error; upstream Xray converts the
+  overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
+  `infra/conf/bandwidth_overflow_test.go`).
 - Packet buffers keep a UDP packet's address in their own pooled slab
   (`buf.SetManagedUDPIPv4`, `SetManagedUDPIPv6`, `SetManagedUDPDomain`; since
   `5e7bb42e`). Only the Hysteria UDP reader stores them, which saves an
