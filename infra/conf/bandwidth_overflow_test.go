@@ -13,9 +13,12 @@ func TestBandwidthRejectsOverflow(t *testing.T) {
 	}{
 		// Valid whether a unit is 1000 or 1024 of the next smaller one.
 		{"100 mbps", 100 * Megabyte / 8, false},
-		{"10000000 tbps", 10000000 * Terabyte / 8, false},
-		{"20000000 tbps", 0, true},
-		{"99999999999999999999 bps", 0, true},
+		// Its bits pass 2^64, its bytes per second do not.
+		{"20000000 tbps", 20000000 * (Terabyte / 8), false},
+		// The largest uint64 of bits: ParseFloat rounds it up to 2^64.
+		{"18446744073709551615 bps", 1 << 61, false},
+		{"200000000 tbps", 0, true},
+		{"999999999999999999999 bps", 0, true},
 	} {
 		got, err := test.value.Bps()
 		if test.fail {

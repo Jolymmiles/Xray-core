@@ -808,12 +808,14 @@ func (b Bandwidth) Bps() (uint64, error) {
 	}
 
 	// Converting a float at or past 2^64 to uint64 gives an arbitrary value:
-	// such a rate is a config error, as in Hysteria 2.14.1.
-	bits := val * float64(mul)
-	if bits >= math.MaxUint64 {
+	// a rate whose bytes per second do not fit is a config error, as in
+	// Hysteria 2.14.1. The bytes are checked, not the bits, which may pass
+	// 2^64 for a valid rate.
+	bytesPerSecond := val * float64(mul) / 8
+	if bytesPerSecond >= math.MaxUint64 {
 		return 0, errors.New("bandwidth out of range: " + string(b))
 	}
-	return uint64(bits) / 8, nil
+	return uint64(bytesPerSecond), nil
 }
 
 type Masquerade struct {
