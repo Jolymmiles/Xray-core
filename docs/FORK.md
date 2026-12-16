@@ -1337,7 +1337,12 @@ guard it.
   `Interrupt` through the wrapper dropped them
   (`TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride` and
   `TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride`,
-  `app/proxyman/outbound/smux_endpoint_override_test.go`). A DNS proxy request that ends on
+  `app/proxyman/outbound/smux_endpoint_override_test.go`). The singmux
+  client itself closes the link's writer on a clean end, on UDP and on TCP
+  with or without half-close, and interrupts it only on an error or a
+  cancellation; it interrupted it on every end, which dropped the replies
+  the link still held (`TestDispatchCleanEndKeepsTheAcceptedReplies`,
+  `common/singmux/clean_end_replies_test.go`). A DNS proxy request that ends on
   a refused reply or a failed write releases the queries it had read and not
   answered, and its response the replies read with the last one; a TCP DNS
   message shorter than its length releases its buffer
