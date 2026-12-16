@@ -1350,9 +1350,12 @@ guard it.
   `common/singmux/clean_end_replies_test.go`). A DNS proxy request that ends on
   a refused reply or a failed write releases the queries it had read and not
   answered, and its response the replies read with the last one; a TCP DNS
-  message shorter than its length releases its buffer
-  (`TestRequestReleasesQueriesReadWithAFailedOne`,
-  `proxy/dns/unread_release_test.go`; `TestTCPReaderReleasesAShortMessage`,
+  message shorter than its length releases its buffer, and a TCP writer an
+  empty message it skips (`TestRequestReleasesQueriesReadWithAFailedOne`,
+  `proxy/dns/unread_release_test.go`;
+  `TestRelayRepliesReleasesTheRepliesReadAhead`,
+  `proxy/dns/relay_replies_test.go`; `TestTCPReaderReleasesAShortMessage`
+  and `TestTCPWriterReleasesAnEmptyMessage`,
   `common/protocol/dns/short_message_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool

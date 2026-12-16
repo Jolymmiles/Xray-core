@@ -292,25 +292,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link, d internet.Dialer
 
 	response := func() error {
 		defer timer.SetTimeout(0)
-		// A response that ends early, on a refused write, leaves replies
-		// read with the last one: they go back to the pool.
-		defer connReader.ReleaseUnread()
-		for {
-			b, err := connReader.ReadMessage()
-			if err == io.EOF {
-				return nil
-			}
-
-			if err != nil {
-				return err
-			}
-
-			timer.Update()
-
-			if err := writer.WriteMessage(b); err != nil {
-				return err
-			}
-		}
+		return relayReplies(connReader, writer, timer.Update)
 	}
 
 	if err := task.Run(ctx, request, response); err != nil {
@@ -318,6 +300,30 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link, d internet.Dialer
 	}
 
 	return nil
+}
+
+// relayReplies passes the upstream's replies on until the upstream ends or a
+// write fails. A response that ends early leaves replies read with the last
+// one: they go back to the pool (docs/FORK.md).
+func relayReplies(reader interface {
+	dns_proto.MessageReader
+	ReleaseUnread()
+}, writer dns_proto.MessageWriter, active func(),
+) error {
+	defer reader.ReleaseUnread()
+	for {
+		b, err := reader.ReadMessage()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		active()
+		if err := writer.WriteMessage(b); err != nil {
+			return err
+		}
+	}
 }
 
 func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
