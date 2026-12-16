@@ -269,7 +269,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	case "", "404":
 		masqHandler = http.NotFoundHandler()
 	case "file":
-		masqHandler = http.FileServer(http.Dir(config.MasqFile))
+		masqHandler = rejectConnect(http.FileServer(http.Dir(config.MasqFile)))
 	case "proxy":
 		u, err := url.Parse(config.MasqUrl)
 		if err != nil {
@@ -322,7 +322,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 			},
 		}
 	case "string":
-		masqHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		masqHandler = rejectConnect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for k, v := range config.MasqStringHeaders {
 				w.Header().Set(k, v)
 			}
@@ -332,7 +332,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 				w.WriteHeader(http.StatusOK)
 			}
 			_, _ = w.Write([]byte(config.MasqString))
-		})
+		}))
 	default:
 		return nil, errors.New("unknown masq type")
 	}
@@ -421,6 +421,20 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	go l.keepAccepting()
 
 	return l, nil
+}
+
+// rejectConnect answers CONNECT with 405, as a web server that is no forward
+// proxy does: the string and file masquerades ignore the method, and their
+// 200 reads as an established tunnel to a prober (Hysteria 2.14.1,
+// apernet/hysteria#1744). The proxy masquerade keeps the site's own answer.
+func rejectConnect(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // validateUnixMasqueradeURL accepts the masquerade proxy URLs Hysteria 2.12.2
