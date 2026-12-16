@@ -2,12 +2,14 @@ package buf_test
 
 import (
 	"crypto/tls"
+	"errors"
 	"io"
 	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	. "github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/testing/servers/tcp"
@@ -215,4 +217,81 @@ func (r *onePerRead) ReadMultiBuffer() (MultiBuffer, error) {
 	rest, b := SplitFirst(r.source.MultiBuffer)
 	r.source.MultiBuffer = rest
 	return MultiBuffer{b}, nil
+}
+
+// gatedReader returns its batch once gate is closed, then the batch after.
+type gatedReader struct {
+	gate  chan struct{}
+	reads int
+}
+
+func (r *gatedReader) ReadMultiBuffer() (MultiBuffer, error) {
+	r.reads++
+	if r.reads == 1 {
+		<-r.gate
+		b := New()
+		b.WriteString("pending")
+		return MultiBuffer{b}, nil
+	}
+	b := New()
+	b.WriteString("later")
+	return MultiBuffer{b}, nil
+}
+
+// A read waiting on the pending read when the owner abandons the wrapper
+// ends with an error: it returned an empty success, and the copy read on and
+// forwarded the next batch with the pending one missing (docs/FORK.md).
+func TestTimeoutWrapperEndsTheReadsAfterAbandon(t *testing.T) {
+	source := &gatedReader{gate: make(chan struct{})}
+	wrapper := &TimeoutWrapperReader{Reader: source}
+	if _, err := wrapper.ReadMultiBufferTimeout(time.Millisecond); err != ErrReadTimeout {
+		t.Fatalf("first read: %v, want a timeout", err)
+	}
+	waiting := make(chan error, 1)
+	go func() {
+		mb, err := wrapper.ReadMultiBuffer()
+		ReleaseMulti(mb)
+		waiting <- err
+	}()
+	wrapper.Abandon()
+	close(source.gate)
+	if err := <-waiting; err == nil || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("the read waiting on the pending one: %v, want the end", err)
+	}
+	mb, err := wrapper.ReadMultiBuffer()
+	ReleaseMulti(mb)
+	if err == nil || source.reads != 1 {
+		t.Fatalf("a read after Abandon: %v after %d source reads, want the end without reading", err, source.reads)
+	}
+}
+
+// common.Interrupt abandons a wrapper that sits on a link without a sniff
+// cache, so the read its timeout left pending goes back to the pool when the
+// outbound handler ends the link (docs/FORK.md).
+func TestTimeoutWrapperInterruptAbandonsAPendingRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		late := New()
+		late.WriteString("late")
+		wrapper := &TimeoutWrapperReader{Reader: &blockingOnce{gate: gate, b: late}}
+		if _, err := wrapper.ReadMultiBufferTimeout(time.Millisecond); err != ErrReadTimeout {
+			t.Fatalf("first read: %v, want a timeout", err)
+		}
+		common.Interrupt(wrapper)
+		close(gate)
+		synctest.Wait()
+		if late.Cap() != 0 {
+			t.Fatalf("the late batch keeps %d bytes of capacity, want it returned to the pool", late.Cap())
+		}
+	})
+}
+
+type blockingOnce struct {
+	gate chan struct{}
+	b    *Buffer
+}
+
+func (r *blockingOnce) ReadMultiBuffer() (MultiBuffer, error) {
+	<-r.gate
+	return MultiBuffer{r.b}, nil
 }

@@ -195,13 +195,10 @@ func (r *cachedReader) Interrupt() {
 		r.scratch = nil
 	}
 	r.Unlock()
+	// A pipe reader ends; a timeout wrapper abandons a read the sniffing
+	// timeout left pending, which has no consumer once the link is
+	// interrupted (docs/FORK.md).
 	common.Interrupt(r.reader)
-	// A read that the sniffing timeout left pending has no consumer once
-	// the link is interrupted: what it returns goes back to the pool
-	// (docs/FORK.md). A pipe reader has no pending read to abandon.
-	if wrapper, ok := r.reader.(interface{ Abandon() }); ok {
-		wrapper.Abandon()
-	}
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.

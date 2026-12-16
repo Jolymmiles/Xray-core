@@ -1292,12 +1292,17 @@ guard it.
   `TestForkClientSendsAFirstBatchReadWithEOF`,
   `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
 - Data read for a link and left unread returns to the buffer pool when the
-  link ends early; upstream leaves it to the garbage collector. Interrupting
-  the sniff cache abandons a read its timeout left pending, and
-  `buf.TimeoutWrapperReader.Abandon` may run while another goroutine reads
-  (`TestSniffCacheInterruptAbandonsAPendingRead`,
+  link ends early; upstream leaves it to the garbage collector.
+  `buf.TimeoutWrapperReader` abandons a read its timeout left pending on
+  `Interrupt` too, so the sniff cache's and the outbound handler's
+  `common.Interrupt` reach it, without interrupting the inbound's reader;
+  `Abandon` may run while another goroutine reads, and every read after it,
+  also one already waiting on the pending read, ends with an error instead
+  of skipping the abandoned batch (`TestSniffCacheInterruptAbandonsAPendingRead`,
   `app/dispatcher/sniff_pending_interrupt_test.go`;
-  `TestTimeoutWrapperAbandonsWhileItIsRead`, `common/buf/io_test.go`). After
+  `TestTimeoutWrapperAbandonsWhileItIsRead`,
+  `TestTimeoutWrapperEndsTheReadsAfterAbandon` and
+  `TestTimeoutWrapperInterruptAbandonsAPendingRead`, `common/buf/io_test.go`). After
   SMUX, the outbound handler ends the reader and writer it was given, not
   the UDP endpoint override wrappers it put on them, which pass neither
   `Interrupt` nor `Close` on: a failed open left the sniff cache's batch
