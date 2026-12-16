@@ -43,6 +43,22 @@ type TimeoutWrapperReader struct {
 	mb        MultiBuffer
 	err       error
 	abandoned bool
+	// stop is closed by Abandon, so a read waiting on the pending one ends
+	// at once; made on first use under abandon.
+	stop chan struct{}
+}
+
+// stopped returns the channel Abandon closes.
+func (r *TimeoutWrapperReader) stopped() <-chan struct{} {
+	r.abandon.Lock()
+	defer r.abandon.Unlock()
+	if r.stop == nil {
+		r.stop = make(chan struct{})
+		if r.abandoned {
+			close(r.stop)
+		}
+	}
+	return r.stop
 }
 
 // errAbandoned ends every read after Abandon: a read the owner did not wait
@@ -74,12 +90,17 @@ func (r *TimeoutWrapperReader) isAbandoned() bool {
 }
 
 func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
-	if r.done != nil {
-		<-r.done
-		return r.take()
-	}
 	if r.isAbandoned() {
 		return nil, errAbandoned
+	}
+	if r.done != nil {
+		// The pending read's producer releases its result once abandoned.
+		select {
+		case <-r.done:
+			return r.take()
+		case <-r.stopped():
+			return nil, errAbandoned
+		}
 	}
 	mb, err := r.Reader.ReadMultiBuffer()
 	if r.isAbandoned() {
@@ -93,10 +114,10 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
 }
 
 func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (MultiBuffer, error) {
+	if r.isAbandoned() {
+		return nil, errAbandoned
+	}
 	if r.done == nil {
-		if r.isAbandoned() {
-			return nil, errAbandoned
-		}
 		done := make(chan struct{})
 		r.done = done
 		go func() {
@@ -117,6 +138,8 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 	select {
 	case <-r.done:
 		return r.take()
+	case <-r.stopped():
+		return nil, errAbandoned
 	case <-timer.C:
 		return nil, ErrReadTimeout
 	}
@@ -130,6 +153,9 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 func (r *TimeoutWrapperReader) Abandon() {
 	r.abandon.Lock()
 	defer r.abandon.Unlock()
+	if !r.abandoned && r.stop != nil {
+		close(r.stop)
+	}
 	r.abandoned = true
 	r.mb = ReleaseMulti(r.mb)
 }

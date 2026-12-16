@@ -1327,7 +1327,8 @@ guard it.
   of skipping the abandoned batch (`TestSniffCacheInterruptAbandonsAPendingRead`,
   `app/dispatcher/sniff_pending_interrupt_test.go`;
   `TestTimeoutWrapperAbandonsWhileItIsRead`,
-  `TestTimeoutWrapperEndsTheReadsAfterAbandon` and
+  `TestTimeoutWrapperEndsTheReadsAfterAbandon`,
+  `TestTimeoutWrapperReadsStartedAfterAbandonEndAtOnce` and
   `TestTimeoutWrapperInterruptAbandonsAPendingRead`, `common/buf/io_test.go`). After
   SMUX, the outbound handler ends the reader and writer it was given, not
   the UDP endpoint override wrappers it put on them, which pass neither
