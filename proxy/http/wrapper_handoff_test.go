@@ -84,3 +84,51 @@ func TestClientHandsTheTimeoutWrapperToItsCopy(t *testing.T) {
 		t.Fatal("no result")
 	}
 }
+
+// Process may return while the request copy still waits on the read the
+// timeout left pending: here the download fails first. The copy keeps the
+// wrapper, Process does not wait for the pending read, and the copy settles
+// it when the read ends; -race reports a wrapper both sides touch.
+func TestClientProcessReturnsBeforeTheCopyThatOwnsTheWrapper(t *testing.T) {
+	dest := net.TCPDestination(net.LocalHostIP, 80)
+	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 3*time.Second)
+	defer cancel()
+	c := &Client{server: protocol.NewServerSpec(dest, nil), policyManager: &policy.Instance{}}
+	a, b := n.Pipe()
+	defer a.Close()
+	defer b.Close()
+	if err := b.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	src := &firstReadSource{gate: make(chan struct{}), b: buf.New()}
+	if _, err := src.b.WriteString("request"); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- c.Process(ctx, &buf.Link{Reader: src, Writer: rejectingDownload{}}, connDialer{handoffConn{a}})
+	}()
+	br := bufio.NewReader(b)
+	req, err := stdhttp.ReadRequest(br)
+	if err != nil {
+		close(src.gate)
+		t.Fatal(err)
+	}
+	req.Body.Close()
+	// A download byte the link refuses ends Process while the upload's
+	// first read is still pending.
+	if _, err := io.WriteString(b, "HTTP/1.1 200 OK\r\n\r\nX"); err != nil {
+		close(src.gate)
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "download stopped") {
+			t.Errorf("Process() = %v, want the refused download", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("Process waited for the pending upload read")
+	}
+	close(src.gate) // the pending read ends after Process returned
+	_, _ = io.Copy(io.Discard, br)
+}
