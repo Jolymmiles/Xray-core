@@ -39,3 +39,36 @@ func TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView(t *testing.T) {
 		}
 	}
 }
+
+// The process rule asks the lookup for the original target on both routing
+// views too: it calls the lookup itself, apart from the script's findProcess
+// (docs/FORK.md).
+func TestProcessRuleSeesTheOriginalTargetOfEveryRoutingView(t *testing.T) {
+	source := net.TCPDestination(net.ParseAddress("127.0.0.2"), 1234)
+	original := net.TCPDestination(net.ParseAddress("127.0.0.3"), 443)
+	rewritten := net.TCPDestination(net.ParseAddress("127.0.0.4"), 8443)
+	inbound := session.Inbound{Source: source}
+	outbound := session.Outbound{OriginalTarget: original, Target: rewritten}
+	_, _, _, connectionView := session.ConnectionMetadataFromContext(
+		session.ContextWithConnection(t.Context(), 0, inbound, outbound, session.Content{}))
+	views := map[string]routing.Context{
+		"connection": connectionView,
+		"session":    &routing_session.Context{Inbound: &inbound, Outbound: &outbound},
+	}
+	saved := processLookup
+	defer func() { processLookup = saved }()
+	for name, view := range views {
+		var target string
+		var port uint16
+		processLookup = func(_, _ string, _ uint16, dstIP string, dstPort uint16) (int, string, string, error) {
+			target, port = dstIP, dstPort
+			return 1, "curl", "/usr/bin/curl", nil
+		}
+		if !NewProcessNameMatcher([]string{"curl"}).Apply(view) {
+			t.Errorf("%s view: the process rule did not match its process", name)
+		}
+		if target != "127.0.0.3" || port != 443 {
+			t.Errorf("%s view (%T): the rule asked for %s:%d, want the original target 127.0.0.3:443", name, view, target, port)
+		}
+	}
+}

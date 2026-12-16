@@ -804,7 +804,8 @@ guard it.
   `process` rule and the script's process lookup read the original target
   through it; upstream's 43b357a1 asserts `routing/session.Context`, which
   gave the finder no destination here
-  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView`,
+  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView` and
+  `TestProcessRuleSeesTheOriginalTargetOfEveryRoutingView`,
   `app/router/process_original_target_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
