@@ -63,8 +63,8 @@ func TestReleaseBuildsUseGo1275(t *testing.T) {
 		}
 		if isWorkflow(path) {
 			for _, job := range workflowJobs(lines) {
-				if job.runsGo && !job.setsUpGoFromMod {
-					t.Errorf("%s: job %s runs go without actions/setup-go and go-version-file: go.mod", path, job.name)
+				if job.runsGo && (!job.setsUpGoFromMod || job.goBeforeSetup) {
+					t.Errorf("%s: job %s runs go without an unconditional actions/setup-go step, with go-version-file: go.mod, before it", path, job.name)
 				}
 			}
 		}
@@ -72,8 +72,8 @@ func TestReleaseBuildsUseGo1275(t *testing.T) {
 }
 
 type workflowJob struct {
-	name                    string
-	runsGo, setsUpGoFromMod bool
+	name                                   string
+	runsGo, setsUpGoFromMod, goBeforeSetup bool
 }
 
 // An active setup-go step, not a comment, and a go-version-file that is
@@ -87,42 +87,87 @@ var (
 
 var goCommand = regexp.MustCompile(`\bgo (build|test|vet|run|mod|list|install|generate)\b`)
 
-// workflowJobs splits a workflow's jobs section by its two-space job keys.
+// workflowJobs splits a workflow's jobs section by its two-space job keys
+// and each job into its steps.
 func workflowJobs(lines []string) []workflowJob {
 	var jobs []workflowJob
+	var step []string
+	flush := func() {
+		if len(jobs) > 0 && len(step) > 0 {
+			applyWorkflowStep(&jobs[len(jobs)-1], step)
+		}
+		step = nil
+	}
 	inJobs := false
-	for i, line := range lines {
+	for _, line := range lines {
 		if strings.HasPrefix(line, "jobs:") {
 			inJobs = true
 			continue
 		}
-		if !inJobs {
+		if !inJobs || strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
 		if match := jobKey.FindStringSubmatch(line); match != nil {
+			flush()
 			jobs = append(jobs, workflowJob{name: match[1]})
 			continue
 		}
-		if len(jobs) == 0 {
-			continue
+		if stepStart.MatchString(line) {
+			flush()
 		}
-		job := &jobs[len(jobs)-1]
-		if goCommand.MatchString(line) {
-			job.runsGo = true
-		}
+		step = append(step, line)
+	}
+	flush()
+	return jobs
+}
+
+// applyWorkflowStep records what one step does for its job. Only a setup-go
+// step that always runs counts, with go-version-file: go.mod under its
+// with key, and only before the job's first go command.
+func applyWorkflowStep(job *workflowJob, step []string) {
+	isSetup := false
+	for _, line := range step {
 		if setupGoStep.MatchString(line) {
-			// The step's own keys, up to the next step or job.
-			for _, next := range lines[i+1:] {
-				if stepStart.MatchString(next) || jobKey.MatchString(next) {
-					break
-				}
-				if goVersionFromMod.MatchString(next) {
-					job.setsUpGoFromMod = true
+			isSetup = true
+		}
+	}
+	if !isSetup {
+		for _, line := range step {
+			if goCommand.MatchString(line) {
+				job.runsGo = true
+				if !job.setsUpGoFromMod {
+					job.goBeforeSetup = true
 				}
 			}
 		}
+		return
 	}
-	return jobs
+	keyIndent := strings.Index(step[0], "- ") + 2
+	if keyIndent < 2 {
+		keyIndent = len(step[0]) - len(strings.TrimLeft(step[0], " "))
+	}
+	stepKey := func(line string) (string, bool) {
+		if len(line) <= keyIndent || strings.TrimSpace(line[:keyIndent]) != "" && strings.TrimSpace(line[:keyIndent]) != "-" {
+			return "", false
+		}
+		if line[keyIndent] == ' ' {
+			return "", false
+		}
+		return line[keyIndent:], true
+	}
+	inWith := false
+	for _, line := range step {
+		if key, ok := stepKey(line); ok {
+			if strings.HasPrefix(key, "if:") {
+				return // a conditional setup may not run
+			}
+			inWith = strings.HasPrefix(key, "with:")
+			continue
+		}
+		if inWith && goVersionFromMod.MatchString(line) {
+			job.setsUpGoFromMod = true
+		}
+	}
 }
 
 // x/net v0.60.0 is the first whose wrapped HTTP/2 client coalesces the dials
