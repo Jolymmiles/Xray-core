@@ -8,16 +8,15 @@ import (
 	"github.com/miekg/dns"
 	"github.com/xtls/xray-core/app/dispatcher"
 	. "github.com/xtls/xray-core/app/dns"
+	feature_dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
-	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
-	feature_dns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/testing/servers/udp"
 )
@@ -148,7 +147,7 @@ func TestUDPServerSubnet(t *testing.T) {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -157,7 +156,7 @@ func TestUDPServerSubnet(t *testing.T) {
 	v, err := core.New(config)
 	common.Must(err)
 
-	client := v.GetFeature(feature_dns.ClientType()).(feature_dns.Client)
+	client := v.DNS()
 
 	ips, _, err := client.LookupIP("google.com", feature_dns.IPOption{
 		IPv4Enable: true,
@@ -210,7 +209,7 @@ func TestUDPServer(t *testing.T) {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -219,7 +218,7 @@ func TestUDPServer(t *testing.T) {
 	v, err := core.New(config)
 	common.Must(err)
 
-	client := v.GetFeature(feature_dns.ClientType()).(feature_dns.Client)
+	client := v.DNS()
 
 	{
 		ips, _, err := client.LookupIP("google.com", feature_dns.IPOption{
@@ -350,7 +349,7 @@ func TestPrioritizedDomain(t *testing.T) {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -359,7 +358,7 @@ func TestPrioritizedDomain(t *testing.T) {
 	v, err := core.New(config)
 	common.Must(err)
 
-	client := v.GetFeature(feature_dns.ClientType()).(feature_dns.Client)
+	client := v.DNS()
 
 	startTime := time.Now()
 
@@ -421,7 +420,7 @@ func TestUDPServerIPv6(t *testing.T) {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -430,7 +429,7 @@ func TestUDPServerIPv6(t *testing.T) {
 	v, err := core.New(config)
 	common.Must(err)
 
-	client := v.GetFeature(feature_dns.ClientType()).(feature_dns.Client)
+	client := v.DNS()
 	{
 		ips, _, err := client.LookupIP("ipv6.google.com", feature_dns.IPOption{
 			IPv4Enable: false,
@@ -490,7 +489,7 @@ func TestStaticHostDomain(t *testing.T) {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -499,7 +498,7 @@ func TestStaticHostDomain(t *testing.T) {
 	v, err := core.New(config)
 	common.Must(err)
 
-	client := v.GetFeature(feature_dns.ClientType()).(feature_dns.Client)
+	client := v.DNS()
 
 	{
 		ips, _, err := client.LookupIP("example.com", feature_dns.IPOption{
@@ -577,7 +576,7 @@ func TestIPMatch(t *testing.T) {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -586,7 +585,7 @@ func TestIPMatch(t *testing.T) {
 	v, err := core.New(config)
 	common.Must(err)
 
-	client := v.GetFeature(feature_dns.ClientType()).(feature_dns.Client)
+	client := v.DNS()
 
 	startTime := time.Now()
 
@@ -696,7 +695,7 @@ func TestLocalDomain(t *testing.T) {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -705,7 +704,7 @@ func TestLocalDomain(t *testing.T) {
 	v, err := core.New(config)
 	common.Must(err)
 
-	client := v.GetFeature(feature_dns.ClientType()).(feature_dns.Client)
+	client := v.DNS()
 
 	startTime := time.Now()
 
@@ -953,7 +952,7 @@ func TestMultiMatchPrioritizedDomain(t *testing.T) {
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 			},
 		},
@@ -962,7 +961,7 @@ func TestMultiMatchPrioritizedDomain(t *testing.T) {
 	v, err := core.New(config)
 	common.Must(err)
 
-	client := v.GetFeature(feature_dns.ClientType()).(feature_dns.Client)
+	client := v.DNS()
 
 	startTime := time.Now()
 
@@ -1026,8 +1025,7 @@ func TestMultiMatchPrioritizedDomain(t *testing.T) {
 		}
 	}
 
-	endTime := time.Now()
-	if startTime.After(endTime.Add(time.Second * 2)) {
-		t.Error("DNS query doesn't finish in 2 seconds.")
+	if elapsed := time.Since(startTime); elapsed > 2*time.Second {
+		t.Errorf("DNS queries took %v, want at most 2s", elapsed)
 	}
 }

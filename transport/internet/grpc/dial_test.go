@@ -68,7 +68,7 @@ func TestDialCompletesUTLSHandshake(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, net.Port(listener.Addr().(*stdnet.TCPAddr).Port))
 	t.Cleanup(func() { closeCachedClients(dest) })
 	streamSettings := &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "grpc",
 		ProtocolSettings: &Config{ServiceName: "not-tls"},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{ServerName: "localhost", Fingerprint: "chrome"},

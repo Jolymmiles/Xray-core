@@ -9,14 +9,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestUDPWorkerCloseAllowsAdmittedCleanupToFinish(t *testing.T) {
@@ -36,13 +36,21 @@ func TestUDPWorkerCloseAllowsAdmittedCleanupToFinish(t *testing.T) {
 				// Detect the lock inversion without leaving a permanently blocked
 				// cleanup goroutine on the failing implementation.
 				if !worker.TryLock() {
-					return fmt.Errorf("shutdown holds the mutex required by cleanup")
+					err := fmt.Errorf("shutdown holds the mutex required by cleanup")
+					cleanupResult <- err
+					return err
 				}
 				worker.Unlock()
-				return worker.clean()
+				err := worker.clean()
+				cleanupResult <- err
+				return err
 			},
 		}
-		go func() { cleanupResult <- worker.checker.Start() }()
+		if err := worker.checker.Start(); err != nil {
+			t.Fatal(err)
+		}
+		// The first cleanup runs an interval after Start.
+		time.Sleep(time.Hour)
 		synctest.Wait()
 		closeResult := make(chan error, 1)
 		go func() { closeResult <- worker.Close() }()

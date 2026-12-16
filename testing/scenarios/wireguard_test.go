@@ -43,6 +43,7 @@ func wireguardPublicKey(private string) string {
 }
 
 func TestWireguard(t *testing.T) {
+	t.Parallel()
 	tcpServer := tcp.Server{
 		MsgProcessor: xor,
 	}
@@ -71,11 +72,11 @@ func TestWireguard(t *testing.T) {
 						Port:    uint32(dest.Port),
 					},
 				},
-				FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+				Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 			}),
 		}
 	}
-	serverPort := udp.PickPort()
+	serverPort := pickPort(t)
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
@@ -278,7 +279,7 @@ func runWireguardScenario(t *testing.T, clientNoKernelTun bool, whileConnected f
 		Outbound: []*core.OutboundHandlerConfig{
 			{
 				ProxySettings: serial.ToTypedMessage(&freedom.Config{
-					FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 				}),
 				SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{}),
 			},

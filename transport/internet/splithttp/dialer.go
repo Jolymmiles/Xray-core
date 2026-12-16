@@ -22,6 +22,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/browser_dialer"
@@ -30,7 +31,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type dialerConf struct {
@@ -262,13 +262,15 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 				tr, clientTLSConfig := internet.PrepareQUICClient(pktConn, cfg, tlsCfg, quicParams)
 				conn, err := tr.DialEarly(ctx, udpAddr, clientTLSConfig, cfg)
 				if err != nil {
-					_ = tr.Close()
+					// pktConn first: tr.Close() waits for the read from it to return, which with dialerProxy has no deadline
 					_ = pktConn.Close()
+					_ = tr.Close()
 					return nil, err
 				}
+				// pktConn first, as on a failed dial: tr.Close() waits for the read from it.
 				context.AfterFunc(conn.Context(), func() {
-					_ = tr.Close()
 					_ = pktConn.Close()
+					_ = tr.Close()
 				})
 
 				switch quicParams.Congestion {
@@ -338,10 +340,6 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 	}
 
 	return client
-}
-
-func init() {
-	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 }
 
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {

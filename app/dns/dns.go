@@ -1,4 +1,4 @@
-// Package dns is an implementation of core.DNS feature.
+// Package dns implements Xray's DNS client.
 package dns
 
 import (
@@ -10,13 +10,14 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/xtls/xray-core/common"
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/features/dns"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // DNS is a DNS rely server.
@@ -45,7 +46,7 @@ type DomainMatcherInfo struct {
 }
 
 // New creates a new DNS server with given configuration.
-func New(ctx context.Context, config *Config) (*DNS, error) {
+func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fakeDNS dns.FakeDNSEngine) (*DNS, error) {
 	var clientIP net.IP
 	switch len(config.ClientIp) {
 	case 0, net.IPv4len, net.IPv6len:
@@ -154,7 +155,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 			return nil, errors.New("no QueryStrategy available for ", ns.Address)
 		}
 
-		client, err := NewClient(ctx, ns, myClientIP, disableCache, serveStale, serveExpiredTTL, tag, clientIPOption, updateRules)
+		client, err := NewClient(ctx, dispatcher, fakeDNS, ns, myClientIP, disableCache, serveStale, serveExpiredTTL, tag, clientIPOption, updateRules)
 		if err != nil {
 			return nil, errors.New("failed to create client").Base(err)
 		}
@@ -194,11 +195,6 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		checkSystem:            checkSystem,
 		script:                 script,
 	}, nil
-}
-
-// Type implements common.HasType.
-func (*DNS) Type() interface{} {
-	return dns.ClientType()
 }
 
 // Start implements common.Runnable.
@@ -384,28 +380,31 @@ func logDecision(ctx context.Context, domain string, domainRules []string, clien
 	}
 }
 
-func mergeQueryErrors(domain string, errs []error) error {
+func mergeQueryErrors(errs []error) error {
 	if len(errs) == 0 {
 		return dns.ErrEmptyResponse
 	}
-
-	var noRNF error
+	var result error
 	for _, err := range errs {
-		if go_errors.Is(err, errRecordNotFound) {
-			continue // server no response, ignore
-		} else if noRNF == nil {
-			noRNF = err
-		} else if !go_errors.Is(err, noRNF) {
-			return errors.New("returning nil for domain ", domain).Base(errors.Combine(errs...))
+		if err == errRecordNotFound {
+			continue
 		}
+		if err != dns.ErrEmptyResponse {
+			if rc, ok := err.(dns.RCodeError); !ok || rc == 0 {
+				// unknown upstream error
+				return dns.RCodeError(dnsmessage.RCodeServerFailure)
+			}
+		}
+		if result != nil && result != err {
+			return dns.RCodeError(dnsmessage.RCodeServerFailure)
+		}
+		result = err
 	}
-	if go_errors.Is(noRNF, dns.ErrEmptyResponse) {
-		return dns.ErrEmptyResponse
+
+	if result == nil {
+		return dns.RCodeError(dnsmessage.RCodeServerFailure)
 	}
-	if noRNF == nil {
-		noRNF = errRecordNotFound
-	}
-	return errors.New("returning nil for domain ", domain).Base(noRNF)
+	return result
 }
 
 func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
@@ -428,7 +427,7 @@ func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32,
 		}
 		errs = append(errs, err)
 	}
-	return nil, 0, mergeQueryErrors(domain, errs)
+	return nil, 0, mergeQueryErrors(errs)
 }
 
 func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
@@ -482,7 +481,7 @@ func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint3
 		}
 	}
 
-	return nil, 0, mergeQueryErrors(domain, errs)
+	return nil, 0, mergeQueryErrors(errs)
 }
 
 type queryResult struct {
@@ -578,10 +577,4 @@ func makeGroups( /*ctx context.Context,*/ clients []*Client) ([]group, []int) {
 	// errors.LogDebug(ctx, b.String())
 
 	return groups, groupOf
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*Config))
-	}))
 }

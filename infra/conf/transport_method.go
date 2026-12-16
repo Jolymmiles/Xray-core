@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"maps"
+	"math"
 	"math/big"
 	"net/netip"
 	"net/url"
@@ -512,6 +513,9 @@ func (c *SplitHTTPConfig) Build() (proto.Message, error) {
 	if c.ServerMaxHeaderBytes < 0 {
 		return nil, errors.New("invalid negative value of maxHeaderBytes")
 	}
+	if c.ScMaxEachPostBytes.From < 0 || c.ScMaxEachPostBytes.To < 0 || (c.ScMaxEachPostBytes.To > 0 && c.ScMaxEachPostBytes.From <= 0) {
+		return nil, errors.New("`scMaxEachPostBytes` must be greater than 0")
+	}
 
 	if c.Xmux.MaxConnections.To > 0 && c.Xmux.MaxConcurrency.To > 0 {
 		return nil, errors.New("maxConnections cannot be specified together with maxConcurrency")
@@ -760,10 +764,10 @@ func (c *HttpUpgradeConfig) Build() (proto.Message, error) {
 
 const (
 	Byte     = 1
-	Kilobyte = 1024 * Byte
-	Megabyte = 1024 * Kilobyte
-	Gigabyte = 1024 * Megabyte
-	Terabyte = 1024 * Gigabyte
+	Kilobyte = 1000 * Byte
+	Megabyte = 1000 * Kilobyte
+	Gigabyte = 1000 * Megabyte
+	Terabyte = 1000 * Gigabyte
 )
 
 type Bandwidth string
@@ -806,7 +810,24 @@ func (b Bandwidth) Bps() (uint64, error) {
 		return 0, errors.New("unsupported unit: " + unit)
 	}
 
-	return uint64(val*float64(mul)) / 8, nil
+	if math.IsInf(val, 0) {
+		return 0, errors.New("bandwidth out of range: " + string(b))
+	}
+	// The bytes per second, rounded down, computed exactly: a float rounds
+	// a rate near 2^64 bytes per second across the limit either way. A rate
+	// that does not fit a uint64 is a config error, as in Hysteria 2.14.1;
+	// converting the float gave an arbitrary value (docs/FORK.md).
+	exact, ok := new(big.Rat).SetString(numStr)
+	if !ok {
+		return 0, errors.New("invalid bandwidth: " + string(b))
+	}
+	exact.Mul(exact, new(big.Rat).SetUint64(mul))
+	exact.Quo(exact, big.NewRat(8, 1))
+	bytesPerSecond := new(big.Int).Quo(exact.Num(), exact.Denom())
+	if !bytesPerSecond.IsUint64() {
+		return 0, errors.New("bandwidth out of range: " + string(b))
+	}
+	return bytesPerSecond.Uint64(), nil
 }
 
 type Masquerade struct {

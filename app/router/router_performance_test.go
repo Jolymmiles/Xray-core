@@ -6,14 +6,13 @@ import (
 	stdnetip "net/netip"
 	"testing"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/routing"
-	routing_dns "github.com/xtls/xray-core/features/routing/dns"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 var (
@@ -46,9 +45,8 @@ type staticPerformanceDNS struct {
 	ips []net.IP
 }
 
-func (*staticPerformanceDNS) Type() interface{} { return dns.ClientType() }
-func (*staticPerformanceDNS) Start() error      { return nil }
-func (*staticPerformanceDNS) Close() error      { return nil }
+func (*staticPerformanceDNS) Start() error { return nil }
+func (*staticPerformanceDNS) Close() error { return nil }
 func (d *staticPerformanceDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
 	return d.ips, 300, nil
 }
@@ -237,7 +235,7 @@ func TestResolvableContextExposesOnlySingleResolvedTargetAddress(t *testing.T) {
 		{"multiple", []net.IP{{192, 0, 2, 1}, {192, 0, 2, 2}}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved := routing_dns.NewResolvableContext(base, &staticPerformanceDNS{ips: test.ips})
+			resolved := NewResolvableContext(base, &staticPerformanceDNS{ips: test.ips})
 			provider, ok := any(&resolved).(interface{ GetTargetNetIPAddr() (stdnetip.Addr, bool) })
 			if !ok {
 				t.Fatal("resolvable context does not expose a target IP")

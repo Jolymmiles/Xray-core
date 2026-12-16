@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -59,10 +60,14 @@ func readFrom2(conn net.Conn, timeout time.Duration, length int) ([]byte, error)
 }
 
 func InitializeServerConfigs(configs ...*core.Config) ([]*exec.Cmd, error) {
+	return initializeServerConfigsWithEnv(nil, configs...)
+}
+
+func initializeServerConfigsWithEnv(env []string, configs ...*core.Config) ([]*exec.Cmd, error) {
 	servers := make([]*exec.Cmd, 0, 10)
 
 	for _, config := range configs {
-		server, err := InitializeServerConfig(config)
+		server, err := initializeServerConfig(config, env)
 		if err != nil {
 			CloseAllServers(servers)
 			return nil, err
@@ -70,12 +75,30 @@ func InitializeServerConfigs(configs ...*core.Config) ([]*exec.Cmd, error) {
 		servers = append(servers, server)
 	}
 
-	time.Sleep(time.Second * 2)
-
 	return servers, nil
 }
 
+// startWriter passes output through and closes ready once core logs that all features have started.
+type startWriter struct {
+	w     io.Writer
+	ready chan struct{}
+	done  bool
+}
+
+func (w *startWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	if !w.done && bytes.Contains(p, []byte("core: Xray ")) && bytes.Contains(p, []byte(" started")) {
+		w.done = true
+		close(w.ready)
+	}
+	return n, err
+}
+
 func InitializeServerConfig(config *core.Config) (*exec.Cmd, error) {
+	return initializeServerConfig(config, nil)
+}
+
+func initializeServerConfig(config *core.Config, env []string) (*exec.Cmd, error) {
 	err := BuildXray()
 	if err != nil {
 		return nil, err
@@ -87,9 +110,22 @@ func InitializeServerConfig(config *core.Config) (*exec.Cmd, error) {
 		return nil, err
 	}
 	proc := RunXrayProtobuf(configBytes)
+	if len(env) > 0 {
+		proc.Env = append(proc.Environ(), env...)
+	}
+
+	started := &startWriter{w: proc.Stdout, ready: make(chan struct{})}
+	proc.Stdout = started
 
 	if err := proc.Start(); err != nil {
 		return nil, err
+	}
+
+	select {
+	case <-started.ready:
+	case <-time.After(time.Second * 20):
+		CloseServer(proc)
+		return nil, errors.New("xray did not report started in time")
 	}
 
 	return proc, nil
@@ -100,6 +136,12 @@ var (
 	testBinaryCleanFn func()
 	testBinaryPathGen sync.Once
 )
+
+var buildXrayOnce = sync.OnceValue(buildXray)
+
+func BuildXray() error {
+	return buildXrayOnce()
+}
 
 func genTestBinaryPath() {
 	testBinaryPathGen.Do(func() {
@@ -219,10 +261,18 @@ func waitForServerExit(server *exec.Cmd, grace time.Duration) error {
 	}
 }
 
+// withDefaultApps adds the apps every scenario needs and does not have yet:
+// core refuses an app configured twice.
 func withDefaultApps(config *core.Config) *core.Config {
-	config.App = append(config.App, serial.ToTypedMessage(&dispatcher.Config{}))
-	config.App = append(config.App, serial.ToTypedMessage(&proxyman.InboundConfig{}))
-	config.App = append(config.App, serial.ToTypedMessage(&proxyman.OutboundConfig{}))
+	for _, app := range []*serial.TypedMessage{
+		serial.ToTypedMessage(&dispatcher.Config{}),
+		serial.ToTypedMessage(&proxyman.InboundConfig{}),
+		serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+	} {
+		if !slices.ContainsFunc(config.App, func(existing *serial.TypedMessage) bool { return existing.Type == app.Type }) {
+			config.App = append(config.App, app)
+		}
+	}
 	return config
 }
 

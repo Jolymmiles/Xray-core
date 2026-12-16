@@ -20,7 +20,7 @@ func h3TestSettings(t *testing.T) *internet.MemoryStreamConfig {
 	t.Helper()
 	certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	return &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "splithttp",
 		ProtocolSettings: &Config{Path: "lifecycle"},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{

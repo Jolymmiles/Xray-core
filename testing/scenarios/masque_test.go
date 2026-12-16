@@ -354,10 +354,12 @@ func (w *http2ResponseWriter) Write(b []byte) (int, error) {
 func (w *http2ResponseWriter) Flush() {}
 
 func TestMasque(t *testing.T) {
+	t.Parallel()
 	testMasque(t, false)
 }
 
 func TestMasqueHTTP2(t *testing.T) {
+	t.Parallel()
 	testMasque(t, true)
 }
 
@@ -499,7 +501,7 @@ func masqueServerConfig(serverPort net.Port, certificate *tls.Certificate, h2 bo
 						Port:    uint32(dest.Port),
 					},
 				},
-				FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
+				Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 			}),
 		}
 	}
@@ -559,14 +561,17 @@ func testMasqueServer(t *testing.T, h2 bool, authorization string) error {
 }
 
 func TestMasqueServer(t *testing.T) {
+	t.Parallel()
 	testMasqueServer(t, false, masqueAuthorization)
 }
 
 func TestMasqueServerHTTP2(t *testing.T) {
+	t.Parallel()
 	testMasqueServer(t, true, masqueAuthorization)
 }
 
 func TestMasqueServerRejectsWrongPassword(t *testing.T) {
+	t.Parallel()
 	for _, h2 := range []bool{false, true} {
 		if err := testMasqueServer(t, h2, "Basic dUBleGFtcGxlLmNvbTp3cm9uZw=="); err == nil {
 			t.Errorf("a wrong password got through (h2: %v)", h2)
@@ -603,6 +608,7 @@ func masqueIPAddrs(p []byte) (src, dst netip.Addr) {
 }
 
 func TestMasqueServerClientToClient(t *testing.T) {
+	t.Parallel()
 	ct, ctHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	serverPort := pickDualTransportPort(t)
 	servers, err := InitializeServerConfigs(&core.Config{

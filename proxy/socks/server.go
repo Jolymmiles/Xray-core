@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -15,12 +17,8 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	udp_proto "github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/http"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/udp"
 )
@@ -28,18 +26,16 @@ import (
 // Server is a SOCKS 5 proxy server
 type Server struct {
 	config        *ServerConfig
-	policyManager policy.Manager
-	cone          bool
+	policyManager *policy.Instance
 	httpServer    *http.Server
 }
 
 // NewServer creates a new Server object.
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
+	deps := proxy.DependenciesFromContext(ctx)
 	s := &Server{
 		config:        config,
-		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
-		cone:          ctx.Value("cone").(bool),
+		policyManager: deps.Policy,
 	}
 	httpConfig := &http.ServerConfig{
 		UserLevel: config.UserLevel,
@@ -149,13 +145,14 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 				To:     dest,
 				Status: log.AccessAccepted,
 				Reason: "",
+				Email:  inbound.User.Email,
 			})
 		}
 		if inbound.CanSpliceCopy == 2 {
 			inbound.CanSpliceCopy = 1
 		}
 		if err := dispatcher.DispatchLink(
-			ctx, dest, &transport.Link{
+			ctx, dest, &buf.Link{
 				Reader: reader,
 				Writer: buf.NewWriter(conn),
 			},
@@ -193,6 +190,7 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 }
 
 func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	var drops net.DropLog
 	udpServer := udp.NewDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
 		payload := packet.Payload
 		errors.LogDebug(ctx, "writing back UDP response with ", payload.Len(), " bytes")
@@ -219,7 +217,10 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 			return
 		}
 
-		conn.Write(udpMessage.Bytes())
+		_, err = conn.Write(udpMessage.Bytes())
+		if net.IsMessageTooLong(err) && drops.Due() {
+			errors.LogDebug(ctx, "dropped a UDP reply of ", udpMessage.Len(), " bytes that the socket refuses as too long")
+		}
 		udpMessage.Release()
 	})
 	defer udpServer.RemoveRay()
@@ -270,12 +271,13 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 					To:     destination,
 					Status: log.AccessAccepted,
 					Reason: "",
+					Email:  inbound.User.Email,
 				})
 			}
 
 			payload.UDP = &destination
 
-			if !s.cone || dest == nil {
+			if dest == nil {
 				dest = &destination
 			}
 
@@ -283,10 +285,4 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 			udpServer.Dispatch(currentPacketCtx, *dest, payload)
 		}
 	}
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ServerConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewServer(ctx, config.(*ServerConfig))
-	}))
 }

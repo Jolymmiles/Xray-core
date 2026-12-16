@@ -4,10 +4,10 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	xlua "github.com/xtls/xray-core/common/lua"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -151,6 +151,24 @@ func readLuaRouteResult(L *lua.LState) (string, string, error) {
 	return outboundTag, ruleTag, nil
 }
 
+// originalIPTarget returns the original target, as the process lookup needs
+// it, of any routing view: the dispatcher's own session context or the
+// fork's per-connection context (docs/FORK.md). A domain target has none.
+func originalIPTarget(ctx routing.Context) (string, uint16) {
+	if resolved, ok := ctx.(*ResolvableContext); ok {
+		ctx = resolved.Context
+	}
+	withOriginal, ok := ctx.(interface{ GetOriginalTarget() net.Destination })
+	if !ok {
+		return "", 0
+	}
+	dst := withOriginal.GetOriginalTarget()
+	if dst.Address == nil || !dst.Address.Family().IsIP() {
+		return "", 0
+	}
+	return dst.Address.IP().String(), uint16(dst.Port)
+}
+
 type processFinder func(string, string, uint16, string, uint16) (int, string, string, error)
 
 func findProcess(ctx routing.Context, finder processFinder) (int, string, string, error) {
@@ -167,9 +185,6 @@ func findProcess(ctx routing.Context, finder processFinder) (int, string, string
 	default:
 		return 0, "", "", errors.New("process lookup requires TCP or UDP")
 	}
-	targetIP, targetPort := "", uint16(0)
-	if targets := ctx.GetTargetIPs(); len(targets) > 0 {
-		targetIP, targetPort = targets[0].String(), uint16(ctx.GetTargetPort())
-	}
+	targetIP, targetPort := originalIPTarget(ctx)
 	return finder(network, sources[0].String(), uint16(ctx.GetSourcePort()), targetIP, targetPort)
 }

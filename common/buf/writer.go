@@ -1,13 +1,15 @@
 package buf
 
 import (
+	"context"
 	"io"
 	"net"
 	"sync"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/features/stats"
+	xnet "github.com/xtls/xray-core/common/net"
 )
 
 // BufferToBytesWriter is a Writer that writes alloc.Buffer into underlying writer.
@@ -281,6 +283,12 @@ func (w *BufferedWriter) Flush() error {
 
 func (w *BufferedWriter) flushInternal() error {
 	if w.buffer.IsEmpty() {
+		// An allocated buffer that holds nothing goes back to the pool
+		// (docs/FORK.md).
+		if w.buffer != nil {
+			w.buffer.Release()
+			w.buffer = nil
+		}
 		return nil
 	}
 
@@ -334,6 +342,10 @@ func (w *BufferedWriter) Close() error {
 	return common.Close(w.writer)
 }
 
+func (w *BufferedWriter) Interrupt() {
+	common.Interrupt(w.writer)
+}
+
 // SequentialWriter is a Writer that writes MultiBuffer sequentially into the underlying io.Writer.
 type SequentialWriter struct {
 	io.Writer
@@ -344,6 +356,31 @@ func (w *SequentialWriter) WriteMultiBuffer(mb MultiBuffer) error {
 	mb, err := WriteMultiBuffer(w.Writer, mb)
 	ReleaseMulti(mb)
 	return err
+}
+
+// DatagramWriter writes each buffer to a UDP socket as a datagram of its own.
+// It drops a datagram the socket refuses as too long and goes on with the
+// rest, where SequentialWriter ends the write; any other error ends it.
+type DatagramWriter struct {
+	io.Writer
+	drops xnet.DropLog
+}
+
+// WriteMultiBuffer implements Writer.
+func (w *DatagramWriter) WriteMultiBuffer(mb MultiBuffer) error {
+	for i, b := range mb {
+		if _, err := w.Writer.Write(b.Bytes()); err != nil {
+			if !xnet.IsMessageTooLong(err) {
+				ReleaseMulti(mb[i:])
+				return err
+			}
+			if w.drops.Due() {
+				errors.LogDebug(context.Background(), "dropped a UDP datagram of ", b.Len(), " bytes that the socket refuses as too long")
+			}
+		}
+		b.Release()
+	}
+	return nil
 }
 
 type noOpWriter byte

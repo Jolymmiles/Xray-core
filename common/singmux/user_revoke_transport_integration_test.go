@@ -469,18 +469,13 @@ func revokeTransportClientConfig(t *testing.T, cell revokeTransportCell, victim 
 		if victim {
 			id = revokeTransportVictimUUID
 		}
-		settings = map[string]any{"vnext": []any{map[string]any{
-			"address": "127.0.0.1", "port": serverPort,
-			"users": []any{map[string]any{"id": id, "encryption": "none"}},
-		}}}
+		settings = map[string]any{"address": "127.0.0.1", "port": serverPort, "id": id, "encryption": "none"}
 	} else {
 		password := revokeTransportBystanderPassword
 		if victim {
 			password = revokeTransportVictimPassword
 		}
-		settings = map[string]any{"servers": []any{map[string]any{
-			"address": "127.0.0.1", "port": serverPort, "password": password,
-		}}}
+		settings = map[string]any{"address": "127.0.0.1", "port": serverPort, "password": password}
 	}
 	outbound := map[string]any{
 		"protocol":       cell.carrier,
@@ -488,7 +483,7 @@ func revokeTransportClientConfig(t *testing.T, cell revokeTransportCell, victim 
 		"streamSettings": revokeTransportStreamSettings(false, cell, certificate, ""),
 	}
 	if cell.mux {
-		outbound["mux"] = map[string]any{"enabled": true, "concurrency": 8, "xudpConcurrency": 8}
+		settings["multiplex"] = map[string]any{"maxInnerConns": 8, "xudpMaxInnerConns": 8}
 	}
 	return revokeTransportJSON(t, map[string]any{
 		"log": map[string]any{"loglevel": "info"},

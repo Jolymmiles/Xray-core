@@ -11,10 +11,11 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/protocol/quic"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
@@ -22,6 +23,7 @@ import (
 	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/proxy/trojan"
 	vlessencoding "github.com/xtls/xray-core/proxy/vless/encoding"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vmess"
 	vmessencoding "github.com/xtls/xray-core/proxy/vmess/encoding"
 )
@@ -161,28 +163,30 @@ func vlessRoundTrip(t *testing.T, sent buf.MultiBuffer) [][]byte {
 	return readBuffers(t, vlessencoding.DecodeBody(&stream, request), size)
 }
 
-// readMuxPackets reads the packets of Mux.Cool frames as mux.ServerWorker
-// does, until they hold size bytes.
+// readMuxPackets reads the packets of Mux.Cool frames as
+// multiplex.ServerWorker does, each length-prefixed packet whole, until they
+// hold size bytes.
 func readMuxPackets(t *testing.T, stream io.Reader, size int32) [][]byte {
 	t.Helper()
 	var got [][]byte
 	for read := int32(0); read < size; {
-		var meta mux.FrameMetadata
+		var meta multiplex.FrameMetadata
 		if err := meta.Unmarshal(stream, false); err != nil {
 			t.Fatalf("after packets of %v bytes: %v", lengths(got), err)
 		}
-		if !meta.Option.Has(mux.OptionData) {
+		if !meta.Option.Has(multiplex.OptionData) {
 			continue
 		}
-		mb, err := mux.NewPacketReader(stream, &meta.Target).ReadMultiBuffer()
-		if err != nil {
+		var length [2]byte
+		if _, err := io.ReadFull(stream, length[:]); err != nil {
 			t.Fatalf("after packets of %v bytes: %v", lengths(got), err)
 		}
-		for _, b := range mb {
-			got = append(got, bytes.Clone(b.Bytes()))
-			read += b.Len()
+		packet := make([]byte, int(length[0])<<8|int(length[1]))
+		if _, err := io.ReadFull(stream, packet); err != nil {
+			t.Fatalf("after packets of %v bytes: %v", lengths(got), err)
 		}
-		buf.ReleaseMulti(mb)
+		got = append(got, packet)
+		read += int32(len(packet))
 	}
 	return got
 }
@@ -197,13 +201,26 @@ func xudpRoundTrip(t *testing.T, sent buf.MultiBuffer) [][]byte {
 	return readMuxPackets(t, &stream, size)
 }
 
-// The mux client sends the datagrams of a UDP session as Mux.Cool packets.
+// The multiplex client sends the datagrams of a UDP session as Mux.Cool
+// packets on its carrier.
 func muxCoolRoundTrip(t *testing.T, sent buf.MultiBuffer) [][]byte {
-	var stream buf.MultiBufferContainer
-	defer stream.Close()
 	size := sent.Len()
-	write(t, mux.NewWriter(1, longestTarget, buf.NewWriter(&stream), protocol.TransferTypePacket, [8]byte{}, nil), sent)
-	return readMuxPackets(t, &stream, size)
+	carrierReader, carrierWriter := pipe.New(pipe.WithoutSizeLimit())
+	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	defer common.Close(downlinkWriter)
+	worker := multiplex.NewClientWorker(context.Background(), buf.Link{Reader: downlinkReader, Writer: carrierWriter}, multiplex.ClientStrategy{})
+	defer worker.Close()
+	inputReader, inputWriter := pipe.New(pipe.WithoutSizeLimit())
+	defer common.Close(inputWriter)
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: longestTarget}})
+	go multiplex.Dispatch(ctx, &buf.Link{Reader: inputReader, Writer: buf.Discard}, func(ctx context.Context, s *multiplex.Session) error {
+		if !worker.TryAdmit(ctx, s) {
+			return io.ErrClosedPipe
+		}
+		return nil
+	})
+	write(t, inputWriter, sent)
+	return readMuxPackets(t, &buf.BufferedReader{Reader: carrierReader}, size)
 }
 
 // The VMess outbound seals each datagram of a UDP request as a chunk, with
@@ -306,7 +323,7 @@ func shadowsocks2022RoundTrip(methodName string) func(*testing.T, buf.MultiBuffe
 		common.Must2(rand.Read(psk))
 		clientCodec, err := shadowsocks_2022.NewUDPPacketCodec(method, [][]byte{psk})
 		common.Must(err)
-		serverCodec, err := shadowsocks_2022.NewUDPServerCodec(method, psk, time.Minute)
+		serverCodec, err := shadowsocks_2022.NewUDPServerCodec(method, psk, nil, time.Minute)
 		common.Must(err)
 		session, err := clientCodec.NewClientSession()
 		common.Must(err)
@@ -316,7 +333,7 @@ func shadowsocks2022RoundTrip(methodName string) func(*testing.T, buf.MultiBuffe
 		got := make([][]byte, 0, len(conn.datagrams))
 		for _, datagram := range conn.datagrams {
 			packet := receive(t, datagram)
-			decoded, err := serverCodec.DecodePacket(packet.Bytes())
+			_, decoded, err := serverCodec.DecodePacket(packet.Bytes())
 			if err != nil {
 				t.Fatalf("after datagrams of %v bytes: %v", lengths(got), err)
 			}

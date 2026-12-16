@@ -17,9 +17,9 @@ type ipEntry struct {
 	lastSeen   int64
 }
 
-// OnlineMap is a refcount-based implementation of stats.OnlineMap.
+// ExactOnlineMap is a refcount-based implementation of OnlineMap.
 // Legacy and exact references coexist; an IP is removed after both reach zero.
-type OnlineMap struct {
+type ExactOnlineMap struct {
 	entries    map[string]ipEntry
 	leases     map[uint64]string
 	access     sync.Mutex
@@ -31,8 +31,8 @@ type OnlineMap struct {
 var onlineMapGeneration atomic.Uint64
 
 // NewOnlineMap creates a new OnlineMap instance.
-func NewOnlineMap() *OnlineMap {
-	return &OnlineMap{
+func NewOnlineMap() *ExactOnlineMap {
+	return &ExactOnlineMap{
 		entries:    make(map[string]ipEntry),
 		leases:     make(map[uint64]string),
 		generation: nextOnlineMapGeneration(),
@@ -52,7 +52,7 @@ func nextOnlineMapGeneration() uint64 {
 }
 
 // AddIP implements stats.OnlineMap.
-func (om *OnlineMap) AddIP(ip string) {
+func (om *ExactOnlineMap) AddIP(ip string) {
 	if ip == "" || ip == localhostIPv4 || ip == localhostIPv6 {
 		return
 	}
@@ -69,7 +69,7 @@ func (om *OnlineMap) AddIP(ip string) {
 }
 
 // RemoveIP implements stats.OnlineMap.
-func (om *OnlineMap) RemoveIP(ip string) {
+func (om *ExactOnlineMap) RemoveIP(ip string) {
 	om.access.Lock()
 	defer om.access.Unlock()
 	entry, exists := om.entries[ip]
@@ -86,12 +86,12 @@ func (om *OnlineMap) RemoveIP(ip string) {
 }
 
 // OnlineMapGeneration identifies this concrete map instance.
-func (om *OnlineMap) OnlineMapGeneration() uint64 {
+func (om *ExactOnlineMap) OnlineMapGeneration() uint64 {
 	return om.generation
 }
 
 // AcquireOnlineLease adds one exact reference and returns its ownership token.
-func (om *OnlineMap) AcquireOnlineLease(ip string) uint64 {
+func (om *ExactOnlineMap) AcquireOnlineLease(ip string) uint64 {
 	if om.generation == 0 || ip == "" || ip == localhostIPv4 || ip == localhostIPv6 {
 		return 0
 	}
@@ -118,7 +118,7 @@ func (om *OnlineMap) AcquireOnlineLease(ip string) uint64 {
 
 // ReplaceOnlineLeases atomically consumes old exact tokens and creates the
 // same number of fresh references for ip. Validation failure changes nothing.
-func (om *OnlineMap) ReplaceOnlineLeases(old []uint64, ip string, newCount int) ([]uint64, bool) {
+func (om *ExactOnlineMap) ReplaceOnlineLeases(old []uint64, ip string, newCount int) ([]uint64, bool) {
 	if newCount != len(old) || (newCount > 0 && (ip == "" || ip == localhostIPv4 || ip == localhostIPv6)) {
 		return nil, false
 	}
@@ -176,7 +176,7 @@ func (om *OnlineMap) ReplaceOnlineLeases(old []uint64, ip string, newCount int) 
 }
 
 // ReleaseOnlineLease removes only the exact reference owned by token.
-func (om *OnlineMap) ReleaseOnlineLease(token uint64) {
+func (om *ExactOnlineMap) ReleaseOnlineLease(token uint64) {
 	if token == 0 {
 		return
 	}
@@ -199,7 +199,7 @@ func (om *OnlineMap) ReleaseOnlineLease(token uint64) {
 	om.entries[ip] = entry
 }
 
-func (om *OnlineMap) nextTokenLocked() uint64 {
+func (om *ExactOnlineMap) nextTokenLocked() uint64 {
 	if om.nextToken == ^uint64(0) {
 		return 0
 	}
@@ -208,12 +208,12 @@ func (om *OnlineMap) nextTokenLocked() uint64 {
 }
 
 // Count implements stats.OnlineMap.
-func (om *OnlineMap) Count() int {
+func (om *ExactOnlineMap) Count() int {
 	return int(om.count.Load())
 }
 
 // ForEach calls fn for each online IP. If fn returns false, iteration stops.
-func (om *OnlineMap) ForEach(fn func(string, int64) bool) {
+func (om *ExactOnlineMap) ForEach(fn func(string, int64) bool) {
 	om.access.Lock()
 	defer om.access.Unlock()
 	for ip, e := range om.entries {

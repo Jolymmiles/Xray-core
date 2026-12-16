@@ -9,9 +9,11 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 )
 
 type Dialer struct {
+	Source  net.Addr
 	DialTCP func(net.Destination) (net.Conn, error)
 	DialUDP func(net.Destination) (net.Conn, error)
 }
@@ -91,6 +93,9 @@ func (fm *FinalMask) DialTCP(ctx context.Context, dest net.Destination) (net.Con
 			return &net.PacketConnWrapper{PacketConn: conn, Dest: addr}, err
 		},
 	}
+	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Source.IsValid() {
+		dialer.Source = inbound.Source.RawNetAddr()
+	}
 	for i := range fm.tcpMasks {
 		var newConn net.Conn
 		newConn, err = fm.tcpMasks[i].WrapConnClient(conn, &dest, dialer)
@@ -145,6 +150,18 @@ func (fm *FinalMask) Listen(ctx context.Context, addr net.Addr) (net.Listener, e
 }
 
 func (fm *FinalMask) DialUDP(ctx context.Context, dest net.Destination) (net.Conn, error) {
+	return fm.dialUDPBelowMasks(ctx, dest, false)
+}
+
+// DialRawUDP is DialUDP for a path that hands each datagram on as it is, with
+// no transport above the masks to reject a damaged one: the UDP dialer, which
+// serves freedom and the UDP of other outbounds. Its masks read a socket that
+// drops a datagram longer than the read (wholeDatagramConn).
+func (fm *FinalMask) DialRawUDP(ctx context.Context, dest net.Destination) (net.Conn, error) {
+	return fm.dialUDPBelowMasks(ctx, dest, true)
+}
+
+func (fm *FinalMask) dialUDPBelowMasks(ctx context.Context, dest net.Destination, whole bool) (net.Conn, error) {
 	if len(fm.udpMasks) == 0 {
 		conn, addr, err := fm.dialUDP(ctx, dest)
 		if err != nil {
@@ -166,6 +183,9 @@ func (fm *FinalMask) DialUDP(ctx context.Context, dest net.Destination) (net.Con
 		conn, addr, err = fm.dialUDP(ctx, dest)
 		if err != nil {
 			return nil, err
+		}
+		if whole {
+			conn = dropCutDatagrams(conn)
 		}
 	}
 	dialer := &Dialer{
@@ -194,7 +214,7 @@ func (fm *FinalMask) DialUDP(ctx context.Context, dest net.Destination) (net.Con
 			conns = append(conns, newConn)
 		} else {
 			if len(conns) > 0 {
-				conn = &headerManagerConn{PacketConn: conn, sizes: sizes, conns: conns}
+				conn = &headerManagerConn{PacketConn: conn, sizes: sizes, conns: conns, whole: whole}
 				sizes = nil
 				conns = nil
 			}
@@ -207,7 +227,7 @@ func (fm *FinalMask) DialUDP(ctx context.Context, dest net.Destination) (net.Con
 		}
 	}
 	if len(conns) > 0 {
-		conn = &headerManagerConn{PacketConn: conn, sizes: sizes, conns: conns}
+		conn = &headerManagerConn{PacketConn: conn, sizes: sizes, conns: conns, whole: whole}
 		sizes = nil
 		conns = nil
 	}
@@ -218,10 +238,25 @@ func (fm *FinalMask) DialUDP(ctx context.Context, dest net.Destination) (net.Con
 }
 
 func (fm *FinalMask) ListenPacket(ctx context.Context, addr net.Addr) (net.PacketConn, error) {
+	return fm.listenPacketBelowMasks(ctx, addr, false)
+}
+
+// ListenRawPacket is ListenPacket for a path that hands each datagram on as
+// it is, as DialRawUDP is DialUDP for one: the UDP hub, which serves the UDP
+// inbounds.
+func (fm *FinalMask) ListenRawPacket(ctx context.Context, addr net.Addr) (net.PacketConn, error) {
+	return fm.listenPacketBelowMasks(ctx, addr, true)
+}
+
+func (fm *FinalMask) listenPacketBelowMasks(ctx context.Context, addr net.Addr, whole bool) (net.PacketConn, error) {
 	if len(fm.udpMasks) == 0 {
 		return fm.listenPacket(ctx, addr)
 	}
+	lastPreserve := -1
 	for i := range fm.udpMasks {
+		if _, ok := fm.udpMasks[i].(interface{ PreserveServerPacketReads() }); ok {
+			lastPreserve = i
+		}
 		if i > 0 {
 			if _, ok := fm.udpMasks[i].(interface{ HandleListen() }); ok {
 				return nil, fmt.Errorf("incorrect index: %d %T", i, fm.udpMasks[i])
@@ -234,6 +269,9 @@ func (fm *FinalMask) ListenPacket(ctx context.Context, addr net.Addr) (net.Packe
 		conn, err = fm.listenPacket(ctx, addr)
 		if err != nil {
 			return nil, err
+		}
+		if whole && lastPreserve < 0 {
+			conn = dropCutDatagrams(conn)
 		}
 	}
 	lc := &ListenConfig{
@@ -254,7 +292,7 @@ func (fm *FinalMask) ListenPacket(ctx context.Context, addr net.Addr) (net.Packe
 			conns = append(conns, newConn)
 		} else {
 			if len(conns) > 0 {
-				conn = &headerManagerConn{PacketConn: conn, sizes: sizes, conns: conns}
+				conn = &headerManagerConn{PacketConn: conn, sizes: sizes, conns: conns, whole: whole && i-1 > lastPreserve}
 				sizes = nil
 				conns = nil
 			}
@@ -267,9 +305,13 @@ func (fm *FinalMask) ListenPacket(ctx context.Context, addr net.Addr) (net.Packe
 		}
 	}
 	if len(conns) > 0 {
-		conn = &headerManagerConn{PacketConn: conn, sizes: sizes, conns: conns}
+		conn = &headerManagerConn{PacketConn: conn, sizes: sizes, conns: conns, whole: whole && len(fm.udpMasks)-1 > lastPreserve}
 		sizes = nil
 		conns = nil
+	}
+	// The hub reads control messages itself when all masks pass through.
+	if raw, ok := conn.(*wholeDatagramConn); ok {
+		return raw.PacketConn, nil
 	}
 	return conn, nil
 }
@@ -283,6 +325,7 @@ type headerManagerConn struct {
 
 	sizes []int
 	conns []net.PacketConn
+	whole bool
 }
 
 func (c *headerManagerConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
@@ -324,6 +367,9 @@ func (c *headerManagerConn) ReadFrom(p []byte) (n int, addr net.Addr, err error)
 			continue
 		}
 
+		if c.whole && len(buf) > len(p) {
+			continue
+		}
 		return copy(p, buf), addr, nil
 	}
 }
@@ -380,6 +426,7 @@ func (l *TCPListener) Accept() (net.Conn, error) {
 	}
 
 	source := conn
+	var accepted net.Conn
 	for i := range l.tcpMasks {
 		var newConn net.Conn
 		newConn, err = l.tcpMasks[i].WrapConnServer(conn)
@@ -387,9 +434,36 @@ func (l *TCPListener) Accept() (net.Conn, error) {
 			_ = conn.Close()
 			return nil, err
 		}
+		if acceptsProxyProtocol(l.tcpMasks[i]) {
+			accepted = newConn
+		}
 		conn = newConn
 	}
+	if accepted != nil {
+		// The PROXY header's source reaches the outermost connection, also
+		// through the masks wrapped around the one that read it.
+		source = net.PreservePhysicalPeer(source, accepted)
+	}
 	return net.PreservePhysicalPeer(source, conn), nil
+}
+
+// AcceptsProxyProtocol reports whether a TCP mask of fm reads a PROXY header
+// on the connections it accepts.
+func (fm *FinalMask) AcceptsProxyProtocol() bool {
+	if fm == nil {
+		return false
+	}
+	for _, mask := range fm.tcpMasks {
+		if acceptsProxyProtocol(mask) {
+			return true
+		}
+	}
+	return false
+}
+
+func acceptsProxyProtocol(mask TCPMask) bool {
+	m, ok := mask.(interface{ AcceptsProxyProtocol() bool })
+	return ok && m.AcceptsProxyProtocol()
 }
 
 type TcpMaskConn interface {

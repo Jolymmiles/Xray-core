@@ -8,10 +8,6 @@ versions. Reverse-role cells and external proxy-server performance comparisons
 are excluded by the repository rule in `AGENTS.md`. Local echo and REALITY cover
 fixtures remain supporting test services.
 
-Release builds use `-tags http2legacy` (see `AGENTS.md`), so every command
-below carries it, and the binaries the tests build match the release. An
-explicit tag list replaces the tags in `GOFLAGS`; keep `http2legacy` in it.
-
 ## Negotiated logical half-close
 
 The default remains legacy full-close. The negotiated gate covers Xray/Xray over
@@ -36,7 +32,7 @@ supports half-close negotiation.
 ```sh
 GOTOOLCHAIN=auto go test ./common/singmux/internal/mplsmux \
   -run 'Test(NegotiatedHalfClose|CloseFrameTerminatesLogicalStream)' -count=100
-GOTOOLCHAIN=auto go test -tags 'integration http2legacy' ./common/singmux \
+GOTOOLCHAIN=auto go test -tags integration ./common/singmux \
   -run 'TestSMUX(NegotiatedHalfCloseProcessMatrix|AutoFallbackLegacyXray)' -count=5 -v
 ```
 
@@ -78,8 +74,8 @@ XRAY_E2E_YT_INTERFACE=yt XRAY_E2E_YT_IPV6=fd00:7872:6179::1 \
 ```
 
 ```sh
-go test ./common/singmux/... ./common/mux ./app/proxyman/inbound ./app/proxyman/outbound ./infra/conf
-go test -race ./common/singmux/... ./common/mux
+go test ./common/singmux/... ./proxy/vless/multiplex ./proxy/vless/reverse ./app/proxyman/inbound ./app/proxyman/outbound ./infra/conf -count=1 -timeout 300s
+go test -race ./common/singmux/... ./proxy/vless/multiplex ./proxy/vless/reverse -count=1 -timeout 300s
 go test -gcflags=all=-d=checkptr=2 ./common/singmux ./app/proxyman/inbound
 go test -cover ./common/singmux/internal/mplsmux
 go test ./common/singmux/... -count=50
@@ -115,7 +111,7 @@ in each of these preconfigured modes, with loopback up:
 
 ```sh
 XRAY_BRUTAL_KERNEL_MODE=locked-route XRAY_E2E_BIN=/path/to/xray \
-  go test -tags 'integration brutalkernel http2legacy' -gcflags=all=-d=checkptr=2 \
+  go test -tags 'integration brutalkernel' -gcflags=all=-d=checkptr=2 \
   ./common/singmux -run '^TestBrutalKernel' -count=1 -v
 ```
 
@@ -142,8 +138,8 @@ Trojan, TCP and UDP, with padding disabled and enabled (24 scenarios per mux
 protocol).
 
 ```sh
-go test -tags 'integration http2legacy' ./common/singmux -run '^TestSMUXProcessInteropMatrix$' -count=1 -v
-go test -tags 'integration http2legacy' ./common/singmux -run '^TestH2MUXProcessInteropMatrix$' -count=1 -v
+go test -tags integration ./common/singmux -run '^TestSMUXProcessInteropMatrix$' -count=1 -v
+go test -tags integration ./common/singmux -run '^TestH2MUXProcessInteropMatrix$' -count=1 -v
 ```
 
 The separate VLESS TCP server gate keeps SMUX out of the topology and covers
@@ -153,7 +149,7 @@ confirmed by a full SOCKS-to-echo probe instead of accepting an open local
 SOCKS port as proof that its provider has finished starting.
 
 ```sh
-go test -tags 'integration http2legacy' ./common/singmux -run '^TestVLESSTCPProcessMatrix/' -count=3 -v
+go test -tags integration ./common/singmux -run '^TestVLESSTCPProcessMatrix/' -count=3 -v
 ```
 
 The VLESS header record gate runs an Xray client and server over TLS and
@@ -164,7 +160,7 @@ two-byte response header in a record of its own. Stock Xray sends neither
 header alone.
 
 ```sh
-go test -tags 'integration http2legacy' ./common/singmux -run '^TestVLESSTCPHeaderSharesTLSRecordWithFirstPayload$' -count=1 -timeout 10m -v
+go test -tags integration ./common/singmux -run '^TestVLESSTCPHeaderSharesTLSRecordWithFirstPayload$' -count=1 -timeout 10m -v
 ```
 
 The XHTTP Mux.Cool gate runs an Xray client with Mux.Cool over XHTTP (TLS,
@@ -177,13 +173,13 @@ is on and the mode has a downlink response of its own. Only Xray clients speak
 Mux.Cool; sing-box and Mihomo are covered by the SMUX matrices above.
 
 ```sh
-go test -tags 'integration http2legacy' ./common/singmux -run '^TestXHTTPMuxCoolProcess$' -count=1 -v
+go test -tags integration ./common/singmux -run '^TestXHTTPMuxCoolProcess$' -count=1 -v
 ```
 
-The Mux.Cool reuse-budget gate runs an Xray client with `mux.maxReuseTimes`
+The Mux.Cool reuse-budget gate runs an Xray client with `settings.multiplex.maxReuseTimes`
 against an Xray VLESS server, over TLS and REALITY without flow, through a
 relay that counts the TCP connections the client opens. One session stays
-open while two more open and close: within the default budget of 128 they
+open while two more open and close: within the default budget of 1024 they
 reuse its connection, with `maxReuseTimes` 1 each opens its own, and the held
 session echoes again afterwards. The old-server cells build upstream
 v26.10.10 and the fork's v26.8.25-1457 from the local git objects and run a
@@ -192,7 +188,7 @@ so the old server serves session IDs above 128, and session 131 opens a
 second one.
 
 ```sh
-go test -tags 'integration http2legacy' ./common/singmux -run '^TestMuxCoolMaxReuseTimes(OldServer)?Process$' -count=1 -timeout 20m -v
+go test -tags integration ./common/singmux -run '^TestMuxCoolMaxReuseTimes(OldServer)?Process$' -count=1 -timeout 20m -v
 ```
 
 The matching connection-latency benchmark keeps one Xray client and server
@@ -201,7 +197,7 @@ Use a fixed iteration count on macOS: adaptive multi-second runs can exhaust
 its ephemeral port range before TIME_WAIT entries expire.
 
 ```sh
-go test -tags 'integration http2legacy' ./common/singmux -run '^$' \
+go test -tags integration ./common/singmux -run '^$' \
   -bench '^BenchmarkVLESSTCPProcess$' -benchtime=50x -count=5
 ```
 
@@ -215,7 +211,7 @@ an empty string: the literal value `none` is invalid and has a separate
 negative regression test.
 
 ```sh
-go test -tags 'integration http2legacy' ./common/singmux \
+go test -tags integration ./common/singmux \
   -run '^(TestRemnaNodeProductionConfigContract|TestRemnaNodeConfigRejectsLiteralNoneFlow|TestRemnaNodeConfigProcessE2E)$' \
   -count=1 -v
 ```
@@ -254,7 +250,7 @@ ip -6 address add fd00:7872:6179::1/128 dev yt
 
 XRAY_E2E_YT_INTERFACE=yt \
 XRAY_E2E_YT_IPV6=fd00:7872:6179::1 \
-go test -tags 'integration remnanode_release http2legacy' ./common/singmux \
+go test -tags 'integration remnanode_release' ./common/singmux \
   -run '^(TestRemnaNodeLinuxReleaseEnvironment|TestRemnaNodeProductionConfigContract|TestRemnaNodeConfigRejectsLiteralNoneFlow|TestRemnaNodeConfigProcessE2E)$' \
   -count=1 -v
 
@@ -295,7 +291,7 @@ mkdir -p /tmp/xray-remnanode-profiles
 
 XRAY_REMNANODE_MEMORY_PROFILE=1 \
 XRAY_REMNANODE_PROFILE_DIR=/tmp/xray-remnanode-profiles \
-go test -tags 'integration stress http2legacy' ./common/singmux \
+go test -tags 'integration stress' ./common/singmux \
   -run '^TestRemnaNodeServerMemoryProfile$' -count=1 -v
 ```
 
@@ -304,7 +300,7 @@ Use the direct mode when profiling the ordinary non-multiplexed server path:
 ```sh
 XRAY_REMNANODE_DIRECT_MEMORY_PROFILE=1 \
 XRAY_REMNANODE_PROFILE_DIR=/tmp/xray-remnanode-direct-profiles \
-go test -tags 'integration stress http2legacy' ./common/singmux \
+go test -tags 'integration stress' ./common/singmux \
   -run '^TestRemnaNodeDirectServerMemoryProfile$' -count=1 -v
 ```
 
@@ -329,7 +325,7 @@ peer's capacity into the bottleneck; datagram and restart load is unchanged.
 The ordinary SMUX/H2MUX matrices retain cold single-carrier Mihomo coverage.
 
 ```sh
-go test -tags 'integration stress http2legacy' ./common/singmux -run '^TestSMUXProcessStressAndReconnect$' -count=1 -v
+go test -tags 'integration stress' ./common/singmux -run '^TestSMUXProcessStressAndReconnect$' -count=1 -v
 ```
 
 The release gate first runs the three-cycle peak profile,
@@ -337,7 +333,7 @@ then raises all six Xray-server topologies (three clients × two carriers) to
 50 cycles with bounded per-cycle concurrency:
 
 ```sh
-XRAY_SMUX_STRESS_CYCLES=50 XRAY_SMUX_STRESS_TCP_STREAMS=16 go test -timeout=45m -tags 'integration stress http2legacy' ./common/singmux -run '^TestSMUXProcessStressAndReconnect$' -count=1 -v
+XRAY_SMUX_STRESS_CYCLES=50 XRAY_SMUX_STRESS_TCP_STREAMS=16 go test -timeout=45m -tags 'integration stress' ./common/singmux -run '^TestSMUXProcessStressAndReconnect$' -count=1 -v
 ```
 
 The hardening gate uses 16 TCP streams per cycle to keep GitHub runner
@@ -362,7 +358,7 @@ full-load warm-up and nine alternating rounds with access logging disabled, and
 fails above a 10% median full-duplex regression.
 
 ```sh
-go test -tags 'integration stress performance http2legacy' ./common/singmux \
+go test -tags 'integration stress performance' ./common/singmux \
   -run '^TestCandidatePerformanceAgainstPreviousRelease$' \
   -count=3 -v
 ```
@@ -376,6 +372,29 @@ quiescent file descriptors versus the previous release. Under load it also
 fails if either server holds more file descriptors than the 128 concurrent
 streams, which would mean the mux is no longer sharing carriers. Other hosts
 record diagnostics only and cannot satisfy the release gate.
+
+`TestHysteriaUDPPerformanceAgainstBaseline` compares Hysteria UDP between a
+baseline and a candidate Xray server; it is a diagnostic, not part of
+`structural_presence.sh`. An identical candidate Xray Hysteria client sends
+64-byte packets through one SOCKS UDP association, at most 32 in flight, to an
+IPv4 echo, one IPv6 echo, and four and sixteen IPv6 echoes in turn. It runs
+nine alternating rounds of 200,000 packets (`XRAY_HYSTERIA_UDP_PACKETS`) after
+a full-size settling load. It reports delivered packets per second and server
+CPU time per packet, using the Linux process CPU clock, including exited threads.
+Each sample must record a positive CPU delta. The receiver counts each
+sequence once after checking its contents, relay and echo address. Losses above 1% fail the run, and with
+`XRAY_NATIVE_LINUX_RELEASE=1` so does a regression above 10%.
+`proxy/hysteria/BASELINE.md` records its results.
+
+The baseline is `7795bd6c`, the Hysteria 2.14.0 quic-go bump of PR #85;
+`XRAY_HYSTERIA_UDP_BASELINE` overrides it. The test builds it with `git
+archive`, so the commit must stay reachable: PR #85 has to be merged with a
+merge commit, or the constant moved to a commit on `main`.
+
+```sh
+go test -tags 'integration stress performance' ./common/singmux \
+  -run '^TestHysteriaUDPPerformanceAgainstBaseline$' -count=1 -timeout 40m -v
+```
 
 `XRAY_E2E_BIN`, `SING_BOX_E2E_BIN`, and `MIHOMO_E2E_BIN` may point to existing
 binaries. `XRAY_SMUX_STRESS_CYCLES` controls reconnect cycles.

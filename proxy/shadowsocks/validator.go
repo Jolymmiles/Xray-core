@@ -1,6 +1,7 @@
 package shadowsocks
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -33,6 +34,9 @@ func (v *Validator) Add(u *protocol.MemoryUser) error {
 	if !account.Cipher.IsAEAD() && len(v.users) > 0 {
 		return errors.New("The cipher is not support Single-port Multi-user")
 	}
+	if account.Ctx == nil {
+		account.Ctx, account.Cancel = context.WithCancel(context.Background())
+	}
 	v.users = append(v.users, u)
 
 	if !v.behaviorFused {
@@ -44,7 +48,9 @@ func (v *Validator) Add(u *protocol.MemoryUser) error {
 	return nil
 }
 
-// Del a Shadowsocks user with a non-empty Email.
+// Del removes every Shadowsocks user with a non-empty Email and cancels
+// their connections. Add accepts an email twice; a removal that took only the
+// first left the other authenticating (docs/FORK.md).
 func (v *Validator) Del(email string) error {
 	if email == "" {
 		return errors.New("Email must not be empty.")
@@ -53,23 +59,21 @@ func (v *Validator) Del(email string) error {
 	v.Lock()
 	defer v.Unlock()
 
-	email = strings.ToLower(email)
-	idx := -1
-	for i, u := range v.users {
+	kept := v.users[:0]
+	removed := 0
+	for _, u := range v.users {
 		if strings.EqualFold(u.Email, email) {
-			idx = i
-			break
+			u.Account.(*MemoryAccount).Cancel()
+			removed++
+			continue
 		}
+		kept = append(kept, u)
 	}
-
-	if idx == -1 {
+	if removed == 0 {
 		return errors.New("User ", email, " not found.")
 	}
-	ulen := len(v.users)
-
-	v.users[idx] = v.users[ulen-1]
-	v.users[ulen-1] = nil
-	v.users = v.users[:ulen-1]
+	clear(v.users[len(kept):])
+	v.users = kept
 
 	return nil
 }

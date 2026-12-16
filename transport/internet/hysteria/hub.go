@@ -16,7 +16,6 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/apernet/quic-go/quicvarint"
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -55,7 +54,8 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		}
 
 		auth := r.Header.Get(RequestHeaderAuth)
-		down, _ := strconv.ParseUint(r.Header.Get(CommonHeaderCCRX), 10, 64)
+		remote_rx, _ := strconv.ParseUint(r.Header.Get(CommonHeaderCCRX), 10, 64)
+		tx := h.quicParams.BrutalUp
 
 		var user *protocol.MemoryUser
 		var ok bool
@@ -70,16 +70,30 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 			h.user = user
 
 			conn := h.conn
+			if user != nil {
+				// The connection is authenticated once, so a removal of
+				// its user closes it (docs/FORK.md). The registration ends
+				// with the connection.
+				if a, isAccount := user.Account.(*account.MemoryAccount); isAccount && a.Ctx != nil {
+					stop := context.AfterFunc(a.Ctx, func() {
+						_ = conn.CloseWithError(0, "")
+					})
+					context.AfterFunc(conn.Context(), func() { stop() })
+				}
+			}
 			quicParams := h.quicParams
 			switch quicParams.Congestion {
 			case "reno":
 			case "bbr":
 				congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 			case "", "brutal":
-				if quicParams.BrutalUp == 0 || down == 0 {
+				if remote_rx == 0 {
 					congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 				} else {
-					congestion.UseBrutal(conn, min(quicParams.BrutalUp, down), quicParams.BrutalDisableLossCompensation)
+					if tx > 0 {
+						remote_rx = min(remote_rx, tx)
+					}
+					congestion.UseBrutal(conn, remote_rx, quicParams.BrutalDisableLossCompensation)
 				}
 			case "force-brutal":
 				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
@@ -119,8 +133,18 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if err != nil || !h.auth {
+	// AuthHTTP sets both under the lock, in a handler of another stream.
+	h.Lock()
+	authenticated, user := h.auth, h.user
+	h.Unlock()
+	if err != nil || !authenticated {
 		return false, nil
+	}
+	if userRemoved(user) {
+		// The removal closes the connection; until then it opens nothing.
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		return true, nil
 	}
 
 	switch ft {
@@ -135,13 +159,23 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			remote:       h.conn.RemoteAddr(),
 			physicalPeer: h.conn.RemoteAddr(),
 
-			user: h.user,
+			user: user,
 			lock: make(chan struct{}, 1),
 		})
 		return true, nil
 	default:
 		return false, nil
 	}
+}
+
+// userRemoved reports whether user was removed after it authenticated the
+// connection: RemoveUser cancels its account's context.
+func userRemoved(user *protocol.MemoryUser) bool {
+	if user == nil {
+		return false
+	}
+	a, ok := user.Account.(*account.MemoryAccount)
+	return ok && a.Ctx != nil && a.Ctx.Err() != nil
 }
 
 var readStatelessResetKey = func(key []byte) error {
@@ -235,7 +269,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	case "", "404":
 		masqHandler = http.NotFoundHandler()
 	case "file":
-		masqHandler = http.FileServer(http.Dir(config.MasqFile))
+		masqHandler = rejectConnect(http.FileServer(http.Dir(config.MasqFile)))
 	case "proxy":
 		u, err := url.Parse(config.MasqUrl)
 		if err != nil {
@@ -288,7 +322,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 			},
 		}
 	case "string":
-		masqHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		masqHandler = rejectConnect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for k, v := range config.MasqStringHeaders {
 				w.Header().Set(k, v)
 			}
@@ -298,7 +332,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 				w.WriteHeader(http.StatusOK)
 			}
 			_, _ = w.Write([]byte(config.MasqString))
-		})
+		}))
 	default:
 		return nil, errors.New("unknown masq type")
 	}
@@ -389,8 +423,18 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 	return l, nil
 }
 
-func init() {
-	common.Must(internet.RegisterTransportListener(protocolName, Listen))
+// rejectConnect answers CONNECT with 405, as a web server that is no forward
+// proxy does: the string and file masquerades ignore the method, and their
+// 200 reads as an established tunnel to a prober (Hysteria 2.14.1,
+// apernet/hysteria#1744). The proxy masquerade keeps the site's own answer.
+func rejectConnect(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // validateUnixMasqueradeURL accepts the masquerade proxy URLs Hysteria 2.12.2

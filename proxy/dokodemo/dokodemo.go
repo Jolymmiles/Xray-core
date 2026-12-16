@@ -2,10 +2,16 @@ package dokodemo
 
 import (
 	"context"
+	goerrors "errors"
+	"io"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
+	sync "sync"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -13,26 +19,18 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DokodemoDoor)
-		err := core.RequireFeatures(ctx, func(pm policy.Manager) error {
-			return d.Init(config.(*Config), pm, session.SockoptFromContext(ctx))
-		})
-		return d, err
-	}))
+func New(ctx context.Context, config *Config) (*DokodemoDoor, error) {
+	d := new(DokodemoDoor)
+	return d, d.Init(config, proxy.DependenciesFromContext(ctx).Policy, session.SockoptFromContext(ctx))
 }
 
 type DokodemoDoor struct {
-	policyManager  policy.Manager
+	policyManager  *policy.Instance
 	config         *Config
 	rewriteAddress net.Address
 	rewritePort    net.Port
@@ -41,7 +39,7 @@ type DokodemoDoor struct {
 }
 
 // Init initializes the DokodemoDoor instance with necessary parameters.
-func (d *DokodemoDoor) Init(config *Config, pm policy.Manager, sockopt *session.Sockopt) error {
+func (d *DokodemoDoor) Init(config *Config, pm *policy.Instance, sockopt *session.Sockopt) error {
 	if len(config.AllowedNetworks) == 0 {
 		return errors.New("no network specified")
 	}
@@ -163,7 +161,7 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 	} else {
 		// if we are in TPROXY mode, use linux's udp forging functionality
 		if !destinationOverridden {
-			writer = &buf.SequentialWriter{Writer: conn}
+			writer = &buf.DatagramWriter{Writer: conn}
 		} else {
 			back := conn.RemoteAddr().(*net.UDPAddr)
 			if !dest.Address.Family().IsIP() {
@@ -191,7 +189,7 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 	}
 
 	if err := dispatcher.DispatchLink(
-		ctx, dest, &transport.Link{
+		ctx, dest, &buf.Link{
 			Reader: reader,
 			Writer: writer,
 		},
@@ -204,19 +202,48 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 func NewPacketWriter(conn net.PacketConn, d *net.Destination, mark int, back *net.UDPAddr) buf.Writer {
 	writer := &PacketWriter{
 		conn:  conn,
-		conns: make(map[net.Destination]net.PacketConn),
+		conns: make(map[netip.AddrPort]net.PacketConn),
 		mark:  mark,
 		back:  back,
 	}
-	writer.conns[*d] = conn
+	if key, ok := packetWriterKey(*d); ok {
+		writer.conns[key] = conn
+	} else {
+		writer.unkeyed = true
+	}
 	return writer
 }
 
+// PacketWriter sends each reply from a fake UDP socket bound to the reply's
+// source. The sockets are keyed by address value: packet buffers keep reply
+// addresses in their own types, which a net.Destination key would compare by
+// pointer and retain past b.Release().
 type PacketWriter struct {
-	conn  net.PacketConn
-	conns map[net.Destination]net.PacketConn
-	mark  int
-	back  *net.UDPAddr
+	conn net.PacketConn
+	// connsMu guards conns and closed: the link's last copy may still
+	// write a reply when the outbound ends the link and Close runs
+	// (docs/FORK.md). It is not held across a socket write.
+	connsMu sync.Mutex
+	closed  bool
+	conns   map[netip.AddrPort]net.PacketConn
+	mark    int
+	back    *net.UDPAddr
+	drops   net.DropLog
+	// unkeyed is set when conn's destination is not an IP, so conns does not
+	// hold conn and Close has to close it itself.
+	unkeyed bool
+}
+
+// packetWriterKey returns the IP and port of an IP destination.
+func packetWriterKey(destination net.Destination) (netip.AddrPort, bool) {
+	ip, ok := net.AddressToNetIPAddr(destination.Address)
+	if !ok && destination.Address != nil && destination.Address.Family().IsIP() {
+		ip, ok = netip.AddrFromSlice(destination.Address.IP())
+	}
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ip.Unmap(), destination.Port.Value()), true
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -227,32 +254,42 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			break
 		}
 		var err error
+		var key netip.AddrPort
+		var isIP bool
 		if b.UDP != nil && b.UDP.Address.Family().IsIP() {
-			conn := w.conns[*b.UDP]
-			if conn == nil {
-				conn, err = FakeUDP(
-					&net.UDPAddr{
-						IP:   b.UDP.Address.IP(),
-						Port: int(b.UDP.Port),
-					},
-					w.mark,
-				)
-				if err != nil {
-					errors.LogInfo(context.Background(), err.Error())
-					b.Release()
-					continue
+			key, isIP = packetWriterKey(*b.UDP)
+		}
+		if isIP {
+			conn, err := w.targetConn(key, b.UDP)
+			if err != nil {
+				b.Release()
+				if goerrors.Is(err, io.ErrClosedPipe) {
+					buf.ReleaseMulti(mb)
+					return err
 				}
-				w.conns[*b.UDP] = conn
+				errors.LogInfo(context.Background(), err.Error())
+				continue
 			}
 			_, err = conn.WriteTo(b.Bytes(), w.back)
-			if err != nil {
+			if net.IsMessageTooLong(err) {
+				// an outbound hands a reply on whole, up to 65535 bytes
+				w.logDrop(b.Len())
+			} else if err != nil {
 				errors.LogInfo(context.Background(), err.Error())
-				w.conns[*b.UDP] = nil
-				conn.Close()
+				w.dropConn(key, conn)
 			}
 			b.Release()
 		} else {
+			if w.isClosed() {
+				b.Release()
+				buf.ReleaseMulti(mb)
+				return io.ErrClosedPipe
+			}
 			_, err = w.conn.WriteTo(b.Bytes(), w.back)
+			if net.IsMessageTooLong(err) {
+				w.logDrop(b.Len())
+				err = nil
+			}
 			b.Release()
 			if err != nil {
 				buf.ReleaseMulti(mb)
@@ -263,11 +300,67 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
+func (w *PacketWriter) isClosed() bool {
+	w.connsMu.Lock()
+	defer w.connsMu.Unlock()
+	return w.closed
+}
+
+// targetConn returns the socket that sends replies from key, creating it on
+// the first one; after Close it returns io.ErrClosedPipe.
+func (w *PacketWriter) targetConn(key netip.AddrPort, source *net.Destination) (net.PacketConn, error) {
+	w.connsMu.Lock()
+	defer w.connsMu.Unlock()
+	if w.closed {
+		return nil, io.ErrClosedPipe
+	}
+	if conn := w.conns[key]; conn != nil {
+		return conn, nil
+	}
+	conn, err := FakeUDP(&net.UDPAddr{IP: source.Address.IP(), Port: int(source.Port)}, w.mark)
+	if err != nil {
+		return nil, err
+	}
+	w.conns[key] = conn
+	return conn, nil
+}
+
+// dropConn closes a socket that failed, unless Close or another failure
+// already took it out of the map: each socket is closed once.
+func (w *PacketWriter) dropConn(key netip.AddrPort, conn net.PacketConn) {
+	w.connsMu.Lock()
+	owned := w.conns[key] == conn
+	if owned {
+		delete(w.conns, key)
+	}
+	w.connsMu.Unlock()
+	if owned {
+		conn.Close()
+	}
+}
+
+// logDrop logs a reply of size bytes that the socket refused as too long.
+func (w *PacketWriter) logDrop(size int32) {
+	if w.drops.Due() {
+		errors.LogDebug(context.Background(), "dropped a UDP reply of ", size, " bytes that the socket refuses as too long")
+	}
+}
+
 func (w *PacketWriter) Close() error {
-	for _, conn := range w.conns {
-		if conn != nil {
-			conn.Close()
-		}
+	w.connsMu.Lock()
+	if w.closed {
+		w.connsMu.Unlock()
+		return nil
+	}
+	w.closed = true
+	conns := w.conns
+	w.conns = nil
+	w.connsMu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
+	if w.unkeyed && w.conn != nil {
+		w.conn.Close()
 	}
 	return nil
 }

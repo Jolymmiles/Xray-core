@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -17,28 +19,20 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		h := new(Handler)
-		if err := core.RequireFeatures(ctx, func(dnsClient dns.Client, policyManager policy.Manager) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				h.fdns = fdns
-			})
-			return h.Init(config.(*Config), dnsClient, policyManager)
-		}); err != nil {
-			return nil, err
-		}
-		return h, nil
-	}))
+func New(ctx context.Context, config *Config) (*Handler, error) {
+	h := new(Handler)
+	deps := proxy.DependenciesFromContext(ctx)
+	h.fdns = deps.FakeDNS
+	if err := h.Init(config, deps.DNS, deps.Policy); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 type DNSRule struct {
@@ -80,7 +74,7 @@ type Handler struct {
 	rules           []*DNSRule
 }
 
-func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
+func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager *policy.Instance) error {
 	h.client = dnsClient
 	h.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle
 
@@ -152,7 +146,7 @@ func (h *Handler) applyRules(qType dnsmessage.Type, domain string) (RuleAction, 
 }
 
 // Process implements proxy.Outbound.
-func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link, d internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -182,7 +176,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		connReady: make(chan struct{}, 1),
 	}
 
-	var reader dns_proto.MessageReader
+	var reader interface {
+		dns_proto.MessageReader
+		ReleaseUnread()
+	}
 	var writer dns_proto.MessageWriter
 	if srcNetwork == net.Network_TCP {
 		reader = dns_proto.NewTCPReader(link.Reader)
@@ -198,7 +195,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	var connReader dns_proto.MessageReader
+	var connReader interface {
+		dns_proto.MessageReader
+		ReleaseUnread()
+	}
 	var connWriter dns_proto.MessageWriter
 	if dest.Network == net.Network_TCP {
 		connReader = dns_proto.NewTCPReader(buf.NewReader(conn))
@@ -206,11 +206,15 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			Writer: buf.NewWriter(conn),
 		}
 	} else {
+		// A read of the socket cuts a reply longer than a Buffer without a sign:
+		// drop such a reply rather than pass its start on as a whole one.
 		connReader = &dns_proto.UDPReader{
-			Reader: buf.NewPacketReader(conn),
+			Reader: &buf.DatagramReader{Reader: conn},
 		}
+		// The inbounds hand a query on whole, up to 65535 bytes: drop one the
+		// socket refuses as too long and pass on the next.
 		connWriter = &dns_proto.UDPWriter{
-			Writer: buf.NewWriter(conn),
+			Writer: &buf.DatagramWriter{Writer: conn},
 		}
 	}
 
@@ -228,6 +232,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 	request := func() error {
 		defer timer.SetTimeout(0)
+		// A request that ends early, on a refused reply or a failed write,
+		// leaves messages read from the link: they go back to the pool.
+		defer reader.ReleaseUnread()
 		for {
 			b, err := reader.ReadMessage()
 			if err == io.EOF {
@@ -285,22 +292,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 	response := func() error {
 		defer timer.SetTimeout(0)
-		for {
-			b, err := connReader.ReadMessage()
-			if err == io.EOF {
-				return nil
-			}
-
-			if err != nil {
-				return err
-			}
-
-			timer.Update()
-
-			if err := writer.WriteMessage(b); err != nil {
-				return err
-			}
-		}
+		return relayReplies(connReader, writer, timer.Update)
 	}
 
 	if err := task.Run(ctx, request, response); err != nil {
@@ -308,6 +300,30 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	}
 
 	return nil
+}
+
+// relayReplies passes the upstream's replies on until the upstream ends or a
+// write fails. A response that ends early leaves replies read with the last
+// one: they go back to the pool (docs/FORK.md).
+func relayReplies(reader interface {
+	dns_proto.MessageReader
+	ReleaseUnread()
+}, writer dns_proto.MessageWriter, active func(),
+) error {
+	defer reader.ReleaseUnread()
+	for {
+		b, err := reader.ReadMessage()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		active()
+		if err := writer.WriteMessage(b); err != nil {
+			return err
+		}
+	}
 }
 
 func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {

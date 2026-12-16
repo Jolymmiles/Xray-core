@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	appstats "github.com/xtls/xray-core/app/stats"
+	featurestats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	featurestats "github.com/xtls/xray-core/features/stats"
 )
 
 type presenceTestPolicy struct {
@@ -20,7 +20,6 @@ type presenceTestPolicy struct {
 }
 
 type presenceTestStatsManager struct {
-	featurestats.NoopManager
 	onlineMap featurestats.OnlineMap
 	err       error
 }
@@ -146,7 +145,6 @@ func onlineMapIPSet(live map[uint64]string) map[string]bool {
 	return ips
 }
 
-func (*presenceTestPolicy) Type() any                { return policy.ManagerType() }
 func (*presenceTestPolicy) Start() error             { return nil }
 func (*presenceTestPolicy) Close() error             { return nil }
 func (*presenceTestPolicy) ForSystem() policy.System { return policy.System{} }
@@ -159,7 +157,7 @@ func TestPresenceTrackerActivatesAndClosesExactLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, manager)
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, manager)
 	subject := session.PresenceSubject{
 		Email: "alice@example.com",
 		Level: 7,
@@ -185,7 +183,7 @@ func TestPresenceTrackerActivatesAndClosesExactLease(t *testing.T) {
 }
 
 func TestPresenceTrackerStatsLookupFailureWarnsOnceWithoutSubjectData(t *testing.T) {
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{err: errors.New("lookup failed")})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{err: errors.New("lookup failed")})
 	now := time.Unix(100, 0)
 	tracker.warningNow = func() time.Time { return now }
 	var warnings []string
@@ -212,7 +210,7 @@ func TestPresenceTrackerDisabledPolicyIsNoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tracker := newPresenceTracker(&presenceTestPolicy{online: false}, manager)
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: false}, manager)
 	reservation := tracker.Prepare(session.PresenceSubject{
 		Email: "alice@example.com",
 		Level: 7,
@@ -227,7 +225,7 @@ func TestPresenceTrackerDisabledPolicyIsNoop(t *testing.T) {
 
 func TestPresenceTrackerAlternativeExactShapeUsesDegradedFallback(t *testing.T) {
 	onlineMap := newRecordingExactOnlineMap()
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
 	old := tracker.Prepare(session.PresenceSubject{Email: "alice@example.com", IP: netip.MustParseAddr("192.0.2.1")}).Activate()
 	oldLease, ok := old.(*presenceLease)
 	if !ok || oldLease.exactMap != nil || oldLease.onlineMap != onlineMap {
@@ -246,7 +244,7 @@ func TestPresenceTrackerAlternativeExactShapeUsesDegradedFallback(t *testing.T) 
 
 func TestPresenceTrackerUsesExactMapHandoff(t *testing.T) {
 	onlineMap := appstats.NewOnlineMap()
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
 
 	old := tracker.Prepare(session.PresenceSubject{
 		Email: "alice@example.com",
@@ -274,7 +272,7 @@ func TestPresenceTrackerUsesExactMapHandoff(t *testing.T) {
 
 func TestPresenceTrackerUsesOneExactBatchHandoff(t *testing.T) {
 	onlineMap := appstats.NewOnlineMap()
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
 	old := make([]session.PresenceLease, 3)
 	oldTokens := make(map[uint64]struct{}, len(old))
 	for index := range old {
@@ -323,7 +321,7 @@ func TestPresenceTrackerDifferentInstanceSameGenerationFallsBack(t *testing.T) {
 	oldMap.generation = newMap.OnlineMapGeneration()
 	oldToken := oldMap.AcquireOnlineLease("192.0.2.1")
 	old := &presenceLease{exactMap: oldMap, generation: oldMap.generation, token: oldToken}
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: newMap})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: newMap})
 
 	replacement := tracker.Prepare(session.PresenceSubject{Email: "alice@example.com", IP: netip.MustParseAddr("198.51.100.2")}).Handoff(old)
 	if oldMap.replaceCalls != 0 || oldMap.releaseCalls != 1 {
@@ -336,7 +334,7 @@ func TestPresenceTrackerDifferentInstanceSameGenerationFallsBack(t *testing.T) {
 
 func TestPresenceTrackerLegacyMapFallsBackNewBeforeOld(t *testing.T) {
 	onlineMap := newRecordingLegacyOnlineMap()
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
 	old := tracker.Prepare(session.PresenceSubject{Email: "alice@example.com", IP: netip.MustParseAddr("192.0.2.1")}).Activate()
 	replacement := tracker.Prepare(session.PresenceSubject{Email: "alice@example.com", IP: netip.MustParseAddr("198.51.100.2")}).Handoff(old)
 	if onlineMap.refs["198.51.100.2"] != 1 || onlineMap.refs["192.0.2.1"] != 0 {
@@ -351,7 +349,7 @@ func TestPresenceTrackerLegacyMapFallsBackNewBeforeOld(t *testing.T) {
 
 func TestPresenceTrackerLegacyBatchFallsBackNewBeforeOld(t *testing.T) {
 	onlineMap := newRecordingLegacyOnlineMap()
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: onlineMap})
 	old := []session.PresenceLease{
 		tracker.Prepare(session.PresenceSubject{Email: "alice@example.com", IP: netip.MustParseAddr("192.0.2.1")}).Activate(),
 		tracker.Prepare(session.PresenceSubject{Email: "alice@example.com", IP: netip.MustParseAddr("192.0.2.2")}).Activate(),
@@ -376,7 +374,7 @@ func TestPresenceTrackerDifferentGenerationFallsBackNewBeforeOld(t *testing.T) {
 	oldMap.generation = newMap.OnlineMapGeneration() + 1
 	oldToken := oldMap.AcquireOnlineLease("192.0.2.1")
 	old := &presenceLease{exactMap: oldMap, generation: oldMap.generation, token: oldToken}
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: newMap})
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, &presenceTestStatsManager{onlineMap: newMap})
 
 	replacement := tracker.Prepare(session.PresenceSubject{
 		Email: "alice@example.com",
@@ -395,8 +393,8 @@ func TestPresenceTrackerPolicyDisabledHandoffClosesOldLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enabled := newPresenceTracker(&presenceTestPolicy{online: true}, manager)
-	disabled := newPresenceTracker(&presenceTestPolicy{online: false}, manager)
+	enabled := newPresenceTrackerOf(&presenceTestPolicy{online: true}, manager)
+	disabled := newPresenceTrackerOf(&presenceTestPolicy{online: false}, manager)
 	subject := session.PresenceSubject{
 		Email: "alice@example.com",
 		IP:    netip.MustParseAddr("192.0.2.1"),
@@ -411,7 +409,7 @@ func TestPresenceReservationHasOneConcurrentTerminalWinner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tracker := newPresenceTracker(&presenceTestPolicy{online: true}, manager)
+	tracker := newPresenceTrackerOf(&presenceTestPolicy{online: true}, manager)
 	reservation := tracker.Prepare(session.PresenceSubject{
 		Email: "alice@example.com",
 		IP:    netip.MustParseAddr("192.0.2.1"),
@@ -454,8 +452,8 @@ func TestPresenceTrackerRateLimitsSanitizedCrossGenerationWarning(t *testing.T) 
 	newMap := newRecordingExactOnlineMap()
 	newMap.generation = 2
 	policyManager := &presenceTestPolicy{online: true}
-	oldTracker := newPresenceTracker(policyManager, &presenceTestStatsManager{onlineMap: oldMap})
-	newTracker := newPresenceTracker(policyManager, &presenceTestStatsManager{onlineMap: newMap})
+	oldTracker := newPresenceTrackerOf(policyManager, &presenceTestStatsManager{onlineMap: oldMap})
+	newTracker := newPresenceTrackerOf(policyManager, &presenceTestStatsManager{onlineMap: newMap})
 	now := time.Unix(100, 0)
 	newTracker.warningNow = func() time.Time { return now }
 	var warnings []string
@@ -488,7 +486,7 @@ func TestPresenceTrackerRateLimitsSanitizedCrossGenerationWarning(t *testing.T) 
 	}
 }
 
-func assertOnlineMap(t *testing.T, manager featurestats.Manager, name string, count int, wantIPs ...string) {
+func assertOnlineMap(t *testing.T, manager *featurestats.Instance, name string, count int, wantIPs ...string) {
 	t.Helper()
 	onlineMap := manager.GetOnlineMap(name)
 	if onlineMap == nil {
@@ -515,4 +513,18 @@ func assertOnlineMapValue(t *testing.T, onlineMap featurestats.OnlineMap, count 
 			t.Fatalf("online IPs = %v, missing %q", gotIPs, ip)
 		}
 	}
+}
+
+// userOnlinePolicy is a policy that counts the users of levels 0 and 7
+// online, the levels these tests give their users.
+func userOnlinePolicy(t *testing.T) *policy.Instance {
+	t.Helper()
+	instance, err := policy.New(context.Background(), &policy.Config{Level: map[uint32]*policy.Policy{
+		0: {Stats: &policy.Policy_Stats{UserOnline: true}},
+		7: {Stats: &policy.Policy_Stats{UserOnline: true}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return instance
 }

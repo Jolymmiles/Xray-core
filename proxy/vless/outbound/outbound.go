@@ -3,20 +3,20 @@ package outbound
 import (
 	"bytes"
 	"context"
+	gotls "crypto/tls"
 	"encoding/base64"
 	"io"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	proxymanConfig "github.com/xtls/xray-core/app/proxyman"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
-	"github.com/xtls/xray-core/app/reverse"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/retry"
@@ -24,32 +24,27 @@ import (
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/xudp"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/encryption"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
+	"github.com/xtls/xray-core/proxy/vless/reverse"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/transport/internet/tls"
 )
-
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*Config))
-	}))
-}
 
 // Handler is an outbound connection handler for VLess protocol.
 type Handler struct {
 	server        *protocol.ServerSpec
-	policyManager policy.Manager
-	cone          bool
+	policyManager *policy.Instance
 	encryption    *encryption.ClientInstance
-	reverse       *Reverse
+	closeReverse  func()
+	reverse       bool // set before the reverse starts, which runs process
+	ctx           context.Context
+	stop          context.CancelFunc
+	multiplex     *multiplex.Client
 
 	testpre   uint32
 	initpre   sync.Once
@@ -63,8 +58,8 @@ type ConnExpire struct {
 	Expire time.Time
 }
 
-func shouldUseTestpre(brutal bool, testpre uint32, reverse *Reverse) bool {
-	return testpre > 0 && reverse == nil && !brutal
+func shouldUseTestpre(brutal bool, testpre uint32, reverse bool) bool {
+	return testpre > 0 && !reverse && !brutal
 }
 
 // New creates a new VLess outbound handler.
@@ -77,14 +72,34 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		return nil, errors.New("failed to get server spec").Base(err)
 	}
 
-	v := core.MustFromContext(ctx)
-	handler := &Handler{
-		server:        server,
-		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
-		cone:          ctx.Value("cone").(bool),
+	a := server.User.Account.(*vless.MemoryAccount)
+	if config.Multiplex != nil {
+		if err := config.Multiplex.ValidateConfig(); err != nil {
+			return nil, err
+		}
+	}
+	network := ""
+	if settings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
+		network = settings.ProtocolName
+	}
+	// XDRIVE multiplexes every client connection, also when a protobuf config
+	// or a HandlerService call names no multiplex (docs/FORK.md).
+	xdrivePool := network == "xdrive" && a.Reverse == nil
+	if xdrivePool && config.Multiplex.GetXudpProxyUDP443() == "skip" {
+		return nil, errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
+	}
+	dialer, _ := session.FullHandlerFromContext(ctx).(internet.Dialer)
+	if dialer == nil && (a.Reverse != nil || config.Multiplex != nil || xdrivePool) {
+		return nil, errors.New("VLESS Reverse or multiplex requires an outbound dialer")
 	}
 
-	a := handler.server.User.Account.(*vless.MemoryAccount)
+	deps := proxy.DependenciesFromContext(ctx)
+	handler := &Handler{
+		server:        server,
+		policyManager: deps.Policy,
+	}
+	handler.ctx, handler.stop = context.WithCancel(context.Background())
+
 	if a.Encryption != "" && a.Encryption != "none" {
 		s := strings.Split(a.Encryption, ".")
 		var nfsPKeysBytes [][]byte
@@ -98,7 +113,6 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		}
 	}
 
-	// Before the reverse is scheduled: its delayed start runs Process.
 	handler.testpre = a.Testpre
 	if handler.testpre > 0 {
 		handler.preConns = make(chan *ConnExpire)
@@ -107,9 +121,10 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 
 	if a.Reverse != nil {
 		rvsCtx := session.ContextWithInbound(ctx, &session.Inbound{
-			Tag:  a.Reverse.Tag,
-			Name: "vless-reverse",
-			User: handler.server.User, // TODO: email
+			Tag:           a.Reverse.Tag,
+			Name:          "vless-reverse",
+			User:          handler.server.User, // TODO: email
+			CanSpliceCopy: 3,
 		})
 		if sc := a.Reverse.Sniffing; sc != nil && sc.Enabled {
 			request, err := proxymanConfig.BuildSniffingRequest(sc)
@@ -120,19 +135,23 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 				SniffingRequest: request,
 			})
 		}
-		rvsCtx, rvsCancel := context.WithCancel(rvsCtx)
-		handler.reverse = &Reverse{
-			tag:        a.Reverse.Tag,
-			dispatcher: v.GetFeature(routing.DispatcherType()).(routing.Dispatcher),
-			ctx:        rvsCtx,
-			cancel:     rvsCancel,
-			handler:    handler,
+		handler.reverse = true
+		handler.closeReverse = reverse.StartIntranet(rvsCtx,
+			deps.Dispatcher.DispatchLink,
+			func(ctx context.Context) (context.Context, *buf.Link, error) {
+				return handler.process(ctx, nil, dialer, protocol.RequestCommandRvs)
+			})
+	}
+
+	if config.Multiplex != nil || xdrivePool {
+		m := config.Multiplex
+		if m == nil {
+			m = &vless.Multiplex{}
 		}
-		handler.reverse.monitorTask = &task.Periodic{
-			Execute:  handler.reverse.monitor,
-			Interval: time.Second * 2,
-		}
-		handler.reverse.scheduleStart(2 * time.Second)
+		handler.multiplex = multiplex.NewClient(handler.ctx, m, network,
+			func(ctx context.Context) (context.Context, *buf.Link, error) {
+				return handler.process(ctx, nil, dialer, protocol.RequestCommandMux)
+			})
 	}
 
 	return handler, nil
@@ -143,8 +162,9 @@ func (h *Handler) Close() error {
 	if h.preCancel != nil {
 		h.preCancel()
 	}
-	if h.reverse != nil {
-		return h.reverse.Close()
+	h.stop()
+	if h.closeReverse != nil {
+		h.closeReverse()
 	}
 	return nil
 }
@@ -202,29 +222,65 @@ func (h *Handler) getPreConn(ctx context.Context) (stat.Connection, error) {
 }
 
 // Process implements proxy.Outbound.Process().
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link, dialer internet.Dialer) error {
+	if handled, err := h.multiplex.Dispatch(ctx, link); handled {
+		return err
+	}
+	_, _, err := h.process(ctx, link, dialer, 0)
+	return err
+}
+
+// process carries link through one connection to the server. A native
+// command (Mux or Rvs) has no link: process returns the connection's
+// physical link and context for the multiplex engine instead.
+func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.Dialer, command protocol.RequestCommand) (nativeCtx context.Context, nativeLink *buf.Link, err error) {
+	native := command != 0
+	if native {
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: h.server.Destination}})
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var rawConn stat.Connection
+	var timer *signal.ActivityTimer
+	defer func() {
+		if !native || err != nil {
+			if timer != nil {
+				timer.SetTimeout(0)
+			}
+			cancel()
+			if rawConn != nil {
+				rawConn.Close()
+			}
+		}
+	}()
+
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() && ob.Target.Address.String() != "v1.rvs.cool" {
-		return errors.New("target not specified")
+	if !ob.Target.IsValid() {
+		return nil, nil, errors.New("target not specified")
 	}
 	ob.Name = "vless"
 
 	rec := h.server
 	var conn stat.Connection
 
+	account := rec.User.Account.(*vless.MemoryAccount)
+
+	if !native && ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 && account.Flow == vless.XRV {
+		proxy.DropUDP(ctx, link.Reader)
+		return nil, nil, errors.New("XTLS rejected UDP/443 traffic")
+	}
+
 	if shouldUseTestpre(proxyman.IsSMUXBrutalCarrier(ctx), h.testpre, h.reverse) {
 		if h.preCtx.Err() != nil {
-			return errors.New("closed handler")
+			return nil, nil, errors.New("closed handler")
 		}
 		h.initpre.Do(func() {
 			for range h.testpre { // TODO: randomize
 				go h.preConnect(dialer, rec.Destination)
 			}
 		})
-		var err error
 		if conn, err = h.getPreConn(ctx); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 
@@ -237,10 +293,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 			return nil
 		}); err != nil {
-			return errors.New("failed to find an available destination").Base(err)
+			return nil, nil, errors.New("failed to find an available destination").Base(err)
 		}
 	}
-	defer conn.Close()
+	rawConn = conn
+	if native {
+		context.AfterFunc(ctx, func() { common.Interrupt(stat.TryUnwrapStatsConn(rawConn)) })
+	}
 
 	iConn := stat.TryUnwrapStatsConn(conn)
 	target := ob.Target
@@ -249,23 +308,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if h.encryption != nil {
 		var err error
 		if conn, err = h.encryption.Handshake(conn); err != nil {
-			return errors.New("ML-KEM-768 handshake failed").Base(err)
-		}
-	}
-
-	command := protocol.RequestCommandTCP
-	if target.Network == net.Network_UDP {
-		command = protocol.RequestCommandUDP
-	}
-	if target.Address.Family().IsDomain() {
-		switch target.Address.Domain() {
-		case "v1.mux.cool":
-			command = protocol.RequestCommandMux
-		case "v1.rvs.cool":
-			if target.Network != net.Network_Unknown {
-				return errors.New("nice try baby")
-			}
-			command = protocol.RequestCommandRvs
+			return nil, nil, errors.New("ML-KEM-768 handshake failed").Base(err)
 		}
 	}
 
@@ -273,11 +316,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		Version: encoding.Version,
 		User:    rec.User,
 		Command: command,
-		Address: target.Address,
-		Port:    target.Port,
 	}
-
-	account := request.User.Account.(*vless.MemoryAccount)
+	if !native {
+		request.Command = protocol.RequestCommandTCP
+		if target.Network == net.Network_UDP {
+			request.Command = protocol.RequestCommandUDP
+		}
+		request.Address, request.Port = target.Address, target.Port
+	}
 
 	requestAddons := &encoding.Addons{
 		Flow: account.Flow,
@@ -286,25 +332,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	var input *bytes.Reader
 	var rawInput **bytes.Buffer
 	var visionCarrier proxy.VisionCarrier
-	allowUDP443 := false
 	switch requestAddons.Flow {
 	case vless.XRV + "-udp443":
-		allowUDP443 = true
 		requestAddons.Flow = requestAddons.Flow[:16]
 		fallthrough
 	case vless.XRV:
 		ob.CanSpliceCopy = 2
-		if request.Command == protocol.RequestCommandUDP && !allowUDP443 && request.Port == 443 {
-			return errors.New("XTLS rejected UDP/443 traffic").AtInfo()
-		}
 		visionCarrier = proxy.ResolveOutboundVisionCarrier(conn, iConn)
 		switch request.Command {
 		case protocol.RequestCommandUDP:
-		case protocol.RequestCommandMux:
-			fallthrough // let server break Mux connections that contain TCP requests
-		case protocol.RequestCommandTCP, protocol.RequestCommandRvs:
+		case protocol.RequestCommandTCP, protocol.RequestCommandMux, protocol.RequestCommandRvs:
 			if !visionCarrier.Supported() {
-				return errors.New("XTLS only supports TLS and REALITY directly for now.").AtWarning()
+				return nil, nil, errors.New("XTLS only supports TLS and REALITY directly for now.").AtWarning()
 			}
 			if !visionCarrier.CanSpliceCopy() {
 				ob.CanSpliceCopy = 3
@@ -312,7 +351,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			var ok bool
 			input, rawInput, ok = visionCarrier.Buffers()
 			if !ok {
-				return errors.New("XTLS failed to access TLS input buffers").AtWarning()
+				return nil, nil, errors.New("XTLS failed to access TLS input buffers").AtWarning()
 			}
 		default:
 			panic("unknown VLESS request command")
@@ -323,42 +362,96 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 	var newCtx context.Context
 	var newCancel context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
+	if !native && session.TimeoutOnlyFromContext(ctx) {
 		newCtx, newCancel = context.WithCancel(context.Background())
 	}
 
 	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
-	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
+	timer = signal.CancelAfterInactivity(ctx, func() {
 		cancel()
 		if newCancel != nil {
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
 
-	clientReader := link.Reader // .(*pipe.Reader)
-	clientWriter := link.Writer // .(*pipe.Writer)
+	// Vision needs TLS 1.3 outside: check it before anything is sent.
+	if requestAddons.Flow == vless.XRV {
+		if outerTLS, ok := iConn.(interface {
+			tls.Interface
+			ConnectionState() gotls.ConnectionState
+		}); ok {
+			if err := outerTLS.HandshakeContext(ctx); err != nil {
+				return nil, nil, errors.New("failed outer TLS handshake for Vision").Base(err)
+			}
+			if version := outerTLS.ConnectionState().Version; version != gotls.VersionTLS13 {
+				return nil, nil, errors.New("failed to use "+requestAddons.Flow+", found outer tls version ", version).AtWarning()
+			}
+		}
+	}
+
 	trafficState := encoding.NewTrafficStateForFlow(account.ID.Bytes(), requestAddons.Flow)
-	if request.Command == protocol.RequestCommandUDP && (requestAddons.Flow == vless.XRV || (h.cone && request.Port != 53 && request.Port != 443)) {
+	singleXUDP := request.Command == protocol.RequestCommandUDP && (requestAddons.Flow == vless.XRV || request.Port != 53 && request.Port != 443)
+	if singleXUDP {
 		request.Command = protocol.RequestCommandMux
-		request.Address = net.DomainAddress("v1.mux.cool")
-		request.Port = net.Port(666)
+	}
+
+	bufferWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
+	if err := encoding.EncodeRequestHeader(bufferWriter, request, requestAddons); err != nil {
+		return nil, nil, errors.New("failed to encode request header").Base(err)
+	}
+
+	// default: serverWriter := bufferWriter
+	serverWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, true, ctx, conn, ob)
+	if singleXUDP {
+		serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
+	}
+
+	openResponse := func() (buf.Reader, error) {
+		responseAddons, err := encoding.DecodeResponseHeader(conn, request)
+		if err != nil {
+			return nil, errors.New("failed to decode response header").Base(err)
+		}
+
+		// default: serverReader := buf.NewReader(conn)
+		serverReader := encoding.DecodeBodyAddons(conn, request, responseAddons)
+		if requestAddons.Flow == vless.XRV {
+			serverReader = proxy.NewVisionReader(serverReader, trafficState, false, ctx, conn, input, rawInput, ob)
+		}
+		if singleXUDP {
+			if requestAddons.Flow == vless.XRV {
+				serverReader = xudp.NewPacketReader(&buf.BufferedReader{Reader: serverReader})
+			} else {
+				serverReader = xudp.NewPacketReader(conn)
+			}
+		}
+		return serverReader, nil
+	}
+
+	if native {
+		bufferWriter.SetFlushNext()
+		if request.Command == protocol.RequestCommandRvs {
+			timer.Update()
+			if requestAddons.Flow == vless.XRV {
+				if err := serverWriter.WriteMultiBuffer(buf.MultiBuffer{nil}); err != nil {
+					return nil, nil, err
+				}
+			}
+			if err := bufferWriter.SetBuffered(false); err != nil {
+				return nil, nil, err
+			}
+		}
+		directLink, openErr := multiplex.OpenLink(ctx, cancel, serverWriter, timer, openResponse)
+		if openErr != nil {
+			return nil, nil, openErr
+		}
+		return ctx, directLink, nil
 	}
 
 	postRequest := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 
-		bufferWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
-		if err := encoding.EncodeRequestHeader(bufferWriter, request, requestAddons); err != nil {
-			return errors.New("failed to encode request header").Base(err)
-		}
-
-		// default: serverWriter := bufferWriter
-		serverWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, true, ctx, conn, ob)
+		clientReader := link.Reader
 		bufferWriter.SetFlushNext()
-		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
-			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
-		}
 		// The dispatcher gives a reader a timeout only where sniffing or user
 		// stats need one, so give it one here otherwise: the header waits up
 		// to 500 ms for the first payload either way. A read the timeout
@@ -375,7 +468,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 		multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
 		// A client that half-closes before any payload still sends the
-		// header; the copy below meets the same end of the request. Data that
+		// header, and the upload then ends without another read. Data that
 		// comes with a read error is sent before the error ends the request,
 		// as buf.Copy does.
 		readErr := err1 != nil && err1 != buf.ErrReadTimeout && errors.Cause(err1) != io.EOF
@@ -406,12 +499,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		if readErr {
 			return err1
 		}
-
-		if requestAddons.Flow == vless.XRV {
-			if version, invalid := visionCarrier.InvalidTLSVersion(); invalid {
-				return errors.New(`failed to use `+requestAddons.Flow+`, found outer tls version `, version).AtWarning()
-			}
+		if errors.Cause(err1) == io.EOF {
+			// The request ended with its first payload, sent above; it ends
+			// without another read (docs/FORK.md).
+			return nil
 		}
+
 		err := buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))
 		if err != nil {
 			return errors.New("failed to transfer request payload").Base(err)
@@ -424,25 +517,13 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return nil
 	}
 
+	clientWriter := link.Writer
 	getResponse := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
 
-		responseAddons, err := encoding.DecodeResponseHeader(conn, request)
+		serverReader, err := openResponse()
 		if err != nil {
-			return errors.New("failed to decode response header").Base(err)
-		}
-
-		// default: serverReader := buf.NewReader(conn)
-		serverReader := encoding.DecodeBodyAddons(conn, request, responseAddons)
-		if requestAddons.Flow == vless.XRV {
-			serverReader = proxy.NewVisionReader(serverReader, trafficState, false, ctx, conn, input, rawInput, ob)
-		}
-		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
-			if requestAddons.Flow == vless.XRV {
-				serverReader = xudp.NewPacketReader(&buf.BufferedReader{Reader: serverReader})
-			} else {
-				serverReader = xudp.NewPacketReader(conn)
-			}
+			return err
 		}
 
 		if requestAddons.Flow == vless.XRV {
@@ -471,178 +552,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return stat.TryCloseWrite(conn)
 	})
 	if err := task.Run(ctx, postRequestAndCloseWrite, task.OnSuccessClose(getResponse, clientWriter)); err != nil {
-		return errors.New("connection ends").Base(err).AtInfo()
+		return nil, nil, errors.New("connection ends").Base(err).AtInfo()
 	}
 
-	return nil
-}
-
-type Reverse struct {
-	mu         sync.Mutex
-	tag        string
-	dispatcher routing.Dispatcher
-	// ctx is cancelled by Close, which ends dials and transfers of bridges
-	// that are still running.
-	ctx          context.Context
-	cancel       context.CancelFunc
-	handler      *Handler
-	workers      []*reverse.BridgeWorker
-	monitorTask  *task.Periodic
-	closed       bool
-	startTimer   *time.Timer
-	delayedStart sync.WaitGroup
-	starts       sync.WaitGroup
-	closeOnce    sync.Once
-	workersDone  sync.WaitGroup
-}
-
-func (r *Reverse) monitor() error {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return nil
-	}
-	workers := append([]*reverse.BridgeWorker(nil), r.workers...)
-	r.mu.Unlock()
-	var activeWorkers []*reverse.BridgeWorker
-	for _, w := range workers {
-		if w.IsActive() {
-			activeWorkers = append(activeWorkers, w)
-		} else if w.Closed() {
-			_ = w.Close()
-		}
-	}
-
-	var numConnections uint32
-	var numWorker uint32
-	for _, w := range activeWorkers {
-		if w.IsActive() {
-			numConnections += w.Connections()
-			numWorker++
-		}
-	}
-	if numWorker == 0 || numConnections/numWorker > 16 {
-		reader1, writer1 := pipe.New(pipe.WithSizeLimit(2 * buf.Size))
-		reader2, writer2 := pipe.New(pipe.WithSizeLimit(2 * buf.Size))
-		link1 := &transport.Link{Reader: reader1, Writer: writer2}
-		link2 := &transport.Link{Reader: reader2, Writer: writer1}
-		w := &reverse.BridgeWorker{
-			Tag:        r.tag,
-			Dispatcher: r.dispatcher,
-		}
-		worker, err := mux.NewServerWorker(session.ContextWithIsReverseMux(r.ctx, true), w, link1)
-		if err != nil {
-			errors.LogWarningInner(r.ctx, err, "failed to create mux server worker")
-			return nil
-		}
-		w.Worker = worker
-		r.mu.Lock()
-		if r.closed {
-			r.mu.Unlock()
-			return w.Close()
-		}
-		activeWorkers = append(activeWorkers, w)
-		r.workers = activeWorkers
-		r.workersDone.Add(1)
-		r.mu.Unlock()
-		go func() {
-			defer r.workersDone.Done()
-			ctx := session.ContextWithOutbounds(r.ctx, []*session.Outbound{{
-				Target: net.Destination{Address: net.DomainAddress("v1.rvs.cool")},
-			}})
-			dialer := &reverseCarrierDialer{Dialer: session.FullHandlerFromContext(ctx).(*proxyman.Handler), ctx: r.ctx}
-			r.handler.Process(ctx, link2, dialer)
-			dialer.release()
-			common.Interrupt(reader1)
-			common.Interrupt(reader2)
-		}()
-		return nil
-	}
-	r.mu.Lock()
-	if !r.closed {
-		r.workers = activeWorkers
-	}
-	r.mu.Unlock()
-	return nil
-}
-
-func (r *Reverse) scheduleStart(delay time.Duration) {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return
-	}
-	r.delayedStart.Add(1)
-	r.startTimer = time.AfterFunc(delay, func() {
-		defer r.delayedStart.Done()
-		_ = r.Start()
-	})
-	r.mu.Unlock()
-}
-
-func (r *Reverse) Start() error {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return errors.New("VLESS reverse owner is closing")
-	}
-	r.starts.Add(1)
-	r.mu.Unlock()
-	defer r.starts.Done()
-	return r.monitorTask.Start()
-}
-
-func (r *Reverse) Close() error {
-	var result error
-	r.closeOnce.Do(func() {
-		r.mu.Lock()
-		r.closed = true
-		workers := r.workers
-		r.workers = nil
-		startTimer := r.startTimer
-		r.startTimer = nil
-		r.mu.Unlock()
-		if r.cancel != nil {
-			r.cancel()
-		}
-		if startTimer != nil && startTimer.Stop() {
-			r.delayedStart.Done()
-		}
-		r.delayedStart.Wait()
-		r.starts.Wait()
-		result = r.monitorTask.Close()
-		for _, worker := range workers {
-			result = errors.Combine(result, worker.Close())
-		}
-		r.workersDone.Wait()
-	})
-	return result
-}
-
-// reverseCarrierDialer closes the connection it dials once the reverse closes.
-// Cancelling the reverse's context ends dials and transfers, but not the VLESS
-// encryption handshake, which reads its server's reply without one.
-type reverseCarrierDialer struct {
-	internet.Dialer
-	ctx  context.Context
-	stop func() bool
-}
-
-func (d *reverseCarrierDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
-	conn, err := d.Dialer.Dial(ctx, dest)
-	if err != nil {
-		return nil, err
-	}
-	d.release()
-	d.stop = context.AfterFunc(d.ctx, func() { _ = conn.Close() })
-	return conn, nil
-}
-
-// release stops watching the connection once Process, which closes it, has
-// returned.
-func (d *reverseCarrierDialer) release() {
-	if d.stop != nil {
-		d.stop()
-		d.stop = nil
-	}
+	return nil, nil, nil
 }

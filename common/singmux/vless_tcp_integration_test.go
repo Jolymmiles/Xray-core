@@ -225,10 +225,10 @@ func xrayVLESSTCPConfig(t testing.TB, server bool, serverPort, socksPort int, se
 		}}
 		config["outbounds"] = []any{map[string]any{
 			"protocol": "vless",
-			"settings": map[string]any{"vnext": []any{map[string]any{
+			"settings": map[string]any{
 				"address": "127.0.0.1", "port": serverPort,
-				"users": []any{map[string]any{"id": testUUID, "encryption": "none", "flow": flow}},
-			}}},
+				"id": testUUID, "encryption": "none", "flow": flow,
+			},
 			"streamSettings": xrayVLESSTCPStreamSettings(false, security, certificate, "", ""),
 		}}
 	}

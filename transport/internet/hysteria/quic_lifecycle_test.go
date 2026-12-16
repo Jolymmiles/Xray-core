@@ -17,7 +17,7 @@ func hysteriaTestSettings(t *testing.T) *internet.MemoryStreamConfig {
 	t.Helper()
 	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	return &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "hysteria",
 		ProtocolSettings: &Config{Auth: "test", MasqType: "404"},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{

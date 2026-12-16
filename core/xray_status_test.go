@@ -5,7 +5,6 @@ import (
 	"time"
 
 	. "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns/localdns"
 )
 
 // closeConcurrently starts a started instance's Close together with op and
@@ -60,19 +59,5 @@ func TestInstanceIsRunningSynchronizesWithClose(t *testing.T) {
 
 	if instance.IsRunning() {
 		t.Fatal("instance reports running after Close")
-	}
-}
-
-func TestInstanceAddFeatureSynchronizesWithClose(t *testing.T) {
-	instance := new(Instance)
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	var added error
-	closeConcurrently(t, instance, func() { added = instance.AddFeature(localdns.New()) })
-
-	if added != nil {
-		t.Fatal(added)
 	}
 }

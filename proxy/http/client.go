@@ -12,7 +12,7 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/bytespool"
 	"github.com/xtls/xray-core/common/errors"
@@ -23,9 +23,7 @@ import (
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -34,7 +32,7 @@ import (
 
 type Client struct {
 	server        *protocol.ServerSpec
-	policyManager policy.Manager
+	policyManager *policy.Instance
 	header        []*Header
 }
 
@@ -58,16 +56,16 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		return nil, errors.New("failed to get server spec").Base(err)
 	}
 
-	v := core.MustFromContext(ctx)
+	deps := proxy.DependenciesFromContext(ctx)
 	return &Client{
 		server:        server,
-		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
+		policyManager: deps.Policy,
 		header:        config.Header,
 	}, nil
 }
 
 // Process implements proxy.Outbound.Process. We first create a socket tunnel via HTTP CONNECT method, then redirect all inbound traffic to that tunnel.
-func (c *Client) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -92,10 +90,30 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	// need one, so give it one here otherwise. A read the timeout leaves pending
 	// ends inside the wrapper, so the request is copied through it as well.
 	reader, ok := link.Reader.(buf.TimeoutReader)
+	var wrapper *buf.TimeoutWrapperReader
 	if !ok {
-		reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+		wrapper = &buf.TimeoutWrapperReader{Reader: link.Reader}
+		reader = wrapper
 	}
-	mbuf, _ := reader.ReadMultiBufferTimeout(time.Millisecond * 500)
+	// Until the request is handed to its copy, an early return leaves a
+	// read pending in the wrapper; Abandon releases it when it ends. After
+	// the handoff the copy owns the wrapper and abandons it itself, as
+	// Process may return before the copy does (docs/FORK.md).
+	handedOff := false
+	defer func() {
+		if wrapper != nil && !handedOff {
+			wrapper.Abandon()
+		}
+	}()
+	mbuf, firstErr := reader.ReadMultiBufferTimeout(time.Millisecond * 500)
+	// A request may end with its first payload, which goes with the
+	// request header, or its first read may fail after it returned data,
+	// which goes too: the copy below then reads no more (docs/FORK.md).
+	ended := errors.Cause(firstErr) == io.EOF
+	var readErr error
+	if firstErr != nil && firstErr != buf.ErrReadTimeout && !ended {
+		readErr = firstErr
+	}
 	len := mbuf.Len()
 	firstPayload := bytespool.Alloc(len)
 	mbuf, _ = buf.SplitBytes(mbuf, firstPayload)
@@ -152,6 +170,15 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 
 	requestFunc := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
+		if wrapper != nil {
+			defer wrapper.Abandon()
+		}
+		if readErr != nil {
+			return readErr
+		}
+		if ended {
+			return nil
+		}
 		return buf.Copy(reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
 	}
 	responseFunc := func() error {
@@ -168,6 +195,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return stat.TryCloseWrite(conn)
 	})
 	responseDonePost := task.OnSuccessClose(responseFunc, link.Writer)
+	handedOff = true // task.Run starts requestFunc, which abandons the wrapper
 	if err := task.Run(ctx, requestDoneAndCloseWrite, responseDonePost); err != nil {
 		return errors.New("connection ends").Base(err)
 	}
@@ -416,10 +444,4 @@ func (c *earlyDataConn) Read(p []byte) (int, error) {
 // client's half-close after its request reaches the proxy here as well.
 func (c *earlyDataConn) CloseWrite() error {
 	return stat.TryCloseWrite(c.Conn)
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ClientConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewClient(ctx, config.(*ClientConfig))
-	}))
 }

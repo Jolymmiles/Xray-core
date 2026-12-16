@@ -22,11 +22,13 @@ import (
 )
 
 // The XHTTP client's HTTP/2 preface is visible to whoever terminates its TLS,
-// such as a CDN. Release builds pass -tags http2legacy, which keeps x/net's
-// own HTTP/2 client; without the tag x/net wraps net/http and the first
-// SETTINGS frame advertises a larger MAX_FRAME_SIZE (wantClientMaxFrameSize in
-// http2_preface_{legacy,wrap}_test.go). A change here changes the client's
-// fingerprint and needs a camouflage assessment (docs/FORK.md).
+// such as a CDN. x/net wraps net/http since Go 1.27, as in upstream builds,
+// and the first SETTINGS frame advertises net/http's 1 MiB MAX_FRAME_SIZE;
+// x/net's own client, which builds kept with -tags http2legacy until
+// docs/FORK.md records its removal, advertised 16 KiB. A change here changes
+// the client's fingerprint and needs a camouflage assessment (docs/FORK.md).
+const wantClientMaxFrameSize = 1 << 20
+
 func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	key, err := x509.ParsePKCS8PrivateKey(certificate.PrivateKey)
@@ -60,7 +62,7 @@ func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 	})
 
 	streamSettings := &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "splithttp",
 		ProtocolSettings: &Config{H2Flow: &H2FlowConfig{Mode: 2}}, // stock HTTP/2 wiring, whatever XRAY_XHTTP_FLOW says
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{

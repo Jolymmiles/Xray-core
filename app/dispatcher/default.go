@@ -7,22 +7,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 var (
@@ -32,6 +31,13 @@ var (
 	errSniffingPastView = errors.New("sniffing needs more data than the cache shows")
 )
 
+// Native readers own attempted-input accounting, timeout and interruption.
+type nativeReader interface {
+	buf.TimeoutReader
+	common.Interruptible
+	SetUplinkCounter(stats.Counter)
+}
+
 type cachedReader struct {
 	sync.Mutex
 	reader  buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
@@ -40,6 +46,10 @@ type cachedReader struct {
 	// datagrams holds the cached buffers the last payload concatenates, each
 	// on its own: the datagrams of a UDP flow.
 	datagrams [][]byte
+	// ended is the error, such as io.EOF, that ended the input during
+	// sniffing; a read returns it once the cache is read, instead of reading
+	// the input past its end (docs/FORK.md).
+	ended error
 }
 
 func newCachedReader(reader buf.TimeoutReader) *cachedReader {
@@ -49,16 +59,19 @@ func newCachedReader(reader buf.TimeoutReader) *cachedReader {
 func (r *cachedReader) Cache(deadline time.Duration) ([]byte, error) {
 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
 	if err != nil {
+		// A read may return its last batch with the error, such as EOF: it
+		// stays in the cache for the outbound, and the error with it
+		// (docs/FORK.md).
+		r.Lock()
+		r.cacheLocked(mb)
+		if err != buf.ErrReadTimeout {
+			r.ended = err
+		}
+		r.Unlock()
 		return nil, err
 	}
 	r.Lock()
-	if !mb.IsEmpty() {
-		if r.cache.IsEmpty() {
-			r.cache = mb
-		} else {
-			r.cache, _ = buf.MergeMulti(r.cache, mb)
-		}
-	}
+	r.cacheLocked(mb)
 	if len(r.cache) == 1 && r.cache[0] != nil {
 		payload := r.cache[0].Bytes()
 		r.Unlock()
@@ -75,15 +88,28 @@ func (r *cachedReader) Cache(deadline time.Duration) ([]byte, error) {
 	return r.scratch.Bytes(), nil
 }
 
+// cacheLocked adds mb to the cache; a batch of empty buffers goes back to
+// the pool.
+func (r *cachedReader) cacheLocked(mb buf.MultiBuffer) {
+	switch {
+	case mb.IsEmpty():
+		buf.ReleaseMulti(mb)
+	case r.cache.IsEmpty():
+		r.cache = mb
+	default:
+		r.cache, _ = buf.MergeMulti(r.cache, mb)
+	}
+}
+
 // Datagrams returns the buffers the payload the last Cache returned
-// concatenates, each on its own, as far as that payload holds them whole: the
-// datagrams of a UDP flow as the outbound sends them, even where an inbound
-// merged or split the client's datagrams. Freedom sends each buffer of a UDP
-// link as a datagram of its own, and the framings of the proxy outbounds carry
-// each buffer of up to quic.MaxProxiedDatagram bytes whole to their servers.
-// A proxy outbound may drop a longer one, so the QUIC sniffer names no server
-// once it meets one. Like the payload, they are borrowed until the cache is
-// read.
+// concatenates, each on its own, as far as that payload holds them whole, and
+// the first however long: the datagrams of a UDP flow as the outbound sends
+// them, even where an inbound merged or split the client's datagrams. Freedom
+// sends each buffer of a UDP link as a datagram of its own, and the framings
+// of the proxy outbounds carry each buffer of up to quic.MaxProxiedDatagram
+// bytes whole to their servers. A proxy outbound may drop a longer one, so the
+// QUIC sniffer names no server once it meets one, even the first. Like the
+// payload, they are borrowed until the cache is read.
 func (r *cachedReader) Datagrams() [][]byte {
 	r.Lock()
 	defer r.Unlock()
@@ -94,8 +120,10 @@ func (r *cachedReader) Datagrams() [][]byte {
 	r.datagrams = r.datagrams[:0]
 	size := int32(0)
 	for _, b := range r.cache {
-		// A payload of several buffers holds as many bytes as the scratch.
-		if len(r.cache) > 1 && size+b.Len() > r.scratch.Len() {
+		// A payload of several buffers holds as many bytes as the scratch;
+		// the first buffer is lent however long, so that the sniffers judge
+		// the flow rather than wait for more.
+		if len(r.datagrams) > 0 && size+b.Len() > r.scratch.Len() {
 			break
 		}
 		r.datagrams = append(r.datagrams, b.Bytes())
@@ -114,36 +142,43 @@ func (r *cachedReader) holdsMoreThan(payload []byte) bool {
 }
 
 func (r *cachedReader) readInternal() buf.MultiBuffer {
+	mb, _, _ := r.readCached()
+	return mb
+}
+
+// readCached returns the cache, or once it is read and the input ended
+// during sniffing, the error that ended it; done reports that either is set.
+func (r *cachedReader) readCached() (mb buf.MultiBuffer, err error, done bool) {
 	r.Lock()
 	defer r.Unlock()
 
 	if r.cache != nil && !r.cache.IsEmpty() {
-		mb := r.cache
+		mb = r.cache
 		r.cache = nil
 		r.datagrams = nil
 		if r.scratch != nil {
 			r.scratch.Release()
 			r.scratch = nil
 		}
-		return mb
+		// The bytes come first, on their own: readers such as the DNS
+		// proxy's and EndpointOverrideReader drop a batch that comes with
+		// an error. The error follows on the next read.
+		return mb, nil, true
 	}
-
-	return nil
+	return nil, r.ended, r.ended != nil
 }
 
 func (r *cachedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	mb := r.readInternal()
-	if mb != nil {
-		return mb, nil
+	if mb, err, done := r.readCached(); done {
+		return mb, err
 	}
 
 	return r.reader.ReadMultiBuffer()
 }
 
 func (r *cachedReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
-	mb := r.readInternal()
-	if mb != nil {
-		return mb, nil
+	if mb, err, done := r.readCached(); done {
+		return mb, err
 	}
 
 	return r.reader.ReadMultiBufferTimeout(timeout)
@@ -160,19 +195,20 @@ func (r *cachedReader) Interrupt() {
 		r.scratch = nil
 	}
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
-	}
+	// A pipe reader ends; a timeout wrapper abandons a read the sniffing
+	// timeout left pending, which has no consumer once the link is
+	// interrupted (docs/FORK.md).
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
 	ohm                 outbound.Manager
-	router              routing.Router
+	router              routeSource
 	routePicker         routeTagPicker
 	sniffingRequirement sniffingAttributeRequirement
-	policy              policy.Manager
-	stats               stats.Manager
+	policy              *policy.Instance
+	stats               *stats.Instance
 	fdns                dns.FakeDNSEngine
 	snifferTemplate     Sniffer
 	detourCache         atomic.Pointer[detourCache]
@@ -216,27 +252,17 @@ func (d *DefaultDispatcher) configureSniffingAttributes(content *session.Content
 	}
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DefaultDispatcher)
-		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, dc dns.Client) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				d.fdns = fdns
-			})
-			return d.Init(config.(*Config), om, router, pm, sm)
-		}); err != nil {
-			return nil, err
-		}
-		d.snifferTemplate = newSniffer(ctx)
-		return d, nil
-	}))
+// routeSource is the part of the router the dispatcher calls; tests give
+// their own.
+type routeSource interface {
+	PickRoute(ctx routing.Context) (routing.Route, error)
 }
 
 func (d *DefaultDispatcher) connectionSniffer(ctx context.Context) Sniffer {
 	if d.snifferTemplate.sniffer != nil {
 		return d.snifferTemplate
 	}
-	return newSniffer(ctx)
+	return newSniffer(ctx, d.fdns)
 }
 
 func (d *DefaultDispatcher) detour(inboundTag, outboundTag string, route int) string {
@@ -321,24 +347,29 @@ func (d *DefaultDispatcher) detour(inboundTag, outboundTag string, route int) st
 }
 
 // Init initializes DefaultDispatcher.
-func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager) error {
+func (d *DefaultDispatcher) Init(om outbound.Manager, r *router.Router, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
+	var source routeSource
+	if r != nil {
+		source = r
+	}
+	d.init(om, source, pm, sm, fakeDNS)
+}
+
+// init takes the router as a routeSource, so that tests can give their own.
+func (d *DefaultDispatcher) init(om outbound.Manager, source routeSource, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
 	d.ohm = om
-	d.router = router
-	d.routePicker, _ = router.(routeTagPicker)
-	d.sniffingRequirement, _ = router.(sniffingAttributeRequirement)
+	d.router = source
+	d.routePicker, _ = source.(routeTagPicker)
+	d.sniffingRequirement, _ = source.(sniffingAttributeRequirement)
 	d.policy = pm
 	d.stats = sm
+	d.fdns = fakeDNS
+	d.snifferTemplate = newSniffer(context.Background(), fakeDNS)
 	d.presenceProvider = newDefaultPresenceProvider(newPresenceTracker(pm, sm))
-	return nil
 }
 
 func (d *DefaultDispatcher) PresenceProvider() session.PresenceProvider {
 	return d.presenceProvider
-}
-
-// Type implements common.HasType.
-func (*DefaultDispatcher) Type() interface{} {
-	return routing.DispatcherType()
 }
 
 // Start implements common.Runnable.
@@ -349,21 +380,21 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link) {
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) {
 	return d.getLinkWithInbound(ctx, session.InboundFromContext(ctx))
 }
 
-func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbound *session.Inbound) (*transport.Link, *transport.Link) {
+func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbound *session.Inbound) (*buf.Link, *buf.Link) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	inboundLink := &transport.Link{
+	inboundLink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
 
-	outboundLink := &transport.Link{
+	outboundLink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
@@ -378,7 +409,7 @@ func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbou
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-				inboundLink.Writer = &SizeStatWriter{
+				inboundLink.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  inboundLink.Writer,
 				}
@@ -387,7 +418,7 @@ func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbou
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-				outboundLink.Writer = &SizeStatWriter{
+				outboundLink.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  outboundLink.Writer,
 				}
@@ -399,42 +430,32 @@ func (d *DefaultDispatcher) getLinkWithInbound(ctx context.Context, sessionInbou
 	return inboundLink, outboundLink
 }
 
-func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) *transport.Link {
+func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link) *buf.Link {
 	return wrapLink(ctx, policyManager, statsManager, link, true)
 }
 
-func wrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link, needTimeout bool) *transport.Link {
+func wrapLink(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link, needTimeout bool) *buf.Link {
 	return wrapLinkWithInbound(ctx, policyManager, statsManager, link, needTimeout, session.InboundFromContext(ctx))
 }
 
-func wrapLinkWithInbound(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link, needTimeout bool, sessionInbound *session.Inbound) *transport.Link {
+func wrapLinkWithInbound(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link, needTimeout bool, sessionInbound *session.Inbound) *buf.Link {
 	var user *protocol.MemoryUser
 	if sessionInbound != nil {
 		user = sessionInbound.User
 	}
 
-	var timeoutReader *buf.TimeoutWrapperReader
-	if needTimeout {
-		timeoutReader = &buf.TimeoutWrapperReader{Reader: link.Reader}
-		link.Reader = timeoutReader
-	}
+	var uplinkCounter stats.Counter
 
 	if user != nil && len(user.Email) > 0 {
 		p := policyManager.ForLevel(user.Level)
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
-			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
-				if timeoutReader == nil {
-					timeoutReader = &buf.TimeoutWrapperReader{Reader: link.Reader}
-					link.Reader = timeoutReader
-				}
-				timeoutReader.Counter = c
-			}
+			uplinkCounter, _ = statsManager.GetOrRegisterCounter(name)
 		}
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
-				link.Writer = &SizeStatWriter{
+				link.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  link.Writer,
 				}
@@ -442,6 +463,11 @@ func wrapLinkWithInbound(ctx context.Context, policyManager policy.Manager, stat
 		}
 	}
 
+	if reader, ok := link.Reader.(nativeReader); ok {
+		reader.SetUplinkCounter(uplinkCounter)
+	} else if needTimeout || uplinkCounter != nil {
+		link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Counter: uplinkCounter}
+	}
 	return link
 }
 
@@ -514,7 +540,7 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
 }
 
 // Dispatch implements routing.Dispatcher.
-func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*buf.Link, error) {
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
@@ -572,7 +598,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 }
 
 // DispatchLink implements routing.Dispatcher.
-func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
@@ -628,7 +654,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 }
 
 func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
-	return sniff(ctx, cReader, metadataOnly, network, newSniffer(ctx))
+	return sniff(ctx, cReader, metadataOnly, network, newSniffer(ctx, nil))
 }
 
 func sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network, sniffer Sniffer) (SniffResult, error) {
@@ -701,7 +727,7 @@ func (d *DefaultDispatcher) directPresence(ctx context.Context) (session.Presenc
 	return scope, scope.Prepare()
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination, ob *session.Outbound, content *session.Content, routingLink routing.Context, presenceScope session.PresenceScope, presence session.PresenceReservation) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination, ob *session.Outbound, content *session.Content, routingLink routing.Context, presenceScope session.PresenceScope, presence session.PresenceReservation) {
 	accepted := false
 	if presence != nil {
 		defer func() {

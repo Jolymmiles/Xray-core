@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	featureDNS "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/net"
-	featureDNS "github.com/xtls/xray-core/features/dns"
 )
 
 // TestDNSQueriesServersBeforeScriptStarts looks a name up before Start, as a
@@ -21,7 +21,7 @@ func TestDNSQueriesServersBeforeScriptStarts(t *testing.T) {
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(context.Background(), &Config{Script: path})
+	s, err := New(context.Background(), &Config{Script: path}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

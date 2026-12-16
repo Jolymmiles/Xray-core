@@ -101,7 +101,12 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 	}
 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(req.Header, trustedXFF, remoteAddr)
 
-	return stat.Connection(net.PreservePhysicalPeer(conn, newConnection(conn, remoteAddr))), nil
+	var remainData []byte
+	if remainLength := connReader.Buffered(); remainLength > 0 {
+		remainData = make([]byte, remainLength)
+		connReader.Read(remainData)
+	}
+	return stat.Connection(net.PreservePhysicalPeer(conn, newConnection(conn, remoteAddr, remainData))), nil
 }
 
 func (s *server) keepAccepting() {
@@ -166,8 +171,4 @@ func ListenHTTPUpgrade(ctx context.Context, address net.Address, port net.Port, 
 	}
 	go serverInstance.keepAccepting()
 	return serverInstance, nil
-}
-
-func init() {
-	common.Must(internet.RegisterTransportListener(protocolName, ListenHTTPUpgrade))
 }

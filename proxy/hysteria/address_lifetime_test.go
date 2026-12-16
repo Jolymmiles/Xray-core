@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 type retainedDestinationDispatcher struct {
@@ -19,7 +19,7 @@ type retainedDestinationDispatcher struct {
 	destination net.Destination
 }
 
-func (d *retainedDestinationDispatcher) DispatchLink(_ context.Context, destination net.Destination, _ *transport.Link) error {
+func (d *retainedDestinationDispatcher) DispatchLink(_ context.Context, destination net.Destination, _ *buf.Link) error {
 	d.destination = destination
 	return nil
 }
@@ -44,6 +44,20 @@ func TestServerTCPDestinationSurvivesRequestRelease(t *testing.T) {
 				t.Fatalf("retained destination = %s, want tcp:%s", got, address)
 			}
 		})
+	}
+}
+
+func TestOwnedDomainOutlivesServerRequestBytes(t *testing.T) {
+	request := acquireServerTCPRequest()
+	defer releaseServerTCPRequest(request)
+	length := copy(request.buffer[:], "first.example:443")
+	if err := request.parseDestination(request.buffer[:length]); err != nil {
+		t.Fatal(err)
+	}
+	owned := net.OwnedAddress(request.destination.Address)
+	copy(request.buffer[:], "other.example:443")
+	if got := owned.Domain(); got != "first.example" {
+		t.Fatalf("owned domain after request buffer reuse = %q, want first.example", got)
 	}
 }
 

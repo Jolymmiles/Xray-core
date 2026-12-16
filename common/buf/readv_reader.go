@@ -1,5 +1,4 @@
-//go:build !wasm && !openbsd
-// +build !wasm,!openbsd
+//go:build !openbsd
 
 package buf
 
@@ -9,8 +8,8 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/platform"
-	"github.com/xtls/xray-core/features/stats"
 )
 
 type allocStrategy struct {

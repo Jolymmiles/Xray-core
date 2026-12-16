@@ -2,16 +2,10 @@ package main
 
 import (
 	"os"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/core"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // TestShutdownAfterSignalIsBoundedWhileStdoutIsBlocked stops Xray while
@@ -37,16 +31,7 @@ func TestShutdownAfterSignalIsBoundedWhileStdoutIsBlocked(t *testing.T) {
 		t.Run(tc.behavior, func(t *testing.T) {
 			t.Parallel()
 
-			encoded, err := proto.Marshal(&core.Config{App: []*serial.TypedMessage{
-				serial.ToTypedMessage(&wrapperspb.StringValue{Value: tc.behavior}),
-			}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			config := filepath.Join(t.TempDir(), "shutdown.pb")
-			if err := os.WriteFile(config, encoded, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			config := tc.behavior
 
 			// A non-blocking pipe lets the test fill it without blocking;
 			// the child's Go runtime still parks a write to it until there

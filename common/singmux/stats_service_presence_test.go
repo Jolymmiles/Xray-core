@@ -1,4 +1,4 @@
-package singmux
+package singmux_test
 
 import (
 	"context"
@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/singmux"
 	localsmux "github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/features/routing"
 	presencefixture "github.com/xtls/xray-core/testing/presence"
-	"github.com/xtls/xray-core/transport"
 )
 
 func TestSMUXAndH2MUXStatsServiceTrackDataStreams(t *testing.T) {
@@ -28,15 +28,15 @@ func TestSMUXAndH2MUXStatsServiceTrackDataStreams(t *testing.T) {
 			if protocol == "smux" {
 				var carrier *localsmux.Session
 				carrier, closeCarrier = startStatsServiceSMUX(t, dispatcher)
-				stream = openPresenceSMUXStream(t, carrier)
+				stream = singmux.OpenPresenceSMUXStream(t, carrier)
 			} else {
-				client, closeH2 := startH2MuxServiceWithContext(t, NewService(dispatcher), []byte{0, 2}, func(net.Conn) context.Context { return context.Background() })
+				client, closeH2 := singmux.StartH2MuxServiceWithContext(t, singmux.NewService(dispatcher), []byte{0, 2}, func(net.Conn) context.Context { return context.Background() })
 				closeCarrier = closeH2
-				response, bodyWriter := openH2MuxStream(t, client)
-				if err := writeStreamRequest(bodyWriter, 0, X.TCPDestination(X.DomainAddress("example.com"), 443)); err != nil {
+				response, bodyWriter := singmux.OpenH2MuxStream(t, client)
+				if err := singmux.WriteStreamRequest(bodyWriter, 0, X.TCPDestination(X.DomainAddress("example.com"), 443)); err != nil {
 					t.Fatal(err)
 				}
-				if err := readStreamResponse(response.Body); err != nil {
+				if err := singmux.ReadStreamResponse(response.Body); err != nil {
 					t.Fatal(err)
 				}
 				stream = &h2PresenceStream{request: bodyWriter, response: response.Body}
@@ -61,8 +61,8 @@ func startStatsServiceSMUX(t *testing.T, dispatcher *statsServiceDispatcher) (*l
 	clientConnection, serverConnection := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
-	go func() { result <- NewService(dispatcher).NewConnection(ctx, serverConnection) }()
-	if err := writeCarrierRequest(clientConnection, protocolSMUX, nil); err != nil {
+	go func() { result <- singmux.NewService(dispatcher).NewConnection(ctx, serverConnection) }()
+	if err := singmux.WriteCarrierRequest(clientConnection, singmux.ProtocolSMUX, nil); err != nil {
 		t.Fatal(err)
 	}
 	config := localsmux.DefaultConfig()
@@ -95,11 +95,11 @@ type statsServiceDispatcher struct {
 }
 
 func (d *statsServiceDispatcher) PresenceProvider() session.PresenceProvider { return d.provider }
-func (*statsServiceDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*statsServiceDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, context.Canceled
 }
 
-func (d *statsServiceDispatcher) DispatchLink(ctx context.Context, _ X.Destination, link *transport.Link) error {
+func (d *statsServiceDispatcher) DispatchLink(ctx context.Context, _ X.Destination, link *buf.Link) error {
 	if session.PresenceModeFromContext(ctx) != session.PresenceModeExternal {
 		return context.Canceled
 	}
@@ -107,9 +107,8 @@ func (d *statsServiceDispatcher) DispatchLink(ctx context.Context, _ X.Destinati
 	_, err := link.Reader.ReadMultiBuffer()
 	return err
 }
-func (*statsServiceDispatcher) Start() error      { return nil }
-func (*statsServiceDispatcher) Close() error      { return nil }
-func (*statsServiceDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*statsServiceDispatcher) Start() error { return nil }
+func (*statsServiceDispatcher) Close() error { return nil }
 
 type h2PresenceStream struct {
 	request  io.Closer

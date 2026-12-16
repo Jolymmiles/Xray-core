@@ -5,11 +5,11 @@ import (
 	"sync"
 	_ "unsafe"
 
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 //go:linkname IndependentCancelCtx context.newCancelCtx
@@ -195,7 +195,11 @@ func (c *connectionContext) GetTargetDomain() string {
 }
 
 func (c *connectionContext) GetNetwork() net.Network { return c.outbound.Target.Network }
-func (c *connectionContext) GetProtocol() string     { return c.content.Protocol }
+
+// GetOriginalTarget returns the target before sniffing or routing changed
+// it, which the process lookup matches against the system's sockets.
+func (c *connectionContext) GetOriginalTarget() net.Destination { return c.outbound.OriginalTarget }
+func (c *connectionContext) GetProtocol() string                { return c.content.Protocol }
 
 func (c *connectionContext) GetUser() string {
 	if c.inbound.User == nil {
@@ -311,6 +315,11 @@ func ContentFromContext(ctx context.Context) *Content {
 		return content
 	}
 	return nil
+}
+
+func SkipDNSResolveFromContext(ctx context.Context) bool {
+	content := ContentFromContext(ctx)
+	return content != nil && content.SkipDNSResolve
 }
 
 func ContextWithIsReverseMux(ctx context.Context, isReverseMux bool) context.Context {

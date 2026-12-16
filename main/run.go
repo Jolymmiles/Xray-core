@@ -88,7 +88,7 @@ func executeRun(cmd *base.Command, args []string) {
 	}
 
 	printVersion()
-	server, err := startXray()
+	server, err := startXrayServer()
 	if err != nil {
 		fmt.Println("Failed to start:", err)
 		// Configuration error. Exit with a special value to prevent systemd from restarting.
@@ -251,6 +251,9 @@ func getConfigFormat() string {
 	}
 	return f
 }
+
+// startXrayServer builds the server executeRun runs; a test replaces it.
+var startXrayServer = startXray
 
 func startXray() (core.Server, error) {
 	// TODO: Restore public key initialization when Lua privileged signature authorization is re-enabled.

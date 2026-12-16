@@ -10,8 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.zx2c4.com/wireguard/tun"
-
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/dice"
@@ -22,17 +23,14 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
 )
 
 type Handler struct {
-	p policy.Manager
+	p *policy.Instance
 
 	canup *atomic.Bool
 	tnet  *Net
@@ -43,16 +41,16 @@ type Handler struct {
 }
 
 func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	d := v.GetFeature(dns.ClientType()).(dns.Client)
+	deps := proxy.DependenciesFromContext(ctx)
+	p := deps.Policy
+	d := deps.DNS
 
 	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
 	tag := session.FullHandlerFromContext(ctx).Tag()
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
 	if len(tag) > 0 && p.ForSystem().Stats.OutboundUplink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
+		statsManager := deps.Stats
 		name := "outbound>>>" + tag + ">>>traffic>>>uplink"
 		c, _ := statsManager.GetOrRegisterCounter(name)
 		if c != nil {
@@ -60,7 +58,7 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 		}
 	}
 	if len(tag) > 0 && p.ForSystem().Stats.OutboundDownlink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
+		statsManager := deps.Stats
 		name := "outbound>>>" + tag + ">>>traffic>>>downlink"
 		c, _ := statsManager.GetOrRegisterCounter(name)
 		if c != nil {
@@ -208,7 +206,7 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 }
 
 // Process implements proxy.Outbound.Process.
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link, dialer internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -395,25 +393,38 @@ func lookupIPContext(ctx context.Context, d dns.Client, host string) ([]net.IP, 
 type UDPConnClient struct {
 	net.PacketConn
 	Dest *net.UDPAddr
+	// scratch takes a read, one byte longer than a Buffer, so that a reply
+	// the read cuts shows
+	scratch [buf.Size + 1]byte
+	drops   net.DropLog
 }
 
+// ReadMultiBuffer returns the next reply of the tunnel. The stack and a
+// kernel socket cut a datagram longer than the buffer of a read without a
+// sign, so a read takes one byte more than a Buffer holds: a reply longer
+// than buf.Size, or one the socket reports as too long, is dropped rather
+// than passed on cut as a whole datagram or allowed to end the session.
 func (c *UDPConnClient) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	b := buf.New()
-	b.Resize(0, buf.Size)
-	n, addr, err := c.PacketConn.ReadFrom(b.Bytes())
-	if err != nil {
-		b.Release()
-		return nil, err
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(c.scratch[:])
+		if n > buf.Size || net.IsMessageTooLong(err) {
+			if c.drops.Due() {
+				errors.LogDebug(context.Background(), "dropped a UDP reply longer than the ", buf.Size, " bytes a read takes")
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		b := buf.New()
+		common.Must2(b.Write(c.scratch[:n]))
+		b.UDP = &net.Destination{
+			Address: net.IPAddress(addr.(*net.UDPAddr).IP),
+			Port:    net.Port(addr.(*net.UDPAddr).Port),
+			Network: net.Network_UDP,
+		}
+		return buf.MultiBuffer{b}, nil
 	}
-	b.Resize(0, int32(n))
-
-	b.UDP = &net.Destination{
-		Address: net.IPAddress(addr.(*net.UDPAddr).IP),
-		Port:    net.Port(addr.(*net.UDPAddr).Port),
-		Network: net.Network_UDP,
-	}
-
-	return buf.MultiBuffer{b}, nil
 }
 
 func (c *UDPConnClient) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -428,8 +439,21 @@ func (c *UDPConnClient) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				dst = b.UDP.RawNetAddr().(*net.UDPAddr)
 			}
 		}
+		// The inbounds hand a datagram on whole, up to 65535 bytes: drop one
+		// that no IP packet holds, or that the socket refuses, and go on.
+		if b.Len() > net.MaxUDPPayload(dst) {
+			if c.drops.Due() {
+				errors.LogDebug(context.Background(), "dropped a UDP datagram of ", b.Len(), " bytes, longer than an IP packet holds")
+			}
+			b.Release()
+			continue
+		}
 		_, err := c.PacketConn.WriteTo(b.Bytes(), dst)
-		if err != nil {
+		if net.IsMessageTooLong(err) {
+			if c.drops.Due() {
+				errors.LogDebug(context.Background(), "dropped a UDP datagram of ", b.Len(), " bytes that the socket refuses as too long")
+			}
+		} else if err != nil {
 			buf.ReleaseMulti(mb[i:])
 			return err
 		}

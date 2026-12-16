@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// Xray servers that predate mux.maxReuseTimes. They allocate nothing for it:
+// Xray servers that predate settings.multiplex.maxReuseTimes. They allocate nothing for it:
 // the budget is the client's policy and never reaches the wire.
 var muxCoolOldServers = []struct{ label, revision string }{
 	{"upstream-v26.10.10", "701af60772cda123492f86e383e1fdba066614a9"},
@@ -160,9 +160,9 @@ func TestMuxCoolMaxReuseTimesOldServerProcess(t *testing.T) {
 
 func xrayMuxCoolTCPClientConfig(t *testing.T, serverPort, socksPort int, security, certificate string, maxReuseTimes int) []byte {
 	t.Helper()
-	mux := map[string]any{"enabled": true, "concurrency": 8}
+	multiplex := map[string]any{"maxInnerConns": 8}
 	if maxReuseTimes != 0 {
-		mux["maxReuseTimes"] = maxReuseTimes
+		multiplex["maxReuseTimes"] = maxReuseTimes
 	}
 	config := map[string]any{
 		"log": map[string]any{"loglevel": "warning"},
@@ -172,12 +172,12 @@ func xrayMuxCoolTCPClientConfig(t *testing.T, serverPort, socksPort int, securit
 		}},
 		"outbounds": []any{map[string]any{
 			"protocol": "vless",
-			"settings": map[string]any{"vnext": []any{map[string]any{
+			"settings": map[string]any{
 				"address": "127.0.0.1", "port": serverPort,
-				"users": []any{map[string]any{"id": testUUID, "encryption": "none"}},
-			}}},
+				"id": testUUID, "encryption": "none",
+				"multiplex": multiplex,
+			},
 			"streamSettings": xrayVLESSTCPStreamSettings(false, security, certificate, "", ""),
-			"mux":            mux,
 		}},
 	}
 	encoded, err := json.MarshalIndent(config, "", "  ")
@@ -220,8 +220,9 @@ func (s *muxCoolSession) echo(t *testing.T, payload string) {
 }
 
 // buildXrayRevision builds ./main of an Xray revision from the local git
-// object store into workDir.
-func buildXrayRevision(t testing.TB, workDir, label, revision string) string {
+// object store into workDir, with go build -trimpath -buildvcs=false and any
+// extra buildOptions, such as release tags.
+func buildXrayRevision(t testing.TB, workDir, label, revision string, buildOptions ...string) string {
 	t.Helper()
 	source := filepath.Join(workDir, label+"-source")
 	binary := filepath.Join(workDir, "xray-"+label)
@@ -246,7 +247,8 @@ func buildXrayRevision(t testing.TB, workDir, label, revision string) string {
 	if extractErr != nil {
 		t.Fatalf("extract %s: %v", revision, extractErr)
 	}
-	build := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", binary, "./main")
+	arguments := append([]string{"build", "-trimpath", "-buildvcs=false"}, buildOptions...)
+	build := exec.Command("go", append(arguments, "-o", binary, "./main")...)
 	build.Dir = source
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build %s: %v\n%s", label, err, output)

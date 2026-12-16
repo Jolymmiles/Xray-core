@@ -1,5 +1,4 @@
 //go:build !coverage
-// +build !coverage
 
 package scenarios
 
@@ -10,11 +9,8 @@ import (
 	"os/exec"
 )
 
-func BuildXray() error {
+func buildXray() error {
 	genTestBinaryPath()
-	if _, err := os.Stat(testBinaryPath); err == nil {
-		return nil
-	}
 
 	fmt.Printf("Building Xray into path (%s)\n", testBinaryPath)
 	cmd := exec.Command("go", "build", "-o="+testBinaryPath, GetSourcePath())

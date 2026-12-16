@@ -8,11 +8,12 @@ import (
 	"syscall"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/common/session"
 )
 
 var (
@@ -105,6 +106,11 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 			}
 			packetConn, err = lc.ListenPacket(ctx, network, srcAddr.String())
 		}
+		if err == nil && runtime.GOOS == "darwin" {
+			packetConn, err = avoidDarwinTunUDPPort(ctx, packetConn, func() (net.PacketConn, error) {
+				return lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())
+			})
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -180,6 +186,24 @@ func logDialDestination(ctx context.Context, dest net.Destination) {
 
 func (d *DefaultSystemDialer) DestIpAddress() net.IP {
 	return nil
+}
+
+// avoidDarwinTunUDPPort rebinds once if a wildcard outbound UDP socket on
+// Darwin landed on the TUN flow's own source port. Keeping the first socket
+// open during the retry forces the kernel to pick a different port so late
+// utun replies cannot loop back into this socket after the local app closes.
+func avoidDarwinTunUDPPort(ctx context.Context, packetConn net.PacketConn, rebind func() (net.PacketConn, error)) (net.PacketConn, error) {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.Name != "tun" || inbound.Source.Network != net.Network_UDP || inbound.Source.Port == 0 {
+		return packetConn, nil
+	}
+	addr, ok := packetConn.LocalAddr().(*net.UDPAddr)
+	if !ok || !addr.IP.IsUnspecified() || addr.Port != int(inbound.Source.Port) {
+		return packetConn, nil
+	}
+	next, err := rebind()
+	packetConn.Close()
+	return next, err
 }
 
 type SystemDialerAdapter interface {

@@ -46,12 +46,21 @@ func (r *UDPReader) readCache() *buf.Buffer {
 func (r *UDPReader) refill() error {
 	mb, err := r.Reader.ReadMultiBuffer()
 	if err != nil {
+		buf.ReleaseMulti(mb)
 		return err
 	}
 	r.access.Lock()
 	r.cache = mb
 	r.access.Unlock()
 	return nil
+}
+
+// ReleaseUnread returns the messages read from the link and not yet taken to
+// the pool, for an owner that stops reading early (docs/FORK.md).
+func (r *UDPReader) ReleaseUnread() {
+	r.access.Lock()
+	r.cache = buf.ReleaseMulti(r.cache)
+	r.access.Unlock()
 }
 
 // ReadMessage implements MessageReader.
@@ -101,9 +110,17 @@ func (r *TCPReader) ReadMessage() (*buf.Buffer, error) {
 	}
 	b := buf.New()
 	if _, err := b.ReadFullFrom(r.reader, int32(size)); err != nil {
+		// A short message: the buffer goes back to the pool.
+		b.Release()
 		return nil, err
 	}
 	return b, nil
+}
+
+// ReleaseUnread returns the bytes read from the link and not yet taken to the
+// pool, for an owner that stops reading early (docs/FORK.md).
+func (r *TCPReader) ReleaseUnread() {
+	r.reader.Buffer = buf.ReleaseMulti(r.reader.Buffer)
 }
 
 func (r *TCPReader) Interrupt() {
@@ -128,10 +145,13 @@ func (w *UDPWriter) WriteMessage(b *buf.Buffer) error {
 
 type TCPWriter struct {
 	buf.Writer
+	sync.Mutex
 }
 
 func (w *TCPWriter) WriteMessage(b *buf.Buffer) error {
 	if b.IsEmpty() {
+		// Nothing to send; the message still goes back to the pool.
+		b.Release()
 		return nil
 	}
 
@@ -140,5 +160,7 @@ func (w *TCPWriter) WriteMessage(b *buf.Buffer) error {
 	size := buf.New()
 	binary.BigEndian.PutUint16(size.Extend(2), uint16(b.Len()))
 	mb = append(mb, size, b)
+	w.Lock()
+	defer w.Unlock()
 	return w.WriteMultiBuffer(mb)
 }

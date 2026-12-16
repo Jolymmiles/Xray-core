@@ -41,6 +41,10 @@ func (r *datagramReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		return nil, io.EOF
 	}
 	b := buf.New()
+	if len(r.datagrams[0]) > buf.Size {
+		b.Release()
+		b = buf.NewWithSize(int32(len(r.datagrams[0])))
+	}
 	if _, err := b.Write(r.datagrams[0]); err != nil {
 		b.Release()
 		return nil, err
@@ -107,7 +111,7 @@ func TestSniffQUICFromCachedDatagramsKeepsThemIntact(t *testing.T) {
 			reader := newCachedReader(&datagramReader{datagrams: received})
 			ctx := snifferContext()
 
-			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+			result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx, nil))
 			if err != nil {
 				t.Errorf("sniff() error = %v, want quic %q", err, tt.domain)
 			} else if result.Protocol() != "quic" || result.Domain() != tt.domain {
