@@ -788,6 +788,14 @@ guard it.
   (`common/protocol/tls/sniff_records_test.go`) and
   `TestSniffStopsCachingOnceTheSnifferSeesNoMore`
   (`app/dispatcher/sniff_cache_bound_test.go`).
+- The routing view of a TCP connection from an inbound worker is the fork's
+  per-connection context (`session.ContextWithConnection`), not upstream's
+  `routing/session.Context`. Both expose `GetOriginalTarget`, and the
+  `process` rule and the script's process lookup read the original target
+  through it; upstream's 43b357a1 asserts `routing/session.Context`, which
+  gave the finder no destination here
+  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView`,
+  `app/router/process_original_target_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
   XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
