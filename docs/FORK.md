@@ -1297,11 +1297,16 @@ guard it.
   `buf.TimeoutWrapperReader.Abandon` may run while another goroutine reads
   (`TestSniffCacheInterruptAbandonsAPendingRead`,
   `app/dispatcher/sniff_pending_interrupt_test.go`;
-  `TestTimeoutWrapperAbandonsWhileItIsRead`, `common/buf/io_test.go`). The
-  UDP endpoint override wrappers pass `Interrupt` and `Close` on, which a
-  failed SMUX open called on the wrappers alone
-  (`TestEndpointOverrideEndsWhatItWraps`,
-  `common/buf/override_lifecycle_test.go`). A DNS proxy request that ends on
+  `TestTimeoutWrapperAbandonsWhileItIsRead`, `common/buf/io_test.go`). After
+  SMUX, the outbound handler ends the reader and writer it was given, not
+  the UDP endpoint override wrappers it put on them, which pass neither
+  `Interrupt` nor `Close` on: a failed open left the sniff cache's batch
+  out of the pool and the writer open. It closes the writer, so a clean end
+  keeps the replies still queued; forwarding the singmux client's
+  `Interrupt` through the wrapper dropped them
+  (`TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride` and
+  `TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride`,
+  `app/proxyman/outbound/smux_endpoint_override_test.go`). A DNS proxy request that ends on
   a refused reply or a failed write releases the queries it had read and not
   answered (`TestRequestReleasesQueriesReadWithAFailedOne`,
   `proxy/dns/unread_release_test.go`).
