@@ -2,6 +2,7 @@ package xmc
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -55,6 +56,9 @@ type tickStream struct {
 	pending []byte
 
 	writeMu sync.Mutex
+	// writeClosed is set under writeMu once CloseWrite shut the write side:
+	// nothing is written after the half-close.
+	writeClosed bool
 
 	queueMu   sync.Mutex
 	queueCond *sync.Cond
@@ -108,6 +112,9 @@ func (s *tickStream) tickLoop() {
 func (s *tickStream) flushTick() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.writeClosed {
+		return errWriteClosed
+	}
 
 	data := s.takeQueue()
 
@@ -130,6 +137,9 @@ func (s *tickStream) flushTick() error {
 func (s *tickStream) Flush() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.writeClosed {
+		return nil
+	}
 
 	data := s.takeQueue()
 	if len(data) == 0 {
@@ -267,6 +277,37 @@ func (s *tickStream) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// errWriteClosed stops the tick and keep-alive loops after CloseWrite.
+var errWriteClosed = errors.New("minecraft stream write side closed")
+
+// CloseWrite writes the proxy data Write queued, then shuts the write side
+// with shutdown, all under the write lock: no tick, keep-alive or answer
+// goes out between the last data and the half-close, or after it. Write
+// returned once the data was queued, so a half-close without this sent FIN
+// before the last bytes it had accepted (docs/FORK.md). Reading goes on.
+func (s *tickStream) CloseWrite(shutdown func() error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.queueMu.Lock()
+	data := s.queue
+	s.queue = nil
+	s.closed = true
+	s.queueCond.Broadcast()
+	s.queueMu.Unlock()
+	var err error
+	if !s.writeClosed && len(data) > 0 {
+		var batch bytes.Buffer
+		if err = s.writeDataPackets(&batch, data); err == nil {
+			_, err = s.writer.Write(batch.Bytes())
+		}
+	}
+	s.writeClosed = true
+	if shutdownErr := shutdown(); err == nil {
+		err = shutdownErr
+	}
+	return err
+}
+
 func (s *tickStream) Stop() {
 	s.stopOnce.Do(func() {
 		s.queueMu.Lock()
@@ -311,6 +352,9 @@ func parseCustomPayload(packet *mcPacket, dataChannel string) ([]byte, bool, err
 func (s *tickStream) writeKeepAlive(packetID int, id Long) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.writeClosed {
+		return errWriteClosed
+	}
 	if err := writePacket(s.writer, packetID, &id); err != nil {
 		return fmt.Errorf("write minecraft keep-alive: %w", err)
 	}
@@ -321,6 +365,9 @@ func (s *tickStream) writeKeepAlive(packetID int, id Long) error {
 func (s *tickStream) writePong(id Int) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.writeClosed {
+		return nil
+	}
 	if err := writePacket(s.writer, s.packetIDs.serverboundPong, &id); err != nil {
 		return fmt.Errorf("write minecraft pong: %w", err)
 	}
@@ -336,6 +383,9 @@ func (s *tickStream) writeCookieResponse(request *mcPacket) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.writeClosed {
+		return nil
+	}
 	answered := Boolean(false)
 	if err := writePacket(s.writer, s.packetIDs.serverboundCookieResponse, &key, &answered); err != nil {
 		return fmt.Errorf("write minecraft cookie response: %w", err)
