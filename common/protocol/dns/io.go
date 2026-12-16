@@ -110,6 +110,8 @@ func (r *TCPReader) ReadMessage() (*buf.Buffer, error) {
 	}
 	b := buf.New()
 	if _, err := b.ReadFullFrom(r.reader, int32(size)); err != nil {
+		// A short message: the buffer goes back to the pool.
+		b.Release()
 		return nil, err
 	}
 	return b, nil

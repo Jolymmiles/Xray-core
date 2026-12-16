@@ -1339,8 +1339,11 @@ guard it.
   `TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride`,
   `app/proxyman/outbound/smux_endpoint_override_test.go`). A DNS proxy request that ends on
   a refused reply or a failed write releases the queries it had read and not
-  answered (`TestRequestReleasesQueriesReadWithAFailedOne`,
-  `proxy/dns/unread_release_test.go`).
+  answered, and its response the replies read with the last one; a TCP DNS
+  message shorter than its length releases its buffer
+  (`TestRequestReleasesQueriesReadWithAFailedOne`,
+  `proxy/dns/unread_release_test.go`; `TestTCPReaderReleasesAShortMessage`,
+  `common/protocol/dns/short_message_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool
   and SMUX this way, so the fork wraps every always-on inbound's dispatcher

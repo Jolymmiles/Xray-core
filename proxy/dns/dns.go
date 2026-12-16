@@ -195,7 +195,10 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link, d internet.Dialer
 		}
 	}
 
-	var connReader dns_proto.MessageReader
+	var connReader interface {
+		dns_proto.MessageReader
+		ReleaseUnread()
+	}
 	var connWriter dns_proto.MessageWriter
 	if dest.Network == net.Network_TCP {
 		connReader = dns_proto.NewTCPReader(buf.NewReader(conn))
@@ -289,6 +292,9 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link, d internet.Dialer
 
 	response := func() error {
 		defer timer.SetTimeout(0)
+		// A response that ends early, on a refused write, leaves replies
+		// read with the last one: they go back to the pool.
+		defer connReader.ReleaseUnread()
 		for {
 			b, err := connReader.ReadMessage()
 			if err == io.EOF {
