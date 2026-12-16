@@ -15,8 +15,11 @@ func TestBandwidthRejectsOverflow(t *testing.T) {
 		{"100 mbps", 100 * Megabyte / 8, false},
 		// Its bits pass 2^64, its bytes per second do not.
 		{"20000000 tbps", 20000000 * (Terabyte / 8), false},
-		// The largest uint64 of bits: ParseFloat rounds it up to 2^64.
-		{"18446744073709551615 bps", 1 << 61, false},
+		// Exact near the limit, where a float rounds either way.
+		{"18446744073709551615 bps", 2305843009213693951, false},
+		{"147573952589676412927 bps", 18446744073709551615, false},
+		{"147573952589676412928 bps", 0, true},
+		{"5.4 mbps", 54 * Megabyte / 80, false},
 		{"200000000 tbps", 0, true},
 		{"999999999999999999999 bps", 0, true},
 	} {
