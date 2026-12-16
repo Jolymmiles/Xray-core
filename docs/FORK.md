@@ -720,6 +720,14 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- dokodemo-door's TPROXY reply writer (`PacketWriter`) guards its map of
+  per-source sockets with a mutex that no socket write holds: the SMUX
+  client ends the link when one copy is done while the other may still
+  write a reply, so `Close` ranged over the map as a failed write changed
+  it, and closed that socket twice. Each socket is closed once, and a write
+  after `Close` ends with `io.ErrClosedPipe`; upstream has the same race
+  (`TestPacketWriterClosesWhileAReplyIsWritten`,
+  `proxy/dokodemo/packet_writer_close_test.go`).
 - Packet buffers keep a UDP packet's address in their own pooled slab
   (`buf.SetManagedUDPIPv4`, `SetManagedUDPIPv6`, `SetManagedUDPDomain`; since
   `5e7bb42e`). Only the Hysteria UDP reader stores them, which saves an
