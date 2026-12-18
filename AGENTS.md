@@ -300,7 +300,7 @@ every other rule in this file still applies to it.
 | --- | --- | --- |
 | `second-opinion` | GPT-6.2-Sol | T3 `delegate_task` |
 | `code-reviewer` | GPT-6.2-Sol | T3 `delegate_task` with `"role": "review"` |
-| `explorer` | Claude Haiku 5.5 | Agent tool `explorer` |
+| `explorer` | Google Gemini 4 Hydrogen (`medium`) | T3 `delegate_task` (`antigravity`) / `agy` CLI |
 
 Dispatch both GPT roles with these `delegate_task` parameters:
 
@@ -361,10 +361,22 @@ Hand it mechanical work whose result needs no judgement: running a test,
 build, or gate command; locating files or symbols; collecting simple facts;
 and many independent cheap checks or generations, fanned out in parallel. The
 brief names the exact commands or questions and any path the explorer may
-write. `.claude/agents/explorer.md` sets its model, tools, and how it runs and
-reports; the implementer interprets the results. Send each follow-up to a
-fresh explorer; a resumed one can exhaust its context. Parallel explorers
-never overlap a timed benchmark.
+write. Dispatch it on Google Gemini 4 Hydrogen (`gemini-4-hydrogen` at
+`medium`):
+
+- T3 Code: `delegate_task` with `target.providerInstanceId: "antigravity"`,
+  `target.model: "gemini-4-hydrogen"`, and
+  `target.options: {"thought_level": "medium"}`.
+- CLIProxy: `gemini-4-hydrogen-medium`.
+- Outside T3: `agy --print --model gemini-4-hydrogen --effort medium --mode plan`.
+
+Do not use `gemini-helium*` or `claude-haiku-5-5` for this role.
+`.claude/agents/explorer.md` defines its instructions, tools, and how it runs
+and reports (its `model: haiku` frontmatter is only for native Claude Code
+`Agent` compatibility, which accepts only Claude model families). The
+implementer interprets the results. Send each follow-up to a fresh explorer; a
+resumed one can exhaust its context. Parallel explorers never overlap a timed
+benchmark.
 
 ## Definition of done
 
