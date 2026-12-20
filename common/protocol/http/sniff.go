@@ -165,6 +165,10 @@ func sniffHTTPHost(b []byte, requestLineEnd int) (*SniffHeader, error) {
 		} else {
 			header = b[offset : offset+lineEnd]
 		}
+		// The headers end at an empty line, CRLF or LF (upstream's 6298aebd).
+		if n := len(header); n > 0 && header[n-1] == '\r' {
+			header = header[:n-1]
+		}
 		if len(header) == 0 {
 			break
 		}
@@ -200,6 +204,10 @@ func sniffHTTPAttributes(b []byte, content *session.Content, requestLineEnd int)
 			header = b[offset:]
 		} else {
 			header = b[offset : offset+lineEnd]
+		}
+		// The headers end at an empty line, CRLF or LF (upstream's 6298aebd).
+		if n := len(header); n > 0 && header[n-1] == '\r' {
+			header = header[:n-1]
 		}
 		if len(header) == 0 {
 			break
