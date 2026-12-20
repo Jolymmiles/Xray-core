@@ -133,24 +133,21 @@ func sniffHTTPOrTracker(c context.Context, b []byte) (SniffResult, error) {
 	return tracker, nil
 }
 
-func NewSniffer(ctx context.Context, fakeDNS dns.FakeDNSEngine) *Sniffer {
-	ret := newSniffer(ctx, fakeDNS)
+func NewSniffer(fakeDNS dns.FakeDNSEngine) *Sniffer {
+	ret := newSniffer(fakeDNS)
 	return &ret
 }
 
-func newSniffer(ctx context.Context, fakeDNS dns.FakeDNSEngine) Sniffer {
+func newSniffer(fakeDNS dns.FakeDNSEngine) Sniffer {
 	ret := Sniffer{
 		sniffer:  defaultProtocolSniffers[:],
 		fastHTTP: defaultProtocolSniffers[1].protocolSniffer,
 	}
-	if sniffer, err := newFakeDNSSniffer(fakeDNS); err == nil {
+	if fakeDNS != nil {
 		ret.hasMetadata = true
-		others := ret.sniffer
-		ret.sniffer = append(ret.sniffer, sniffer)
-		fakeDNSThenOthers, err := newFakeDNSThenOthers(ctx, sniffer, others)
-		if err == nil {
-			ret.sniffer = append([]protocolSnifferWithMetadata{fakeDNSThenOthers}, ret.sniffer...)
-		}
+		combined := newFakeDNSThenOthers(fakeDNS, ret.sniffer)
+		ret.sniffer = append([]protocolSnifferWithMetadata{combined}, ret.sniffer...)
+		ret.sniffer = append(ret.sniffer, newFakeDNSSniffer(fakeDNS))
 	}
 	return ret
 }

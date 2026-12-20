@@ -70,7 +70,7 @@ func (m *Manager) Start() error {
 	return nil
 }
 
-// Close implements common.Runnable
+// Close implements common.Closable.
 func (m *Manager) Close() error {
 	m.access.Lock()
 	defer m.access.Unlock()
@@ -110,24 +110,23 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 	defer m.access.Unlock()
 	defer m.publishSnapshotLocked()
 
+	tag := handler.Tag()
+	if tag != "" && m.taggedHandler[tag] != nil {
+		return errors.New("existing tag found: " + tag)
+	}
+	if m.running {
+		if err := handler.Start(); err != nil {
+			return err
+		}
+	}
 	m.tagsCache.Store(&sync.Map{})
-
 	if m.defaultHandler == nil {
 		m.defaultHandler = handler
 	}
-
-	tag := handler.Tag()
-	if len(tag) > 0 {
-		if _, found := m.taggedHandler[tag]; found {
-			return errors.New("existing tag found: " + tag)
-		}
+	if tag != "" {
 		m.taggedHandler[tag] = handler
 	} else {
 		m.untaggedHandlers = append(m.untaggedHandlers, handler)
-	}
-
-	if m.running {
-		return handler.Start()
 	}
 
 	return nil
@@ -138,26 +137,33 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 		return common.ErrNoClue
 	}
 	m.access.Lock()
+	handler := m.taggedHandler[tag]
+	m.removeHandler(tag)
+	m.access.Unlock()
+	// Close outside the lock, so that selecting other handlers isn't blocked meanwhile.
+	if handler != nil {
+		return handler.Close()
+	}
+	return nil
+}
 
+// RemoveHandlerIfCurrent removes a dynamic outbound only if its tag still belongs to it.
+func (m *Manager) RemoveHandlerIfCurrent(handler outbound.Handler) {
+	tag := handler.Tag()
+	m.access.Lock()
+	defer m.access.Unlock()
+	if m.taggedHandler[tag] == handler {
+		m.removeHandler(tag)
+	}
+}
+
+func (m *Manager) removeHandler(tag string) {
 	m.tagsCache.Store(&sync.Map{})
-
-	handler, found := m.taggedHandler[tag]
 	delete(m.taggedHandler, tag)
 	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
 		m.defaultHandler = nil
 	}
 	m.publishSnapshotLocked()
-
-	m.access.Unlock()
-
-	// Close outside the lock, so that selecting other handlers isn't blocked meanwhile.
-	if found {
-		if err := handler.Close(); err != nil {
-			errors.LogWarningInner(ctx, err, "failed to close handler ", tag)
-		}
-	}
-
-	return nil
 }
 
 func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {

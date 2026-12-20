@@ -12,12 +12,13 @@ import (
 
 	"github.com/pion/stun/v3"
 	"github.com/xtls/xray-core/common"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 )
 
 type realmConnClient struct {
 	wg        sync.WaitGroup
-	ctx       context.Context
+	ctx       context.Context // the connection's and its owner's: port-mapping renewal
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	closeErr  error
@@ -36,8 +37,11 @@ type realmConnClient struct {
 
 var createPortMapper = NewPortMapper
 
-func NewConnClient(config *Config, raw net.PacketConn) (net.PacketConn, error) {
-	ctx, cancel := context.WithCancel(context.Background())
+// NewConnClient dials the realm under ctx, the dial's. The connection lasts
+// until Close or until ownerCtx, its outbound's, ends.
+func NewConnClient(ctx context.Context, ownerCtx context.Context, config *Config, raw net.PacketConn) (net.PacketConn, error) {
+	// Renewal belongs to the connection and its owner, not the initial dial.
+	connCtx, cancel := xctx.ContextWithParents(context.WithoutCancel(ctx), ownerCtx)
 	var mapper *PortMapper
 	if config.PortMapping != nil && config.PortMapping.Enabled {
 		port := raw.LocalAddr().(*net.UDPAddr).Port
@@ -51,12 +55,12 @@ func NewConnClient(config *Config, raw net.PacketConn) (net.PacketConn, error) {
 		}
 	}
 	conn := &realmConnClient{
-		ctx: ctx, cancel: cancel, PacketConn: raw,
+		ctx: connCtx, cancel: cancel, PacketConn: raw,
 		realmClient: NewClient(config.Scheme, config.Host, config.Port, config.Token, config.TlsConfig),
 		realmID:     config.ID, stunServers: config.StunServers, family: config.IpMode, mapper: mapper,
 		stunTimeout: defaultSTUNTimeout, punchTimeout: defaultPunchTimeout, punchInterval: defaultPunchInterval,
 	}
-	wrapped, err := conn.getpeer()
+	wrapped, err := conn.getpeer(ctx)
 	if err != nil {
 		cancel()
 		if mapper != nil {
@@ -67,9 +71,9 @@ func NewConnClient(config *Config, raw net.PacketConn) (net.PacketConn, error) {
 	return wrapped, nil
 }
 
-func (c *realmConnClient) getpeer() (net.PacketConn, error) {
+func (c *realmConnClient) getpeer(ctx context.Context) (net.PacketConn, error) {
 	start := time.Now()
-	servers := resolveSTUNServers(c.PacketConn.LocalAddr().(*net.UDPAddr).IP, c.stunServers, c.family)
+	servers := resolveSTUNServers(ctx, c.PacketConn.LocalAddr().(*net.UDPAddr).IP, c.stunServers, c.family)
 	errors.LogDebug(context.Background(), "[realm] update stun servers ", servers, " with ", time.Since(start))
 	if len(servers) == 0 {
 		return nil, errors.New("empty locals")
@@ -85,7 +89,7 @@ func (c *realmConnClient) getpeer() (net.PacketConn, error) {
 	meta := common.Must2(NewPunchMetadata())
 
 	start = time.Now()
-	resp, err := c.realmClient.Connect(context.Background(), c.realmID, ConnectRequest{
+	resp, err := c.realmClient.Connect(ctx, c.realmID, ConnectRequest{
 		Addresses:     addrPortStrings(locals),
 		PunchMetadata: meta,
 	})

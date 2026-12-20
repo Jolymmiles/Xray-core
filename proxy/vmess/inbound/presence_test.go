@@ -80,7 +80,7 @@ func TestHandlerSnapshotsAuthenticatedUserAndPhysicalPeer(t *testing.T) {
 	user := &protocol.MemoryUser{Email: "alice@example.com", Level: 7, Account: account}
 	handler := &Handler{
 		policyManager:  &policy.Instance{},
-		clients:        vmess.NewTimedUserValidator(),
+		clients:        vmess.NewTimedUserValidator(context.Background()),
 		usersByEmail:   newUserByEmail(&DefaultConfig{}),
 		sessionHistory: encoding.NewSessionHistory(),
 	}

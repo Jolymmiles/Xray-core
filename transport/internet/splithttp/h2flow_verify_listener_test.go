@@ -26,7 +26,7 @@ import (
 
 // listenGovernedXH starts an XHTTP listener over TLS through ListenXH, as
 // production does, with the flow governor switched as asked.
-func listenGovernedXH(t *testing.T, governed, proxyProtocol bool, addConn func(stat.Connection)) string {
+func listenGovernedXH(t *testing.T, governed, proxyProtocol bool, addConn internet.ConnHandler) string {
 	t.Helper()
 	ct, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	settings := &internet.MemoryStreamConfig{
@@ -62,7 +62,7 @@ func TestFlowListenerKeepsPeerProvenance(t *testing.T) {
 	for _, governed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("governed=%v", governed), func(t *testing.T) {
 			conns := make(chan stat.Connection, 4)
-			addr := listenGovernedXH(t, governed, true, func(c stat.Connection) { conns <- c })
+			addr := listenGovernedXH(t, governed, true, func(_ context.Context, c stat.Connection) { conns <- c })
 
 			idle, err := net.Dial("tcp", addr)
 			if err != nil {
@@ -158,8 +158,8 @@ func probe(t *testing.T, addr, alpn string, payload []byte) []byte {
 // HTTP/2 with the governor on and off: the governor must not change how
 // net/http handles TLS, ALPN and HTTP/1.1.
 func TestFlowListenerAnswersProbesLikeStock(t *testing.T) {
-	stockAddr := listenGovernedXH(t, false, false, func(c stat.Connection) { c.Close() })
-	governedAddr := listenGovernedXH(t, true, false, func(c stat.Connection) { c.Close() })
+	stockAddr := listenGovernedXH(t, false, false, func(_ context.Context, c stat.Connection) { c.Close() })
+	governedAddr := listenGovernedXH(t, true, false, func(_ context.Context, c stat.Connection) { c.Close() })
 	settings := frames(func(fr *http2.Framer) { fr.WriteSettings() })
 	for _, tc := range []struct {
 		name    string
@@ -224,8 +224,8 @@ func serverSettings(t *testing.T, addr string) map[http2.SettingID]uint32 {
 // HTTP/2 connections a TLS listener hands to net/http after ALPN, and that
 // switching it off leaves the stock SETTINGS.
 func TestFlowListenerGovernsTLSHTTP2(t *testing.T) {
-	stock := serverSettings(t, listenGovernedXH(t, false, false, func(c stat.Connection) { c.Close() }))
-	governed := serverSettings(t, listenGovernedXH(t, true, false, func(c stat.Connection) { c.Close() }))
+	stock := serverSettings(t, listenGovernedXH(t, false, false, func(_ context.Context, c stat.Connection) { c.Close() }))
+	governed := serverSettings(t, listenGovernedXH(t, true, false, func(_ context.Context, c stat.Connection) { c.Close() }))
 	// Since the server shows Go's initial window, only the frame size tells.
 	if stock[http2.SettingMaxFrameSize] == h2MinMaxFrameSize {
 		t.Fatalf("stock server already advertises the governor's values: %v", stock)
@@ -330,7 +330,7 @@ func TestFlowTLSModeFollowsALPN(t *testing.T) {
 func TestFlowListenerSendsSettingsBeforePreface(t *testing.T) {
 	for _, governed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("governed=%v", governed), func(t *testing.T) {
-			addr := listenGovernedXH(t, governed, false, func(c stat.Connection) { c.Close() })
+			addr := listenGovernedXH(t, governed, false, func(_ context.Context, c stat.Connection) { c.Close() })
 			raw, err := net.Dial("tcp", addr)
 			if err != nil {
 				t.Fatal(err)
@@ -374,7 +374,7 @@ func TestFlowListenerSendsOnlySettingsBeforePreface(t *testing.T) {
 	}
 	for _, governed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("governed=%v", governed), func(t *testing.T) {
-			addr := listenGovernedXH(t, governed, false, func(c stat.Connection) { c.Close() })
+			addr := listenGovernedXH(t, governed, false, func(_ context.Context, c stat.Connection) { c.Close() })
 
 			raw, tc := dial(t, addr)
 			raw.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
@@ -445,8 +445,8 @@ func TestFlowListenerGovernsTLSHTTP2AfterPreface(t *testing.T) {
 			}
 		}
 	}
-	stock := read(listenGovernedXH(t, false, false, func(c stat.Connection) { c.Close() }))
-	governed := read(listenGovernedXH(t, true, false, func(c stat.Connection) { c.Close() }))
+	stock := read(listenGovernedXH(t, false, false, func(_ context.Context, c stat.Connection) { c.Close() }))
+	governed := read(listenGovernedXH(t, true, false, func(_ context.Context, c stat.Connection) { c.Close() }))
 	t.Logf("stock %v, governed %v", stock, governed)
 	if governed[http2.SettingMaxFrameSize] != h2MinMaxFrameSize || governed[http2.SettingInitialWindowSize] != flowShownUp {
 		t.Fatalf("governed server advertises %v, want the governor's frame size and initial window", governed)
@@ -488,8 +488,8 @@ func TestFlowListenerClosesLikeStock(t *testing.T) {
 			}
 		}
 	}
-	stock := closeAfter(listenGovernedXH(t, false, false, func(c stat.Connection) { c.Close() }))
-	governed := closeAfter(listenGovernedXH(t, true, false, func(c stat.Connection) { c.Close() }))
+	stock := closeAfter(listenGovernedXH(t, false, false, func(_ context.Context, c stat.Connection) { c.Close() }))
+	governed := closeAfter(listenGovernedXH(t, true, false, func(_ context.Context, c stat.Connection) { c.Close() }))
 	t.Logf("end of stream after the 431: stock %v, governed %v", stock, governed)
 	if governed > stock+250*time.Millisecond {
 		t.Fatalf("governed listener ends the TLS stream %v after its answer, stock %v", governed, stock)

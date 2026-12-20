@@ -12,7 +12,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
 	_ "github.com/xtls/xray-core/transport/internet/hysteria"
 	_ "github.com/xtls/xray-core/transport/internet/kcp"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
 	"google.golang.org/protobuf/proto"
 )
 

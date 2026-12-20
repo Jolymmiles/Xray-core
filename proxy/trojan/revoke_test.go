@@ -36,7 +36,7 @@ func newRevokeServer(t *testing.T, users ...*protocol.MemoryUser) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &Server{policyManager: policyManager, validator: new(Validator)}
+	server := &Server{policyManager: policyManager, validator: NewValidator(t.Context())}
 	for _, user := range users {
 		if err := server.AddUser(context.Background(), user); err != nil {
 			t.Fatal(err)

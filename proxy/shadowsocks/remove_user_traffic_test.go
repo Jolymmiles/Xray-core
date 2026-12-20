@@ -8,12 +8,14 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -25,9 +27,25 @@ func (ssFreedomTestDialer) Dial(ctx context.Context, dest net.Destination) (stat
 	return internet.DialSystem(ctx, dest, nil)
 }
 
-func (ssFreedomTestDialer) DestIpAddress() net.IP { return nil }
-
-func (ssFreedomTestDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+// newDirectFreedom returns a freedom outbound that dials the system directly,
+// under the runtime and outbound handler contexts that core gives it.
+func newDirectFreedom(t *testing.T, pm *policy.Instance) *freedom.Handler {
+	t.Helper()
+	instance := runtime.NewInstance(context.Background())
+	instance.Policy = pm
+	ctx := proxyman.ContextWithHandler(instance.Ctx, &proxyman.Handler{
+		Ctx:            instance.Ctx,
+		StreamSettings: &internet.MemoryStreamConfig{},
+		Transport:      ssFreedomTestDialer{},
+	})
+	fh, err := freedom.New(ctx, &freedom.Config{
+		Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fh
+}
 
 type ssFreedomDispatcher struct {
 	freedom *freedom.Handler
@@ -47,7 +65,7 @@ func (d *ssFreedomDispatcher) Dispatch(ctx context.Context, dest net.Destination
 		Target:         dest,
 	}})
 	go func() {
-		_ = d.freedom.Process(outCtx, &buf.Link{Reader: upR, Writer: downW}, ssFreedomTestDialer{})
+		_ = d.freedom.Process(outCtx, &buf.Link{Reader: upR, Writer: downW})
 		_ = downW.Close()
 		upR.Interrupt()
 	}()
@@ -99,7 +117,7 @@ func (c *ssPacketStreamConn) SetWriteDeadline(time.Time) error { return nil }
 // first entry.
 func TestRemoveUserEndsTheUsersTraffic(t *testing.T) {
 	t.Run("removing an email removes and cancels every account with it", func(t *testing.T) {
-		v := new(Validator)
+		v := NewValidator(t.Context())
 		acc1, err := (&Account{Password: "pass-1", CipherType: CipherType_AES_128_GCM}).AsAccount()
 		if err != nil {
 			t.Fatal(err)
@@ -143,17 +161,12 @@ func TestRemoveUserEndsTheUsersTraffic(t *testing.T) {
 			t.Fatal(err)
 		}
 		user := &protocol.MemoryUser{Email: "alice@example.com", Account: acc}
-		validator := new(Validator)
+		validator := NewValidator(t.Context())
 		if err := validator.Add(user); err != nil {
 			t.Fatal(err)
 		}
 		pm := &policy.Instance{}
-		fh := &freedom.Handler{}
-		if err := fh.Init(&freedom.Config{
-			Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
-		}, pm); err != nil {
-			t.Fatal(err)
-		}
+		fh := newDirectFreedom(t, pm)
 		server := &Server{validator: validator, policyManager: pm}
 		disp := &ssFreedomDispatcher{freedom: fh}
 

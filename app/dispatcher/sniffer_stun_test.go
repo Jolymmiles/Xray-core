@@ -23,7 +23,7 @@ func sniffDatagrams(t *testing.T, network net.Network, datagrams ...[]byte) (Sni
 	t.Helper()
 	reader := newTestCachedReader(t, &datagramReader{datagrams: datagrams})
 	ctx := snifferContext()
-	return sniff(ctx, reader, false, network, newSniffer(ctx, nil))
+	return sniff(ctx, reader, false, network, newSniffer(nil))
 }
 
 // A call's first datagram is a STUN check; DTLS and SRTP follow on the same
@@ -86,11 +86,11 @@ func TestSniffSTUNLeavesOtherUDPFlows(t *testing.T) {
 // datagrams, which every datagram sniffer reads as a stream.
 func TestSniffSTUNWithoutDatagrams(t *testing.T) {
 	// A Sniffer keeps what is still pending: one per call.
-	empty := newSniffer(snifferContext(), nil)
+	empty := newSniffer(nil)
 	if result, err := empty.SniffDatagrams(snifferContext(), stunBinding(), [][]byte{}, net.Network_UDP); err == nil && result.Protocol() == "stun" {
 		t.Fatal("SniffDatagrams with an empty list took the payload for STUN")
 	}
-	none := newSniffer(snifferContext(), nil)
+	none := newSniffer(nil)
 	if result, err := none.SniffDatagrams(snifferContext(), stunBinding(), nil, net.Network_UDP); err != nil || result.Protocol() != "stun" {
 		t.Fatalf("SniffDatagrams without datagrams = %v, %v; want stun, read as a stream", result, err)
 	}
@@ -123,7 +123,7 @@ func TestSniffSTUNLongDatagramStartingWithAMessage(t *testing.T) {
 	long := append(stunBinding(), make([]byte, 39064-len(stunBinding()))...)
 	reader := newTestCachedReader(t, &batchReader{datagrams: [][]byte{long, stunBinding()}})
 	ctx := snifferContext()
-	if result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx, nil)); err == nil && result.Protocol() == "stun" {
+	if result, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(nil)); err == nil && result.Protocol() == "stun" {
 		t.Fatal("a 39064-byte datagram that starts with a STUN message taken for STUN")
 	}
 }

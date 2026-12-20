@@ -132,10 +132,10 @@ func (*inertConnection) SetWriteDeadline(time.Time) error  { return nil }
 
 func TestTCPWorkerHandlesAcceptedConnectionInline(t *testing.T) {
 	proxy := &blockingInbound{started: make(chan struct{}), release: make(chan struct{})}
-	worker := &tcpWorker{ctx: context.Background(), proxy: proxy}
+	worker := testWorker(net.Network_TCP, net.LocalHostIP, proxy, nil)
 	done := make(chan struct{})
 	go func() {
-		worker.handleConnection(new(inertConnection))
+		worker.handleConnection(context.Background(), new(inertConnection))
 		close(done)
 	}()
 
@@ -159,32 +159,32 @@ func TestTCPWorkerHandlesAcceptedConnectionInline(t *testing.T) {
 
 func BenchmarkTCPWorkerAcceptedConnection(b *testing.B) {
 	proxy := &benchmarkInbound{processed: make(chan struct{}, 1)}
-	worker := &tcpWorker{ctx: context.Background(), proxy: proxy}
+	worker := testWorker(net.Network_TCP, net.LocalHostIP, proxy, nil)
 	connection := new(inertConnection)
 
 	b.ReportAllocs()
 	for b.Loop() {
-		worker.handleConnection(connection)
+		worker.handleConnection(context.Background(), connection)
 		<-proxy.processed
 	}
 }
 
 func BenchmarkTCPWorkerWithChildCancelContext(b *testing.B) {
-	worker := &tcpWorker{ctx: context.Background(), proxy: new(childCancelInbound)}
+	worker := testWorker(net.Network_TCP, net.LocalHostIP, new(childCancelInbound), nil)
 	connection := new(inertConnection)
 
 	b.ReportAllocs()
 	for b.Loop() {
-		worker.handleConnection(connection)
+		worker.handleConnection(context.Background(), connection)
 	}
 }
 
 func TestTCPWorkerAcceptedConnectionAllocationBudget(t *testing.T) {
 	proxy := &benchmarkInbound{processed: make(chan struct{}, 1)}
-	worker := &tcpWorker{ctx: context.Background(), proxy: proxy}
+	worker := testWorker(net.Network_TCP, net.LocalHostIP, proxy, nil)
 	connection := new(inertConnection)
 	allocations := testing.AllocsPerRun(1000, func() {
-		worker.handleConnection(connection)
+		worker.handleConnection(context.Background(), connection)
 		<-proxy.processed
 	})
 	if allocations > 11 {
@@ -194,8 +194,8 @@ func TestTCPWorkerAcceptedConnectionAllocationBudget(t *testing.T) {
 
 func TestTCPWorkerClosesContextDoneAfterProcessReturns(t *testing.T) {
 	proxy := new(contextCapturingInbound)
-	worker := &tcpWorker{ctx: context.Background(), proxy: proxy}
-	worker.handleConnection(new(inertConnection))
+	worker := testWorker(net.Network_TCP, net.LocalHostIP, proxy, nil)
+	worker.handleConnection(context.Background(), new(inertConnection))
 
 	if proxy.done == nil {
 		t.Fatal("inbound context has no Done channel")

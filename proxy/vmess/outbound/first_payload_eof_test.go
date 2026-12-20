@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -91,7 +92,7 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 			}
 			acc.(*vmess.MemoryAccount).NoTerminationSignal = mode != "termination"
 			user := &protocol.MemoryUser{Account: acc, Email: "test@example.org"}
-			v := vmess.NewTimedUserValidator()
+			v := vmess.NewTimedUserValidator(context.Background())
 			if err := v.Add(user); err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +116,8 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 				r.n = 4 * buf.Size // more than the buffered writer holds: it writes during the first copy
 			}
 			done := make(chan error, 1)
-			go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{c}) }()
+			client.parent = &proxyman.Handler{Transport: connDialer{c}}
+			go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}) }()
 			if c.fail {
 				// The peer stays open: the request fails on its own write.
 				defer b.Close()

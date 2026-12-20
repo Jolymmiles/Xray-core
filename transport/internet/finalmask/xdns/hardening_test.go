@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -168,7 +168,7 @@ func TestServerKeepsFragmentsOfDifferentPacketsApart(t *testing.T) {
 // (RFC 1035 section 4.2.2).
 func TestTCPResolverFramesMessagesWithLength(t *testing.T) {
 	dialer := newPipeDialer()
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
+	resolver, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,20 +395,15 @@ func TestClientCloseReleasesStalledWrite(t *testing.T) {
 // XDNS reaches the network only through its resolvers. FinalMask must not open
 // a base socket for it that nothing owns.
 func TestFinalMaskDialOwnsEveryXDNSSocket(t *testing.T) {
-	var mu sync.Mutex
-	var dialed []*trackedPacketConn
-	dialUDP := func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
-		conn := &trackedPacketConn{blockingPacketConn: newBlockingPacketConn()}
-		mu.Lock()
-		dialed = append(dialed, conn)
-		mu.Unlock()
-		return conn, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
-	}
+	// FinalMask opens its sockets, base or for a mask, with the system dialer.
+	system := new(trackingSystemDialer)
+	internet.UseAlternativeSystemDialer(system)
+	t.Cleanup(func() { internet.UseAlternativeSystemDialer(nil) })
 	config := &Config{
 		Domains:   []*DomainProto{{Name: hardeningDomain, LenLimit: 255, LabelLimit: 63}},
 		Resolvers: []*ResolverProto{{Type: "udp", Addr: "192.0.2.53:53"}},
 	}
-	mask := finalmask.NewFinalMask(nil, []finalmask.UDPMask{config}, nil, nil, dialUDP, nil)
+	mask := internet.NewFinalMask(nil, []internet.UDPMask{config}, nil)
 	conn, err := mask.DialUDP(context.Background(), net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 443))
 	if err != nil {
 		t.Fatal(err)
@@ -416,14 +411,35 @@ func TestFinalMaskDialOwnsEveryXDNSSocket(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	dialed := system.dialed
 	for i, socket := range dialed {
 		if !socket.isClosed() {
 			t.Fatalf("socket %d of %d dialed for XDNS was left open after Close", i+1, len(dialed))
 		}
 	}
 }
+
+// trackingSystemDialer opens a trackedPacketConn for every UDP dial and
+// keeps it.
+type trackingSystemDialer struct {
+	mu     sync.Mutex
+	dialed []*trackedPacketConn
+}
+
+func (d *trackingSystemDialer) Dial(_ context.Context, _ net.Address, dest net.Destination, _ *internet.SocketConfig) (net.Conn, error) {
+	if dest.Network != net.Network_UDP {
+		return nil, io.ErrClosedPipe
+	}
+	conn := &trackedPacketConn{blockingPacketConn: newBlockingPacketConn()}
+	d.mu.Lock()
+	d.dialed = append(d.dialed, conn)
+	d.mu.Unlock()
+	return &net.PacketConnWrapper{PacketConn: conn, Dest: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}}, nil
+}
+
+func (*trackingSystemDialer) DestIpAddress() net.IP { return nil }
 
 type trackedPacketConn struct {
 	*blockingPacketConn
@@ -450,8 +466,8 @@ func newPipeDialer() *pipeDialer {
 	return &pipeDialer{peers: make(chan stdnet.Conn, 8), write: make(chan struct{}, 8)}
 }
 
-func (d *pipeDialer) dialer() *finalmask.Dialer {
-	return &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) {
+func (d *pipeDialer) dialer() *internet.MaskDialer {
+	return &internet.MaskDialer{DialTCP: func(context.Context, net.Destination) (net.Conn, error) {
 		d.mu.Lock()
 		d.dials++
 		port := 5300 + d.dials
@@ -488,7 +504,7 @@ func (c *resolverPipeConn) Write(p []byte) (int, error) {
 // resolver down: Close has to interrupt a worker's stalled write.
 func TestTCPResolverCloseInterruptsStalledSend(t *testing.T) {
 	dialer := newPipeDialer()
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
+	resolver, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +545,7 @@ func TestTCPResolverCloseInterruptsStalledSend(t *testing.T) {
 // without a data race.
 func TestTCPResolverRedialPublishesAddressSafely(t *testing.T) {
 	dialer := newPipeDialer()
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
+	resolver, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,10 +632,10 @@ func (c *stallingPacketConn) WriteTo([]byte, net.Addr) (int, error) {
 func TestUDPResolverCloseInterruptsStalledSend(t *testing.T) {
 	conn := &stallingPacketConn{blockingPacketConn: newBlockingPacketConn(), writing: make(chan struct{}, 1)}
 	t.Cleanup(func() { _ = conn.Close() })
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-		return &net.PacketConnWrapper{PacketConn: conn, Dest: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}}, nil
+	dialer := &internet.MaskDialer{DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
+		return conn, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
 	}}
-	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: "192.0.2.53:53"}, dialer)
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: "192.0.2.53:53"}, dialer)
 	if err != nil {
 		t.Fatal(err)
 	}

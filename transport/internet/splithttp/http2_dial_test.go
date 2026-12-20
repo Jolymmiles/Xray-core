@@ -65,7 +65,7 @@ func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 		SecuritySettings: &tls.Config{ServerName: "localhost", Fingerprint: "chrome"},
 	}
 	port := listener.Addr().(*stdnet.TCPAddr).Port
-	client := createHTTPClient(net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings).(*DefaultDialerClient)
+	client := createHTTPClient(context.Background(), net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings).(*DefaultDialerClient)
 	if client.httpVersion != "2" {
 		t.Fatalf("XHTTP client chose HTTP/%s, want HTTP/2", client.httpVersion)
 	}

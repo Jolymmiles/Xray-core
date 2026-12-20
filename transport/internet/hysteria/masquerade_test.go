@@ -45,7 +45,7 @@ func TestMasqueradeProxyURL(t *testing.T) {
 			settings := hysteriaTestSettings(t)
 			settings.ProtocolSettings = &Config{Auth: "test", MasqType: "proxy", MasqUrl: tt.url}
 			port := reserveHysteriaUDPPort(t)
-			listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(stat.Connection) {})
+			listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(context.Context, stat.Connection) {})
 			if listener != nil {
 				_ = listener.Close()
 			}
@@ -82,7 +82,7 @@ func TestMasqueradeProxyServesUnixSocket(t *testing.T) {
 			settings := hysteriaTestSettings(t)
 			settings.ProtocolSettings = &Config{Auth: "test", MasqType: "proxy", MasqUrl: masqueradeURL}
 			port := reserveHysteriaUDPPort(t)
-			listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(stat.Connection) {})
+			listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(context.Context, stat.Connection) {})
 			if err != nil {
 				t.Fatal(err)
 			}

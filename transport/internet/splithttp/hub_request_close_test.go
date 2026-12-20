@@ -23,8 +23,9 @@ func TestSplitHTTPGetClosesConnWhenRequestContextEnds(t *testing.T) {
 		path:      config.GetNormalizedPath(),
 		sessionMu: new(sync.Mutex),
 		ln: &Listener{
+			ctx:    context.Background(),
 			config: config,
-			addConn: func(conn stat.Connection) {
+			addConn: func(_ context.Context, conn stat.Connection) {
 				close(reading)
 				// Reads as mux.ServerWorker.run does: blocks until a read fails.
 				_, err := conn.Read(make([]byte, 2))

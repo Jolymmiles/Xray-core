@@ -223,7 +223,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			rr.domainAggregate = aggregateDomainMatchers(rule)
 		}
 		if wh := rule.GetWebhook(); wh != nil {
-			notifier, err := NewWebhookNotifier(wh)
+			notifier, err := NewWebhookNotifier(r.ctx, wh)
 			if err != nil {
 				closeCreated()
 				return err
@@ -334,7 +334,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 		// SkipDNSResolve is set from DNS module. The DOH remote server may be
 		// a domain name, so resolving it again would create a cycle.
 		if !ctx.GetSkipDNSResolve() {
-			ctx = ContextWithDNSClient(ctx, r.dns)
+			ctx = contextWithDNSClient(r.ctx, ctx, r.dns)
 		}
 	}
 
@@ -346,7 +346,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 		return nil, ctx, common.ErrNoClue
 	}
 
-	ctx = ContextWithDNSClient(ctx, r.dns)
+	ctx = contextWithDNSClient(r.ctx, ctx, r.dns)
 
 	// Try applying rules again if we have IPs.
 	for _, rule := range rules {
@@ -449,7 +449,7 @@ func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
 	}
 	if r.simpleTargetIPRules {
 		resolved := NewResolvableContext(ctx, r.dns)
-		resolved.ResetWithDomain(ctx, r.dns, targetDomain)
+		resolved.ResetWithDomain(r.ctx, ctx, r.dns, targetDomain)
 		singleIP, hasSingleIP := resolved.GetTargetNetIPAddr()
 		var ips []net.IP
 		if !hasSingleIP {
@@ -476,7 +476,7 @@ func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
 	if resolved == nil {
 		resolved = new(ResolvableContext)
 	}
-	resolved.ResetWithDomain(ctx, r.dns, targetDomain)
+	resolved.ResetWithDomain(r.ctx, ctx, r.dns, targetDomain)
 	var matched *Rule
 	for _, rule := range rules {
 		if rule.needsTargetIPs && rule.Apply(resolved) {

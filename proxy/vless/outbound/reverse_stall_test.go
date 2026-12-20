@@ -87,7 +87,7 @@ func newWebSocketCarrierServer(t *testing.T) (net.Destination, chan *carrier) {
 	listener, err := websocket.ListenWS(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
 		ProtocolName:     "websocket",
 		ProtocolSettings: &websocket.Config{Path: "rvs"},
-	}, func(conn stat.Connection) {
+	}, func(_ context.Context, conn stat.Connection) {
 		if !conns.own(conn) {
 			return
 		}

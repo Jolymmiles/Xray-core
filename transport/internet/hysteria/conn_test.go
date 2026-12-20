@@ -1,6 +1,7 @@
 package hysteria
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ func TestUDPSessionManagerDoesNotBlockNewSessions(t *testing.T) {
 	release := make(chan struct{})
 	finished := make(chan struct{}, 2)
 	manager := &udpSessionManager{
-		addConn: func(conn stat.Connection) {
+		addConn: func(_ context.Context, conn stat.Connection) {
 			started <- conn.(*InterConn).id
 			<-release
 			finished <- struct{}{}

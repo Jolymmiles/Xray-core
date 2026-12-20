@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -61,7 +62,8 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	}
 	r := new(lastInput)
 	done := make(chan error, 1)
-	go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a}) }()
+	client.parent = &proxyman.Handler{Transport: connDialer{a}}
+	go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}) }()
 	salt := make([]byte, m.KeySaltLength)
 	fixed := make([]byte, RequestHeaderFixedChunkLength+AEADTagSize)
 	if _, err := io.ReadFull(b, salt); err != nil {

@@ -186,15 +186,12 @@ func BenchmarkCompareServerUDPQUIC(b *testing.B) {
 		b.Run(variant, func(b *testing.B) {
 			serverConns := make(chan stat.Connection, 1)
 			release := make(chan struct{})
-			settings, server := startBenchmarkListener(b, func(conn stat.Connection) {
+			settings, server := startBenchmarkListener(b, func(_ context.Context, conn stat.Connection) {
 				serverConns <- conn
 				<-release
 			})
 			b.Cleanup(func() { close(release) })
-			client, err := hysteriatransport.Dial(hysteriatransport.ContextWithDatagram(context.Background(), true), server, settings)
-			if err != nil {
-				b.Fatal(err)
-			}
+			client := dialHysteria(b, hysteriatransport.ContextWithDatagram(context.Background(), true), server, settings)
 			defer client.Close()
 			writer := &UDPWriter{writer: client, addr: "1.1.1.1:53"}
 			send := func() {
@@ -245,11 +242,11 @@ func BenchmarkCompareServerUDPQUIC(b *testing.B) {
 	}
 }
 
-func startBenchmarkListener(b *testing.B, handler func(stat.Connection)) (*internet.MemoryStreamConfig, net.Destination) {
+func startBenchmarkListener(b *testing.B, handler internet.ConnHandler) (*internet.MemoryStreamConfig, net.Destination) {
 	b.Helper()
 	settings := newHysteriaTestSettings()
 	port := reserveUDPPort(b)
-	listenCtx := hysteriatransport.ContextWithValidator(context.Background(), account.NewValidator())
+	listenCtx := hysteriatransport.ContextWithValidator(context.Background(), account.NewValidator(context.Background()))
 	listener, err := hysteriatransport.Listen(listenCtx, net.LocalHostIP, port, settings, handler)
 	if err != nil {
 		b.Fatal(err)

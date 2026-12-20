@@ -12,6 +12,8 @@ import (
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/udp"
+	udpserver "github.com/xtls/xray-core/testing/servers/udp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -112,30 +114,63 @@ func requirePeerSeesEnd(t *testing.T, peer stdnet.Conn, name string) {
 	}
 }
 
-// connectionWorker is the common shape of the TCP and Unix socket workers.
+// connectionWorker is a started TCP or Unix socket worker and the handler
+// its listener serves connections with.
 type connectionWorker struct {
-	serve  func(stat.Connection)
-	close  func() error
-	setHub func(internet.Listener)
-	// stop ends the worker's parent context, so a test that fails still
-	// releases a Process that waits on it.
+	serve func(stat.Connection)
+	close func() error
+	// stop ends the inbound's context, so a test that fails still releases
+	// a Process that waits on it.
 	stop context.CancelFunc
 }
 
 var connectionWorkerKinds = []string{"tcp", "unix"}
 
-func newConnectionWorker(kind string, proxy interface {
+// stubListener stands for a transport listener whose Close waits for the
+// handlers it started, as the Hysteria and XHTTP over HTTP/3 hubs do.
+type stubListener struct {
+	handlers sync.WaitGroup
+}
+
+func (*stubListener) Addr() stdnet.Addr { return &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1)} }
+
+func (l *stubListener) Close() error {
+	l.handlers.Wait()
+	return nil
+}
+
+func newConnectionWorker(t *testing.T, kind string, proxy interface {
 	Network() []net.Network
 	Process(context.Context, net.Network, stat.Connection, routing.Dispatcher) error
-},
+}, listener *stubListener,
 ) connectionWorker {
+	t.Helper()
 	ctx, stop := context.WithCancel(context.Background())
-	if kind == "tcp" {
-		w := &tcpWorker{ctx: ctx, proxy: proxy, tag: "removed-in"}
-		return connectionWorker{serve: w.handleConnection, close: w.Close, setHub: func(h internet.Listener) { w.hub = h }, stop: stop}
+	gateway := net.TCPDestination(net.LocalHostIP, 0)
+	if kind == "unix" {
+		gateway = net.Destination{Network: net.Network_UNIX, Address: net.DomainAddress("/tmp/removed-in.sock")}
 	}
-	w := &dsWorker{ctx: ctx, proxy: proxy, tag: "removed-in", address: net.DomainAddress("/tmp/removed-in.sock")}
-	return connectionWorker{serve: w.callback, close: w.Close, setHub: func(h internet.Listener) { w.hub = h }, stop: stop}
+	if listener == nil {
+		listener = new(stubListener)
+	}
+	var listenCtx context.Context
+	var handler internet.ConnHandler
+	w := &inboundWorker{
+		gateway: gateway,
+		handler: &AlwaysOnInboundHandler{Ctx: ctx, Tag: "removed-in", StreamSettings: &internet.MemoryStreamConfig{}, Proxy: proxy},
+		listenFunc: func(ctx context.Context, _ net.Address, _ net.Port, _ *internet.MemoryStreamConfig, h internet.ConnHandler) (internet.Listener, error) {
+			listenCtx, handler = ctx, h
+			return listener, nil
+		},
+	}
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return connectionWorker{
+		serve: func(conn stat.Connection) { handler(listenCtx, conn) },
+		close: w.Close,
+		stop:  stop,
+	}
 }
 
 // serveInBackground serves conn with worker in a goroutine and returns a
@@ -167,7 +202,7 @@ func TestWorkerCloseClosesLiveConnections(t *testing.T) {
 	for _, kind := range connectionWorkerKinds {
 		t.Run(kind, func(t *testing.T) {
 			proxy := newReadingInbound()
-			worker := newConnectionWorker(kind, proxy)
+			worker := newConnectionWorker(t, kind, proxy, nil)
 			server, client := loopbackPair(t)
 			served := serveInBackground(t, worker, server, nil)
 			receiveWithin(t, proxy.started, "Process did not start")
@@ -190,7 +225,7 @@ func TestWorkerCloseCancelsLiveConnections(t *testing.T) {
 	for _, kind := range connectionWorkerKinds {
 		t.Run(kind, func(t *testing.T) {
 			proxy := &contextInbound{started: make(chan struct{}, 1), ended: make(chan struct{}, 1)}
-			worker := newConnectionWorker(kind, proxy)
+			worker := newConnectionWorker(t, kind, proxy, nil)
 			server, _ := loopbackPair(t)
 			served := serveInBackground(t, worker, server, nil)
 			receiveWithin(t, proxy.started, "Process did not start")
@@ -208,7 +243,7 @@ func TestWorkerRefusesConnectionsAfterClose(t *testing.T) {
 	for _, kind := range connectionWorkerKinds {
 		t.Run(kind, func(t *testing.T) {
 			proxy := newReadingInbound()
-			worker := newConnectionWorker(kind, proxy)
+			worker := newConnectionWorker(t, kind, proxy, nil)
 			if err := worker.close(); err != nil {
 				t.Fatal(err)
 			}
@@ -225,26 +260,12 @@ func TestWorkerRefusesConnectionsAfterClose(t *testing.T) {
 	}
 }
 
-// waitingHub is a listener whose Close waits for the handlers it started, as
-// the Hysteria and XHTTP over HTTP/3 hubs do.
-type waitingHub struct {
-	handlers sync.WaitGroup
-}
-
-func (*waitingHub) Addr() stdnet.Addr { return &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1)} }
-
-func (h *waitingHub) Close() error {
-	h.handlers.Wait()
-	return nil
-}
-
 func TestWorkerCloseEndsConnectionsBeforeWaitingForItsHub(t *testing.T) {
 	for _, kind := range connectionWorkerKinds {
 		t.Run(kind, func(t *testing.T) {
 			proxy := &contextInbound{started: make(chan struct{}, 1), ended: make(chan struct{}, 1)}
-			worker := newConnectionWorker(kind, proxy)
-			hub := &waitingHub{}
-			worker.setHub(hub)
+			hub := new(stubListener)
+			worker := newConnectionWorker(t, kind, proxy, hub)
 			closed := make(chan error, 1)
 			// Join the Close below last, once cleanup has released the handler.
 			t.Cleanup(func() {
@@ -273,26 +294,23 @@ func TestWorkerCloseEndsConnectionsBeforeWaitingForItsHub(t *testing.T) {
 	}
 }
 
-func newUDPTestWorker(t *testing.T, proxy *readingInbound) *udpWorker {
+func newUDPTestWorker(t *testing.T, proxy *readingInbound) (*inboundWorker, *stdnet.UDPAddr) {
 	t.Helper()
-	worker := &udpWorker{
-		proxy:   proxy,
-		address: net.LocalHostIP,
-		port:    0,
-		tag:     "removed-in",
-		stream:  &internet.MemoryStreamConfig{},
-		ctx:     context.WithValue(context.Background(), "cone", true),
+	port := udpserver.PickPort()
+	worker := &inboundWorker{
+		gateway: net.UDPDestination(net.LocalHostIP, port),
+		handler: &AlwaysOnInboundHandler{Ctx: context.Background(), Tag: "removed-in", StreamSettings: &internet.MemoryStreamConfig{}, Proxy: proxy},
 	}
 	if err := worker.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = worker.Close() })
-	return worker
+	return worker, &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(port)}
 }
 
-func sendUDP(t *testing.T, worker *udpWorker) {
+func sendUDP(t *testing.T, addr *stdnet.UDPAddr) {
 	t.Helper()
-	client, err := stdnet.DialUDP("udp", nil, worker.hub.Addr().(*stdnet.UDPAddr))
+	client, err := stdnet.DialUDP("udp", nil, addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +322,8 @@ func sendUDP(t *testing.T, worker *udpWorker) {
 
 func TestUDPWorkerCloseEndsLiveSessions(t *testing.T) {
 	proxy := newReadingInbound()
-	worker := newUDPTestWorker(t, proxy)
-	sendUDP(t, worker)
+	worker, addr := newUDPTestWorker(t, proxy)
+	sendUDP(t, addr)
 	receiveWithin(t, proxy.started, "the UDP session did not start")
 
 	if err := worker.Close(); err != nil {
@@ -318,37 +336,46 @@ func TestUDPWorkerCloseEndsLiveSessions(t *testing.T) {
 	}
 }
 
-func TestUDPWorkerOpensNoSessionAfterClose(t *testing.T) {
-	proxy := newReadingInbound()
-	worker := newUDPTestWorker(t, proxy)
-	if err := worker.Close(); err != nil {
+func TestUDPListenerOpensNoSessionAfterClose(t *testing.T) {
+	worker := &inboundWorker{
+		gateway: net.UDPDestination(net.LocalHostIP, 0),
+		handler: &AlwaysOnInboundHandler{StreamSettings: &internet.MemoryStreamConfig{}, Proxy: newReadingInbound()},
+	}
+	l, err := worker.newUDPListener(t.Context())
+	if err != nil {
 		t.Fatal(err)
 	}
+	l.cancel()
+	_ = l.conn.Close()
 
-	// A datagram the hub delivered before it closed reaches the callback
-	// late.
+	// A datagram the read loop passed on before the listener closed reaches
+	// the dispatch loop late.
 	payload := buf.New()
 	payload.WriteString("late")
-	source := net.UDPDestination(net.LocalHostIP, 40000)
-	worker.callback(payload, source, net.Destination{}, source)
+	l.handlePacket(&udp.Packet{Payload: payload, Source: net.UDPDestination(net.LocalHostIP, 40000)})
 
-	worker.RLock()
-	defer worker.RUnlock()
-	if len(worker.activeConn) != 0 {
-		t.Fatalf("a closed UDP worker holds %d sessions", len(worker.activeConn))
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.activeConn) != 0 {
+		t.Fatalf("a closed UDP listener holds %d sessions", len(l.activeConn))
+	}
+	if payload.Cap() != 0 {
+		t.Fatal("a closed UDP listener kept the late datagram")
 	}
 }
 
-func TestUDPWorkerKeepsANewerSessionOfTheSameSource(t *testing.T) {
-	worker := &udpWorker{activeConn: make(map[connID]*udpConn)}
-	id := connID{src: net.UDPDestination(net.LocalHostIP, 40000)}
-	ended := &udpConn{}
-	newer := &udpConn{}
-	// The ended session's goroutine runs after a datagram from the same
-	// source opened a newer session under its ID.
-	worker.activeConn[id] = newer
-	worker.removeConn(id, ended)
-	if worker.activeConn[id] != newer {
-		t.Fatal("removing an ended session removed the newer session of the same source")
+func TestUDPListenerKeepsANewerSessionOfTheSameSource(t *testing.T) {
+	source := net.UDPDestination(net.LocalHostIP, 40000)
+	l := &udpListener{activeConn: make(map[net.Destination]*udpSessionConn)}
+	ended := &udpSessionConn{source: source}
+	newer := &udpSessionConn{source: source}
+	// The ended session closes after a datagram from the same source opened a
+	// newer session under its source.
+	l.activeConn[source] = newer
+	l.mu.Lock()
+	l.closeConn(ended)
+	l.mu.Unlock()
+	if l.activeConn[source] != newer {
+		t.Fatal("closing an ended session removed the newer session of the same source")
 	}
 }

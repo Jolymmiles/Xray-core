@@ -61,7 +61,7 @@ func TestRequestReleasesQueriesReadWithAFailedOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			replies := new(refusingReplies)
-			err := h.Process(ctx, &buf.Link{Reader: &batchSource{buf.MultiBuffer{first, second}}, Writer: replies}, nil)
+			err := h.Process(ctx, &buf.Link{Reader: &batchSource{buf.MultiBuffer{first, second}}, Writer: replies})
 			if replies.calls != 1 || err == nil {
 				t.Fatalf("Process() = %v after %d replies, want the refused first reply", err, replies.calls)
 			}

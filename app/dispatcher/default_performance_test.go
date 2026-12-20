@@ -630,7 +630,7 @@ func TestCachedReaderCacheOwnership(t *testing.T) {
 
 func BenchmarkSnifferCachedSingleBuffer(b *testing.B) {
 	ctx := context.Background()
-	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(ctx, nil)}
+	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(nil)}
 	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
@@ -647,7 +647,7 @@ func BenchmarkSnifferCachedSingleBuffer(b *testing.B) {
 
 func BenchmarkSnifferCachedSingleBufferAttributes(b *testing.B) {
 	parent := context.Background()
-	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(parent, nil)}
+	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(nil)}
 	ctx := session.ContextWithConnection(parent, 42, session.Inbound{}, session.Outbound{}, session.Content{})
 	content := session.ContentFromContext(ctx)
 	content.SkipSniffingAttributes = true
@@ -747,7 +747,7 @@ func BenchmarkNewSnifferHTTP(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
 	for b.Loop() {
-		result, err := NewSniffer(ctx, nil).Sniff(ctx, payload, net.Network_TCP)
+		result, err := NewSniffer(nil).Sniff(ctx, payload, net.Network_TCP)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -756,24 +756,22 @@ func BenchmarkNewSnifferHTTP(b *testing.B) {
 }
 
 func BenchmarkNewSniffer(b *testing.B) {
-	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		snifferBenchmarkSink = NewSniffer(ctx, nil)
+		snifferBenchmarkSink = NewSniffer(nil)
 	}
 }
 
 func BenchmarkNewSnifferValue(b *testing.B) {
-	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		snifferValueBenchmarkSink = newSniffer(ctx, nil)
+		snifferValueBenchmarkSink = newSniffer(nil)
 	}
 }
 
 func BenchmarkSnifferTemplateCopy(b *testing.B) {
 	ctx := context.Background()
-	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(ctx, nil)}
+	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(nil)}
 	b.ReportAllocs()
 	for b.Loop() {
 		snifferValueBenchmarkSink = dispatcher.connectionSniffer(ctx)
@@ -781,9 +779,8 @@ func BenchmarkSnifferTemplateCopy(b *testing.B) {
 }
 
 func TestNewSnifferAllocationBudget(t *testing.T) {
-	ctx := context.Background()
 	allocations := testing.AllocsPerRun(1000, func() {
-		snifferBenchmarkSink = NewSniffer(ctx, nil)
+		snifferBenchmarkSink = NewSniffer(nil)
 	})
 	if allocations > 1 {
 		t.Fatalf("NewSniffer allocations = %.0f, want at most 1", allocations)
@@ -793,7 +790,7 @@ func TestNewSnifferAllocationBudget(t *testing.T) {
 func BenchmarkSnifferHTTP(b *testing.B) {
 	ctx := context.Background()
 	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	sniffer := NewSniffer(ctx, nil)
+	sniffer := NewSniffer(nil)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
 	for b.Loop() {
@@ -936,7 +933,7 @@ func BenchmarkShouldOverrideDomainReuse(b *testing.B) {
 
 func BenchmarkShouldOverrideSniffedHTTP(b *testing.B) {
 	ctx := context.Background()
-	result, err := NewSniffer(ctx, nil).Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
+	result, err := NewSniffer(nil).Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -951,7 +948,7 @@ func BenchmarkShouldOverrideSniffedHTTP(b *testing.B) {
 
 func BenchmarkShouldOverrideNormalizedHTTPDomain(b *testing.B) {
 	ctx := context.Background()
-	normalized, err := NewSniffer(ctx, nil).Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
+	normalized, err := NewSniffer(nil).Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -981,7 +978,7 @@ func BenchmarkShouldOverrideNormalizedHTTPDomain(b *testing.B) {
 
 func BenchmarkShouldOverrideSniffedTLS(b *testing.B) {
 	ctx := context.Background()
-	result, err := NewSniffer(ctx, nil).Sniff(ctx, dispatcherTLSClientHello("example.com"), net.Network_TCP)
+	result, err := NewSniffer(nil).Sniff(ctx, dispatcherTLSClientHello("example.com"), net.Network_TCP)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -996,7 +993,7 @@ func BenchmarkShouldOverrideSniffedTLS(b *testing.B) {
 
 func BenchmarkShouldOverrideNormalizedTLSDomain(b *testing.B) {
 	ctx := context.Background()
-	normalized, err := NewSniffer(ctx, nil).Sniff(ctx, dispatcherTLSClientHello("example.com"), net.Network_TCP)
+	normalized, err := NewSniffer(nil).Sniff(ctx, dispatcherTLSClientHello("example.com"), net.Network_TCP)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1035,7 +1032,7 @@ func TestTLSNormalizedDomainMarker(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
-			result, err := NewSniffer(ctx, nil).Sniff(ctx, dispatcherTLSClientHello(test.serverName), net.Network_TCP)
+			result, err := NewSniffer(nil).Sniff(ctx, dispatcherTLSClientHello(test.serverName), net.Network_TCP)
 			if err != nil {
 				t.Fatal(err)
 			}

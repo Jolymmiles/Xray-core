@@ -36,8 +36,9 @@ func TestStreamUpResponsePadsAtOnce(t *testing.T) {
 		path:      config.GetNormalizedPath(),
 		sessionMu: new(sync.Mutex),
 		ln: &Listener{
+			ctx:     context.Background(),
 			config:  config,
-			addConn: func(stat.Connection) {},
+			addConn: func(context.Context, stat.Connection) {},
 		},
 	}
 

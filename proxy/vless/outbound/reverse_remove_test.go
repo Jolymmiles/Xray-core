@@ -18,7 +18,6 @@ import (
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport/internet"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
 )
 
 // carrierListener accepts the reverse's carrier connections, reads and
@@ -122,7 +121,7 @@ func newReverseClient(t *testing.T, server net.Destination, account *vless.Accou
 		t.Fatal(err)
 	}
 	ohm := v.outbound
-	return ohm, ohm.GetHandler("bridge").(*proxyman.Handler).GetOutbound().(*Handler)
+	return ohm, ohm.GetHandler("bridge").(*proxyman.Handler).Proxy.(*Handler)
 }
 
 func reverseAccount() *vless.Account {

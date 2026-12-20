@@ -11,7 +11,6 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport/internet"
 )
 
 type lookupHandler struct {
@@ -20,7 +19,7 @@ type lookupHandler struct {
 
 type performanceOutbound struct{}
 
-func (*performanceOutbound) Process(context.Context, *buf.Link, internet.Dialer) error {
+func (*performanceOutbound) Process(context.Context, *buf.Link) error {
 	return nil
 }
 
@@ -104,7 +103,7 @@ func BenchmarkGetHandler(b *testing.B) {
 }
 
 func BenchmarkHandlerDispatchWithoutSenderSettings(b *testing.B) {
-	handler := &Handler{proxy: new(performanceOutbound)}
+	handler := &Handler{Ctx: context.Background(), Proxy: new(performanceOutbound)}
 	destination := net.TCPDestination(net.DomainAddress("example.com"), 443)
 	ctx := session.ContextWithConnection(
 		context.Background(), 42, session.Inbound{},

@@ -2,16 +2,19 @@ package hysteria
 
 import (
 	"context"
+	"io"
 	stdnet "net"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/transport/internet"
@@ -26,9 +29,25 @@ func (freedomTestDialer) Dial(ctx context.Context, dest net.Destination) (stat.C
 	return internet.DialSystem(ctx, dest, nil)
 }
 
-func (freedomTestDialer) DestIpAddress() net.IP { return nil }
-
-func (freedomTestDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+// newDirectFreedom returns a freedom outbound that dials the system directly,
+// under the runtime and outbound handler contexts that core gives it.
+func newDirectFreedom(t *testing.T, pm *policy.Instance) *freedom.Handler {
+	t.Helper()
+	instance := runtime.NewInstance(context.Background())
+	instance.Policy = pm
+	ctx := proxyman.ContextWithHandler(instance.Ctx, &proxyman.Handler{
+		Ctx:            instance.Ctx,
+		StreamSettings: &internet.MemoryStreamConfig{},
+		Transport:      freedomTestDialer{},
+	})
+	fh, err := freedom.New(ctx, &freedom.Config{
+		Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fh
+}
 
 type freedomDirectDispatcher struct {
 	freedom *freedom.Handler
@@ -46,7 +65,7 @@ func (d *freedomDirectDispatcher) DispatchLink(ctx context.Context, dest net.Des
 		OriginalTarget: dest,
 		Target:         dest,
 	}})
-	return d.freedom.Process(ctx, link, freedomTestDialer{})
+	return d.freedom.Process(ctx, link)
 }
 
 // RemoveUser closes the removed user's authenticated QUIC connection
@@ -61,7 +80,7 @@ func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
 	t.Cleanup(func() { _ = udpTarget.Close() })
 	targetAddr := udpTarget.LocalAddr().String()
 
-	validator := account.NewValidator()
+	validator := account.NewValidator(context.Background())
 	acc, err := (&account.Account{Auth: "alice-secret"}).AsAccount()
 	if err != nil {
 		t.Fatal(err)
@@ -75,12 +94,7 @@ func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
 	validator.Warmup()
 
 	pm := &policy.Instance{}
-	fh := &freedom.Handler{}
-	if err := fh.Init(&freedom.Config{
-		Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
-	}, pm); err != nil {
-		t.Fatal(err)
-	}
+	fh := newDirectFreedom(t, pm)
 	disp := &freedomDirectDispatcher{freedom: fh}
 
 	server := &Server{
@@ -111,7 +125,7 @@ func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
 
 	port := reserveUDPPort(t)
 	listenCtx := hysteriatransport.ContextWithValidator(context.Background(), validator)
-	listener, err := hysteriatransport.Listen(listenCtx, net.LocalHostIP, port, serverSettings, func(conn stat.Connection) {
+	listener, err := hysteriatransport.Listen(listenCtx, net.LocalHostIP, port, serverSettings, func(_ context.Context, conn stat.Connection) {
 		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "hy-in"})
 		_ = server.Process(ctx, net.Network_TCP, conn, disp)
 		_ = conn.Close()
@@ -122,11 +136,16 @@ func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
 	t.Cleanup(func() { _ = listener.Close() })
 
 	serverDest := net.TCPDestination(net.DomainAddress("localhost"), port)
-	runCtx := session.ContextWithRunningCheck(context.Background(), func() bool { return true })
+	runCtx := context.Background()
+	client, err := hysteriatransport.NewDialer(runCtx, clientSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.(io.Closer).Close() })
 
 	// 1. Authenticate one QUIC connection before RemoveUser.
 	// This stream stays open: the removal must end its QUIC connection.
-	preStream, err := hysteriatransport.Dial(hysteriatransport.ContextWithDatagram(runCtx, false), serverDest, clientSettings)
+	preStream, err := client.Dial(hysteriatransport.ContextWithDatagram(runCtx, false), serverDest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +167,7 @@ func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
 	}
 
 	// 3. Open a new TCP stream on the already-authenticated QUIC connection.
-	postTCP, err := hysteriatransport.Dial(hysteriatransport.ContextWithDatagram(runCtx, false), serverDest, clientSettings)
+	postTCP, err := client.Dial(hysteriatransport.ContextWithDatagram(runCtx, false), serverDest)
 	if err == nil {
 		defer postTCP.Close()
 		_ = postTCP.SetDeadline(time.Now().Add(3 * time.Second))
@@ -162,7 +181,7 @@ func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
 
 	// 4. Open a new UDP session on the already-authenticated QUIC connection and
 	// verify no datagram reaches udpTarget after RemoveUser.
-	postUDP, err := hysteriatransport.Dial(hysteriatransport.ContextWithDatagram(runCtx, true), serverDest, clientSettings)
+	postUDP, err := client.Dial(hysteriatransport.ContextWithDatagram(runCtx, true), serverDest)
 	if err == nil {
 		defer postUDP.Close()
 		payload := buf.New()

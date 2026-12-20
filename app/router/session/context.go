@@ -11,6 +11,7 @@ import (
 
 // Context is an implementation of routing.Context, which is a wrapper of context.context with session info.
 type Context struct {
+	Ctx      context.Context
 	Inbound  *session.Inbound
 	Outbound *session.Outbound
 	Content  *session.Content
@@ -169,6 +170,7 @@ func AsRoutingContext(ctx context.Context) routing.Context {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	return &Context{
+		Ctx:      ctx,
 		Inbound:  session.InboundFromContext(ctx),
 		Outbound: ob,
 		Content:  session.ContentFromContext(ctx),

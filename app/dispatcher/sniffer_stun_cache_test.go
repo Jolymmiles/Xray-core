@@ -41,7 +41,7 @@ func sniffWhileClientUploads(t *testing.T, first []byte) (SniffResult, error, ti
 	cached := newCachedReader(reader)
 	ctx := snifferContext()
 	start := time.Now()
-	result, err := sniff(ctx, cached, false, net.Network_TCP, newSniffer(ctx, nil))
+	result, err := sniff(ctx, cached, false, net.Network_TCP, newSniffer(nil))
 	took := time.Since(start)
 	size := cached.cache.Len()
 	close(stop)

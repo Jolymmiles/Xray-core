@@ -41,7 +41,7 @@ func newRevokeHandler(t *testing.T, users ...*protocol.MemoryUser) *Handler {
 	t.Helper()
 	handler := &Handler{
 		policyManager:  &policy.Instance{},
-		clients:        vmess.NewTimedUserValidator(),
+		clients:        vmess.NewTimedUserValidator(context.Background()),
 		usersByEmail:   newUserByEmail(&DefaultConfig{}),
 		sessionHistory: encoding.NewSessionHistory(),
 	}

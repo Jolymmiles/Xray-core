@@ -47,7 +47,7 @@ type staticPerformanceDNS struct {
 
 func (*staticPerformanceDNS) Start() error { return nil }
 func (*staticPerformanceDNS) Close() error { return nil }
-func (d *staticPerformanceDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+func (d *staticPerformanceDNS) LookupIP(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
 	return d.ips, 300, nil
 }
 

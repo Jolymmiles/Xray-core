@@ -7,6 +7,7 @@ import (
 
 	_ "github.com/xtls/xray-core/core" // Install the default transport table.
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	_ "github.com/xtls/xray-core/transport/internet/grpc"
@@ -15,7 +16,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/kcp"
 	_ "github.com/xtls/xray-core/transport/internet/masque"
 	_ "github.com/xtls/xray-core/transport/internet/splithttp"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
 	"github.com/xtls/xray-core/transport/internet/tls"
 	"github.com/xtls/xray-core/transport/internet/tls/refreshtest"
 	_ "github.com/xtls/xray-core/transport/internet/websocket"
@@ -86,11 +86,11 @@ func TestDialersStartNoCertificateRefreshWorkers(t *testing.T) {
 		// it returns. Otherwise the first packet the peer gets proves it.
 		connects bool
 	}{
-		{name: "tcp", protocol: "tcp"},
+		{name: "tcp", protocol: "raw"},
 		{name: "websocket", protocol: "websocket"},
 		{name: "httpupgrade", protocol: "httpupgrade"},
 		{name: "grpc", protocol: "grpc"},
-		{name: "splithttp", protocol: "splithttp", alpn: []string{"h2"}},
+		{name: "splithttp", protocol: "xhttp", alpn: []string{"h2"}},
 		{name: "masque-h2", protocol: "masque", alpn: []string{"h2"}},
 		{name: "masque-h3", protocol: "masque", udp: true},
 		{name: "mkcp", protocol: kcp.ProtocolName, udp: true, connects: true},
@@ -117,9 +117,16 @@ func TestDialersStartNoCertificateRefreshWorkers(t *testing.T) {
 				} else {
 					peer, firstPackets = helloPeer(t)
 				}
+				// The outbound handler builds one dialer from the transport table and
+				// dials through it.
+				dialer, err := internet.Transports[c.protocol].NewDialer(context.Background(), settings)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = common.Close(dialer) })
 				for range 3 {
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					conn, err := internet.Dial(ctx, peer, settings)
+					conn, err := dialer.Dial(ctx, peer)
 					cancel()
 					if err == nil {
 						conn.Close()

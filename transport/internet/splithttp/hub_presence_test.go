@@ -43,8 +43,9 @@ func TestSplitHTTPVirtualConnectionsSeparatePhysicalPeerFromXFF(t *testing.T) {
 				path:      config.GetNormalizedPath(),
 				sessionMu: new(sync.Mutex),
 				ln: &Listener{
+					ctx:    context.Background(),
 					config: config,
-					addConn: func(conn stat.Connection) {
+					addConn: func(_ context.Context, conn stat.Connection) {
 						if peer, ok := corenet.PhysicalPeer(conn); ok {
 							gotPeer = peer.String()
 						}

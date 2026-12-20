@@ -10,9 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
-	"github.com/xtls/xray-core/transport/internet/udp"
 )
 
 // A UDP mask hides the socket from freedom's reader, which then read without
@@ -29,20 +27,15 @@ func TestPacketReaderDropsRepliesCutBelowAMask(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { server.Close() })
-	socket, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { socket.Close() })
-	dialUDP := func(context.Context, net.Destination) (stdnet.PacketConn, stdnet.Addr, error) {
-		return socket, server.LocalAddr(), nil
-	}
-	masks := finalmask.NewFinalMask(nil, []finalmask.UDPMask{&salamander.Config{Password: password}}, nil, nil, dialUDP, nil)
+	masks := internet.NewFinalMask(nil, []internet.UDPMask{&salamander.Config{Password: password}}, nil)
 	destination := net.DestinationFromAddr(server.LocalAddr())
-	conn, err := internet.Dial(context.Background(), destination, &internet.MemoryStreamConfig{FinalMask: masks})
+	conn, err := masks.DialRawUDP(context.Background(), destination)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { conn.Close() })
+	// The system dialer binds its UDP socket to the wildcard address.
+	clientAddr := &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: conn.LocalAddr().(*stdnet.UDPAddr).Port}
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +53,7 @@ func TestPacketReaderDropsRepliesCutBelowAMask(t *testing.T) {
 		if n := obfuscator.Obfuscate(reply, packet); n != len(packet) {
 			t.Fatalf("obfuscated %d bytes of a packet of %d", n, len(packet))
 		}
-		if n, err := server.WriteTo(packet, socket.LocalAddr()); err != nil || n != len(packet) {
+		if n, err := server.WriteTo(packet, clientAddr); err != nil || n != len(packet) {
 			t.Fatalf("wrote %d bytes of a packet of %d: %v", n, len(packet), err)
 		}
 	}
@@ -76,13 +69,5 @@ func TestPacketReaderDropsRepliesCutBelowAMask(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("passed on %d bytes of %#x, want the reply of %d bytes of %#x", len(got), got[0], len(want), want[0])
 		}
-	}
-}
-
-// The transports these tests dial with; core registers them otherwise, and
-// these tests cannot import core, which imports this package.
-func init() {
-	internet.Transports = map[string]internet.Transport{
-		"udp": {NewConfig: func() interface{} { return new(udp.Config) }, Dial: udp.Dial},
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -84,7 +85,8 @@ func TestClientFirstReadEndsTheRequest(t *testing.T) {
 			done := make(chan error, 1)
 			finished := make(chan struct{})
 			go func() {
-				done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a})
+				client.parent = &proxyman.Handler{Transport: connDialer{a}}
+				done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard})
 				close(finished)
 			}()
 			// Also on a failed check, Process ends before the test returns:
@@ -166,7 +168,8 @@ func TestClientSendsALongFirstPayload(t *testing.T) {
 			done := make(chan error, 1)
 			finished := make(chan struct{})
 			go func() {
-				done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a})
+				client.parent = &proxyman.Handler{Transport: connDialer{a}}
+				done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard})
 				close(finished)
 			}()
 			// Also on a failed check, Process ends before the test returns:

@@ -16,7 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/core/runtime"
 	. "github.com/xtls/xray-core/proxy/trojan"
 )
 
@@ -104,8 +104,9 @@ func TestServerSnapshotsAuthenticatedUserAndPhysicalPeer(t *testing.T) {
 		Email: "alice@example.com", Level: 7,
 		Account: serial.ToTypedMessage(&Account{Password: "password"}),
 	}
-	ctx := proxy.ContextWithDependencies(context.Background(), proxy.Dependencies{Policy: &policy.Instance{}})
-	ctx = context.WithValue(ctx, "cone", false)
+	instance := runtime.NewInstance(context.Background())
+	instance.Policy = &policy.Instance{}
+	ctx := instance.Ctx
 	server, err := NewServer(ctx, &ServerConfig{Users: []*protocol.User{configUser}})
 	common.Must(err)
 

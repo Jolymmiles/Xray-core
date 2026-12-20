@@ -15,12 +15,10 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/singmux"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport/internet"
 )
 
 type smuxOutboundDialer struct {
 	outbound proxy.Outbound
-	dialer   internet.Dialer
 	brutal   bool
 }
 
@@ -155,8 +153,8 @@ func (c cancelContextCloser) Close() error {
 	return nil
 }
 
-func newSMUXOutboundDialer(outbound proxy.Outbound, dialer internet.Dialer, brutal bool) *smuxOutboundDialer {
-	return &smuxOutboundDialer{outbound: outbound, dialer: dialer, brutal: brutal}
+func newSMUXOutboundDialer(outbound proxy.Outbound, brutal bool) *smuxOutboundDialer {
+	return &smuxOutboundDialer{outbound: outbound, brutal: brutal}
 }
 
 func (d *smuxOutboundDialer) DialContext(ctx context.Context, destination X.Destination) (net.Conn, error) {
@@ -192,7 +190,7 @@ func (d *smuxOutboundDialer) DialContext(ctx context.Context, destination X.Dest
 		cnc.ConnectionOnClose(cancelContextCloser{cancel: cancelCarrier}),
 	)
 	go func() {
-		if err := d.outbound.Process(carrierCtx, &buf.Link{Reader: downlinkReader, Writer: uplinkWriter}, d.dialer); err != nil {
+		if err := d.outbound.Process(carrierCtx, &buf.Link{Reader: downlinkReader, Writer: uplinkWriter}); err != nil {
 			if controller != nil {
 				controller.publish(nil, err)
 			}

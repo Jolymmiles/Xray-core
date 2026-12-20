@@ -15,10 +15,10 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/bbr"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -31,15 +31,15 @@ type DOHResolver struct {
 	url    string
 	time   time.Time
 
-	udpAddr *net.UDPAddr
-	readCh  chan []byte
-	sendCh  chan []byte
-	closeCh chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.Mutex
+	udpAddr   *net.UDPAddr
+	readCh    chan []byte
+	sendCh    chan []byte
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+	mu        sync.Mutex
 }
 
-func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
+func NewDOHResolver(ctx context.Context, config *ResolverProto, dialer *internet.MaskDialer) (Resolver, error) {
 	if config.Worker < 1 {
 		return nil, errors.New("invalid worker")
 	}
@@ -66,7 +66,8 @@ func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 	// handshake, and to the checks of pinned certificates and names. Built once
 	// per resolver, as a client's config, which starts no certificate refresh worker
 	tlsConfig := config.TlsConfig.GetClientTLSConfig(tls.WithDestination(net.Destination{Address: net.ParseAddress(u.Hostname())}))
-	ctx, cancel := context.WithCancel(context.Background())
+	// Detach the long-lived resolver lifecycle from the initial dial ctx; Close() cancels it.
+	ctx, cancel := xctx.ContextWithParents(context.WithoutCancel(ctx), dialer.Owner())
 	var tr http.RoundTripper
 	var setaddr func(addr net.Addr)
 	switch {
@@ -89,24 +90,27 @@ func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 				if err != nil {
 					return nil, err
 				}
-				conn, err := dialer.DialUDP(dest)
+				conn, remoteAddr, err := dialer.DialUDP(ctx, dest)
 				if err != nil {
 					return nil, err
 				}
-				setaddr(conn.RemoteAddr())
-				tr := &quic.Transport{Conn: conn.(*net.PacketConnWrapper).PacketConn, DisableGSO: quicParams.DisableGSO}
+				setaddr(remoteAddr)
+				tr := &quic.Transport{Conn: conn, DisableGSO: quicParams.DisableGSO}
 				if !quicParams.DisableChromeParrot {
 					tr.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}
 					tlsCfg.GetCertificate = nil
 				}
-				qc, err := tr.Dial(ctx, conn.RemoteAddr(), tlsCfg, cfg)
+				closeTransport := func() {
+					_ = conn.Close()
+					_ = tr.Close()
+				}
+				qc, err := tr.Dial(ctx, remoteAddr, tlsCfg, cfg)
 				if err != nil {
 					// Closing the socket first ends the read loop tr.Close waits for.
-					conn.Close()
-					tr.Close()
+					closeTransport()
 					return nil, err
 				}
-				context.AfterFunc(qc.Context(), func() { tr.Close(); conn.Close() })
+				context.AfterFunc(qc.Context(), closeTransport)
 				switch quicParams.Congestion {
 				case "", "reno":
 				case "bbr":
@@ -127,7 +131,7 @@ func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 				if err != nil {
 					return nil, err
 				}
-				conn, err := dialer.DialTCP(dest)
+				conn, err := dialer.DialTCP(ctx, dest)
 				if err != nil {
 					return nil, err
 				}
@@ -163,7 +167,6 @@ func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 		udpAddr: &net.UDPAddr{IP: []byte{0, 0, 0, 0}},
 		readCh:  make(chan []byte),
 		sendCh:  make(chan []byte),
-		closeCh: make(chan struct{}),
 	}
 	for range config.Worker {
 		r.wg.Add(1)
@@ -171,15 +174,6 @@ func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 	}
 	setaddr = r.setaddr
 	return r, nil
-}
-
-func (r *DOHResolver) closed() bool {
-	select {
-	case <-r.closeCh:
-		return true
-	default:
-		return false
-	}
 }
 
 func (r *DOHResolver) setaddr(addr net.Addr) {
@@ -235,7 +229,7 @@ func (r *DOHResolver) do(p []byte) error {
 			}
 		}
 		select {
-		case <-r.closeCh:
+		case <-r.ctx.Done():
 			pool4K.Put(p[:cap(p)])
 		case r.readCh <- p[:off]:
 		}
@@ -255,17 +249,12 @@ func (r *DOHResolver) do(p []byte) error {
 func (r *DOHResolver) worker() {
 	defer r.wg.Done()
 
-	var p []byte
-	for {
+	for r.ctx.Err() == nil {
+		var p []byte
 		select {
-		case <-r.closeCh:
+		case <-r.ctx.Done():
 			return
-		default:
-			select {
-			case <-r.closeCh:
-				return
-			case p = <-r.sendCh:
-			}
+		case p = <-r.sendCh:
 		}
 		if r.cooldown(time.Time{}) {
 			continue
@@ -294,30 +283,16 @@ func (r *DOHResolver) Read(p []byte) (n int, err error) {
 
 func (r *DOHResolver) Send(p []byte) {
 	select {
-	case <-r.closeCh:
-		return
-	default:
-		b := make([]byte, len(p))
-		copy(b, p)
-		select {
-		case <-r.closeCh:
-			return
-		case r.sendCh <- b:
-		}
+	case <-r.ctx.Done():
+	case r.sendCh <- append([]byte(nil), p...):
 	}
 }
 
 func (r *DOHResolver) Close() {
-	r.mu.Lock()
-	if r.closed() {
-		r.mu.Unlock()
-		return
-	}
-	close(r.closeCh)
-	r.mu.Unlock()
-	r.cancel()
-	r.wg.Wait()
-	r.client.CloseIdleConnections()
-	close(r.readCh)
-	// close(r.sendCh)
+	r.closeOnce.Do(func() {
+		r.cancel()
+		r.wg.Wait()
+		r.client.CloseIdleConnections()
+		close(r.readCh)
+	})
 }

@@ -54,7 +54,7 @@ func assertUDPPortAvailable(t *testing.T, port int) {
 
 func TestHTTP3ListenerCloseReleasesUDPPort(t *testing.T) {
 	port := reserveUDPPort(t)
-	listener, err := ListenXH(context.Background(), xnet.LocalHostIP, xnet.Port(port), h3TestSettings(t), func(stat.Connection) {})
+	listener, err := ListenXH(context.Background(), xnet.LocalHostIP, xnet.Port(port), h3TestSettings(t), func(context.Context, stat.Connection) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestHTTP3InitializationFailureReleasesUDPPort(t *testing.T) {
 	}
 	t.Cleanup(func() { listenQUICEarly = originalListen })
 
-	if listener, err := ListenXH(context.Background(), xnet.LocalHostIP, xnet.Port(port), h3TestSettings(t), func(stat.Connection) {}); err == nil {
+	if listener, err := ListenXH(context.Background(), xnet.LocalHostIP, xnet.Port(port), h3TestSettings(t), func(context.Context, stat.Connection) {}); err == nil {
 		_ = listener.Close()
 		t.Fatal("ListenXH succeeded after ListenEarly failure")
 	}

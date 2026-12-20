@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
@@ -91,7 +92,7 @@ func newTestpreInstance(t *testing.T) *testInstance {
 // channels and contexts it creates belong to it.
 func newTestpreHandler(t *testing.T, v *testInstance) *Handler {
 	t.Helper()
-	ctx := v.handlerContext()
+	ctx := v.handlerContext(nil)
 	ctx = context.WithValue(ctx, "cone", true)
 	id := uuid.New()
 	h, err := New(ctx, &Config{Vnext: &protocol.ServerEndpoint{
@@ -116,7 +117,8 @@ func testpreRequest(ctx context.Context, h *Handler, dialer *preconnectDialer) c
 	// the header, so the link needs a reader.
 	link := &buf.Link{Reader: buf.NewReader(strings.NewReader("")), Writer: buf.Discard}
 	processed := make(chan error, 1)
-	go func() { processed <- h.Process(ctx, link, dialer) }()
+	h.parent = &proxyman.Handler{Transport: dialer}
+	go func() { processed <- h.Process(ctx, link) }()
 	return processed
 }
 

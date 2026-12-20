@@ -25,7 +25,7 @@ func TestFlowOffLeavesStockWiring(t *testing.T) {
 		t.Run(fmt.Sprintf("%v", tc.flow), func(t *testing.T) {
 			cfg := &Config{Path: "shs", H2Flow: tc.flow}
 			port := tcp.PickPort()
-			ln, err := ListenXH(context.Background(), xnet.LocalHostIP, port, &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: cfg}, func(stat.Connection) {})
+			ln, err := ListenXH(context.Background(), xnet.LocalHostIP, port, &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: cfg}, func(context.Context, stat.Connection) {})
 			if err != nil {
 				t.Fatal(err)
 			}

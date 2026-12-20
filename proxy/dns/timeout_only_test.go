@@ -11,15 +11,23 @@ import (
 
 	"github.com/miekg/dns"
 	featuredns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
+	proxymanoutbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	_ "github.com/xtls/xray-core/core" // Install the default transport table.
+	"github.com/xtls/xray-core/core/configpb"
+	"github.com/xtls/xray-core/core/runtime"
+	"github.com/xtls/xray-core/proxy"
 	dns_proxy "github.com/xtls/xray-core/proxy/dns"
-	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -49,7 +57,7 @@ type ownLinkClient struct {
 func (*ownLinkClient) Start() error { return nil }
 func (*ownLinkClient) Close() error { return nil }
 
-func (c *ownLinkClient) LookupIP(string, featuredns.IPOption) ([]net.IP, uint32, error) {
+func (c *ownLinkClient) LookupIP(context.Context, string, featuredns.IPOption) ([]net.IP, uint32, error) {
 	c.lookups.Add(1)
 	return nil, 0, featuredns.ErrEmptyResponse
 }
@@ -59,15 +67,15 @@ func (*ownLinkClient) IsOwnLink(ctx context.Context) bool {
 	return inbound != nil && inbound.Tag == timeoutOnlyInboundTag
 }
 
-// recordingDialer dials the upstream directly and keeps the context of
-// every dial the DNS outbound makes. Like the system dialer, it fails when
-// that context is already canceled.
+// recordingDialer is a system dialer that dials the upstream directly and
+// keeps the context of every dial the DNS outbound makes. Like the default
+// system dialer, it fails when that context is already canceled.
 type recordingDialer struct {
 	mu   sync.Mutex
 	ctxs []context.Context
 }
 
-func (d *recordingDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+func (d *recordingDialer) Dial(ctx context.Context, _ net.Address, dest net.Destination, _ *internet.SocketConfig) (gonet.Conn, error) {
 	d.mu.Lock()
 	d.ctxs = append(d.ctxs, ctx)
 	d.mu.Unlock()
@@ -76,7 +84,59 @@ func (d *recordingDialer) Dial(ctx context.Context, dest net.Destination) (stat.
 
 func (*recordingDialer) DestIpAddress() net.IP { return nil }
 
-func (*recordingDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+// useRecordingDialer makes a recordingDialer the system dialer until the
+// test ends. The DNS outbound dials its UDP upstream below its outbound's
+// masks, with the system dialer. Call it before the test starts a Process,
+// so the cleanup that joins Process runs first.
+func useRecordingDialer(t *testing.T) *recordingDialer {
+	t.Helper()
+	d := new(recordingDialer)
+	internet.UseAlternativeSystemDialer(d)
+	t.Cleanup(func() { internet.UseAlternativeSystemDialer(nil) })
+	return d
+}
+
+// reportingOutbound passes on the error each Process of the outbound it
+// wraps returns.
+type reportingOutbound struct {
+	proxy.Outbound
+	done chan<- error
+}
+
+func (o reportingOutbound) Process(ctx context.Context, link *buf.Link) error {
+	err := o.Outbound.Process(ctx, link)
+	o.done <- err
+	return err
+}
+
+// newDNSOutbound builds the DNS outbound under its outbound handler, as core
+// does, with client as the instance's DNS client and pm as its policy. A
+// test dispatches to the handler, which gives the outbound the context of a
+// flow, and reads what each Process returned from the channel. The handler
+// closes when the test ends.
+func newDNSOutbound(t *testing.T, config *dns_proxy.Config, client featuredns.Client, pm *policy.Instance) (outbound.Handler, chan error) {
+	t.Helper()
+	instance := runtime.NewInstance(context.Background())
+	instance.DNS = client
+	instance.Policy = pm
+	done := make(chan error, 4)
+	create := func(ctx context.Context, _ *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
+		h, err := dns_proxy.New(ctx, config)
+		if err != nil {
+			return nil, nil, err
+		}
+		return reportingOutbound{Outbound: h, done: done}, config, nil
+	}
+	handler, err := proxymanoutbound.NewHandler(instance.Ctx, &configpb.OutboundHandlerConfig{
+		Tag:           "dns-out",
+		ProxySettings: serial.ToTypedMessage(config),
+	}, pm, nil, create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handler.Close() })
+	return handler, done
+}
 
 func (d *recordingDialer) dials() []context.Context {
 	d.mu.Lock()
@@ -165,14 +225,11 @@ func startTimeoutOnlySession(t *testing.T, parent context.Context, config *dns_p
 	upstream := startUpstreamDNS(t)
 
 	s := &timeoutOnlySession{
-		dialer: &recordingDialer{},
+		dialer: useRecordingDialer(t),
 		client: &ownLinkClient{},
-		done:   make(chan error, 1),
 	}
-	handler := new(dns_proxy.Handler)
-	if err := handler.Init(config, s.client, timeoutOnlyPolicy(idle)); err != nil {
-		t.Fatal(err)
-	}
+	handler, done := newDNSOutbound(t, config, s.client, timeoutOnlyPolicy(idle))
+	s.done = done
 
 	ctx := session.ContextWithConnection(parent, timeoutOnlySessionID,
 		session.Inbound{
@@ -191,7 +248,11 @@ func startTimeoutOnlySession(t *testing.T, parent context.Context, config *dns_p
 	s.uplink = uplinkWriter
 	s.downlink = downlinkReader
 	link := &buf.Link{Reader: uplinkReader, Writer: downlinkWriter}
-	go func() { s.done <- handler.Process(ctx, link, s.dialer) }()
+	dispatched := make(chan struct{})
+	go func() {
+		defer close(dispatched)
+		handler.Dispatch(ctx, link)
+	}()
 	// Interrupting both pipes releases Process and its copy goroutines on
 	// every exit path, as the outbound handler does after Process returns.
 	t.Cleanup(func() {
@@ -200,7 +261,7 @@ func startTimeoutOnlySession(t *testing.T, parent context.Context, config *dns_p
 		downlinkWriter.Close()
 		downlinkReader.Interrupt()
 		select {
-		case <-s.done:
+		case <-dispatched:
 		case <-time.After(10 * time.Second):
 			t.Error("DNS outbound did not stop within 10s after its link closed")
 		}
@@ -284,8 +345,10 @@ func TestTimeoutOnlySessionDialsWithSessionValues(t *testing.T) {
 	if routing := session.RoutingContextFromContext(dialCtx); routing == nil || routing.GetInboundTag() != timeoutOnlyInboundTag {
 		t.Errorf("dial routing context = %v, want inbound tag %q", routing, timeoutOnlyInboundTag)
 	}
-	if !session.TimeoutOnlyFromContext(dialCtx) {
-		t.Error("dial context lost the timeout-only mark")
+	// The outbound handler detaches a timeout-only flow from its stream and
+	// consumes the mark, so nothing below it detaches the flow again.
+	if session.TimeoutOnlyFromContext(dialCtx) {
+		t.Error("the timeout-only mark reached the dial past the outbound handler")
 	}
 }
 

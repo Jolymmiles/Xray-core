@@ -3,6 +3,7 @@ package hysteria
 import (
 	"context"
 	"errors"
+	"io"
 	stdnet "net"
 	"testing"
 	"time"
@@ -55,10 +56,10 @@ func startServerLinkHarness(t *testing.T) *serverLinkHarness {
 		dispatcher: &detachedDispatcher{links: make(chan buf.Link, 1)},
 		processed:  make(chan error, 1),
 	}
-	server := &Server{validator: account.NewValidator(), sessionPolicy: policy.SessionDefault()}
-	listenCtx := hysteriatransport.ContextWithValidator(context.Background(), account.NewValidator())
+	server := &Server{validator: account.NewValidator(context.Background()), sessionPolicy: policy.SessionDefault()}
+	listenCtx := hysteriatransport.ContextWithValidator(context.Background(), account.NewValidator(context.Background()))
 	port := reserveUDPPort(t)
-	listener, err := hysteriatransport.Listen(listenCtx, net.LocalHostIP, port, settings, func(conn stat.Connection) {
+	listener, err := hysteriatransport.Listen(listenCtx, net.LocalHostIP, port, settings, func(_ context.Context, conn stat.Connection) {
 		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{})
 		err := server.Process(ctx, net.Network_TCP, conn, harness.dispatcher)
 		_ = conn.Close()
@@ -99,11 +100,24 @@ func reserveUDPPort(t testing.TB) net.Port {
 func (h *serverLinkHarness) dial(t *testing.T, datagram bool) stat.Connection {
 	t.Helper()
 	ctx := hysteriatransport.ContextWithDatagram(context.Background(), datagram)
-	conn, err := hysteriatransport.Dial(ctx, h.server, h.settings)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := dialHysteria(t, ctx, h.server, h.settings)
 	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// dialHysteria dials dest through a Hysteria dialer of settings that the
+// test closes when it ends, with every connection of its pool.
+func dialHysteria(tb testing.TB, ctx context.Context, dest net.Destination, settings *internet.MemoryStreamConfig) stat.Connection {
+	tb.Helper()
+	d, err := hysteriatransport.NewDialer(context.Background(), settings)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = d.(io.Closer).Close() })
+	conn, err := d.Dial(ctx, dest)
+	if err != nil {
+		tb.Fatal(err)
+	}
 	return conn
 }
 

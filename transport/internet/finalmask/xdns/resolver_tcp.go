@@ -6,14 +6,19 @@ import (
 	"sync"
 	"sync/atomic"
 
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type TCPResolver struct {
+	// ctx outlives the dial that made the resolver and ends with Close or
+	// with the resolver's owner, its outbound.
+	ctx    context.Context
+	cancel context.CancelFunc
 	dest   net.Destination
-	dialer *finalmask.Dialer
+	dialer *internet.MaskDialer
 
 	udpAddr atomic.Pointer[net.UDPAddr]
 	readCh  chan []byte
@@ -28,12 +33,15 @@ type TCPResolver struct {
 	conns map[net.Conn]struct{}
 }
 
-func NewTCPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
+func NewTCPResolver(ctx context.Context, config *ResolverProto, dialer *internet.MaskDialer) (Resolver, error) {
 	dest, err := net.ParseDestination("tcp:" + config.Addr)
 	if err != nil {
 		return nil, err
 	}
+	connCtx, cancel := xctx.ContextWithParents(context.WithoutCancel(ctx), dialer.Owner())
 	r := &TCPResolver{
+		ctx:     connCtx,
+		cancel:  cancel,
 		dest:    dest,
 		dialer:  dialer,
 		readCh:  make(chan []byte),
@@ -43,6 +51,8 @@ func NewTCPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 		conns:   make(map[net.Conn]struct{}),
 	}
 	go r.run(max(config.Worker, 1))
+	// The owner ending closes the resolver as Close does.
+	context.AfterFunc(connCtx, r.Close)
 	return r, nil
 }
 
@@ -99,7 +109,7 @@ func (r *TCPResolver) read(reader io.Reader, p []byte) (l int, err error) {
 
 func (r *TCPResolver) do(conn *net.Conn, buf *[4096 + 2]byte, p []byte) error {
 	if *conn == nil {
-		c, err := r.dialer.DialTCP(r.dest)
+		c, err := r.dialer.DialTCP(r.ctx, r.dest)
 		if err != nil {
 			return err
 		}
@@ -217,6 +227,7 @@ func (r *TCPResolver) Close() {
 		return
 	}
 	close(r.closeCh)
+	r.cancel()
 	conns := make([]net.Conn, 0, len(r.conns))
 	for conn := range r.conns {
 		conns = append(conns, conn)

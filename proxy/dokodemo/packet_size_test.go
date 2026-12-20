@@ -84,7 +84,7 @@ func TestProcessDropsRepliesTheSocketRefusesAsTooLong(t *testing.T) {
 	sink, conn := loopbackPair(t)
 	door := new(DokodemoDoor)
 	config := &Config{RewriteAddress: net.NewIPOrDomain(net.LocalHostIP), RewritePort: 53, AllowedNetworks: []net.Network{net.Network_UDP}}
-	if err := door.Init(config, &policy.Instance{}, nil); err != nil {
+	if err := door.Init(config, &policy.Instance{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{})

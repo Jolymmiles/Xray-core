@@ -29,11 +29,10 @@ func TestCounterClaimsEndWithConstruction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			deps := proxy.Dependencies{Stats: sm, Policy: pm}
 			cfg := &configpb.OutboundHandlerConfig{Tag: "same"}
 			const name = "outbound>>>same>>>traffic>>>uplink"
 			if which == "success" {
-				h, err := NewHandler(ctx, cfg, deps, func(context.Context, *serial.TypedMessage, proxy.Dependencies) (proxy.Outbound, proto.Message, error) {
+				h, err := NewHandler(ctx, cfg, pm, sm, func(context.Context, *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
 					return &struct{ proxy.Outbound }{}, nil, nil
 				})
 				if err != nil {
@@ -61,9 +60,9 @@ func TestCounterClaimsEndWithConstruction(t *testing.T) {
 					close(release)
 				}
 			}()
-			_, err = NewHandler(ctx, cfg, deps, func(context.Context, *serial.TypedMessage, proxy.Dependencies) (proxy.Outbound, proto.Message, error) {
+			_, err = NewHandler(ctx, cfg, pm, sm, func(context.Context, *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
 				go func() {
-					_, e := NewHandler(ctx, cfg, deps, func(context.Context, *serial.TypedMessage, proxy.Dependencies) (proxy.Outbound, proto.Message, error) {
+					_, e := NewHandler(ctx, cfg, pm, sm, func(context.Context, *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
 						close(entered)
 						select {
 						case <-release:

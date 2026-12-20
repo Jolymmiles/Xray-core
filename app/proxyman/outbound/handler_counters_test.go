@@ -12,7 +12,6 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
 	core "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 	vlessoutbound "github.com/xtls/xray-core/proxy/vless/outbound"
 )
@@ -48,7 +47,7 @@ func TestNewHandlerRejectedRegistersNoCounters(t *testing.T) {
 			Multiplex: &vless.Multiplex{MaxInnerConns: 4, MaxReuseTimes: 65536},
 		}),
 	}
-	_, err = NewHandler(ctx, config, proxy.Dependencies{Policy: pm, Stats: sm}, core.NewOutboundProxy)
+	_, err = NewHandler(runtimeContext(t, pm), config, pm, sm, core.NewOutboundProxy)
 	if err == nil {
 		t.Fatal("NewHandler accepted maxReuseTimes 65536")
 	}
@@ -66,7 +65,7 @@ func TestNewHandlerRejectedRegistersNoCounters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewHandler(ctx, config, proxy.Dependencies{Policy: pm, Stats: sm}, core.NewOutboundProxy); err == nil {
+	if _, err := NewHandler(runtimeContext(t, pm), config, pm, sm, core.NewOutboundProxy); err == nil {
 		t.Fatal("NewHandler accepted maxReuseTimes 65536")
 	}
 	if sm.GetCounter("outbound>>>rejected>>>traffic>>>uplink") != kept {

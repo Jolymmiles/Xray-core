@@ -28,7 +28,7 @@ func TestListenerCloseEndsServedConnections(t *testing.T) {
 	listener, err := ListenXH(context.Background(), net.LocalHostIP, listenPort, &internet.MemoryStreamConfig{
 		ProtocolName:     "splithttp",
 		ProtocolSettings: &Config{Path: "/sh"},
-	}, func(conn stat.Connection) { conn.Close() })
+	}, func(_ context.Context, conn stat.Connection) { conn.Close() })
 	if err != nil {
 		t.Fatal(err)
 	}

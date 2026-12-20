@@ -76,6 +76,7 @@ func (a *MemoryAccount) ToProto() proto.Message {
 }
 
 type Validator struct {
+	ctx        context.Context
 	users      sync.Map
 	ids        sync.Map
 	emails     sync.Map
@@ -91,8 +92,8 @@ type validatorSnapshot struct {
 	ids        map[uuid.UUID]*protocol.MemoryUser
 }
 
-func NewValidator() *Validator {
-	return &Validator{}
+func NewValidator(ctx context.Context) *Validator {
+	return &Validator{ctx: ctx}
 }
 
 // beforeEmailMove runs while Add moves the email index off an auth that left
@@ -110,7 +111,7 @@ func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 		displaced := previous.(*protocol.MemoryUser).Account.(*MemoryAccount)
 		a.Ctx, a.Cancel = displaced.Ctx, displaced.Cancel
 	} else {
-		a.Ctx, a.Cancel = context.WithCancel(context.Background())
+		a.Ctx, a.Cancel = context.WithCancel(v.ctx)
 	}
 	previous, loaded := v.users.Swap(auth, user)
 	if !loaded {

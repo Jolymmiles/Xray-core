@@ -256,7 +256,7 @@ func vmessRoundTrip(security protocol.SecurityType, authenticatedLength bool) fu
 		common.Must(err)
 		write(t, writer, sent)
 
-		validator := vmess.NewTimedUserValidator()
+		validator := vmess.NewTimedUserValidator(context.Background())
 		defer common.Close(validator)
 		common.Must(validator.Add(user))
 		history := vmessencoding.NewSessionHistory()

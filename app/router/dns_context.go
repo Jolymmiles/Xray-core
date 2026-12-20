@@ -5,6 +5,7 @@ import (
 	stdnetip "net/netip"
 
 	dns "github.com/xtls/xray-core/app/dns/types"
+	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -13,6 +14,7 @@ import (
 // ResolvableContext is an implementation of routing.Context, with domain resolving capability.
 type ResolvableContext struct {
 	routing.Context
+	ctx          context.Context
 	dnsClient    dns.Client
 	cacheIPs     []net.IP
 	targetDomain string
@@ -34,7 +36,8 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
 		domain = ctx.GetTargetDomain()
 	}
 	if len(domain) != 0 {
-		ips, _, err := ctx.dnsClient.LookupIP(domain, dns.IPOption{
+		queryCtx := ctx.queryContext()
+		ips, _, err := ctx.dnsClient.LookupIP(queryCtx, domain, dns.IPOption{
 			IPv4Enable: true,
 			IPv6Enable: true,
 			FakeEnable: false,
@@ -43,7 +46,7 @@ func (ctx *ResolvableContext) GetTargetIPs() []net.IP {
 			ctx.cacheIPs = ips
 			return ips
 		}
-		errors.LogInfoInner(context.Background(), err, "resolve ip for ", domain)
+		errors.LogInfoInner(queryCtx, err, "resolve ip for ", domain)
 	}
 
 	if ips := ctx.Context.GetTargetIPs(); len(ips) != 0 {
@@ -85,7 +88,30 @@ func (ctx *ResolvableContext) Reset(base routing.Context, client dns.Client) {
 }
 
 // ResetWithDomain also supplies the already-read target domain so DNS fallback
-// does not have to traverse the routing context again.
-func (ctx *ResolvableContext) ResetWithDomain(base routing.Context, client dns.Client, domain string) {
-	*ctx = ResolvableContext{Context: base, dnsClient: client, targetDomain: domain}
+// does not have to traverse the routing context again. queryCtx bounds the
+// lookup when base carries no connection context of its own.
+func (ctx *ResolvableContext) ResetWithDomain(queryCtx context.Context, base routing.Context, client dns.Client, domain string) {
+	*ctx = ResolvableContext{Context: base, ctx: queryCtx, dnsClient: client, targetDomain: domain}
+}
+
+func contextWithDNSClient(base context.Context, ctx routing.Context, client dns.Client) routing.Context {
+	return &ResolvableContext{Context: ctx, ctx: base, dnsClient: client}
+}
+
+// queryContext returns the context a lookup runs under: the connection's,
+// whether the routing view is upstream's session context or the fork's
+// connection context, else the one the router gave, else Background.
+func (ctx *ResolvableContext) queryContext() context.Context {
+	switch base := ctx.Context.(type) {
+	case *routing_session.Context:
+		if base.Ctx != nil {
+			return base.Ctx
+		}
+	case context.Context:
+		return base
+	}
+	if ctx.ctx != nil {
+		return ctx.ctx
+	}
+	return context.Background()
 }

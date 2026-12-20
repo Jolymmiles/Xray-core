@@ -34,7 +34,7 @@ func TestDialAndListenDeliversFirstSmallWrite(t *testing.T) {
 	firstPayload := []byte("\x00b831381d-6324-4d53-ad4f-8cda48b30811")
 	secondPayload := []byte("second-mkcp-packet")
 
-	listener, err := kcp.NewListener(context.Background(), coreNet.LocalHostIP, 0, streamConfig, func(connection stat.Connection) {
+	listener, err := kcp.NewListener(context.Background(), coreNet.LocalHostIP, 0, streamConfig, func(_ context.Context, connection stat.Connection) {
 		if peer, ok := coreNet.PhysicalPeer(connection); ok {
 			physicalPeer <- peer.String()
 		} else {

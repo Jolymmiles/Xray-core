@@ -14,9 +14,10 @@ import (
 	proxymanoutbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core/configpb"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/tcp"
+	"github.com/xtls/xray-core/transport/internet/raw"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -29,7 +30,7 @@ func TestRemovedOutboundClosesTUNOnce(t *testing.T) {
 	// core registers the transports; this test builds the handler without it.
 	transports := internet.Transports
 	internet.Transports = map[string]internet.Transport{
-		"tcp": {NewConfig: func() interface{} { return new(tcp.Config) }, Dial: tcp.Dial, Listen: tcp.ListenTCP},
+		"raw": {NewConfig: func() interface{} { return new(raw.Config) }, NewDialer: internet.DialerFromFunc(raw.Dial), Listen: raw.ListenTCP},
 	}
 	t.Cleanup(func() { internet.Transports = transports })
 	for _, test := range []struct {
@@ -48,18 +49,20 @@ func TestRemovedOutboundClosesTUNOnce(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = peer.Close() })
 
-			ctx := context.Background()
+			rt := runtime.NewInstance(context.Background())
+			rt.Policy = &policy.Instance{}
+			ctx := rt.Ctx
 			ohm, err := proxymanoutbound.New(ctx, &proxyman.OutboundConfig{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = ohm.Close() })
-			createWireGuard := func(ctx context.Context, message *serial.TypedMessage, deps proxy.Dependencies) (proxy.Outbound, proto.Message, error) {
+			createWireGuard := func(ctx context.Context, message *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
 				config := new(DeviceConfig)
 				if err := proto.Unmarshal(message.Value, config); err != nil {
 					return nil, nil, err
 				}
-				client, err := NewClient(proxy.ContextWithDependencies(ctx, deps), config)
+				client, err := NewClient(ctx, config)
 				return client, config, err
 			}
 			outboundHandler, err := proxymanoutbound.NewHandler(ctx, &configpb.OutboundHandlerConfig{
@@ -77,7 +80,7 @@ func TestRemovedOutboundClosesTUNOnce(t *testing.T) {
 					IsClient:    true,
 					NoKernelTun: true,
 				}),
-			}, proxy.Dependencies{Policy: &policy.Instance{}}, createWireGuard)
+			}, rt.Policy, nil, createWireGuard)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,7 +91,7 @@ func TestRemovedOutboundClosesTUNOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			handler := ohm.GetHandler("wg").(*proxymanoutbound.Handler).GetOutbound().(*Handler)
+			handler := ohm.GetHandler("wg").(*proxymanoutbound.Handler).Proxy.(*Handler)
 			t.Cleanup(func() { _ = handler.Close() })
 			if test.deviceUp {
 				if err := handler.up(context.Background()); err != nil {

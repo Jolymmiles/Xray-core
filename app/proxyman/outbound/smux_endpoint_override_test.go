@@ -101,7 +101,7 @@ func TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride(t *testing.T) {
 	_, downlink := pipe.New(pipe.WithoutSizeLimit())
 	uplink := &endRecorder{Reader: reader, Writer: writer, written: make(chan struct{})}
 	reply := &endRecorder{Writer: downlink, written: make(chan struct{})}
-	(&Handler{smux: client}).Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
+	(&Handler{Ctx: context.Background(), smux: client}).Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
 	if uplink.interrupted != 1 || reply.closed != 1 || reply.interrupted != 0 {
 		t.Fatalf("reader interrupted %d times, writer closed %d and interrupted %d times; want 1, 1, 0", uplink.interrupted, reply.closed, reply.interrupted)
 	}
@@ -125,7 +125,7 @@ func TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		(&Handler{smux: client}).Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: reply})
+		(&Handler{Ctx: context.Background(), smux: client}).Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: reply})
 	}()
 	query := buf.FromBytes([]byte("query"))
 	query.UDP = &original

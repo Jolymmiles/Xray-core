@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"testing"
 
 	"github.com/xtls/xray-core/common/protocol"
@@ -12,7 +13,7 @@ import (
 // (docs/FORK.md). The replacement used to get a context of its own, so a
 // later removal left the displaced entry's connections alive.
 func TestValidatorReplacementSharesTheRemovalLifetime(t *testing.T) {
-	v := NewValidator()
+	v := NewValidator(context.Background())
 	user := func() *protocol.MemoryUser {
 		return &protocol.MemoryUser{Email: "u@example.test", Account: &MemoryAccount{Auth: "token"}}
 	}
@@ -45,7 +46,7 @@ func TestValidatorReplacementSharesTheRemovalLifetime(t *testing.T) {
 // held, and the others kept authenticating.
 func TestValidatorRemovesEveryAuthOfAnEmail(t *testing.T) {
 	for _, warm := range []bool{false, true} {
-		v := NewValidator()
+		v := NewValidator(context.Background())
 		first := &MemoryAccount{Auth: "first"}
 		second := &MemoryAccount{Auth: "second"}
 		for _, a := range []*MemoryAccount{first, second} {

@@ -16,12 +16,13 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core/configpb"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/tcp"
+	"github.com/xtls/xray-core/transport/internet/raw"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -116,23 +117,24 @@ func TestRemoveUserEndsATCPConnectionWithoutRacingItsReader(t *testing.T) {
 		}
 	}()
 
-	deps := proxy.Dependencies{Policy: handler.policyManager}
-	createFreedom := func(ctx context.Context, message *serial.TypedMessage, deps proxy.Dependencies) (proxy.Outbound, proto.Message, error) {
+	rt := runtime.NewInstance(context.Background())
+	rt.Policy = handler.policyManager
+	createFreedom := func(ctx context.Context, message *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
 		config := new(freedom.Config)
 		if err := proto.Unmarshal(message.Value, config); err != nil {
 			return nil, nil, err
 		}
-		h, err := freedom.New(proxy.ContextWithDependencies(ctx, deps), config)
+		h, err := freedom.New(ctx, config)
 		return h, config, err
 	}
-	outbound, err := outboundapp.NewHandler(context.Background(), &configpb.OutboundHandlerConfig{
+	outbound, err := outboundapp.NewHandler(rt.Ctx, &configpb.OutboundHandlerConfig{
 		ProxySettings: serial.ToTypedMessage(&freedom.Config{
 			Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
 			DestinationOverride: &freedom.DestinationOverride{Server: &protocol.ServerEndpoint{
 				Port: uint32(target.Addr().(*stdnet.TCPAddr).Port),
 			}},
 		}),
-	}, deps, createFreedom)
+	}, rt.Policy, nil, createFreedom)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,6 +163,6 @@ func TestRemoveUserEndsATCPConnectionWithoutRacingItsReader(t *testing.T) {
 // otherwise, and these tests cannot import core, which imports this package.
 func init() {
 	internet.Transports = map[string]internet.Transport{
-		"tcp": {NewConfig: func() interface{} { return new(tcp.Config) }, Dial: tcp.Dial, Listen: tcp.ListenTCP},
+		"raw": {NewConfig: func() interface{} { return new(raw.Config) }, NewDialer: internet.DialerFromFunc(raw.Dial), Listen: raw.ListenTCP},
 	}
 }

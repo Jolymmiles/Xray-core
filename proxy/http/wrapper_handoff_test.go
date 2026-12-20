@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -56,7 +57,8 @@ func TestClientHandsTheTimeoutWrapperToItsCopy(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	go func() {
-		result <- c.Process(ctx, &buf.Link{Reader: src, Writer: rejectingDownload{}}, connDialer{handoffConn{a}})
+		c.parent = &proxyman.Handler{Transport: connDialer{handoffConn{a}}}
+		result <- c.Process(ctx, &buf.Link{Reader: src, Writer: rejectingDownload{}})
 	}()
 	br := bufio.NewReader(b)
 	req, err := stdhttp.ReadRequest(br)
@@ -107,7 +109,8 @@ func TestClientProcessReturnsBeforeTheCopyThatOwnsTheWrapper(t *testing.T) {
 		}
 		result := make(chan error, 1)
 		go func() {
-			result <- c.Process(ctx, &buf.Link{Reader: src, Writer: rejectingDownload{}}, connDialer{handoffConn{a}})
+			c.parent = &proxyman.Handler{Transport: connDialer{handoffConn{a}}}
+			result <- c.Process(ctx, &buf.Link{Reader: src, Writer: rejectingDownload{}})
 		}()
 		br := bufio.NewReader(b)
 		req, err := stdhttp.ReadRequest(br)

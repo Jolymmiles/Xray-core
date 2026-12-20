@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -98,7 +99,7 @@ func (pipeDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 func newFlowHandler(t *testing.T, v *testInstance, id uuid.UUID, flow string) *Handler {
 	t.Helper()
-	ctx := v.handlerContext()
+	ctx := v.handlerContext(nil)
 	ctx = context.WithValue(ctx, "cone", true)
 	h, err := New(ctx, &Config{Vnext: &protocol.ServerEndpoint{
 		Address: net.NewIPOrDomain(net.LocalHostIP),
@@ -154,7 +155,8 @@ func startFirstPayloadRequest(t *testing.T, v *testInstance, flow string, tlsCar
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
 	}})
 	link := &buf.Link{Reader: wrap(reader), Writer: buf.Discard}
-	go func() { f.processed <- h.Process(ctx, link, pipeDialer{conn: outboundConn}) }()
+	h.parent = &proxyman.Handler{Transport: pipeDialer{conn: outboundConn}}
+	go func() { f.processed <- h.Process(ctx, link) }()
 	return f, id
 }
 
@@ -375,7 +377,8 @@ func TestPendingReadReleasedAfterHeaderWriteFails(t *testing.T) {
 		}})
 		processed := make(chan error, 1)
 		link := &buf.Link{Reader: reader, Writer: buf.Discard}
-		go func() { processed <- h.Process(ctx, link, pipeDialer{conn: failingWriteConn{clientEnd}}) }()
+		h.parent = &proxyman.Handler{Transport: pipeDialer{conn: failingWriteConn{clientEnd}}}
+		go func() { processed <- h.Process(ctx, link) }()
 
 		time.Sleep(time.Second)
 		synctest.Wait()

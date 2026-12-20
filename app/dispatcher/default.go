@@ -262,7 +262,7 @@ func (d *DefaultDispatcher) connectionSniffer(ctx context.Context) Sniffer {
 	if d.snifferTemplate.sniffer != nil {
 		return d.snifferTemplate
 	}
-	return newSniffer(ctx, d.fdns)
+	return newSniffer(d.fdns)
 }
 
 func (d *DefaultDispatcher) detour(inboundTag, outboundTag string, route int) string {
@@ -364,7 +364,7 @@ func (d *DefaultDispatcher) init(om outbound.Manager, source routeSource, pm *po
 	d.policy = pm
 	d.stats = sm
 	d.fdns = fakeDNS
-	d.snifferTemplate = newSniffer(context.Background(), fakeDNS)
+	d.snifferTemplate = newSniffer(fakeDNS)
 	d.presenceProvider = newDefaultPresenceProvider(newPresenceTracker(pm, sm))
 }
 
@@ -654,7 +654,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 }
 
 func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
-	return sniff(ctx, cReader, metadataOnly, network, newSniffer(ctx, nil))
+	return sniff(ctx, cReader, metadataOnly, network, newSniffer(nil))
 }
 
 func sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network, sniffer Sniffer) (SniffResult, error) {

@@ -54,7 +54,7 @@ func TestSniffHTTPNeverAsksForMoreData(t *testing.T) {
 // is still matched. A BitTorrent handshake that arrives after an inconclusive
 // first read is the case that matters in practice.
 func TestSniffKeepsPendingSniffersAfterNoClue(t *testing.T) {
-	sniffer := NewSniffer(snifferContext(), nil)
+	sniffer := NewSniffer(nil)
 
 	if _, err := sniffer.Sniff(snifferContext(), []byte("\x13Bit"), net.Network_TCP); err != common.ErrNoClue {
 		t.Fatalf("first Sniff returned %v, want ErrNoClue", err)
@@ -84,7 +84,7 @@ func TestSniffPrecheckMatchesFullSweep(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sniffer := NewSniffer(snifferContext(), nil)
+			sniffer := NewSniffer(nil)
 			result, err := sniffer.Sniff(snifferContext(), tc.payload, net.Network_TCP)
 			if err != nil {
 				t.Fatalf("Sniff returned %v, want %s", err, tc.want)
@@ -136,7 +136,7 @@ func BenchmarkSniff(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				sniffer := NewSniffer(snifferContext(), nil)
+				sniffer := NewSniffer(nil)
 				if _, err := sniffer.Sniff(snifferContext(), tc.payload, net.Network_TCP); err != nil {
 					b.Fatalf("Sniff: %v", err)
 				}

@@ -12,7 +12,6 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
 	core "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 	vlessoutbound "github.com/xtls/xray-core/proxy/vless/outbound"
 )
@@ -31,8 +30,8 @@ func TestNewHandlerRefusesAnEnabledLegacyMultiplexSender(t *testing.T) {
 	newSender := func(value []byte) error {
 		sender := serial.ToTypedMessage(&proxyman.SenderConfig{})
 		sender.Value = value
-		h, err := NewHandler(t.Context(), &core.OutboundHandlerConfig{SenderSettings: sender, ProxySettings: settings},
-			proxy.Dependencies{Policy: &policy.Instance{}}, core.NewOutboundProxy)
+		h, err := NewHandler(runtimeContext(t, &policy.Instance{}), &core.OutboundHandlerConfig{SenderSettings: sender, ProxySettings: settings},
+			&policy.Instance{}, nil, core.NewOutboundProxy)
 		if h != nil {
 			_ = h.Close()
 		}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -64,7 +65,8 @@ func TestClientSettlesItsFirstRead(t *testing.T) {
 					client.header = []*Header{{Key: "X-Test", Value: "{{"}}
 				}
 				done := make(chan error, 1)
-				go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a}) }()
+				client.parent = &proxyman.Handler{Transport: connDialer{a}}
+				go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}) }()
 				if which == "error" {
 					br := bufio.NewReader(b)
 					req, err := stdhttp.ReadRequest(br)

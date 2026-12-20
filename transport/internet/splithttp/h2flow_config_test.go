@@ -166,7 +166,7 @@ func TestH2ServerGrantsWindows(t *testing.T) {
 			listen, err := ListenXH(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
 				ProtocolName:     "splithttp",
 				ProtocolSettings: &Config{Path: "shs", H2Flow: tc.flow},
-			}, func(conn stat.Connection) { conn.Close() })
+			}, func(_ context.Context, conn stat.Connection) { conn.Close() })
 			common.Must(err)
 			defer listen.Close()
 

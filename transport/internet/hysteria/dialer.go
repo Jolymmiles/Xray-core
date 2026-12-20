@@ -5,7 +5,6 @@ import (
 	gotls "crypto/tls"
 	"net/http"
 	"net/url"
-	"reflect"
 	"runtime"
 	"strconv"
 	"sync"
@@ -15,10 +14,7 @@ import (
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/bbr"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -26,15 +22,13 @@ import (
 )
 
 type client struct {
-	lock         chan struct{}
-	isRunning    func() bool
-	forced       bool
-	dest         net.Destination
-	config       *Config
-	tlsConfig    *gotls.Config
-	socketConfig *internet.SocketConfig
-	finalMask    *finalmask.FinalMask
-	quicParams   *internet.QuicParams
+	lock       chan struct{}
+	forced     bool
+	dest       net.Destination
+	config     *Config
+	tlsConfig  *gotls.Config
+	finalMask  internet.FinalMask
+	quicParams *internet.QuicParams
 
 	conn    *quic.Conn
 	tr      *quic.Transport
@@ -121,31 +115,11 @@ func (c *client) dial(ctx context.Context) error {
 	// 	quicConfig.KeepAlivePeriod = 10 * time.Second
 	// }
 
-	var pktConn net.PacketConn
-	var udpAddr net.Addr
-	if c.finalMask != nil {
-		conn, err := c.finalMask.DialUDP(ctx, c.dest)
-		if err != nil {
-			return errors.New("failed to dial to dest").Base(err)
-		}
-		pktConn = conn.(*net.PacketConnWrapper).PacketConn
-		udpAddr = conn.RemoteAddr()
-	} else {
-		conn, err := internet.DialSystem(ctx, c.dest, c.socketConfig)
-		if err != nil {
-			return errors.New("failed to dial to dest").Base(err)
-		}
-		switch c := conn.(type) {
-		case *net.PacketConnWrapper:
-			pktConn = c.PacketConn
-			udpAddr = c.RemoteAddr()
-		case *cnc.Connection:
-			pktConn = &internet.FakePacketConn{Conn: c}
-			udpAddr = &net.UDPAddr{IP: []byte{0, 0, 0, 0}}
-		default:
-			panic(reflect.TypeOf(c))
-		}
+	rawConn, err := c.finalMask.DialUDP(ctx, c.dest)
+	if err != nil {
+		return errors.New("failed to dial to dest").Base(err)
 	}
+	pktConn, udpAddr := internet.PacketConnFromConn(rawConn)
 
 	tr, clientTLSConfig := internet.PrepareQUICClient(pktConn, quicConfig, c.tlsConfig, quicParams)
 
@@ -228,6 +202,7 @@ func (c *client) dial(ctx context.Context) error {
 	c.tr = tr
 	c.conn = conn
 	c.udpSM = &udpSessionManager{
+		ctx:  conn.Context(),
 		conn: conn,
 		m:    newUDPSessionMap(),
 		next: 1,
@@ -296,114 +271,123 @@ func (c *client) clean(force bool) {
 	c.unlock()
 }
 
-type dialerConf struct {
-	net.Destination
-	*internet.MemoryStreamConfig
-}
+type dialer struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	settings *internet.MemoryStreamConfig
 
-type clientManager struct {
-	sync.RWMutex
-	m map[dialerConf]*client
+	mu      sync.RWMutex
+	closed  bool
+	clients map[net.Destination]*client
 
-	// cleaning, when set by a test, runs for each captured client before its
-	// instance check and cleanup, with no manager or client lock held.
-	// Install it before starting cleaner passes and leave it unchanged until
-	// all passes finish. Overlapping passes may call it concurrently,
-	// including for a client no longer present in the pool.
+	// cleaning, when set by a test, runs before a cleaner pass waits for
+	// a client.
 	cleaning func(*client)
 }
 
-func (m *clientManager) clean() {
+func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig) (internet.Dialer, error) {
+	dialCtx, cancel := context.WithCancel(ctx)
+	d := &dialer{
+		ctx:      dialCtx,
+		cancel:   cancel,
+		settings: streamSettings,
+		clients:  make(map[net.Destination]*client),
+	}
+	go d.cleanLoop()
+	return d, nil
+}
+
+func (d *dialer) cleanLoop() {
 	ticker := time.NewTicker(idleCleanupInterval)
-	for range ticker.C {
-		m.cleanOnce()
-	}
-}
-
-type pooledClient struct {
-	key    dialerConf
-	client *client
-}
-
-// cleanOnce runs one cleaner pass over a snapshot of the pool. It waits for
-// instance status (Instance.Start and Close hold it while features start or
-// close) and for client locks (a dial holds one during a handshake) without
-// holding the pool lock, so neither wait stalls dials. A forced client is
-// closed before it is removed, and removed only if the pool still holds it:
-// an overlapping pass keeps a replacement that a dial added under the same
-// key.
-func (m *clientManager) cleanOnce() {
-	m.RLock()
-	clients := make([]pooledClient, 0, len(m.m))
-	for k, c := range m.m {
-		clients = append(clients, pooledClient{k, c})
-	}
-	m.RUnlock()
-
-	for _, p := range clients {
-		if m.cleaning != nil {
-			m.cleaning(p.client)
-		}
-		force := p.client.isRunning != nil && !p.client.isRunning()
-		p.client.clean(force)
-		if force {
-			m.Lock()
-			if m.m[p.key] == p.client {
-				delete(m.m, p.key)
-			}
-			m.Unlock()
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-ticker.C:
+			d.cleanOnce()
 		}
 	}
 }
 
-var (
-	manager     *clientManager
-	initmanager sync.Once
-)
+// cleanOnce closes the dead connections of the clients in the pool. It
+// waits for each client outside the pool lock, as a dial may hold a client
+// for as long as a handshake takes.
+func (d *dialer) cleanOnce() {
+	d.mu.RLock()
+	clients := make([]*client, 0, len(d.clients))
+	for _, c := range d.clients {
+		clients = append(clients, c)
+	}
+	d.mu.RUnlock()
+	for _, c := range clients {
+		if d.cleaning != nil {
+			d.cleaning(c)
+		}
+		c.clean(false)
+	}
+}
 
-func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+func (d *dialer) Close() error {
+	d.cancel()
+	d.mu.Lock()
+	d.closed = true
+	clients := d.clients
+	d.clients = nil
+	d.mu.Unlock()
+
+	for _, c := range clients {
+		c.clean(true)
+	}
+	return nil
+}
+
+func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	streamSettings := d.settings
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	if tlsConfig == nil {
 		return nil, errors.New("tls config is nil")
 	}
 
-	initmanager.Do(func() {
-		manager = &clientManager{
-			m: make(map[dialerConf]*client),
-		}
-		go manager.clean()
-	})
-
-	return manager.dial(ctx, dest, streamSettings, tlsConfig)
-}
-
-func (m *clientManager) dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, tlsConfig *tls.Config) (stat.Connection, error) {
 	datagram := DatagramFromContext(ctx)
 	dest.Network = net.Network_UDP
 
-	dialerConfKey := dialerConf{dest, streamSettings}
-
-	m.RLock()
-	c := m.m[dialerConfKey]
-	m.RUnlock()
+	d.mu.RLock()
+	if err := d.ctx.Err(); err != nil {
+		d.mu.RUnlock()
+		return nil, err
+	}
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, errors.New("hysteria dialer closed")
+	}
+	c := d.clients[dest]
+	d.mu.RUnlock()
 
 	if c == nil {
-		m.Lock()
-		c = m.m[dialerConfKey]
-		if c == nil {
-			c = &client{
-				lock:         make(chan struct{}, 1),
-				isRunning:    session.RunningCheckFromContext(ctx),
-				dest:         dest,
-				config:       streamSettings.ProtocolSettings.(*Config),
-				tlsConfig:    tlsConfig.GetClientTLSConfig(tls.WithDestination(dest)),
-				socketConfig: streamSettings.SocketSettings,
-				finalMask:    streamSettings.FinalMask,
-				quicParams:   streamSettings.QuicParams,
-			}
-			m.m[dialerConfKey] = c
+		d.mu.Lock()
+		if err := d.ctx.Err(); err != nil {
+			d.mu.Unlock()
+			return nil, err
 		}
-		m.Unlock()
+		if d.closed {
+			d.mu.Unlock()
+			return nil, errors.New("hysteria dialer closed")
+		}
+		c = d.clients[dest]
+		if c == nil {
+			// tlsConfig is a client's config: it starts no certificate refresh worker.
+			c = &client{
+				lock:       make(chan struct{}, 1),
+				dest:       dest,
+				config:     streamSettings.ProtocolSettings.(*Config),
+				tlsConfig:  tlsConfig.GetClientTLSConfig(tls.WithDestination(dest)),
+				finalMask:  streamSettings.FinalMask,
+				quicParams: streamSettings.QuicParams,
+			}
+			d.clients[dest] = c
+		}
+		d.mu.Unlock()
 	}
 
 	if datagram {

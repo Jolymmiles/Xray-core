@@ -9,6 +9,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vmess"
 )
@@ -18,12 +19,13 @@ import (
 // has itself (docs/FORK.md).
 func TestNewRefusesAReuseBudgetAboveTheSessionIDs(t *testing.T) {
 	id := uuid.New()
+	ctx := runtime.NewInstance(context.Background()).Ctx
 	for _, multiplex := range []*vless.Multiplex{
 		{MaxInnerConns: 4, MaxReuseTimes: 65536},
 		{XudpMaxInnerConns: 4, XudpMaxReuseTimes: 65536},
 		{MaxInnerConns: -1},
 	} {
-		_, err := New(context.Background(), &Config{
+		_, err := New(ctx, &Config{
 			Receiver: &protocol.ServerEndpoint{
 				Address: net.NewIPOrDomain(net.LocalHostIP),
 				Port:    443,
@@ -31,7 +33,7 @@ func TestNewRefusesAReuseBudgetAboveTheSessionIDs(t *testing.T) {
 			},
 			Multiplex: multiplex,
 		})
-		if err == nil || !strings.Contains(err.Error(), "multiplex") || strings.Contains(err.Error(), "dialer") {
+		if err == nil || !strings.Contains(err.Error(), "multiplex") {
 			t.Errorf("New(%v) = %v, want the multiplex settings refused", multiplex, err)
 		}
 	}

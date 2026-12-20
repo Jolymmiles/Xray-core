@@ -14,19 +14,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-// closeCachedClients closes and forgets the gRPC clients Dial cached for
-// dest.
-func closeCachedClients(dest net.Destination) {
-	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
-	for key, client := range globalDialerMap {
-		if key.Destination == dest {
-			_ = client.Close()
-			delete(globalDialerMap, key)
-		}
-	}
-}
-
 // The gRPC dialer completes the uTLS handshake itself, under gRPC's connect
 // context, and reports its failure as a dial error. Left to gRPC's first
 // write, the same failure would surface while writing the client preface.
@@ -66,16 +53,21 @@ func TestDialCompletesUTLSHandshake(t *testing.T) {
 	}()
 
 	dest := net.TCPDestination(net.LocalHostIP, net.Port(listener.Addr().(*stdnet.TCPAddr).Port))
-	t.Cleanup(func() { closeCachedClients(dest) })
 	streamSettings := &internet.MemoryStreamConfig{
 		ProtocolName:     "grpc",
 		ProtocolSettings: &Config{ServiceName: "not-tls"},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{ServerName: "localhost", Fingerprint: "chrome"},
 	}
+	d, err := NewDialer(context.Background(), streamSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closing the dialer closes the gRPC clients it cached.
+	t.Cleanup(func() { _ = d.(io.Closer).Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err = Dial(ctx, dest, streamSettings)
+	_, err = d.Dial(ctx, dest)
 	if err == nil {
 		t.Fatal("dial through a peer that does not speak TLS succeeded")
 	}

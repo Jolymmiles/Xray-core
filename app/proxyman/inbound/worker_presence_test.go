@@ -11,7 +11,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/proxyprotocol"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -192,7 +191,7 @@ func TestTCPWorkerPreservesPhysicalPeerForAuthenticatedSnapshot(t *testing.T) {
 	server, client := net.Pipe()
 	provider := new(capturingPresenceProvider)
 	proxy := &authenticatedPresenceProxy{provider: provider, scope: make(chan session.PresenceScope, 1)}
-	worker := &tcpWorker{address: corenet.AnyIP, ctx: context.Background(), proxy: proxy}
+	worker := testWorker(corenet.Network_TCP, corenet.AnyIP, proxy, nil)
 	raw := corenet.CapturePhysicalPeer(&presenceWorkerConn{
 		Conn: server, remote: &net.TCPAddr{IP: net.ParseIP("192.0.2.9"), Port: 54321},
 	})
@@ -201,7 +200,7 @@ func TestTCPWorkerPreservesPhysicalPeerForAuthenticatedSnapshot(t *testing.T) {
 		remote: &net.TCPAddr{IP: net.ParseIP("198.51.100.7"), Port: 12345},
 		local:  &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 443},
 	}
-	worker.callback(corenet.PreservePhysicalPeer(raw, effective))
+	worker.handleConnection(context.Background(), corenet.PreservePhysicalPeer(raw, effective))
 	_ = client.Close()
 
 	<-proxy.scope
@@ -214,15 +213,10 @@ func TestTCPWorkerPreservesPhysicalPeerForAuthenticatedSnapshot(t *testing.T) {
 func TestTCPWorkerUsesAcceptedProxyPeerForAuthenticatedSnapshot(t *testing.T) {
 	provider := new(capturingPresenceProvider)
 	proxy := &authenticatedPresenceProxy{provider: provider, scope: make(chan session.PresenceScope, 1)}
-	worker := &tcpWorker{
-		address: corenet.AnyIP,
-		ctx:     context.Background(),
-		proxy:   proxy,
-		stream: &internet.MemoryStreamConfig{SocketSettings: &internet.SocketConfig{
-			AcceptProxyProtocol: true,
-		}},
-	}
-	worker.callback(presenceConnection(t,
+	worker := testWorker(corenet.Network_TCP, corenet.AnyIP, proxy, &internet.MemoryStreamConfig{SocketSettings: &internet.SocketConfig{
+		AcceptProxyProtocol: true,
+	}})
+	worker.handleConnection(context.Background(), presenceConnection(t,
 		&net.UnixAddr{Name: "/run/xray/raw.sock", Net: "unix"},
 		netip.MustParseAddr("198.51.100.7"),
 		&net.TCPAddr{IP: net.ParseIP("198.51.100.7"), Port: 12345},
@@ -238,15 +232,10 @@ func TestTCPWorkerUsesAcceptedProxyPeerForAuthenticatedSnapshot(t *testing.T) {
 func TestDomainSocketWorkerUsesAcceptedProxyPeerForAuthenticatedSnapshot(t *testing.T) {
 	provider := new(capturingPresenceProvider)
 	proxy := &authenticatedPresenceProxy{provider: provider, scope: make(chan session.PresenceScope, 1)}
-	worker := &dsWorker{
-		address: corenet.DomainAddress("/run/xray/raw.sock"),
-		ctx:     context.Background(),
-		proxy:   proxy,
-		stream: &internet.MemoryStreamConfig{SocketSettings: &internet.SocketConfig{
-			AcceptProxyProtocol: true,
-		}},
-	}
-	worker.callback(presenceConnection(t,
+	worker := testWorker(corenet.Network_UNIX, corenet.DomainAddress("/run/xray/raw.sock"), proxy, &internet.MemoryStreamConfig{SocketSettings: &internet.SocketConfig{
+		AcceptProxyProtocol: true,
+	}})
+	worker.handleConnection(context.Background(), presenceConnection(t,
 		&net.UnixAddr{Name: "/run/xray/raw.sock", Net: "unix"},
 		netip.MustParseAddr("198.51.100.7"),
 		&net.TCPAddr{IP: net.ParseIP("198.51.100.7"), Port: 12345},
@@ -305,13 +294,8 @@ func TestPhysicalPeerFromConnFallsBackWhenTrustedSourceIsUnusable(t *testing.T) 
 func TestTCPWorkerUsesTrustedXForwardedForForAuthenticatedSnapshot(t *testing.T) {
 	provider := new(capturingPresenceProvider)
 	proxy := &authenticatedPresenceProxy{provider: provider, scope: make(chan session.PresenceScope, 1)}
-	worker := &tcpWorker{
-		address: corenet.AnyIP,
-		ctx:     context.Background(),
-		proxy:   proxy,
-		stream:  presenceStream(true, "CF-Connecting-IP"),
-	}
-	worker.callback(presenceConnection(t,
+	worker := testWorker(corenet.Network_TCP, corenet.AnyIP, proxy, presenceStream(true, "CF-Connecting-IP"))
+	worker.handleConnection(context.Background(), presenceConnection(t,
 		&net.UnixAddr{Name: "/run/xray/raw.sock", Net: "unix"},
 		netip.MustParseAddr("198.51.100.7"),
 		&net.TCPAddr{IP: net.ParseIP("203.0.113.99"), Port: 0},
@@ -330,7 +314,7 @@ func TestTCPWorkerUsesTrustedXForwardedForForAuthenticatedSnapshot(t *testing.T)
 // own address (docs/FORK.md).
 func TestPhysicalPeerFromConnTrustsTheProxyProtocolMask(t *testing.T) {
 	stream := &internet.MemoryStreamConfig{
-		FinalMask: finalmask.NewFinalMask([]finalmask.TCPMask{&proxyprotocol.Config{}}, nil, nil, nil, nil, nil),
+		FinalMask: internet.NewFinalMask([]internet.TCPMask{&proxyprotocol.Config{}}, nil, nil),
 	}
 	conn := presenceConnection(t,
 		&net.TCPAddr{IP: net.ParseIP("192.0.2.9"), Port: 54321},
