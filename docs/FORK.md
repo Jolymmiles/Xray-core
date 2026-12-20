@@ -370,9 +370,13 @@ guard it.
 - The inbound worker serves an accepted connection inline
   (`inboundWorker.handleConnection`, `aa7aaf17`); upstream starts a goroutine
   per connection. Every listener therefore calls the handler from a goroutine
-  of the connection's own. The XHTTP GET handler runs `addConn` itself, so
-  the call returns only when the session is over, and its `select` on the
-  request context after the call cannot see the GET end.
+  of the connection's own. XDRIVE's called it from the loop that polls for
+  announcements, so a server served one session at a time and read no new
+  announcement until it ended; it starts a goroutine now
+  (`TestListenerAcceptsWhileAnEarlierSessionIsServed`,
+  `transport/internet/xdrive/accept_test.go`). The XHTTP GET handler runs
+  `addConn` itself, so the call returns only when the session is over, and
+  its `select` on the request context after the call cannot see the GET end.
   The handler closes the session's connection when the request context ends
   (`context.AfterFunc` before `addConn`); upstream needs no such hook.
   Without it a packet-up session whose client went away kept its upload

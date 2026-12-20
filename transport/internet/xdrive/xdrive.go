@@ -302,7 +302,9 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 			}
 			if conn != nil {
 				accepted = true
-				l.addConn(l.ctx, conn)
+				// The inbound worker serves the session inline (docs/FORK.md):
+				// waiting for it would stop the polling of announcements.
+				go l.addConn(l.ctx, conn)
 			}
 		}
 		l.announcements[listed.Name] = a
