@@ -139,8 +139,10 @@ func TestH2TransportGrantsWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	stream, connInc := readSettings(t, conn)
-	if stream != 6<<20 || connInc != 16<<20 {
-		t.Fatalf("client granted %d per stream and %d per connection, want %d and %d", stream, connInc, 6<<20, 16<<20)
+	// The connection window starts at 65535; the client raises it to the
+	// configured window, as Chrome does, where net/http added the window to it.
+	if window := connInc + 65535; stream != 6<<20 || window != 16<<20 {
+		t.Fatalf("client granted %d per stream and %d per connection, want %d and %d", stream, window, 6<<20, 16<<20)
 	}
 }
 

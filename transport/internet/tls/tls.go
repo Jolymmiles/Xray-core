@@ -124,24 +124,20 @@ func Server(c net.Conn, config *tls.Config) net.Conn {
 
 type UConn struct {
 	*utls.UConn
-	suppressCloseNotify atomic.Bool
 }
 
 var _ Interface = (*UConn)(nil)
 
-func (c *UConn) SuppressCloseNotify() {
-	c.suppressCloseNotify.Store(true)
+// Chrome always closes the underlying transport directly without sending a close_notify.
+func (c *UConn) Close() error {
+	return c.NetConn().Close()
 }
 
-func (c *UConn) Close() error {
-	if c.suppressCloseNotify.Load() {
-		return c.Conn.NetConn().Close()
-	}
-	timer := time.AfterFunc(tlsCloseTimeout, func() {
-		c.Conn.NetConn().Close()
-	})
-	defer timer.Stop()
-	return c.Conn.Close()
+func (c *UConn) HandshakeContext(ctx context.Context) error {
+	// https://github.com/chromium/chromium/blob/94dd3627e9794fa2ad276da86422cf61f5cd4578/net/socket/tls_stream_attempt.h#L36-L37
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return c.UConn.HandshakeContext(ctx)
 }
 
 func (c *UConn) HandshakeContextServerName(ctx context.Context) string {
@@ -185,14 +181,16 @@ func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID, op
 	return &UConn{UConn: uConn}, nil
 }
 
-func GeneraticUClient(c net.Conn, config *tls.Config) (*utls.UConn, error) {
-	uTLSConfig, resumption := copyConfig(config)
-	return newUClient(c, uTLSConfig, utls.HelloChrome_Auto, resumption, nil)
+// ChromeClient completes a Chrome uTLS handshake and closes c on failure,
+// building the hello as ClientHandshake does.
+func ChromeClient(ctx context.Context, c net.Conn, config *tls.Config) (*UConn, error) {
+	return ClientHandshake(ctx, c, config, &utls.HelloChrome_Auto)
 }
 
 func copyConfig(c *tls.Config) (*utls.Config, clientSessionResumption) {
 	resumption := newClientSessionResumption(c)
 	config := &utls.Config{
+		DynamicRecordSizingDisabled:    true,
 		Rand:                           c.Rand,
 		RootCAs:                        c.RootCAs,
 		ServerName:                     c.ServerName,

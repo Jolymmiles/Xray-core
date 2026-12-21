@@ -68,7 +68,6 @@ func TestHTTP11UploadSocketsLiveWithTheClient(t *testing.T) {
 		ctx:             parent,
 		cancel:          cancel,
 		client:          new(http.Client),
-		httpVersion:     "1.1",
 		transportConfig: &Config{},
 		uploadRawPool:   new(sync.Pool),
 		dialUploadConn: func(context.Context) (net.Conn, error) {
@@ -163,7 +162,6 @@ func TestHTTP11UploadSocketDroppedByThePoolCloses(t *testing.T) {
 		ctx:             parent,
 		cancel:          cancel,
 		client:          new(http.Client),
-		httpVersion:     "1.1",
 		transportConfig: &Config{},
 		uploadRawPool:   new(sync.Pool),
 		dialUploadConn:  dialer.dial,
@@ -236,7 +234,6 @@ func TestHTTP11UploadAfterCloseFails(t *testing.T) {
 		ctx:             ctx,
 		cancel:          cancel,
 		client:          new(http.Client),
-		httpVersion:     "1.1",
 		transportConfig: &Config{},
 		uploadRawPool:   new(sync.Pool),
 		dialUploadConn: func(ctx context.Context) (net.Conn, error) {

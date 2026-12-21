@@ -5,8 +5,7 @@ import (
 	"net/http"
 
 	"github.com/xtls/xray-core/common/errors"
-
-	"golang.org/x/net/http2"
+	"github.com/xtls/xray-core/common/http2"
 )
 
 // flowServerReceiveWindow is what a governed server grants for uploads unless
@@ -121,17 +120,29 @@ func (c *Config) serverHTTP2Config() (*http.HTTP2Config, error) {
 	return conf, nil
 }
 
-// newH2Transport returns an HTTP/2 transport that grants the given receive
-// windows. x/net takes them only from a linked net/http transport.
+// clientHTTP2Config returns the HTTP/2 settings of an XHTTP client: upstream's
+// h2Params, with a receive window that h2Flow sets on top, or nil to keep the
+// defaults.
+func (c *Config) clientHTTP2Config(h2Params *http.HTTP2Config) *http.HTTP2Config {
+	windows := c.h2ReceiveConfig(false)
+	if windows == nil {
+		return h2Params
+	}
+	conf := new(http.HTTP2Config)
+	if h2Params != nil {
+		*conf = *h2Params
+	}
+	if windows.MaxReceiveBufferPerStream != 0 {
+		conf.MaxReceiveBufferPerStream = windows.MaxReceiveBufferPerStream
+	}
+	if windows.MaxReceiveBufferPerConnection != 0 {
+		conf.MaxReceiveBufferPerConnection = windows.MaxReceiveBufferPerConnection
+	}
+	return conf
+}
+
+// newH2Transport returns the XHTTP client's HTTP/2 transport granting the
+// given receive windows.
 func newH2Transport(conf *http.HTTP2Config) *http2.Transport {
-	if conf == nil {
-		return &http2.Transport{}
-	}
-	t1 := &http.Transport{HTTP2: conf}
-	t2, err := http2.ConfigureTransports(t1)
-	if err != nil {
-		panic(err)
-	}
-	unlinkH2Transport(t1, t2)
-	return t2
+	return &http2.Transport{HTTP2: conf}
 }

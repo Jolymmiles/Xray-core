@@ -164,9 +164,8 @@ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*grpc
 							return nil, err
 						}
 						return uConn, nil
-					} else { // Fallback to normal gRPC TLS
-						return tls.Client(c, config), nil
 					}
+					return tls.Client(c, config), nil
 				}
 				if realityConfig != nil {
 					return reality.UClient(c, realityConfig, gctx, dest)

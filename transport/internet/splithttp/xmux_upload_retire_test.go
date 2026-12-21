@@ -95,7 +95,7 @@ func TestXMUXRetirementKeepsAnHTTP11UploadInFlight(t *testing.T) {
 	clients := 0
 	d.xmux[dialerConf{dest, settings}] = NewXmuxManager(config.Xmux, func() XmuxConn {
 		clients++
-		client := createHTTPClient(ctx, dest, settings).(*DefaultDialerClient)
+		client := createHTTPClient(ctx, dest, settings, nil).(*DefaultDialerClient)
 		if clients == 2 { // the first upload client; the first is the GET's
 			dial := client.dialUploadConn
 			client.dialUploadConn = func(ctx context.Context) (net.Conn, error) {
@@ -229,7 +229,7 @@ func TestXMUXRetirementKeepsAnHTTP2UploadAwaitingItsResponse(t *testing.T) {
 	d := transport.(*dialer)
 	defer d.Close()
 	d.xmux[dialerConf{dest, settings}] = NewXmuxManager(config.Xmux, func() XmuxConn {
-		client := createHTTPClient(ctx, dest, settings).(*DefaultDialerClient)
+		client := createHTTPClient(ctx, dest, settings, nil).(*DefaultDialerClient)
 		client.client = &http.Client{Transport: server.Client().Transport.(*http.Transport).Clone()}
 		return client
 	})

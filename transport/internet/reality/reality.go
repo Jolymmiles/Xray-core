@@ -67,12 +67,11 @@ func Server(ctx context.Context, c net.Conn, config *reality.Config) (net.Conn, 
 
 type UConn struct {
 	*utls.UConn
-	Config              *Config
-	ServerName          string
-	AuthKey             []byte
-	Verified            bool
-	browserTickets      *connTickets
-	suppressCloseNotify atomic.Bool
+	Config         *Config
+	ServerName     string
+	AuthKey        []byte
+	Verified       bool
+	browserTickets *connTickets
 
 	// firstData is when the first application data may go: Chromium
 	// sends it a little after its Finished, not with it.
@@ -92,15 +91,9 @@ func (c *UConn) waitFirstData() {
 	}
 }
 
-func (c *UConn) SuppressCloseNotify() {
-	c.suppressCloseNotify.Store(true)
-}
-
+// Close closes the connection without a close_notify, as Chrome does.
 func (c *UConn) Close() error {
-	if c.suppressCloseNotify.Load() {
-		return c.NetConn().Close()
-	}
-	return c.UConn.Close()
+	return c.NetConn().Close()
 }
 
 func (c *UConn) HandshakeAddress() net.Address {
@@ -171,11 +164,12 @@ func newUConn(c net.Conn, config *Config, dest net.Destination, fingerprint utls
 		Config: config,
 	}
 	utlsConfig := &utls.Config{
-		VerifyConnection:       uConn.VerifyConnection,
-		ServerName:             config.ServerName,
-		InsecureSkipVerify:     true,
-		SessionTicketsDisabled: true,
-		KeyLogWriter:           KeyLogWriterFromConfig(config),
+		DynamicRecordSizingDisabled: true,
+		VerifyConnection:            uConn.VerifyConnection,
+		ServerName:                  config.ServerName,
+		InsecureSkipVerify:          true,
+		SessionTicketsDisabled:      true,
+		KeyLogWriter:                KeyLogWriterFromConfig(config),
 	}
 	if utlsConfig.ServerName == "" {
 		utlsConfig.ServerName = dest.Address.String()
@@ -316,7 +310,9 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 			return nil, err
 		}
 		offered := uConn.browserTickets != nil && offeredPSK(uConn.UConn) != nil
-		if err := uConn.HandshakeContext(ctx); err != nil {
+		// Through tls.UConn for Chrome's handshake timeout.
+		handshake := tls.UConn{UConn: uConn.UConn}
+		if err := handshake.HandshakeContext(ctx); err != nil {
 			if offered {
 				tickets.fail(uConn.browserTickets.key)
 			}

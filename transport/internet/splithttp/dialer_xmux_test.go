@@ -98,7 +98,7 @@ func TestFailedDialReleasesItsXmuxClient(t *testing.T) {
 			dest := net.TCPDestination(net.DomainAddress("xhttp.invalid"), 443)
 			// a host that makes no URL fails the request before any dial
 			settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{Mode: mode, Host: "bad\nhost"}}
-			manager := NewXmuxManager(&XmuxConfig{}, func() XmuxConn { return createHTTPClient(context.Background(), dest, settings) })
+			manager := NewXmuxManager(&XmuxConfig{}, func() XmuxConn { return createHTTPClient(context.Background(), dest, settings, nil) })
 			d := newTestDialer(t, settings, map[dialerConf]*XmuxManager{{dest, settings}: manager})
 
 			if conn, err := d.Dial(context.Background(), dest); err == nil {

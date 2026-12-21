@@ -89,6 +89,13 @@ guard it.
   `transport/internet/reality/uclient_test.go`,
   `transport/internet/reality/randomized_test.go` and
   `transport/internet/grpc/dial_test.go`.
+  Since 881d5abd every uTLS client of Xray, REALITY's included, closes its
+  connection without a close_notify, as Chrome does, gives its handshake at
+  most Chrome's 30 s, and sends full-size records from the start (Go's
+  dynamic record sizing is off, on the REALITY server too); the fork's
+  `UConn` sent a close_notify unless a caller suppressed it. Upstream's
+  `ChromeClient`, which the DoH and ECH-config resolvers, geodata downloads
+  and `xray tls ping` use, is built on `ClientHandshake` here.
 - uTLS comes from the fork `github.com/Jolymmiles/utls`, branch
   `fix/keep-secondary-key-shares-a13c59f` at `f03e50a18427` (a `replace` in
   `go.mod`; the module path stays `github.com/refraction-networking/utls`):
@@ -284,23 +291,27 @@ guard it.
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
 - Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and, as
   upstream's do, no `http2legacy` tag: x/net's `http2.Transport` and
-  `http2.Server` wrap net/http (the XHTTP client, H2MUX and DoH among them;
-  MASQUE uses only x/net's framer). From b98f8a0a until this sync the fork
-  built with the tag, which keeps x/net's own HTTP/2 stack: Go 1.27's wrapped
+  `http2.Server` wrap net/http (H2MUX and DoH among them; MASQUE uses only
+  x/net's framer). The XHTTP client uses neither since 58d5fcd6: it runs on
+  `common/http2`, upstream's copy of x/net's own HTTP/2 client (below).
+  From b98f8a0a until this sync the fork built with the tag, which keeps
+  x/net's own HTTP/2 stack: Go 1.27's wrapped
   client dialed once per waiting request while a TLS handshake hung, which
   defeated XHTTP `xmux.maxConnections` and made the connection burst a
   censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
   again, and `go.mod` requires v0.65.0. What changes without the tag:
   - The first SETTINGS frame of every HTTP/2 client that leaves the frame
     size at its default advertises `MAX_FRAME_SIZE` 1048576 instead of
-    16384: XHTTP, H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH
-    config fetches and REALITY's HTTP/2 client. The HTTP/2 peer sees it,
+    16384: H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH config
+    fetches and REALITY's HTTP/2 client; the XHTTP client on `common/http2`
+    advertises the same. The HTTP/2 peer sees it,
     a TLS terminator such as a CDN for XHTTP, even under a uTLS handshake;
     an observer outside the encryption does not. It is what upstream's
     builds send.
   - When a fresh connection dies right after its handshake, requests that
     miss net/http's pool redial with no delay and no retry limit; x/net's own
-    retry loop delayed them by 1 to 32 seconds. No test pins the pacing.
+    retry loop delayed them by 1 to 32 seconds, as `common/http2`'s does for
+    the XHTTP client again. No test pins the pacing.
   - H2MUX and DoH run on net/http's HTTP/2 server and client. The XHTTP
     server always ran on net/http and does not change: it advertises
     `MAX_FRAME_SIZE` 1048576, or 16384 with the h2Flow governor
@@ -312,34 +323,45 @@ guard it.
   Mux.Cool (6/6) process matrices, the SMUX 50-cycle stress (300/300) and the
   unit and race tests of DoH, SMUX/H2MUX, XHTTP and MASQUE ran without the
   tag. To return to x/net's own stack, for example if a later x/net brings
-  the dial burst back or the fingerprint matters, restore the pair from
-  db919dcf: `h2flow_transport_legacy.go` in `transport/internet/splithttp`
-  (`//go:build !go1.27 || http2legacy`, `t2.ConnPool = nil`) and the
-  constraint `//go:build go1.27 && !http2legacy` on what is now
-  `h2flow_transport_unlink.go`, and `http2_preface_legacy_test.go` and
-  `http2_preface_wrap_test.go` in place of the 1 MiB
-  `wantClientMaxFrameSize` in `http2_preface_test.go`. Then pass the tag
+  the dial burst back or the fingerprint matters, pass the tag
   to every build and test: the release `go build` lines, `GOFLAGS` in the
   CI, pre-release and test jobs, the Dockerfiles, and every command that
   names its own `-tags` (CI vet, `testing/gates.sh`,
   `testing/release/structural_presence.sh`, AGENTS.md and TESTING.md),
   since an explicit `-tags` replaces the tags in `GOFLAGS`; and turn
   `TestShippedBuildsUseOneHTTP2Stack` around to require the tag.
-  Covered by `transport/internet/splithttp/http2_dial_test.go` (one dial while
-  a handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
-  (the client's SETTINGS) and `testing/release/build_contract_test.go` (Go
+  The tag does not reach the XHTTP client. Covered by
+  `transport/internet/splithttp/http2_dial_test.go` (one dial while a
+  handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
+  (the XHTTP client's SETTINGS) and `testing/release/build_contract_test.go` (Go
   1.27.5, x/net v0.60.0 or later, no build passes the tag).
 - The XHTTP client bounds its TLS and REALITY handshake to 10 s
   (`handshakeTimeout` in `transport/internet/splithttp/dialer.go`), over
   HTTP/1.1 and HTTP/2; HTTP/3 keeps quic-go's own timeouts. Upstream closed
-  XTLS/Xray-core#7379 unmerged, and its dialer passes the dial's context,
-  which has no deadline, so a handshake blackholed after ClientHello held
-  every request queued behind that dial for good. The crypto/tls branch
+  XTLS/Xray-core#7379 unmerged, so until 58d5fcd6 a handshake blackholed
+  after ClientHello held every request queued behind that dial for good;
+  58d5fcd6 bounds the handshake to 10 s too, and the fork keeps its dial,
+  which closes the socket on any failure and names the bound. The crypto/tls branch
   (`fingerprint: "unsafe"`) now runs its handshake in the dial as the uTLS
   and REALITY branches do, instead of on the first write. A timeout reaches
   the log as `XHTTP: TLS handshake did not finish in 10s`. Keep the bound
   when an upstream sync rewrites `dialContext`. Covered by
   `Test_DialBlackholedHandshake` (one case per branch).
+- The XHTTP client runs on upstream's `common/http2` (58d5fcd6), a copy of
+  x/net's own HTTP/2 client that holds at most 8 KiB of a streamed request
+  body per stream, and picks HTTP/2 or HTTP/1.1 by the ALPN the first TLS
+  connection negotiates when more than one is offered. The fork's HTTP/2
+  connection wrappers, the h2Flow governor and REALITY's browser-mode
+  startup shaping, wrap only a connection whose handshake picked h2, and
+  every connection closes with its client (`ownByClient`), which keeps the
+  TLS state the negotiation reads. A receive window set in `h2Flow` overrides
+  upstream's client `h2Params` (`clientHTTP2Config`), as on the server. The
+  client's first connection WINDOW_UPDATE raises the window to 1 GiB in all
+  (1073676289), as Chrome raises it to 15 MiB, where net/http added 1 GiB
+  to the initial 65535; `h2Flow`'s connection window is likewise the whole
+  window now. SETTINGS are unchanged. Only the HTTP/2 peer, such as a CDN,
+  sees the frames. Covered by `TestHTTP2ClientPrefaceSettings`,
+  `TestH2TransportGrantsWindows` and the XHTTP process gates.
 - In packet-up and stream-up an XHTTP server can poke an
   idle downlink with a Mux.Cool KeepAlive (`xhttpSettings.muxKeepAliveSecs`
   and `muxKeepAliveBytes`, off by default); stream-one is never poked. Fields

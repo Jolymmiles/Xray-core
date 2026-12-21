@@ -17,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal/done"
 )
@@ -39,10 +40,10 @@ type DefaultDialerClient struct {
 	transportConfig *Config
 	client          *http.Client
 	closed          atomic.Bool
-	httpVersion     string
-	// pool of net.Conn, created using dialUploadConn
+
+	// Raw HTTP/1.1 connections for packet-up.
 	uploadRawPool  *sync.Pool
-	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
+	dialUploadConn http2.DialFunc
 }
 
 func (c *DefaultDialerClient) IsClosed() bool {
@@ -107,16 +108,28 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 
 func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
-	if c.httpVersion != "1.1" {
-		reqCtx, cancelReq := xctx.ContextWithParents(context.WithoutCancel(ctx), c.ctx)
-		defer cancelReq()
-		req, err := http.NewRequestWithContext(reqCtx, method, url, nil)
+	reqCtx, cancelReq := xctx.ContextWithParents(context.WithoutCancel(ctx), c.ctx)
+	// An HTTP/1.1 post only serializes its request: its socket has a context
+	// of its own (dialPooledUploadConn).
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, method, url, nil)
+	if err != nil {
+		buf.ReleaseMulti(payload)
+		return err
+	}
+	// FillPacketRequest copies the payload and releases it.
+	c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
+
+	dialH1 := c.dialUploadConn
+	if t, ok := c.client.Transport.(*http2.ALPNTransport); ok {
+		dialH1, err = t.HTTP1Dialer(req.Context())
 		if err != nil {
-			buf.ReleaseMulti(payload)
+			c.closed.Store(true)
 			return err
 		}
-		c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
+	}
 
+	if dialH1 == nil {
 		resp, err := c.client.Do(req)
 		if err != nil {
 			c.closed.Store(true)
@@ -134,18 +147,10 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 		// goroutines: a post after Close must not reach the server on one
 		// still open.
 		if err := c.ctx.Err(); err != nil {
-			buf.ReleaseMulti(payload)
 			return err
 		}
 		// The request is only serialized; its connection comes from the pool
 		// or from dialPooledUploadConn, and lives with the client.
-		req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, nil)
-		if err != nil {
-			buf.ReleaseMulti(payload)
-			return err
-		}
-		c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
-
 		// stringify the entire HTTP/1.1 request so it can be
 		// safely retried. if instead req.Write is called multiple
 		// times, the body is already drained after the first
@@ -161,7 +166,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			uploadConn = c.uploadRawPool.Get()
 			newConnection := uploadConn == nil
 			if newConnection {
-				newConn, err := c.dialPooledUploadConn(ctx)
+				newConn, err := c.dialPooledUploadConn(ctx, dialH1)
 				if err != nil {
 					return err
 				}
@@ -214,9 +219,9 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 // dialPooledUploadConn dials an HTTP/1.1 upload socket for the pool. The
 // socket outlives the post that dials it: closing the client closes it,
 // pooled or in a write, and closing the socket releases its registration.
-func (c *DefaultDialerClient) dialPooledUploadConn(ctx context.Context) (net.Conn, error) {
+func (c *DefaultDialerClient) dialPooledUploadConn(ctx context.Context, dial http2.DialFunc) (net.Conn, error) {
 	connCtx, cancel := xctx.ContextWithParents(context.WithoutCancel(ctx), c.ctx)
-	conn, err := c.dialUploadConn(connCtx)
+	conn, err := dial(connCtx)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -317,21 +322,23 @@ type clientOwnedConn struct {
 	closeErr  error
 }
 
-// ownByClient registers conn on the client's context ctx. A connection that
-// exposes its TLS state keeps it.
-func ownByClient(ctx context.Context, conn net.Conn) net.Conn {
+// ownByClient registers conn on the client's context ctx. It keeps the TLS state
+// of tlsConn, the TLS connection under conn or conn itself, which net/http and
+// the ALPN negotiation read.
+func ownByClient(ctx context.Context, conn, tlsConn net.Conn) net.Conn {
 	owned := &clientOwnedConn{Conn: conn}
 	// The callback can run before AfterFunc returns: it must not reach
 	// release, set by the assignment.
 	owned.release = context.AfterFunc(ctx, func() { _ = owned.closeConn() })
-	if tlsConn, ok := conn.(tlsStateConn); ok {
+	if tlsConn, ok := tlsConn.(tlsStateConn); ok {
 		return clientOwnedTLSConn{clientOwnedConn: owned, tls: tlsConn}
 	}
 	return owned
 }
 
-// closeConn closes the connection once, as the transport would: a TLS
-// connection sends its close_notify.
+// closeConn closes the connection once, through its own Close, as the
+// transport would: a crypto/tls connection sends its close_notify, a uTLS one,
+// as Chrome, none.
 func (c *clientOwnedConn) closeConn() error {
 	c.closeOnce.Do(func() { c.closeErr = c.Conn.Close() })
 	return c.closeErr

@@ -35,14 +35,14 @@ func TestPostPacketReleasesAPayloadItDoesNotSend(t *testing.T) {
 		}
 	})
 	for _, tt := range []struct {
-		name        string
-		httpVersion string
-		url         string
-		closed      bool
+		name   string
+		h1     bool
+		url    string
+		closed bool
 	}{
-		{name: "HTTP/1.1 after Close", httpVersion: "1.1", url: "http://example.test/", closed: true},
-		{name: "HTTP/1.1 bad URL", httpVersion: "1.1", url: "http://example.test/\x7f"},
-		{name: "HTTP/2 bad URL", httpVersion: "2", url: "http://example.test/\x7f"},
+		{name: "HTTP/1.1 after Close", h1: true, url: "http://example.test/", closed: true},
+		{name: "HTTP/1.1 bad URL", h1: true, url: "http://example.test/\x7f"},
+		{name: "HTTP/2 bad URL", url: "http://example.test/\x7f"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -51,13 +51,15 @@ func TestPostPacketReleasesAPayloadItDoesNotSend(t *testing.T) {
 				ctx:             ctx,
 				cancel:          cancel,
 				client:          new(http.Client),
-				httpVersion:     tt.httpVersion,
 				transportConfig: &Config{},
 				uploadRawPool:   new(sync.Pool),
 				dialUploadConn: func(context.Context) (net.Conn, error) {
 					t.Error("the post dialed a socket")
 					return nil, net.ErrClosed
 				},
+			}
+			if !tt.h1 {
+				client.dialUploadConn = nil
 			}
 			if tt.closed {
 				if err := client.Close(); err != nil {
@@ -107,7 +109,7 @@ func TestHTTP11UploadSocketClosesOnce(t *testing.T) {
 		uploadRawPool:  new(sync.Pool),
 		dialUploadConn: func(context.Context) (net.Conn, error) { return socket, nil },
 	}
-	conn, err := client.dialPooledUploadConn(t.Context())
+	conn, err := client.dialPooledUploadConn(t.Context(), client.dialUploadConn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +287,7 @@ func TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce(t *testing.T) {
 			return socket, nil
 		},
 	}
-	conn, err := client.dialPooledUploadConn(t.Context())
+	conn, err := client.dialPooledUploadConn(t.Context(), client.dialUploadConn)
 	if err != nil {
 		t.Fatal(err)
 	}

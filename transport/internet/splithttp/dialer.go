@@ -19,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/signal/done"
@@ -115,8 +116,18 @@ func (d *dialer) pickHTTPClient(ctx context.Context, dest net.Destination, strea
 			xmuxConfig = &XmuxConfig{}
 		}
 
+		var h2Config *http.HTTP2Config
+		version := decideHTTPVersion(tls.ConfigFromStreamSettings(streamSettings), realityConfig)
+		if version == "2" || version == "auto" {
+			var err error
+			h2Config, err = transportConfig.parseH2Params()
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+
 		xmuxManager = NewXmuxManager(xmuxConfig, func() XmuxConn {
-			return createHTTPClient(d.ctx, dest, streamSettings)
+			return createHTTPClient(d.ctx, dest, streamSettings, h2Config)
 		})
 		d.xmux[key] = xmuxManager
 	}
@@ -135,16 +146,18 @@ func decideHTTPVersion(tlsConfig *tls.Config, realityConfig *reality.Config) str
 	if tlsConfig == nil {
 		return "1.1"
 	}
-	if len(tlsConfig.NextProtocol) != 1 {
-		return "2"
+	if len(tlsConfig.NextProtocol) == 1 {
+		switch tlsConfig.NextProtocol[0] {
+		case "h3":
+			return "3"
+		case "http/1.1":
+			if tls.GetFingerprint(tlsConfig.Fingerprint) == nil { // uTLS may offer h2 even when only HTTP/1.1 is configured.
+				return "1.1"
+			}
+		}
 	}
-	if tlsConfig.NextProtocol[0] == "http/1.1" {
-		return "1.1"
-	}
-	if tlsConfig.NextProtocol[0] == "h3" {
-		return "3"
-	}
-	return "2"
+
+	return "auto"
 }
 
 // handshakeTimeout bounds a client's TLS or REALITY handshake: one
@@ -152,7 +165,7 @@ func decideHTTPVersion(tlsConfig *tls.Config, realityConfig *reality.Config) str
 // dial.
 const handshakeTimeout = 10 * time.Second
 
-func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) DialerClient {
+func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, h2Config *http.HTTP2Config) DialerClient {
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
 
@@ -222,9 +235,60 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 		keepAlivePeriod = time.Duration(streamSettings.ProtocolSettings.(*Config).Xmux.HKeepAlivePeriod) * time.Second
 	}
 
+	client := &DefaultDialerClient{
+		ctx:             clientCtx,
+		cancel:          cancel,
+		transportConfig: transportConfig,
+		uploadRawPool:   &sync.Pool{},
+	}
+
+	governed := transportConfig.h2FlowOn()
+	browserProfile := realityConfig.UsesBrowserProfile()
+	// wrapH2 adds what an HTTP/2 connection of the client carries: the startup
+	// shaping of REALITY's browser profile and the h2Flow governor.
+	wrapH2 := func(conn net.Conn) net.Conn {
+		if browserProfile {
+			conn = &ackConn{Conn: conn, prefaceLeft: len(h2Preface)}
+		}
+		if governed {
+			flow := newFlowClientConn(conn)
+			flow.shapeStartup = browserProfile
+			conn = flow
+		}
+		return conn
+	}
+	// dial gives the transport its connections, each closing with the client
+	// (ownByClient). An HTTP/2 one is wrapped: under ALPN negotiation, one
+	// whose handshake picked h2.
+	dial := func(ctxInner context.Context) (net.Conn, error) {
+		conn, err := dialContext(ctxInner)
+		if err != nil {
+			return nil, err
+		}
+		wrapped := conn
+		if httpVersion == "2" || httpVersion == "auto" && negotiatedH2(conn) {
+			wrapped = wrapH2(conn)
+		}
+		return ownByClient(clientCtx, wrapped, conn), nil
+	}
+
+	httpConfig := http2.ClientConfig{
+		Dial:            dial,
+		HTTP2:           transportConfig.clientHTTP2Config(h2Config),
+		IdleConnTimeout: net.ConnIdleTimeout,
+		ReadIdleTimeout: max(keepAlivePeriod, 0),
+		// Keep-alives break chunked downloads with our custom dialer.
+		DisableHTTP1KeepAlives: true,
+	}
+
+	if keepAlivePeriod == 0 {
+		httpConfig.ReadIdleTimeout = net.ChromeH2KeepAlivePeriod
+	}
+
 	var transport http.RoundTripper
 
-	if httpVersion == "3" {
+	switch httpVersion {
+	case "3":
 		quicParams := streamSettings.QuicParams
 		if quicParams == nil {
 			quicParams = &internet.QuicParams{
@@ -297,66 +361,26 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 				return conn, nil
 			},
 		}
-	} else if httpVersion == "2" {
-		if keepAlivePeriod == 0 {
-			keepAlivePeriod = net.ChromeH2KeepAlivePeriod
+	case "2":
+		transport = httpConfig.NewHTTP2Transport()
+	case "auto":
+		transport = &http2.ALPNTransport{
+			ClientConfig:     httpConfig,
+			OnProtocolChange: func() { client.closed.Store(true) },
 		}
-		if keepAlivePeriod < 0 {
-			keepAlivePeriod = 0
-		}
-		governed := transportConfig.h2FlowOn()
-		browserProfile := realityConfig.UsesBrowserProfile()
-		h2 := newH2Transport(transportConfig.h2ReceiveConfig(false))
-		h2.DialTLSContext = func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
-			conn, err := dialContext(ctxInner)
-			if err != nil {
-				return conn, err
-			}
-			if browserProfile {
-				conn = &ackConn{Conn: conn, prefaceLeft: len(h2Preface)}
-			}
-			if !governed {
-				return ownByClient(clientCtx, conn), nil
-			}
-			client := newFlowClientConn(conn)
-			client.shapeStartup = browserProfile
-			return ownByClient(clientCtx, client), nil
-		}
-		h2.IdleConnTimeout = net.ConnIdleTimeout
-		h2.ReadIdleTimeout = keepAlivePeriod
-		transport = h2
-	} else {
-		httpDialContext := func(ctxInner context.Context, network string, addr string) (net.Conn, error) {
-			conn, err := dialContext(ctxInner)
-			if err != nil {
-				return nil, err
-			}
-			return ownByClient(clientCtx, conn), nil
-		}
-
-		transport = &http.Transport{
-			DialTLSContext:  httpDialContext,
-			DialContext:     httpDialContext,
-			IdleConnTimeout: net.ConnIdleTimeout,
-			// chunked transfer download with KeepAlives is buggy with
-			// http.Client and our custom dial context.
-			DisableKeepAlives: true,
-		}
+	default:
+		transport = httpConfig.NewHTTP1Transport()
+		client.dialUploadConn = dialContext
 	}
 
-	client := &DefaultDialerClient{
-		ctx:             clientCtx,
-		cancel:          cancel,
-		transportConfig: transportConfig,
-		client: &http.Client{
-			Transport: transport,
-		},
-		httpVersion:    httpVersion,
-		uploadRawPool:  &sync.Pool{},
-		dialUploadConn: dialContext,
-	}
-
+	client.client = &http.Client{Transport: transport}
 	return client
+}
+
+// negotiatedH2 reports whether the TLS handshake of conn picked HTTP/2.
+func negotiatedH2(conn net.Conn) bool {
+	state, ok := conn.(interface{ NegotiatedProtocol() string })
+	return ok && state.NegotiatedProtocol() == http2.NextProtoTLS
 }
 
 func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
