@@ -370,6 +370,10 @@ func NewProcessNameMatcher(names []string) *ProcessNameMatcher {
 	}
 }
 
+// processLookup finds the process behind a connection for the process rule;
+// a test replaces it to see the destination the rule asks for.
+var processLookup processFinder = net.FindProcess
+
 func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
 	if len(ctx.GetSourceIPs()) == 0 {
 		return false
@@ -389,7 +393,7 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
 	}
 
 	dstIP, dstPort := originalIPTarget(ctx)
-	pid, name, absPath, err := net.FindProcess(network, srcIP, srcPort, dstIP, dstPort)
+	pid, name, absPath, err := processLookup(network, srcIP, srcPort, dstIP, dstPort)
 	if err != nil {
 		if err != net.ErrNotLocal {
 			errors.LogError(context.Background(), "Unables to find local process name: ", err)

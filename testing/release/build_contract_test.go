@@ -3,6 +3,7 @@ package release
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"go/scanner"
 	"go/token"
 	"os"
@@ -47,6 +48,9 @@ func TestReleaseBuildsUseGo1275(t *testing.T) {
 	if module.Toolchain != "" {
 		t.Errorf("go.mod names toolchain %s, want only its go version", module.Toolchain)
 	}
+	for _, found := range goStringsNaming(t, root, "GOTOOLCHAIN") {
+		t.Errorf("%s sets GOTOOLCHAIN for a child go command", found)
+	}
 	for _, path := range buildFiles(t, root) {
 		lines := strings.Split(string(readFile(t, filepath.Join(root, filepath.FromSlash(path)))), "\n")
 		for i, line := range lines {
@@ -72,6 +76,15 @@ type workflowJob struct {
 	runsGo, setsUpGoFromMod bool
 }
 
+// An active setup-go step, not a comment, and a go-version-file that is
+// go.mod itself, not another file that ends with it.
+var (
+	jobKey           = regexp.MustCompile(`^  ([A-Za-z0-9_-]+):\s*$`)
+	stepStart        = regexp.MustCompile(`^\s*- `)
+	setupGoStep      = regexp.MustCompile(`^\s*(- )?uses:\s*actions/setup-go@`)
+	goVersionFromMod = regexp.MustCompile(`^\s*go-version-file:\s*['"]?go\.mod['"]?\s*(#.*)?$`)
+)
+
 var goCommand = regexp.MustCompile(`\bgo (build|test|vet|run|mod|list|install|generate)\b`)
 
 // workflowJobs splits a workflow's jobs section by its two-space job keys.
@@ -86,7 +99,7 @@ func workflowJobs(lines []string) []workflowJob {
 		if !inJobs {
 			continue
 		}
-		if match := regexp.MustCompile(`^  ([A-Za-z0-9_-]+):\s*$`).FindStringSubmatch(line); match != nil {
+		if match := jobKey.FindStringSubmatch(line); match != nil {
 			jobs = append(jobs, workflowJob{name: match[1]})
 			continue
 		}
@@ -97,9 +110,13 @@ func workflowJobs(lines []string) []workflowJob {
 		if goCommand.MatchString(line) {
 			job.runsGo = true
 		}
-		if strings.Contains(line, "uses: actions/setup-go") {
-			for _, next := range lines[i+1 : min(i+6, len(lines))] {
-				if strings.Contains(next, "go-version-file: go.mod") {
+		if setupGoStep.MatchString(line) {
+			// The step's own keys, up to the next step or job.
+			for _, next := range lines[i+1:] {
+				if stepStart.MatchString(next) || jobKey.MatchString(next) {
+					break
+				}
+				if goVersionFromMod.MatchString(next) {
 					job.setsUpGoFromMod = true
 				}
 			}
@@ -158,12 +175,24 @@ func TestShippedBuildsUseOneHTTP2Stack(t *testing.T) {
 			}
 		}
 	}
+	for _, found := range goStringsNaming(t, root, "http2legacy") {
+		t.Errorf("%s names the http2legacy tag in a string", found)
+	}
+}
+
+// goStringsNaming returns, as path:line: literal, the string literals of the
+// tracked Go sources outside third_party and the fixtures that contain word:
+// the process tests pass flags and environment to the go build of the Xray
+// binary they run in such strings.
+func goStringsNaming(t *testing.T, root, word string) []string {
+	t.Helper()
+	var found []string
 	for _, path := range trackedFiles(t, root) {
 		if !strings.HasSuffix(path, ".go") || strings.HasPrefix(path, "third_party/") || stringFixtureFiles[path] {
 			continue
 		}
 		content := readFile(t, filepath.Join(root, filepath.FromSlash(path)))
-		if !bytes.Contains(content, []byte("http2legacy")) {
+		if !bytes.Contains(content, []byte(word)) {
 			continue
 		}
 		var source scanner.Scanner
@@ -175,11 +204,12 @@ func TestShippedBuildsUseOneHTTP2Stack(t *testing.T) {
 			if kind == token.EOF {
 				break
 			}
-			if kind == token.STRING && strings.Contains(literal, "http2legacy") {
-				t.Errorf("%s:%d names the http2legacy tag in a string: %s", path, files.Position(position).Line, literal)
+			if kind == token.STRING && strings.Contains(literal, word) {
+				found = append(found, fmt.Sprintf("%s:%d: %s", path, files.Position(position).Line, literal))
 			}
 		}
 	}
+	return found
 }
 
 // stringFixtureFiles hold the tag's name as test data, not as a flag.

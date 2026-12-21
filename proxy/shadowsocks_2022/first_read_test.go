@@ -65,21 +65,35 @@ func TestClientFirstReadEndsTheRequest(t *testing.T) {
 			if _, err := first.WriteString(want); err != nil {
 				t.Fatal(err)
 			}
-			defer first.Release()
+			// first and tail belong to Process once it reads them; the test
+			// releases only a buffer it never hands over.
 			r := &firstReadInput{mb: buf.MultiBuffer{first}, err: io.EOF}
 			if tc == "empty-slice" {
 				r.mb = nil
+				first.Release()
 			}
 			if tc == "reset" {
 				r.err = fmt.Errorf("reset on input")
 			}
 			tail := buf.New()
-			defer tail.Release()
 			if tc == "trailing" {
 				r.mb = append(r.mb, tail)
+			} else {
+				defer tail.Release()
 			}
 			done := make(chan error, 1)
-			go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a}) }()
+			finished := make(chan struct{})
+			go func() {
+				done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a})
+				close(finished)
+			}()
+			// Also on a failed check, Process ends before the test returns:
+			// it may still own the buffers it read.
+			defer func() {
+				a.Close()
+				b.Close()
+				<-finished
+			}()
 			salt := make([]byte, m.KeySaltLength)
 			fixed := make([]byte, RequestHeaderFixedChunkLength+AEADTagSize)
 			if _, err := io.ReadFull(b, salt); err != nil {
@@ -147,10 +161,21 @@ func TestClientSendsALongFirstPayload(t *testing.T) {
 			if _, err := first.WriteString(want); err != nil {
 				t.Fatal(err)
 			}
-			defer first.Release()
+			// first belongs to Process once it reads it.
 			r := &firstReadInput{mb: buf.MultiBuffer{first}, err: io.EOF}
 			done := make(chan error, 1)
-			go func() { done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a}) }()
+			finished := make(chan struct{})
+			go func() {
+				done <- client.Process(ctx, &buf.Link{Reader: r, Writer: buf.Discard}, connDialer{a})
+				close(finished)
+			}()
+			// Also on a failed check, Process ends before the test returns:
+			// it may still own the buffers it read.
+			defer func() {
+				a.Close()
+				b.Close()
+				<-finished
+			}()
 			salt := make([]byte, m.KeySaltLength)
 			fixed := make([]byte, RequestHeaderFixedChunkLength+AEADTagSize)
 			if _, err := io.ReadFull(b, salt); err != nil {
