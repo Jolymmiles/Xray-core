@@ -21,7 +21,6 @@ import (
 	"github.com/xtls/xray-core/proxy/wireguard"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/testing/servers/udp"
-	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -125,7 +124,10 @@ func wireGuardVersionSkewConfigs(destination net.Destination, hostIP netip.Addr,
 			ProxySettings:    serial.ToTypedMessage(&dokodemo.Config{RewriteAddress: net.NewIPOrDomain(destination.Address), RewritePort: uint32(destination.Port), AllowedNetworks: []net.Network{net.Network_TCP}}),
 		}},
 		Outbound: []*core.OutboundHandlerConfig{{
-			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{ProtocolName: "udp"}}),
+			// The default sender, as TestWireguard: b813aa5f removed the internal "udp"
+			// transport, which no JSON config produced, and the outbound dials UDP
+			// through any sender.
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{}),
 			// The gVisor stack keeps replies from this host's own address out of
 			// kernel martian filtering; see TestWireguard. The client's stack does
 			// not change the WireGuard wire format, and TestWireguardKernelTun

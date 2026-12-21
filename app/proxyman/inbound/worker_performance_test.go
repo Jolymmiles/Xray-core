@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	stdnet "net"
+	"runtime/debug"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,6 +182,11 @@ func BenchmarkTCPWorkerWithChildCancelContext(b *testing.B) {
 }
 
 func TestTCPWorkerAcceptedConnectionAllocationBudget(t *testing.T) {
+	if checkptrInstrumented() {
+		// The instrumentation allocates for context.AfterFunc's registration:
+		// 26 here against 10 in a plain build, which the test tiers check.
+		t.Skip("checkptr instrumentation changes allocation counts")
+	}
 	proxy := &benchmarkInbound{processed: make(chan struct{}, 1)}
 	worker := testWorker(net.Network_TCP, net.LocalHostIP, proxy, nil)
 	connection := new(inertConnection)
@@ -205,4 +212,17 @@ func TestTCPWorkerClosesContextDoneAfterProcessReturns(t *testing.T) {
 	default:
 		t.Fatal("context Done remains open after connection processing")
 	}
+}
+
+func checkptrInstrumented() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-gcflags" && strings.Contains(setting.Value, "checkptr") {
+			return true
+		}
+	}
+	return false
 }

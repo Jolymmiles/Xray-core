@@ -637,12 +637,32 @@ func TestVMessKCPLarge(t *testing.T) {
 
 func TestVMessGCMMux(t *testing.T) {
 	t.Parallel()
+	const waves, waveConns = 4, 3
+	targetClosed := make(chan struct{}, 1+waves*waveConns)
 	tcpServer := tcp.Server{
 		MsgProcessor: xor,
+		ConnClosed:   targetClosed,
 	}
 	dest, err := tcpServer.Start()
 	common.Must(err)
 	defer tcpServer.Close()
+	// The client frees a session's slot when it reads its connection's EOF,
+	// after the test's connection has returned, and only then sends the END
+	// that ends the target's connection. A wave that started earlier could
+	// find the previous wave's slots taken and open a second carrier; it
+	// starts once the target closed the previous connections.
+	waitForTargetCloses := func(n int) {
+		t.Helper()
+		deadline := time.NewTimer(10 * time.Second)
+		defer deadline.Stop()
+		for closed := range n {
+			select {
+			case <-targetClosed:
+			case <-deadline.C:
+				t.Fatalf("the target closed %d of %d connections the client ended", closed, n)
+			}
+		}
+	}
 
 	userID := protocol.NewID(uuid.New())
 	serverPort := pickPort(t)
@@ -729,14 +749,16 @@ func TestVMessGCMMux(t *testing.T) {
 	if err := testTCPConn(clientPort, 10240, 10*time.Second)(); err != nil {
 		t.Fatal(err)
 	}
-	for range 4 {
+	waitForTargetCloses(1)
+	for range waves {
 		var errg errgroup.Group
-		for range 3 {
+		for range waveConns {
 			errg.Go(testTCPConn(clientPort, 10240, time.Second*20))
 		}
 		if err := errg.Wait(); err != nil {
 			t.Fatal(err)
 		}
+		waitForTargetCloses(waveConns)
 	}
 	if got := carriers.Load(); got != 1 {
 		t.Errorf("connections used %d physical carriers, want 1", got)

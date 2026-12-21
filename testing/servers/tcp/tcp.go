@@ -18,7 +18,10 @@ type Server struct {
 	ShouldClose  bool
 	SendFirst    []byte
 	Listen       net.Address
-	listener     net.Listener
+	// ConnClosed, when set, receives a value after each connection the server
+	// closes. Give it room for every connection: the send blocks.
+	ConnClosed chan<- struct{}
+	listener   net.Listener
 }
 
 func (server *Server) Start() (net.Destination, error) {
@@ -102,6 +105,9 @@ func (server *Server) handleConnection(conn net.Conn) {
 	}
 
 	conn.Close()
+	if server.ConnClosed != nil {
+		server.ConnClosed <- struct{}{}
+	}
 }
 
 func (server *Server) Close() error {
