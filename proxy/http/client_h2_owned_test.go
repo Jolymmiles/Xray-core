@@ -191,3 +191,71 @@ func TestHTTPClientClosesASocketOfAnUnsupportedProtocol(t *testing.T) {
 		t.Fatal("the socket stayed open after its protocol was refused")
 	}
 }
+
+// The last tunnel can end before pruning (stop its timer) or afterwards
+// (do not start another timer on a connection the client no longer owns).
+func TestHTTP2PruningStopsIdleClose(t *testing.T) {
+	for _, order := range []string{"idle-first", "peer-first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+				case <-ctx.Done():
+				}
+			}))
+			proxy.EnableHTTP2 = true
+			proxy.StartTLS()
+			defer proxy.Close()
+			defer proxy.CloseClientConnections()
+			dialer := &recordingProxyDialer{address: proxy.Listener.Addr().String(), protocols: []string{"h2"}}
+			defer dialer.closeAll()
+			client := &Client{parent: &proxyman.Handler{Transport: dialer}}
+			defer client.Close()
+			first, err := openTunnel(ctx, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.Close()
+			old := client.cachedH2
+			if order == "idle-first" {
+				if err := first.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			proxy.CloseClientConnections()
+			select {
+			case <-dialer.dialed()[0].closed:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if !old.h2Conn.State().Closed {
+				t.Fatal("peer close did not reach the client")
+			}
+			second, err := openTunnel(ctx, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer second.Close()
+			if len(client.ownedH2) != 1 || client.cachedH2 == old {
+				t.Fatal("closed connection was not pruned")
+			}
+			if order == "peer-first" {
+				if err := first.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := client.Close(); err != nil {
+				t.Fatal(err)
+			}
+			client.cachedH2Mu.Lock()
+			defer client.cachedH2Mu.Unlock()
+			if old.idle != nil && old.idle.Stop() {
+				t.Fatalf("active %v timer after pruning and shutdown", http2IdleConnTimeout)
+			}
+		})
+	}
+}

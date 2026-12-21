@@ -462,20 +462,24 @@ func TestHTTP2IdleCloseSparesAConnectionWithATunnel(t *testing.T) {
 	saved := http2IdleConnTimeout
 	http2IdleConnTimeout = time.Hour
 	defer func() { http2IdleConnTimeout = saved }()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-ctx.Done():
+		}
 	}))
 	proxy.EnableHTTP2 = true
 	proxy.StartTLS()
 	defer proxy.Close()
+	defer proxy.CloseClientConnections()
+	defer cancel()
 	dialer := &recordingProxyDialer{address: proxy.Listener.Addr().String(), protocols: []string{"h2"}}
 	defer dialer.closeAll()
 	client := &Client{parent: &proxyman.Handler{Transport: dialer}}
 	defer client.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
 
 	first, err := openTunnel(ctx, client)
 	if err != nil {
@@ -503,6 +507,11 @@ func TestHTTP2IdleCloseSparesAConnectionWithATunnel(t *testing.T) {
 	}
 	if err := second.Close(); err != nil {
 		t.Fatal(err)
+	}
+	// With no live tunnel, only the generation protects this idle spell.
+	client.closeIdle(conn, idleSpell)
+	if err := conn.h2Conn.Ping(ctx); err != nil {
+		t.Fatalf("a stale callback ended the next idle spell: %v", err)
 	}
 	client.cachedH2Mu.Lock()
 	current = conn.idleGen

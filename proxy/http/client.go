@@ -71,6 +71,15 @@ type h2Conn struct {
 	closed  bool
 }
 
+// markClosed runs under cachedH2Mu. Stop an existing timer and prevent a
+// tunnel released after pruning or shutdown from starting another one.
+func (conn *h2Conn) markClosed() {
+	conn.closed = true
+	if conn.idle != nil {
+		conn.idle.Stop()
+	}
+}
+
 // Close implements common.Closable.
 func (c *Client) Close() error {
 	c.cachedH2Mu.Lock()
@@ -79,10 +88,7 @@ func (c *Client) Close() error {
 	c.ownedH2 = nil
 	c.cachedH2 = nil
 	for _, conn := range owned {
-		conn.closed = true
-		if conn.idle != nil {
-			conn.idle.Stop()
-		}
+		conn.markClosed()
 	}
 	setup := c.setup
 	c.setup = nil
@@ -137,7 +143,11 @@ func (c *Client) own(conn *h2Conn) bool {
 	}
 	delete(c.setup, conn.rawConn)
 	c.ownedH2 = slices.DeleteFunc(c.ownedH2, func(owned *h2Conn) bool {
-		return owned.closed || owned.h2Conn.State().Closed
+		if !owned.closed && !owned.h2Conn.State().Closed {
+			return false
+		}
+		owned.markClosed()
+		return true
 	})
 	conn.tunnels = 1
 	c.ownedH2 = append(c.ownedH2, conn)
