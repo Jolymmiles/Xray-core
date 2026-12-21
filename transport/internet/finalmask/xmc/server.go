@@ -858,11 +858,24 @@ func (c *serverConn) SetWriteDeadline(t time.Time) error {
 // CloseWrite forwards half-close to the underlying connection. Masked server
 // connections feed downstream REALITY handshakes, whose type assertion
 // (reality.CloseWriteConn) requires this hook to survive mask wrapping.
+//
+// After login, Write queues proxy data for the next game tick, so the
+// half-close first writes what is queued, as Close flushes it: REALITY
+// writes its last record and then half-closes, and the FIN must follow
+// those bytes (docs/FORK.md).
 func (c *serverConn) CloseWrite() error {
-	if closeWriter, ok := c.c.(interface{ CloseWrite() error }); ok {
+	closeWriter, ok := c.c.(interface{ CloseWrite() error })
+	if !ok {
+		return nil
+	}
+	c.lifecycleMu.Lock()
+	packet := c.packet
+	c.lifecycleMu.Unlock()
+	if packet == nil {
 		return closeWriter.CloseWrite()
 	}
-	return nil
+	_ = c.c.SetWriteDeadline(time.Now().Add(time.Second))
+	return packet.CloseWrite(closeWriter.CloseWrite)
 }
 
 func wrapConnServer(c net.Conn, protocol protocolVersion, profiles []loginProfile, password string, rsaPrivateKeyDER []byte, rsaPublicKey []byte, paddingSchedule []paddingTurn, yggdrasil *yggdrasilVerifier, yggdrasilAllow map[UUID]string, dataChannel, paddingChannel string) (*serverConn, error) {
