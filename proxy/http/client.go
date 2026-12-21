@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	goerrors "errors"
 	"io"
+	stdnet "net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"text/template"
 	"time"
@@ -38,25 +41,170 @@ type Client struct {
 
 	cachedH2Mu sync.Mutex
 	cachedH2   *h2Conn
-	closed     bool
+	// ownedH2 holds each HTTP/2 connection this client dialed and has not
+	// seen closed. A concurrent dial or a full cached connection replaces
+	// cachedH2; Close must still reach the connection it replaced.
+	ownedH2 []*h2Conn
+	// setup holds the socket of each dial before its tunnel is up: its TLS
+	// handshake, HTTP/2 preface or HTTP/1.1 CONNECT. Close closes them.
+	setup  map[net.Conn]struct{}
+	closed bool
 }
 
+// http2IdleConnTimeout closes an HTTP/2 proxy connection that has had no
+// tunnel for that long, as the XHTTP client's connections close.
+var http2IdleConnTimeout = net.ConnIdleTimeout
+
+// h2Conn is an HTTP/2 connection to the proxy. The client counts its tunnels
+// and closes it once it has had none for http2IdleConnTimeout, not net/http:
+// its RoundTrip stops the connection's idle timer, then refuses a connection
+// idle past the timeout without starting the timer again.
 type h2Conn struct {
 	rawConn net.Conn
 	h2Conn  *http2.ClientConn
+
+	// Under the client's cachedH2Mu. tunnels counts a CONNECT in flight too;
+	// idleGen tells the idle close of the latest idle spell from an older one.
+	tunnels int
+	idle    *time.Timer
+	idleGen uint64
+	closed  bool
 }
 
 // Close implements common.Closable.
 func (c *Client) Close() error {
 	c.cachedH2Mu.Lock()
 	c.closed = true
-	cached := c.cachedH2
+	owned := c.ownedH2
+	c.ownedH2 = nil
 	c.cachedH2 = nil
-	c.cachedH2Mu.Unlock()
-	if cached != nil {
-		return cached.h2Conn.Close()
+	for _, conn := range owned {
+		conn.closed = true
+		if conn.idle != nil {
+			conn.idle.Stop()
+		}
 	}
-	return nil
+	setup := c.setup
+	c.setup = nil
+	c.cachedH2Mu.Unlock()
+	var errs []error
+	for _, conn := range owned {
+		if err := conn.h2Conn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for conn := range setup {
+		// The dial may have closed it on an error of its own.
+		if err := conn.Close(); err != nil && !goerrors.Is(err, stdnet.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Combine(errs...)
+}
+
+// beginSetup records the socket of a dial until its tunnel is up, for Close.
+// It refuses one once Close has run.
+func (c *Client) beginSetup(conn net.Conn) bool {
+	c.cachedH2Mu.Lock()
+	defer c.cachedH2Mu.Unlock()
+	if c.closed {
+		return false
+	}
+	if c.setup == nil {
+		c.setup = make(map[net.Conn]struct{})
+	}
+	c.setup[conn] = struct{}{}
+	return true
+}
+
+// endSetup hands the socket of a dial from Close to its tunnel or its caller.
+// It reports false if Close has taken the socket first: Close closes it.
+func (c *Client) endSetup(conn net.Conn) bool {
+	c.cachedH2Mu.Lock()
+	defer c.cachedH2Mu.Unlock()
+	_, ok := c.setup[conn]
+	delete(c.setup, conn)
+	return ok
+}
+
+// own records a connection the client dialed, with the tunnel of its first
+// CONNECT, for Close in place of its socket. It refuses one once Close has run.
+func (c *Client) own(conn *h2Conn) bool {
+	c.cachedH2Mu.Lock()
+	defer c.cachedH2Mu.Unlock()
+	if c.closed {
+		return false
+	}
+	delete(c.setup, conn.rawConn)
+	c.ownedH2 = slices.DeleteFunc(c.ownedH2, func(owned *h2Conn) bool {
+		return owned.closed || owned.h2Conn.State().Closed
+	})
+	conn.tunnels = 1
+	c.ownedH2 = append(c.ownedH2, conn)
+	return true
+}
+
+// disown forgets a connection that its caller closes.
+func (c *Client) disown(conn *h2Conn) {
+	c.cachedH2Mu.Lock()
+	defer c.cachedH2Mu.Unlock()
+	conn.closed = true
+	c.ownedH2 = slices.DeleteFunc(c.ownedH2, func(owned *h2Conn) bool {
+		return owned == conn
+	})
+}
+
+// acquireCached counts a tunnel on the cached connection if it can take a
+// stream. From then on the idle close leaves the connection alone until
+// releaseTunnel.
+func (c *Client) acquireCached() *h2Conn {
+	c.cachedH2Mu.Lock()
+	defer c.cachedH2Mu.Unlock()
+	conn := c.cachedH2
+	if conn == nil || conn.closed || !conn.h2Conn.CanTakeNewRequest() {
+		return nil
+	}
+	conn.tunnels++
+	conn.idleGen++
+	if conn.idle != nil {
+		conn.idle.Stop()
+	}
+	return conn
+}
+
+// releaseTunnel ends a tunnel on conn. The last one starts its idle close.
+func (c *Client) releaseTunnel(conn *h2Conn) {
+	c.cachedH2Mu.Lock()
+	defer c.cachedH2Mu.Unlock()
+	conn.tunnels--
+	if conn.tunnels > 0 || conn.closed {
+		return
+	}
+	conn.idleGen++
+	gen := conn.idleGen
+	if conn.idle != nil {
+		conn.idle.Stop()
+	}
+	conn.idle = time.AfterFunc(http2IdleConnTimeout, func() { c.closeIdle(conn, gen) })
+}
+
+// closeIdle closes conn if it has had no tunnel since the idle spell gen
+// began: a later tunnel or idle spell makes gen stale.
+func (c *Client) closeIdle(conn *h2Conn, gen uint64) {
+	c.cachedH2Mu.Lock()
+	if conn.closed || conn.tunnels > 0 || conn.idleGen != gen {
+		c.cachedH2Mu.Unlock()
+		return
+	}
+	conn.closed = true
+	if c.cachedH2 == conn {
+		c.cachedH2 = nil
+	}
+	c.ownedH2 = slices.DeleteFunc(c.ownedH2, func(owned *h2Conn) bool {
+		return owned == conn
+	})
+	c.cachedH2Mu.Unlock()
+	_ = conn.h2Conn.Close()
 }
 
 // NewClient create a new http client based on the given config.
@@ -294,7 +442,9 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		return rawConn, nil
 	}
 
-	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn) (net.Conn, error) {
+	// connectHTTP2 opens a tunnel on h2clientConn. The tunnel calls release once
+	// it closes; on an error the caller releases.
+	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, release func()) (net.Conn, error) {
 		pr, pw := io.Pipe()
 		req.Body = pr
 
@@ -315,32 +465,30 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		}
 
 		wg.Wait()
+		// rawConn may carry other tunnels: a failure ends this stream only.
+		// The caller closes a connection it dialed for this request.
 		if pErr != nil {
-			rawConn.Close()
+			_ = pw.Close()
+			_ = resp.Body.Close()
 			return nil, pErr
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			rawConn.Close()
+			_ = pw.Close()
+			_ = resp.Body.Close()
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
-		return newHTTP2Conn(rawConn, pw, resp.Body), nil
+		return newHTTP2Conn(rawConn, pw, resp.Body, release), nil
 	}
 
-	c.cachedH2Mu.Lock()
-	cachedConn := c.cachedH2
-	c.cachedH2Mu.Unlock()
-
-	if cachedConn != nil {
-		rc, cc := cachedConn.rawConn, cachedConn.h2Conn
-		if cc.CanTakeNewRequest() {
-			proxyConn, err := connectHTTP2(rc, cc)
-			if err != nil {
-				return nil, err
-			}
-
-			return proxyConn, nil
+	if cached := c.acquireCached(); cached != nil {
+		release := func() { c.releaseTunnel(cached) }
+		proxyConn, err := connectHTTP2(cached.rawConn, cached.h2Conn, release)
+		if err != nil {
+			release()
+			return nil, err
 		}
+		return proxyConn, nil
 	}
 
 	rawConn, err := c.parent.Transport.Dial(ctx, dest)
@@ -348,6 +496,11 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		return nil, err
 	}
 	rawConn = c.parent.WrapStatConn(rawConn)
+	if !c.beginSetup(rawConn) {
+		rawConn.Close()
+		return nil, context.Canceled
+	}
+	defer c.endSetup(rawConn)
 
 	iConn := stat.TryUnwrapStatsConn(rawConn)
 
@@ -368,47 +521,78 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 
 	switch nextProto {
 	case "", "http/1.1":
-		return connectHTTP1(rawConn)
+		tunnel, err := connectHTTP1(rawConn)
+		if err != nil {
+			return nil, err
+		}
+		if !c.endSetup(rawConn) {
+			// Close took the socket before the tunnel did, and closes it.
+			return nil, context.Canceled
+		}
+		return tunnel, nil
 	case "h2":
+		// No IdleConnTimeout: the client closes an idle connection itself.
 		t := http2.Transport{}
+		// NewClientConn writes the preface with no context.
+		stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
 		h2clientConn, err := t.NewClientConn(rawConn)
+		preface := stop()
 		if err != nil {
 			rawConn.Close()
 			return nil, err
 		}
+		if !preface {
+			// The caller gave up and the socket is closed.
+			_ = h2clientConn.Close()
+			return nil, context.Cause(ctx)
+		}
+		// The client owns the connection from its first CONNECT, so Close
+		// ends a CONNECT the proxy holds; the cache gets it once the proxy
+		// has accepted a tunnel.
+		owned := &h2Conn{
+			rawConn: rawConn,
+			h2Conn:  h2clientConn,
+		}
+		if !c.own(owned) {
+			_ = h2clientConn.Close()
+			return nil, context.Canceled
+		}
 
-		proxyConn, err := connectHTTP2(rawConn, h2clientConn)
+		proxyConn, err := connectHTTP2(rawConn, h2clientConn, func() { c.releaseTunnel(owned) })
 		if err != nil {
+			c.disown(owned)
 			rawConn.Close()
 			return nil, err
 		}
 
 		c.cachedH2Mu.Lock()
 		if c.closed {
+			// Close has closed the connection under the tunnel.
 			c.cachedH2Mu.Unlock()
-			_ = h2clientConn.Close()
+			_ = proxyConn.Close()
 			return nil, context.Canceled
 		}
-		c.cachedH2 = &h2Conn{
-			rawConn: rawConn,
-			h2Conn:  h2clientConn,
-		}
+		c.cachedH2 = owned
 		c.cachedH2Mu.Unlock()
 
-		return proxyConn, err
+		return proxyConn, nil
 	default:
+		rawConn.Close()
 		return nil, errors.New("negotiated unsupported application layer protocol: " + nextProto)
 	}
 }
 
-func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser) net.Conn {
-	return &http2Conn{Conn: c, in: pipedReqBody, out: respBody}
+func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser, release func()) net.Conn {
+	return &http2Conn{Conn: c, in: pipedReqBody, out: respBody, release: release}
 }
 
 type http2Conn struct {
 	net.Conn
 	in  *io.PipeWriter
 	out io.ReadCloser
+	// release ends the tunnel's count on its connection, once.
+	release     func()
+	releaseOnce sync.Once
 }
 
 func (h *http2Conn) Read(p []byte) (n int, err error) {
@@ -425,7 +609,9 @@ func (h *http2Conn) CloseWrite() error {
 
 func (h *http2Conn) Close() error {
 	h.in.Close()
-	return h.out.Close()
+	err := h.out.Close()
+	h.releaseOnce.Do(h.release)
+	return err
 }
 
 // earlyDataConn returns the bytes read ahead together with the CONNECT response before reading from Conn.
