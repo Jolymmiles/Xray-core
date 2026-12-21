@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -222,12 +223,11 @@ func (r *onePerRead) ReadMultiBuffer() (MultiBuffer, error) {
 // gatedReader returns its batch once gate is closed, then the batch after.
 type gatedReader struct {
 	gate  chan struct{}
-	reads int
+	reads atomic.Int32
 }
 
 func (r *gatedReader) ReadMultiBuffer() (MultiBuffer, error) {
-	r.reads++
-	if r.reads == 1 {
+	if r.reads.Add(1) == 1 {
 		<-r.gate
 		b := New()
 		b.WriteString("pending")
@@ -260,9 +260,42 @@ func TestTimeoutWrapperEndsTheReadsAfterAbandon(t *testing.T) {
 	}
 	mb, err := wrapper.ReadMultiBuffer()
 	ReleaseMulti(mb)
-	if err == nil || source.reads != 1 {
-		t.Fatalf("a read after Abandon: %v after %d source reads, want the end without reading", err, source.reads)
+	if err == nil || source.reads.Load() != 1 {
+		t.Fatalf("a read after Abandon: %v after %d source reads, want the end without reading", err, source.reads.Load())
 	}
+}
+
+// Every read that starts after Abandon while the abandoned read still waits
+// on its source ends at once with the end of the input: a timed one does not
+// time out as if it could retry, and an untimed one does not wait for the
+// source (docs/FORK.md).
+func TestTimeoutWrapperReadsStartedAfterAbandonEndAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := &gatedReader{gate: make(chan struct{})}
+		defer close(source.gate)
+		wrapper := &TimeoutWrapperReader{Reader: source}
+		if _, err := wrapper.ReadMultiBufferTimeout(time.Millisecond); err != ErrReadTimeout {
+			t.Fatalf("first read: %v, want a timeout", err)
+		}
+		wrapper.Abandon()
+		if _, err := wrapper.ReadMultiBufferTimeout(time.Hour); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("a timed read after Abandon: %v, want the end", err)
+		}
+		ended := make(chan error, 1)
+		go func() {
+			_, err := wrapper.ReadMultiBuffer()
+			ended <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-ended:
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("a read after Abandon: %v, want the end", err)
+			}
+		default:
+			t.Fatal("a read after Abandon waits on the abandoned source")
+		}
+	})
 }
 
 // common.Interrupt abandons a wrapper that sits on a link without a sniff
