@@ -426,6 +426,7 @@ func (l *TCPListener) Accept() (net.Conn, error) {
 	}
 
 	source := conn
+	var accepted net.Conn
 	for i := range l.tcpMasks {
 		var newConn net.Conn
 		newConn, err = l.tcpMasks[i].WrapConnServer(conn)
@@ -433,9 +434,36 @@ func (l *TCPListener) Accept() (net.Conn, error) {
 			_ = conn.Close()
 			return nil, err
 		}
+		if acceptsProxyProtocol(l.tcpMasks[i]) {
+			accepted = newConn
+		}
 		conn = newConn
 	}
+	if accepted != nil {
+		// The PROXY header's source reaches the outermost connection, also
+		// through the masks wrapped around the one that read it.
+		source = net.PreservePhysicalPeer(source, accepted)
+	}
 	return net.PreservePhysicalPeer(source, conn), nil
+}
+
+// AcceptsProxyProtocol reports whether a TCP mask of fm reads a PROXY header
+// on the connections it accepts.
+func (fm *FinalMask) AcceptsProxyProtocol() bool {
+	if fm == nil {
+		return false
+	}
+	for _, mask := range fm.tcpMasks {
+		if acceptsProxyProtocol(mask) {
+			return true
+		}
+	}
+	return false
+}
+
+func acceptsProxyProtocol(mask TCPMask) bool {
+	m, ok := mask.(interface{ AcceptsProxyProtocol() bool })
+	return ok && m.AcceptsProxyProtocol()
 }
 
 type TcpMaskConn interface {

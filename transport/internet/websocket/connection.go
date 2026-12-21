@@ -97,7 +97,6 @@ func (c *connection) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (c *connection) Close() error {
-	common.CloseIfExists(c.keepalive)
 	var errs []interface{}
 	if err := c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second*5)); err != nil {
 		errs = append(errs, err)
@@ -105,6 +104,10 @@ func (c *connection) Close() error {
 	if err := c.conn.Close(); err != nil {
 		errs = append(errs, err)
 	}
+	// The heartbeat stops only after the socket closes: task.Periodic.Close
+	// joins a ping in progress, and a ping held by a peer that stopped
+	// reading ends only when the socket closes (docs/FORK.md).
+	common.CloseIfExists(c.keepalive)
 	if len(errs) > 0 {
 		return errors.New("failed to close connection").Base(errors.New(serial.Concat(errs...)))
 	}

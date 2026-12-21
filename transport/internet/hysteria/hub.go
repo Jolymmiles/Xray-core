@@ -70,6 +70,17 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 			h.user = user
 
 			conn := h.conn
+			if user != nil {
+				// The connection is authenticated once, so a removal of
+				// its user closes it (docs/FORK.md). The registration ends
+				// with the connection.
+				if a, isAccount := user.Account.(*account.MemoryAccount); isAccount && a.Ctx != nil {
+					stop := context.AfterFunc(a.Ctx, func() {
+						_ = conn.CloseWithError(0, "")
+					})
+					context.AfterFunc(conn.Context(), func() { stop() })
+				}
+			}
 			quicParams := h.quicParams
 			switch quicParams.Congestion {
 			case "reno":
@@ -122,8 +133,18 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if err != nil || !h.auth {
+	// AuthHTTP sets both under the lock, in a handler of another stream.
+	h.Lock()
+	authenticated, user := h.auth, h.user
+	h.Unlock()
+	if err != nil || !authenticated {
 		return false, nil
+	}
+	if userRemoved(user) {
+		// The removal closes the connection; until then it opens nothing.
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		return true, nil
 	}
 
 	switch ft {
@@ -138,13 +159,23 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			remote:       h.conn.RemoteAddr(),
 			physicalPeer: h.conn.RemoteAddr(),
 
-			user: h.user,
+			user: user,
 			lock: make(chan struct{}, 1),
 		})
 		return true, nil
 	default:
 		return false, nil
 	}
+}
+
+// userRemoved reports whether user was removed after it authenticated the
+// connection: RemoveUser cancels its account's context.
+func userRemoved(user *protocol.MemoryUser) bool {
+	if user == nil {
+		return false
+	}
+	a, ok := user.Account.(*account.MemoryAccount)
+	return ok && a.Ctx != nil && a.Ctx.Err() != nil
 }
 
 var readStatelessResetKey = func(key []byte) error {

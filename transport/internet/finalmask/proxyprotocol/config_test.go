@@ -55,9 +55,11 @@ func TestClientHeader(t *testing.T) {
 				if err := server.SetDeadline(deadline); err != nil {
 					t.Fatal(err)
 				}
-				proxyConn, ok := server.(*proxyproto.Conn)
+				// The fork's wrapper (internet.AcceptProxyProtocol) embeds the
+				// proxyproto.Conn under the provenance carrier.
+				proxyConn, ok := net.UnwrapPhysicalPeer(server).(interface{ ProxyHeader() *proxyproto.Header })
 				if !ok {
-					t.Fatalf("server connection type = %T, want *proxyproto.Conn", server)
+					t.Fatalf("server connection type = %T, want a PROXY protocol connection", server)
 				}
 				header := proxyConn.ProxyHeader()
 				wantVersion := byte(version)

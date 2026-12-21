@@ -50,6 +50,14 @@ func newAcceptedProxyProtocolConn(conn net.Conn) *acceptedProxyProtocolConn {
 	return accepted
 }
 
+// AcceptProxyProtocol wraps an accepted connection that must start with a
+// PROXY header, as sockopt acceptProxyProtocol and the "proxy-protocol" TCP
+// mask do. The connection reports the header's source as its accepted peer
+// and keeps CloseWrite and SyscallConn of the connection it wraps.
+func AcceptProxyProtocol(conn net.Conn) net.Conn {
+	return newAcceptedProxyProtocolConn(conn)
+}
+
 func (c *acceptedProxyProtocolConn) AcceptedProxyPeer() netip.Addr {
 	if c == nil || c.Conn == nil {
 		return netip.Addr{}

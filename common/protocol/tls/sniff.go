@@ -254,6 +254,10 @@ func reassembleClientHello(b []byte) ([]byte, error) {
 			return nil, errNotClientHello
 		}
 		recordLen := int(binary.BigEndian.Uint16(b[3:5]))
+		// TLS maximum record length, on every record as on the first.
+		if recordLen > 16384 {
+			return nil, errNotTLS
+		}
 		if 5+recordLen > len(b) {
 			return nil, protocol.ErrProtoNeedMoreData
 		}
