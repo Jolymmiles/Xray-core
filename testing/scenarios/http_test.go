@@ -29,13 +29,12 @@ import (
 
 func TestHttpConformance(t *testing.T) {
 	t.Parallel()
-	httpServerPort := pickPort(t)
 	httpServer := &v2httptest.Server{
-		Port:        httpServerPort,
 		PathHandler: make(map[string]http.HandlerFunc),
 	}
 	_, err := httpServer.Start()
 	common.Must(err)
+	httpServerPort := httpServer.Port
 	defer httpServer.Close()
 
 	serverPort := pickPort(t)
@@ -95,9 +94,7 @@ func TestHttpConformance(t *testing.T) {
 func TestHttpPlainResponseOutlivesProxyTimeouts(t *testing.T) {
 	chunks := []string{"first-", "second-", "third"}
 	const gap = 1500 * time.Millisecond
-	httpServerPort := tcp.PickPort()
 	httpServer := &v2httptest.Server{
-		Port: httpServerPort,
 		PathHandler: map[string]http.HandlerFunc{
 			"/slow": func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/plain")
@@ -116,6 +113,7 @@ func TestHttpPlainResponseOutlivesProxyTimeouts(t *testing.T) {
 	}
 	_, err := httpServer.Start()
 	common.Must(err)
+	httpServerPort := httpServer.Port
 	defer httpServer.Close()
 
 	serverPort := tcp.PickPort()
@@ -307,9 +305,7 @@ func TestHTTPConnectMethod(t *testing.T) {
 
 func TestHttpPost(t *testing.T) {
 	t.Parallel()
-	httpServerPort := pickPort(t)
 	httpServer := &v2httptest.Server{
-		Port: httpServerPort,
 		PathHandler: map[string]http.HandlerFunc{
 			"/testpost": func(w http.ResponseWriter, r *http.Request) {
 				payload, err := buf.ReadAllToBytes(r.Body)
@@ -328,6 +324,7 @@ func TestHttpPost(t *testing.T) {
 
 	_, err := httpServer.Start()
 	common.Must(err)
+	httpServerPort := httpServer.Port
 	defer httpServer.Close()
 
 	serverPort := pickPort(t)
@@ -390,13 +387,12 @@ func setProxyBasicAuth(req *http.Request, user, pass string) {
 
 func TestHttpBasicAuth(t *testing.T) {
 	t.Parallel()
-	httpServerPort := pickPort(t)
 	httpServer := &v2httptest.Server{
-		Port:        httpServerPort,
 		PathHandler: make(map[string]http.HandlerFunc),
 	}
 	_, err := httpServer.Start()
 	common.Must(err)
+	httpServerPort := httpServer.Port
 	defer httpServer.Close()
 
 	serverPort := pickPort(t)
