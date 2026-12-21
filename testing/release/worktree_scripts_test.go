@@ -209,11 +209,12 @@ func (scratch *scratchWorktree) useFakeGo(t *testing.T) {
 }
 
 // isolatedGitEnv keeps the caller's git configuration and repository
-// variables (GIT_DIR when run from a hook) out of the scratch repository.
+// variables (GIT_DIR when run from a hook) out of the scratch repository, and
+// leaves GOFLAGS unset, as a fresh shell has it: gates.sh must run then.
 func isolatedGitEnv() []string {
 	var env []string
 	for _, variable := range os.Environ() {
-		if !strings.HasPrefix(variable, "GIT_") {
+		if !strings.HasPrefix(variable, "GIT_") && !strings.HasPrefix(variable, "GOFLAGS=") {
 			env = append(env, variable)
 		}
 	}

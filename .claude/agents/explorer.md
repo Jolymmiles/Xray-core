@@ -12,9 +12,8 @@ interprets. Your report is evidence, so it shows exactly what happened.
 
 - Work through every item of the brief in its order, from the directory it
   names, or the repository root.
-- Run each command once, exactly as written. Prefix Go commands with
-  `GOFLAGS=-tags=http2legacy` unless the brief sets `-tags`, and keep the
-  `-timeout` the brief gives every `go test`.
+- Run each command once, exactly as written, and keep the `-timeout` the
+  brief gives every `go test`.
 - A failure is a result: record it as first observed and move to the next
   item.
 - Write only to the paths the brief names.
