@@ -46,12 +46,21 @@ func (r *UDPReader) readCache() *buf.Buffer {
 func (r *UDPReader) refill() error {
 	mb, err := r.Reader.ReadMultiBuffer()
 	if err != nil {
+		buf.ReleaseMulti(mb)
 		return err
 	}
 	r.access.Lock()
 	r.cache = mb
 	r.access.Unlock()
 	return nil
+}
+
+// ReleaseUnread returns the messages read from the link and not yet taken to
+// the pool, for an owner that stops reading early (docs/FORK.md).
+func (r *UDPReader) ReleaseUnread() {
+	r.access.Lock()
+	r.cache = buf.ReleaseMulti(r.cache)
+	r.access.Unlock()
 }
 
 // ReadMessage implements MessageReader.
@@ -104,6 +113,12 @@ func (r *TCPReader) ReadMessage() (*buf.Buffer, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// ReleaseUnread returns the bytes read from the link and not yet taken to the
+// pool, for an owner that stops reading early (docs/FORK.md).
+func (r *TCPReader) ReleaseUnread() {
+	r.reader.Buffer = buf.ReleaseMulti(r.reader.Buffer)
 }
 
 func (r *TCPReader) Interrupt() {

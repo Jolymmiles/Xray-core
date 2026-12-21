@@ -125,10 +125,32 @@ func (o *Outbound) Process(ctx context.Context, link *buf.Link, dialer internet.
 			var initialPayload []byte
 			var firstBuf *buf.Buffer
 			var remainingMB buf.MultiBuffer
+			// A request may end with its first payload (ended), or its first
+			// read may fail after it returned data (readErr): the data is
+			// sent, and the request ends without another read (docs/FORK.md).
+			ended := false
+			var readErr error
 			if timeoutReader, ok := link.Reader.(buf.TimeoutReader); ok {
-				if mb, err := timeoutReader.ReadMultiBufferTimeout(0); err == nil && !mb.IsEmpty() {
+				mb, err := timeoutReader.ReadMultiBufferTimeout(0)
+				if err != nil && err != buf.ErrReadTimeout {
+					if errors.Cause(err) == io.EOF {
+						ended = true
+					} else {
+						readErr = err
+					}
+				}
+				if mb.IsEmpty() {
+					buf.ReleaseMulti(mb)
+				} else {
 					remainingMB, firstBuf = buf.SplitFirst(mb)
-					initialPayload = firstBuf.Bytes()
+					if firstBuf.Len() <= buf.Size {
+						initialPayload = firstBuf.Bytes()
+					} else {
+						// The header's length field cannot hold a larger
+						// buffer: it goes as body data instead.
+						remainingMB = append(buf.MultiBuffer{firstBuf}, remainingMB...)
+						firstBuf = nil
+					}
 				}
 			}
 
@@ -141,10 +163,16 @@ func (o *Outbound) Process(ctx context.Context, link *buf.Link, dialer internet.
 				return errors.New("failed to write request").Base(err)
 			}
 
-			if !remainingMB.IsEmpty() {
-				if err := bodyWriter.WriteMultiBuffer(remainingMB); err != nil {
-					return err
-				}
+			if remainingMB.IsEmpty() {
+				buf.ReleaseMulti(remainingMB)
+			} else if err := bodyWriter.WriteMultiBuffer(remainingMB); err != nil {
+				return err
+			}
+			if readErr != nil {
+				return readErr
+			}
+			if ended {
+				return nil
 			}
 
 			return buf.Copy(link.Reader, bodyWriter, buf.UpdateActivity(timer))

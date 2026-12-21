@@ -206,15 +206,30 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		if singleXUDP {
 			stream = xudp.NewPacketWriter(bodyWriter, target, xudp.GetGlobalID(ctx))
 		}
-		if err := buf.CopyOnceTimeout(link.Reader, stream, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
-			return errors.New("failed to write first payload").Base(err)
+		// A request may end with its first payload: it is flushed and
+		// terminated below, without another read (docs/FORK.md).
+		var readErr error
+		ended, err := buf.CopyFirstTimeout(link.Reader, stream, time.Millisecond*100)
+		if err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
+			// A read that fails after it returned data: the data is flushed
+			// below, and the request ends with the read error.
+			if !buf.IsReadError(err) {
+				return errors.New("failed to write first payload").Base(err)
+			}
+			readErr = err
 		}
 
 		if err := writer.SetBuffered(false); err != nil {
 			return err
 		}
 
-		err := buf.Copy(link.Reader, stream, buf.UpdateActivity(timer))
+		if readErr != nil {
+			return readErr
+		}
+		err = nil // a first read that timed out is not an error
+		if !ended {
+			err = buf.Copy(link.Reader, stream, buf.UpdateActivity(timer))
+		}
 		if err != nil || account.NoTerminationSignal {
 			return err
 		}

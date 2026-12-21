@@ -176,7 +176,10 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link, d internet.Dialer
 		connReady: make(chan struct{}, 1),
 	}
 
-	var reader dns_proto.MessageReader
+	var reader interface {
+		dns_proto.MessageReader
+		ReleaseUnread()
+	}
 	var writer dns_proto.MessageWriter
 	if srcNetwork == net.Network_TCP {
 		reader = dns_proto.NewTCPReader(link.Reader)
@@ -226,6 +229,9 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link, d internet.Dialer
 
 	request := func() error {
 		defer timer.SetTimeout(0)
+		// A request that ends early, on a refused reply or a failed write,
+		// leaves messages read from the link: they go back to the pool.
+		defer reader.ReleaseUnread()
 		for {
 			b, err := reader.ReadMessage()
 			if err == io.EOF {

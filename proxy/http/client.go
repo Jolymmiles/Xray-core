@@ -90,10 +90,30 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 	// need one, so give it one here otherwise. A read the timeout leaves pending
 	// ends inside the wrapper, so the request is copied through it as well.
 	reader, ok := link.Reader.(buf.TimeoutReader)
+	var wrapper *buf.TimeoutWrapperReader
 	if !ok {
-		reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+		wrapper = &buf.TimeoutWrapperReader{Reader: link.Reader}
+		reader = wrapper
 	}
-	mbuf, _ := reader.ReadMultiBufferTimeout(time.Millisecond * 500)
+	// Until the request is handed to its copy, an early return leaves a
+	// read pending in the wrapper; Abandon releases it when it ends. After
+	// the handoff the copy owns the wrapper and abandons it itself, as
+	// Process may return before the copy does (docs/FORK.md).
+	handedOff := false
+	defer func() {
+		if wrapper != nil && !handedOff {
+			wrapper.Abandon()
+		}
+	}()
+	mbuf, firstErr := reader.ReadMultiBufferTimeout(time.Millisecond * 500)
+	// A request may end with its first payload, which goes with the
+	// request header, or its first read may fail after it returned data,
+	// which goes too: the copy below then reads no more (docs/FORK.md).
+	ended := errors.Cause(firstErr) == io.EOF
+	var readErr error
+	if firstErr != nil && firstErr != buf.ErrReadTimeout && !ended {
+		readErr = firstErr
+	}
 	len := mbuf.Len()
 	firstPayload := bytespool.Alloc(len)
 	mbuf, _ = buf.SplitBytes(mbuf, firstPayload)
@@ -150,6 +170,15 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 
 	requestFunc := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
+		if wrapper != nil {
+			defer wrapper.Abandon()
+		}
+		if readErr != nil {
+			return readErr
+		}
+		if ended {
+			return nil
+		}
 		return buf.Copy(reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
 	}
 	responseFunc := func() error {
@@ -166,6 +195,7 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 		return stat.TryCloseWrite(conn)
 	})
 	responseDonePost := task.OnSuccessClose(responseFunc, link.Writer)
+	handedOff = true // task.Run starts requestFunc, which abandons the wrapper
 	if err := task.Run(ctx, requestDoneAndCloseWrite, responseDonePost); err != nil {
 		return errors.New("connection ends").Base(err)
 	}

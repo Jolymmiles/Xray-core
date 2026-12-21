@@ -121,12 +121,27 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 				return errors.New("failed to write request").Base(err)
 			}
 
-			if err = buf.CopyOnceTimeout(link.Reader, bodyWriter, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
-				return errors.New("failed to write A request payload").Base(err)
+			// A request may end with its first payload, which the flush
+			// below sends (docs/FORK.md).
+			var readErr error
+			ended, err := buf.CopyFirstTimeout(link.Reader, bodyWriter, time.Millisecond*100)
+			if err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
+				// A read that fails after it returned data: the data is flushed
+				// below, and the request ends with the read error.
+				if !buf.IsReadError(err) {
+					return errors.New("failed to write A request payload").Base(err)
+				}
+				readErr = err
 			}
 
 			if err := bufferedWriter.SetBuffered(false); err != nil {
 				return err
+			}
+			if readErr != nil {
+				return readErr
+			}
+			if ended {
+				return nil
 			}
 
 			return buf.Copy(link.Reader, bodyWriter, buf.UpdateActivity(timer))
