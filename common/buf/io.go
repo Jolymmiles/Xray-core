@@ -45,17 +45,32 @@ type TimeoutWrapperReader struct {
 	abandoned bool
 }
 
+// errAbandoned ends every read after Abandon: a read the owner did not wait
+// for may have been released, so the bytes after it must not follow as if
+// nothing was missing (docs/FORK.md).
+var errAbandoned = errors.New("timeout reader abandoned").Base(io.ErrClosedPipe)
+
 // take returns the result of the pending read once it has ended.
 func (r *TimeoutWrapperReader) take() (MultiBuffer, error) {
 	r.done = nil
 	r.abandon.Lock()
 	mb, err := r.mb, r.err
 	r.mb, r.err = nil, nil
+	abandoned := r.abandoned
 	r.abandon.Unlock()
+	if abandoned {
+		return nil, errAbandoned
+	}
 	if r.Counter != nil {
 		r.Counter.Add(int64(mb.Len()))
 	}
 	return mb, err
+}
+
+func (r *TimeoutWrapperReader) isAbandoned() bool {
+	r.abandon.Lock()
+	defer r.abandon.Unlock()
+	return r.abandoned
 }
 
 func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
@@ -63,7 +78,14 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
 		<-r.done
 		return r.take()
 	}
+	if r.isAbandoned() {
+		return nil, errAbandoned
+	}
 	mb, err := r.Reader.ReadMultiBuffer()
+	if r.isAbandoned() {
+		ReleaseMulti(mb)
+		return nil, errAbandoned
+	}
 	if r.Counter != nil {
 		r.Counter.Add(int64(mb.Len()))
 	}
@@ -72,6 +94,9 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
 
 func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (MultiBuffer, error) {
 	if r.done == nil {
+		if r.isAbandoned() {
+			return nil, errAbandoned
+		}
 		done := make(chan struct{})
 		r.done = done
 		go func() {
@@ -99,13 +124,22 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 
 // Abandon tells the reader that its owner reads no more. It does not wait,
 // and it may run while another goroutine reads: a read that a timeout left
-// pending releases what it returns when it ends, and the result of one that
-// has ended and was not taken is released now.
+// pending releases what it returns when it ends, the result of one that has
+// ended and was not taken is released now, and every read from then on,
+// also one already waiting, ends with an error instead of skipping a batch.
 func (r *TimeoutWrapperReader) Abandon() {
 	r.abandon.Lock()
 	defer r.abandon.Unlock()
 	r.abandoned = true
 	r.mb = ReleaseMulti(r.mb)
+}
+
+// Interrupt abandons the reader, for an owner that ends the link with
+// common.Interrupt and knows nothing of the wrapper, such as the outbound
+// handler or the sniff cache. It does not interrupt the wrapped reader: an
+// inbound's reader keeps its own end.
+func (r *TimeoutWrapperReader) Interrupt() {
+	r.Abandon()
 }
 
 // Writer extends io.Writer with MultiBuffer.

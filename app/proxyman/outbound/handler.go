@@ -250,8 +250,13 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 				errors.LogInfo(ctx, err.Error())
 			}
 		}
-		common.Interrupt(link.Reader)
-		common.Close(link.Writer)
+		// The saved reader and writer, not the endpoint override wrappers:
+		// a wrapper passes neither Interrupt nor Close on, so a failed open
+		// left the sniff cache's batch out of the pool and the writer open
+		// (docs/FORK.md). Closing the writer, not interrupting it, keeps the
+		// replies a clean end still has queued.
+		common.Interrupt(reader)
+		common.Close(writer)
 		return
 	}
 	err := h.proxy.Process(ctx, link, h)

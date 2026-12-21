@@ -195,7 +195,11 @@ func (c *connectionContext) GetTargetDomain() string {
 }
 
 func (c *connectionContext) GetNetwork() net.Network { return c.outbound.Target.Network }
-func (c *connectionContext) GetProtocol() string     { return c.content.Protocol }
+
+// GetOriginalTarget returns the target before sniffing or routing changed
+// it, which the process lookup matches against the system's sockets.
+func (c *connectionContext) GetOriginalTarget() net.Destination { return c.outbound.OriginalTarget }
+func (c *connectionContext) GetProtocol() string                { return c.content.Protocol }
 
 func (c *connectionContext) GetUser() string {
 	if c.inbound.User == nil {
