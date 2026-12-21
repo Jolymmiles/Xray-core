@@ -105,6 +105,15 @@ func (ctx *Context) GetTargetDomain() string {
 }
 
 // GetNetwork implements routing.Context.
+// GetOriginalTarget returns the target before sniffing or routing changed
+// it, which the process lookup matches against the system's sockets.
+func (ctx *Context) GetOriginalTarget() net.Destination {
+	if ctx.Outbound == nil {
+		return net.Destination{}
+	}
+	return ctx.Outbound.OriginalTarget
+}
+
 func (ctx *Context) GetNetwork() net.Network {
 	if ctx.Outbound == nil {
 		return net.Network_Unknown

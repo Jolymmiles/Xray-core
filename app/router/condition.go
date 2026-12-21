@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 
-	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
@@ -389,18 +388,7 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
 		return false
 	}
 
-	if resolved, ok := ctx.(*ResolvableContext); ok {
-		ctx = resolved.Context
-	}
-	var dstIP string
-	var dstPort uint16
-	if s, ok := ctx.(*routing_session.Context); ok && s.Outbound != nil {
-		// request from dispatcher should always carry OriginalTarget
-		dst := s.Outbound.OriginalTarget
-		if dst.Address != nil && dst.Address.Family().IsIP() {
-			dstIP, dstPort = dst.Address.IP().String(), uint16(dst.Port)
-		}
-	}
+	dstIP, dstPort := originalIPTarget(ctx)
 	pid, name, absPath, err := net.FindProcess(network, srcIP, srcPort, dstIP, dstPort)
 	if err != nil {
 		if err != net.ErrNotLocal {
