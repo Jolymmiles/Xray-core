@@ -89,11 +89,14 @@ guard it.
   `transport/internet/reality/uclient_test.go`,
   `transport/internet/reality/randomized_test.go` and
   `transport/internet/grpc/dial_test.go`.
-  Since 881d5abd every uTLS client of Xray, REALITY's included, closes its
-  connection without a close_notify, as Chrome does, gives its handshake at
-  most Chrome's 30 s, and sends full-size records from the start (Go's
-  dynamic record sizing is off, on the REALITY server too); the fork's
-  `UConn` sent a close_notify unless a caller suppressed it. Upstream's
+  Since 881d5abd a standalone full `Close` on an Xray uTLS client,
+  including REALITY, closes the underlying socket without sending
+  `close_notify`. This does not guarantee a TCP FIN. An earlier
+  `CloseWrite` still sends the alert, for example when VLESS finishes
+  uploading outside direct copy and keeps the response side open.
+  The handshake has a 30 s upper bound. Dynamic record sizing is off
+  on these clients and on the REALITY server, so even the first record
+  can carry a full payload. Upstream's
   `ChromeClient`, which the DoH and ECH-config resolvers, geodata downloads
   and `xray tls ping` use, is built on `ClientHandshake` here.
 - uTLS comes from the fork `github.com/Jolymmiles/utls`, branch
@@ -308,10 +311,15 @@ guard it.
     a TLS terminator such as a CDN for XHTTP, even under a uTLS handshake;
     an observer outside the encryption does not. It is what upstream's
     builds send.
-  - When a fresh connection dies right after its handshake, requests that
-    miss net/http's pool redial with no delay and no retry limit; x/net's own
-    retry loop delayed them by 1 to 32 seconds, as `common/http2`'s does for
-    the XHTTP client again. No test pins the pacing.
+  - A net/http pool miss can redial immediately. XHTTP uses the retry
+    loop in `common/http2/transport_common.go`. Dial errors and
+    `errClientConnNotEstablished` are terminal. An unusable connection,
+    a GOAWAY excluding the request or REFUSED_STREAM can allow a retry.
+    An empty body or a body with `GetBody` can be replayed. A streaming
+    body without `GetBody` can be reused only on the unusable-connection
+    path before it is read. The first eligible retry is immediate.
+    Further eligible retries wait 1, 2, 4, 8, 16 and 32 seconds unless
+    the request context is canceled.
   - H2MUX and DoH run on net/http's HTTP/2 server and client. The XHTTP
     server always ran on net/http and does not change: it advertises
     `MAX_FRAME_SIZE` 1048576, or 16384 with the h2Flow governor
@@ -349,19 +357,31 @@ guard it.
   `Test_DialBlackholedHandshake` (one case per branch).
 - The XHTTP client runs on upstream's `common/http2` (58d5fcd6), a copy of
   x/net's own HTTP/2 client that holds at most 8 KiB of a streamed request
-  body per stream, and picks HTTP/2 or HTTP/1.1 by the ALPN the first TLS
-  connection negotiates when more than one is offered. The fork's HTTP/2
-  connection wrappers, the h2Flow governor and REALITY's browser-mode
-  startup shaping, wrap only a connection whose handshake picked h2, and
-  every connection closes with its client (`ownByClient`), which keeps the
-  TLS state the negotiation reads. A receive window set in `h2Flow` overrides
-  upstream's client `h2Params` (`clientHTTP2Config`), as on the server. The
-  client's first connection WINDOW_UPDATE raises the window to 1 GiB in all
-  (1073676289), as Chrome raises it to 15 MiB, where net/http added 1 GiB
-  to the initial 65535; `h2Flow`'s connection window is likewise the whole
-  window now. SETTINGS are unchanged. Only the HTTP/2 peer, such as a CDN,
-  sees the frames. Covered by `TestHTTP2ClientPrefaceSettings`,
+  body per stream. In TLS auto mode the first connection selects HTTP/2
+  or HTTP/1.1 by ALPN. Only negotiated h2 connections get HTTP/2 wrappers
+  in this mode. REALITY forces HTTP/2 even without ALPN and applies its
+  browser startup shaping when configured. Both HTTP/2 paths use the
+  h2Flow governor when enabled. `ownByClient` preserves the TLS state
+  needed for negotiation and closes transport sockets with the client.
+  Explicit HTTP/1.1 packet uploads use `pooledUploadConn` directly.
+  A receive window set in `h2Flow` overrides the client's `h2Params`
+  (`clientHTTP2Config`), as on the server. By default, the first connection
+  WINDOW_UPDATE adds 1073676289 to 65535 for a total of 1 GiB. Previously
+  net/http added 1 GiB. A configured connection window also specifies the
+  total. The default SETTINGS match the previous defaults. Explicit
+  `h2Params` can now change SETTINGS, including `MAX_FRAME_SIZE`. The
+  HTTP/2 peer, such as a terminating CDN, sees these frames inside TLS.
+  Covered by `TestHTTP2ClientPrefaceSettings`,
   `TestH2TransportGrantsWindows` and the XHTTP process gates.
+- Keep the following changes to upstream's copy of x/net in
+  `common/http2/transport.go` when syncing XHTTP. Reader cleanup stops the
+  idle timer under the connection lock. The last writer cannot restart it
+  after close or extend the separate eviction timer for an unused connection
+  (`TestLastStreamDoesNotRearmClosedConn`). A request rejected before
+  stream creation releases its reservation exactly once. When the idle
+  timeout passed during the reservation, releasing the last one schedules
+  an immediate idle check so the expired socket closes without waiting
+  for client shutdown (`TestIdleExpiryDuringReservation`).
 - In packet-up and stream-up an XHTTP server can poke an
   idle downlink with a Mux.Cool KeepAlive (`xhttpSettings.muxKeepAliveSecs`
   and `muxKeepAliveBytes`, off by default); stream-one is never poked. Fields
@@ -1595,12 +1615,27 @@ guard it.
   sockets open (`TestHTTP11UploadSocketsLiveWithTheClient`,
   `TestHTTP11UploadSocketDroppedByThePoolCloses`,
   `TestHTTP11UploadAfterCloseFails`, `TestHTTP11UploadSocketClosesOnce`,
-  `TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce`). A post that
-  fails before it builds its request releases its payload
-  (`TestPostPacketReleasesAPayloadItDoesNotSend`). A client's `Close` closes
+  `TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce`). HTTP/1.1
+  posts, explicit or after ALPN picked http/1.1, stay pipelined as
+  upstream's: a post returns once its request is written and never waits for
+  an earlier answer (`TestHTTP11UploadsDoNotWaitForResponses`). Upstream
+  never reads the responses; here a reader per socket takes them. A refusal
+  or a broken response, or a socket that ends with requests unanswered,
+  closes the socket and fails the next post on it
+  (`TestHTTP11UploadRejectsPreviousRefusal`,
+  `TestHTTP11UploadDropsBrokenResponses`); a socket the server closed after
+  answering everything leaves the pool and the post takes another
+  (`TestHTTP11UploadMovesOnFromASocketTheServerClosed`). A post written
+  before the client sees the server's close is lost, as pipelining allows,
+  and the next post on that socket reports it. Reading the previous response
+  before each post would close that gap but pace uploads at one post per
+  round trip. A post that fails before it builds its request releases its
+  payload (`TestPostPacketReleasesAPayloadItDoesNotSend`). A client's `Close` closes
   every connection of its HTTP/1.1 or HTTP/2 transport, not only those idle
-  at that moment: a canceled HTTP/2 request leaves its connection waiting
-  for the acknowledgement of its reset, idle only after the sweep
+  at that moment. Cancellation is asynchronous. The idle sweep can see an
+  active stream before the HTTP/2 writer sends its reset and removes the
+  stream. A pending reset acknowledgement uses an admission slot but does
+  not prevent `common/http2` from closing an idle connection
   (`TestXMUXDrainClosesTheRetiredConnections`). XMUX counts each packet-up
   POST in its client until the POST ends, apart from the running count that
   `maxConcurrency` reads, and closes a client it retires only after its last
@@ -1628,7 +1663,10 @@ guard it.
   context. The client counts the tunnels of each HTTP/2 connection, a
   CONNECT in flight included, and closes one that has had none for
   `net.ConnIdleTimeout` (300 s), as the XHTTP client's connections close, so
-  one replaced in the cache does not stay open. It does so in place of
+  one replaced in the cache does not stay open. Pruning a peer-closed
+  connection stops its idle timer and prevents a later tunnel release from
+  starting another (`TestHTTP2PruningStopsIdleClose`).
+  The client counts tunnels in place of
   net/http's idle timeout: RoundTrip stops that timer, then refuses a
   connection idle past the timeout without starting it again, and the
   stream counts that net/http reports include a reset awaiting its
