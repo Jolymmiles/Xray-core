@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/app/routing"
@@ -84,6 +85,9 @@ type udpPacketConn struct {
 	done       *done.Instance
 	ctx        context.Context
 	stop       func() bool
+	// cacheMu orders the callback's admission of a reply against the
+	// final drain in close, so a reply that arrives after close is released.
+	cacheMu sync.Mutex
 }
 
 func newUDPPacketConn(ctx context.Context, dispatcher routing.Dispatcher) net.PacketConn {
@@ -93,14 +97,20 @@ func newUDPPacketConn(ctx context.Context, dispatcher routing.Dispatcher) net.Pa
 		ctx:   ctx,
 	}
 	c.dispatcher = routing.NewUDPDispatcher(dispatcher, c.callback)
-	c.stop = context.AfterFunc(ctx, func() { _ = c.Close() })
+	// The callback must not call c.stop: it may run before AfterFunc returns,
+	// while c.stop is still being assigned.
+	c.stop = context.AfterFunc(ctx, func() { _ = c.close() })
 	return c
 }
 
 func (c *udpPacketConn) callback(_ context.Context, packet *udp.Packet) {
-	select {
-	case <-c.done.Wait():
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if c.done.Done() {
 		packet.Payload.Release()
+		return
+	}
+	select {
 	case c.cache <- packet:
 	default:
 		packet.Payload.Release()
@@ -181,7 +191,13 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 func (c *udpPacketConn) Close() error {
 	c.stop()
+	return c.close()
+}
+
+func (c *udpPacketConn) close() error {
+	c.cacheMu.Lock()
 	err := c.done.Close()
+	c.cacheMu.Unlock()
 	_ = c.dispatcher.Close()
 	for {
 		select {
