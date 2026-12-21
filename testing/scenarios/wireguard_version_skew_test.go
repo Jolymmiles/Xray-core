@@ -30,57 +30,58 @@ func TestWireGuardVersionSkew(t *testing.T) {
 		t.Skip("process-level WireGuard version-skew matrix")
 	}
 	common.Must(BuildXray())
-	oldBinary := buildReverseCompatibilityBinary(t)
-	for _, test := range []struct{ name, serverBinary, clientBinary string }{
-		{"old-client-new-server", testBinaryPath, oldBinary},
-		{"new-client-old-server", oldBinary, testBinaryPath},
-		{"new-client-new-server", testBinaryPath, testBinaryPath},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			echo := tcp.Server{MsgProcessor: xor, Listen: net.AnyIP}
-			destination, err := echo.Start()
-			common.Must(err)
-			t.Cleanup(func() { _ = echo.Close() })
-			hostIP := wireGuardHostIP(t)
-			destination.Address = net.IPAddress(hostIP.AsSlice())
+	forEachVersionSkewRelease(t, func(t *testing.T, oldBinary string) {
+		for _, test := range []struct{ name, serverBinary, clientBinary string }{
+			{"old-client-new-server", testBinaryPath, oldBinary},
+			{"new-client-old-server", oldBinary, testBinaryPath},
+			{"new-client-new-server", testBinaryPath, testBinaryPath},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				echo := tcp.Server{MsgProcessor: xor, Listen: net.AnyIP}
+				destination, err := echo.Start()
+				common.Must(err)
+				t.Cleanup(func() { _ = echo.Close() })
+				hostIP := wireGuardHostIP(t)
+				destination.Address = net.IPAddress(hostIP.AsSlice())
 
-			tcpPorts := pickVersionSkewTCPPorts(t, 2)
-			serverPort, clientPort := udp.PickPort(), tcpPorts[0]
-			commandPort := net.Port(0)
-			if test.serverBinary == testBinaryPath {
-				commandPort = tcpPorts[1]
-			}
-			serverConfig, clientConfig := wireGuardVersionSkewConfigs(destination, hostIP, serverPort, clientPort, commandPort)
-			processes := make([]*exec.Cmd, 0, 2)
-			t.Cleanup(func() { CloseAllServers(processes) })
-			processes = append(processes, startReverseVersionSkewProcess(t, test.serverBinary, serverConfig))
-			processes = append(processes, startReverseVersionSkewProcess(t, test.clientBinary, clientConfig))
+				tcpPorts := pickVersionSkewTCPPorts(t, 2)
+				serverPort, clientPort := udp.PickPort(), tcpPorts[0]
+				commandPort := net.Port(0)
+				if test.serverBinary == testBinaryPath {
+					commandPort = tcpPorts[1]
+				}
+				serverConfig, clientConfig := wireGuardVersionSkewConfigs(destination, hostIP, serverPort, clientPort, commandPort)
+				processes := make([]*exec.Cmd, 0, 2)
+				t.Cleanup(func() { CloseAllServers(processes) })
+				processes = append(processes, startReverseVersionSkewProcess(t, test.serverBinary, serverConfig))
+				processes = append(processes, startReverseVersionSkewProcess(t, test.clientBinary, clientConfig))
 
-			var lastErr error
-			deadline := time.Now().Add(15 * time.Second)
-			for {
-				lastErr = testTCPConn(clientPort, 64*1024, 3*time.Second)()
-				if lastErr == nil {
-					break
+				var lastErr error
+				deadline := time.Now().Add(15 * time.Second)
+				for {
+					lastErr = testTCPConn(clientPort, 64*1024, 3*time.Second)()
+					if lastErr == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("WireGuard path did not become ready: %v", lastErr)
+					}
+					time.Sleep(100 * time.Millisecond)
 				}
-				if time.Now().After(deadline) {
-					t.Fatalf("WireGuard path did not become ready: %v", lastErr)
+				if commandPort != 0 {
+					connection := openVerifiedTCPConnection(t, clientPort)
+					_, statsClient := dialStatsService(t, commandPort)
+					waitStatsOnlineIPs(t, statsClient, "user>>>wireguard@example.com>>>online", hostIP.String())
+					if err := connection.Close(); err != nil {
+						t.Fatal(err)
+					}
+					waitStatsOnlineIPs(t, statsClient, "user>>>wireguard@example.com>>>online")
+					CloseServer(processes[1])
+					processes = processes[:1]
 				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			if commandPort != 0 {
-				connection := openVerifiedTCPConnection(t, clientPort)
-				_, statsClient := dialStatsService(t, commandPort)
-				waitStatsOnlineIPs(t, statsClient, "user>>>wireguard@example.com>>>online", hostIP.String())
-				if err := connection.Close(); err != nil {
-					t.Fatal(err)
-				}
-				waitStatsOnlineIPs(t, statsClient, "user>>>wireguard@example.com>>>online")
-				CloseServer(processes[1])
-				processes = processes[:1]
-			}
-		})
-	}
+			})
+		}
+	})
 }
 
 func wireGuardHostIP(t *testing.T) netip.Addr {
