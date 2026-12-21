@@ -720,6 +720,14 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- dokodemo-door's TPROXY reply writer (`PacketWriter`) guards its map of
+  per-source sockets with a mutex that no socket write holds: the SMUX
+  client ends the link when one copy is done while the other may still
+  write a reply, so `Close` ranged over the map as a failed write changed
+  it, and closed that socket twice. Each socket is closed once, and a write
+  after `Close` ends with `io.ErrClosedPipe`; upstream has the same race
+  (`TestPacketWriterClosesWhileAReplyIsWritten`,
+  `proxy/dokodemo/packet_writer_close_test.go`).
 - Packet buffers keep a UDP packet's address in their own pooled slab
   (`buf.SetManagedUDPIPv4`, `SetManagedUDPIPv6`, `SetManagedUDPDomain`; since
   `5e7bb42e`). Only the Hysteria UDP reader stores them, which saves an
@@ -788,6 +796,14 @@ guard it.
   (`common/protocol/tls/sniff_records_test.go`) and
   `TestSniffStopsCachingOnceTheSnifferSeesNoMore`
   (`app/dispatcher/sniff_cache_bound_test.go`).
+- The routing view of a TCP connection from an inbound worker is the fork's
+  per-connection context (`session.ContextWithConnection`), not upstream's
+  `routing/session.Context`. Both expose `GetOriginalTarget`, and the
+  `process` rule and the script's process lookup read the original target
+  through it; upstream's 43b357a1 asserts `routing/session.Context`, which
+  gave the finder no destination here
+  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView`,
+  `app/router/process_original_target_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
   XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
@@ -912,6 +928,16 @@ guard it.
   (`transport/internet/proxy_protocol_mask_test.go`) and
   `TestPhysicalPeerFromConnTrustsTheProxyProtocolMask`
   (`app/proxyman/inbound/worker_presence_test.go`).
+- The XMC server mask passes REALITY's half-close on (`serverConn.CloseWrite`),
+  which upstream's mask does not have. After login the mask's `Write` only
+  queues proxy data for the next game tick (upstream's 919d0ae8), so the
+  half-close first writes the queued data, under the tick stream's write
+  lock, then shuts the write side; no tick, keep-alive or answer goes out
+  after the FIN, and reading goes on. Forwarding the half-close alone sent
+  the FIN before the last record REALITY had written
+  (`TestServerConnKeepsCloseWrite`, `conn_closewrite_test.go`, and
+  `TestCloseWriteSendsTheQueuedDataBeforeTheFIN`,
+  `closewrite_drain_test.go`, in `transport/internet/finalmask/xmc`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
   carry the same bytes and chunk lengths must match the split every sender
@@ -1292,19 +1318,32 @@ guard it.
   `TestForkClientSendsAFirstBatchReadWithEOF`,
   `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
 - Data read for a link and left unread returns to the buffer pool when the
-  link ends early; upstream leaves it to the garbage collector. Interrupting
-  the sniff cache abandons a read its timeout left pending, and
-  `buf.TimeoutWrapperReader.Abandon` may run while another goroutine reads
-  (`TestSniffCacheInterruptAbandonsAPendingRead`,
+  link ends early; upstream leaves it to the garbage collector.
+  `buf.TimeoutWrapperReader` abandons a read its timeout left pending on
+  `Interrupt` too, so the sniff cache's and the outbound handler's
+  `common.Interrupt` reach it, without interrupting the inbound's reader;
+  `Abandon` may run while another goroutine reads, and every read after it,
+  also one already waiting on the pending read, ends with an error instead
+  of skipping the abandoned batch (`TestSniffCacheInterruptAbandonsAPendingRead`,
   `app/dispatcher/sniff_pending_interrupt_test.go`;
-  `TestTimeoutWrapperAbandonsWhileItIsRead`, `common/buf/io_test.go`). The
-  UDP endpoint override wrappers pass `Interrupt` and `Close` on, which a
-  failed SMUX open called on the wrappers alone
-  (`TestEndpointOverrideEndsWhatItWraps`,
-  `common/buf/override_lifecycle_test.go`). A DNS proxy request that ends on
+  `TestTimeoutWrapperAbandonsWhileItIsRead`,
+  `TestTimeoutWrapperEndsTheReadsAfterAbandon` and
+  `TestTimeoutWrapperInterruptAbandonsAPendingRead`, `common/buf/io_test.go`). After
+  SMUX, the outbound handler ends the reader and writer it was given, not
+  the UDP endpoint override wrappers it put on them, which pass neither
+  `Interrupt` nor `Close` on: a failed open left the sniff cache's batch
+  out of the pool and the writer open. It closes the writer, so a clean end
+  keeps the replies still queued; forwarding the singmux client's
+  `Interrupt` through the wrapper dropped them
+  (`TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride` and
+  `TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride`,
+  `app/proxyman/outbound/smux_endpoint_override_test.go`). A DNS proxy request that ends on
   a refused reply or a failed write releases the queries it had read and not
-  answered (`TestRequestReleasesQueriesReadWithAFailedOne`,
-  `proxy/dns/unread_release_test.go`).
+  answered, and its response the replies read with the last one; a TCP DNS
+  message shorter than its length releases its buffer
+  (`TestRequestReleasesQueriesReadWithAFailedOne`,
+  `proxy/dns/unread_release_test.go`; `TestTCPReaderReleasesAShortMessage`,
+  `common/protocol/dns/short_message_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool
   and SMUX this way, so the fork wraps every always-on inbound's dispatcher
