@@ -280,6 +280,11 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			}
 			b.Release()
 		} else {
+			if w.isClosed() {
+				b.Release()
+				buf.ReleaseMulti(mb)
+				return io.ErrClosedPipe
+			}
 			_, err = w.conn.WriteTo(b.Bytes(), w.back)
 			if net.IsMessageTooLong(err) {
 				w.logDrop(b.Len())
@@ -293,6 +298,12 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		}
 	}
 	return nil
+}
+
+func (w *PacketWriter) isClosed() bool {
+	w.connsMu.Lock()
+	defer w.connsMu.Unlock()
+	return w.closed
 }
 
 // targetConn returns the socket that sends replies from key, creating it on

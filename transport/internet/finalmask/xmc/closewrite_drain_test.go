@@ -2,6 +2,7 @@ package xmc
 
 import (
 	"bytes"
+	"errors"
 	stdnet "net"
 	"sync"
 	"testing"
@@ -74,4 +75,45 @@ func TestCloseWriteSendsTheQueuedDataBeforeTheFIN(t *testing.T) {
 			t.Fatal("Write after CloseWrite succeeded, want an error")
 		}
 	})
+}
+
+var errCarrierWrite = errors.New("carrier write failed")
+
+// failingCarrier refuses every write.
+type failingCarrier struct {
+	stdnet.Conn
+	fins int
+}
+
+func (*failingCarrier) Write([]byte) (int, error)        { return 0, errCarrierWrite }
+func (*failingCarrier) SetWriteDeadline(time.Time) error { return nil }
+func (c *failingCarrier) CloseWrite() error              { c.fins++; return nil }
+
+// A tick that failed to write lost the data it took from the queue: the
+// half-close reports that failure, as a failed drain does, instead of
+// success (docs/FORK.md).
+func TestCloseWriteReportsAFailedTick(t *testing.T) {
+	for _, failedTick := range []bool{false, true} {
+		name := "drain"
+		if failedTick {
+			name = "tick"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				carrier := new(failingCarrier)
+				stream := newTickStream(nil, carrier, false, latestProtocolVersion.configuration, DefaultDataChannel, DefaultPaddingChannel)
+				defer stream.Stop()
+				conn := &serverConn{c: carrier, state: serverStateProxy, writer: stream, packet: stream}
+				if n, err := conn.Write([]byte("reply")); n != 5 || err != nil {
+					t.Fatalf("Write() = %d, %v", n, err)
+				}
+				if failedTick {
+					<-stream.done // the tick failed and stopped the stream
+				}
+				if err := conn.CloseWrite(); !errors.Is(err, errCarrierWrite) {
+					t.Fatalf("CloseWrite() = %v after a failed write of accepted data, want the carrier's error", err)
+				}
+			})
+		})
+	}
 }

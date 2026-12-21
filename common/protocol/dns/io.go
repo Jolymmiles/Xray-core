@@ -150,6 +150,8 @@ type TCPWriter struct {
 
 func (w *TCPWriter) WriteMessage(b *buf.Buffer) error {
 	if b.IsEmpty() {
+		// Nothing to send; the message still goes back to the pool.
+		b.Release()
 		return nil
 	}
 

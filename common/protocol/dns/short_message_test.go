@@ -30,3 +30,16 @@ func TestTCPReaderReleasesAShortMessage(t *testing.T) {
 		t.Fatalf("%v allocations per short message, %v per whole one: the short message's buffer is not reused", shortAllocs, wholeAllocs)
 	}
 }
+
+// An empty message that a TCP writer skips goes back to the pool
+// (docs/FORK.md): the writer took it and neither sent nor released it.
+func TestTCPWriterReleasesAnEmptyMessage(t *testing.T) {
+	empty := buf.New()
+	writer := &TCPWriter{Writer: buf.Discard}
+	if err := writer.WriteMessage(empty); err != nil {
+		t.Fatal(err)
+	}
+	if empty.Cap() != 0 {
+		t.Fatalf("the skipped empty message keeps %d bytes of capacity, want it released", empty.Cap())
+	}
+}
