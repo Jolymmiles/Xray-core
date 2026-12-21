@@ -283,6 +283,12 @@ func (w *BufferedWriter) Flush() error {
 
 func (w *BufferedWriter) flushInternal() error {
 	if w.buffer.IsEmpty() {
+		// An allocated buffer that holds nothing goes back to the pool
+		// (docs/FORK.md).
+		if w.buffer != nil {
+			w.buffer.Release()
+			w.buffer = nil
+		}
 		return nil
 	}
 

@@ -99,6 +99,9 @@ func copyInternal(reader Reader, writer Writer, handler *copyHandler) error {
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return writeError{werr}
 			}
+		} else {
+			// A batch of empty buffers goes back to the pool (docs/FORK.md).
+			ReleaseMulti(buffer)
 		}
 
 		if err != nil {
@@ -122,6 +125,34 @@ func Copy(reader Reader, writer Writer, options ...CopyOption) error {
 
 var ErrNotTimeoutReader = errors.New("not a TimeoutReader")
 
+// CopyFirstTimeout copies what reader has within timeout, as the first
+// payload of a request. ended reports an input that ended (io.EOF) with that
+// read, its batch written; err is then nil. A write error is returned as is,
+// never as ended, also when it wraps io.EOF; another read error comes as a
+// read error (IsReadError), after its batch was written (docs/FORK.md).
+func CopyFirstTimeout(reader Reader, writer Writer, timeout time.Duration) (ended bool, err error) {
+	timeoutReader, ok := reader.(TimeoutReader)
+	if !ok {
+		return false, ErrNotTimeoutReader
+	}
+	mb, readErr := timeoutReader.ReadMultiBufferTimeout(timeout)
+	if readErr == nil || !mb.IsEmpty() {
+		if err := writer.WriteMultiBuffer(mb); err != nil {
+			return false, err
+		}
+	} else {
+		ReleaseMulti(mb)
+	}
+	switch {
+	case readErr == nil, readErr == ErrReadTimeout:
+		return false, readErr
+	case errors.Cause(readErr) == io.EOF:
+		return true, nil
+	default:
+		return false, readError{readErr}
+	}
+}
+
 func CopyOnceTimeout(reader Reader, writer Writer, timeout time.Duration) error {
 	timeoutReader, ok := reader.(TimeoutReader)
 	if !ok {
@@ -129,6 +160,13 @@ func CopyOnceTimeout(reader Reader, writer Writer, timeout time.Duration) error 
 	}
 	mb, err := timeoutReader.ReadMultiBufferTimeout(timeout)
 	if err != nil {
+		// A read may return its last batch with the error, such as EOF:
+		// the batch goes out before the error (docs/FORK.md).
+		if mb.IsEmpty() {
+			ReleaseMulti(mb)
+		} else if werr := writer.WriteMultiBuffer(mb); werr != nil {
+			return werr
+		}
 		return err
 	}
 	return writer.WriteMultiBuffer(mb)
