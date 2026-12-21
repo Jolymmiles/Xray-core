@@ -36,3 +36,23 @@ func TestAEADCipherUDP(t *testing.T) {
 		t.Error(diff)
 	}
 }
+
+func TestAEADPacketTagCapacity(t *testing.T) {
+	account, err := (&shadowsocks.Account{CipherType: shadowsocks.CipherType_AES_128_GCM, Password: "test"}).AsAccount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher := account.(*shadowsocks.MemoryAccount).Cipher
+	key := make([]byte, cipher.KeySize())
+	const tagSize = 16
+	b := buf.New()
+	defer b.Release()
+	clear(b.Extend(b.Cap() - (tagSize - 1)))
+	if err := cipher.EncodePacket(key, b); err == nil || b.Available() != tagSize-1 {
+		t.Fatalf("one byte short: err=%v, remaining=%d", err, b.Available())
+	}
+	b.Resize(0, b.Len()-1)
+	if err := cipher.EncodePacket(key, b); err != nil || b.Available() != 0 {
+		t.Fatalf("exact capacity: err=%v, remaining=%d", err, b.Available())
+	}
+}
