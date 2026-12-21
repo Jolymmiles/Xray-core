@@ -1050,11 +1050,19 @@ guard it.
   authenticated before a removal and registers after it is refused, also when
   the same email is added again. A VLESS reverse of a removed user is not
   published after the removal, and `RemoveUser` keeps the reverse of a tag
-  another user of the same inbound still uses (upstream closes it). The VLESS
-  inbound holds the outbound manager as the `outbound.Manager` interface of
-  `app/outbound`, where upstream's (b813aa5f) holds the concrete manager of
-  `app/proxyman/outbound`, so that the reverse lifecycle tests can stand in
-  for it. Users without an email cannot
+  another user of the same inbound still uses (upstream closes it). An
+  inbound holds one share of each reverse endpoint it published or joined
+  (upstream's `Retain`/`Release`), gives it up in `RemoveUser` and `Close`,
+  and the last share removes the endpoint (`RemoveHandlerIfCurrent`): an
+  outbound of the tag that the inbound did not publish stays, as when the
+  inbound manager closes an inbound it refused for a duplicate tag
+  (`TestAddInboundHandlerRefusingADuplicateKeepsTheOutbounds` in `core`,
+  `TestRemoveUserKeepsAReverseAnotherInboundShares` and
+  `TestCloseKeepsAnOutboundTheInboundDidNotPublish`). The VLESS
+  inbound holds the outbound manager as an interface (`outbound.Manager` of
+  `app/outbound` and `RemoveHandlerIfCurrent`), where upstream's (b813aa5f)
+  holds the concrete manager of `app/proxyman/outbound`, so that the reverse
+  lifecycle tests can stand in for it. Users without an email cannot
   be removed and are not tracked. Upstream closes a removed user's
   connections too since 760df396, by a context on the user's
   account that `Process` derives its own from; the fork keeps its tracker for
@@ -1551,6 +1559,93 @@ guard it.
   inbounds; `TestInstanceAddFeatureSynchronizesWithClose`
   went with `AddFeature`, and `TestTimeoutOnlySessionEndsOnItsIdleTimeout`
   waits for an idle timeout of 1 s, since a policy holds whole seconds.
+- Fixes to code that b813aa5f and 88227214 brought, from review round 8 of
+  the sync. `core.DialUDP`'s packet conn (`core/functions.go`) closes from
+  its context without calling the stop function being assigned, and admits a
+  reply under a mutex against `Close`'s final drain; upstream's races on a
+  context already done and can keep up to 16 pooled replies after `Close`
+  (`TestUDPPacketConnClosesOnAnAlreadyCanceledContext`,
+  `TestUDPPacketConnReleasesRepliesArrivingAfterClose`). XHTTP's HTTP/1.1
+  uploads register the client's lifetime once per pooled socket
+  (`dialPooledUploadConn`), closing the client closes the socket, a socket
+  the pool drops at a GC closes once nothing holds it, and a post after
+  `Close` fails; upstream registers it once per post and leaves pooled
+  sockets open (`TestHTTP11UploadSocketsLiveWithTheClient`,
+  `TestHTTP11UploadSocketDroppedByThePoolCloses`,
+  `TestHTTP11UploadAfterCloseFails`, `TestHTTP11UploadSocketClosesOnce`,
+  `TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce`). A post that
+  fails before it builds its request releases its payload
+  (`TestPostPacketReleasesAPayloadItDoesNotSend`). A client's `Close` closes
+  every connection of its HTTP/1.1 or HTTP/2 transport, not only those idle
+  at that moment: a canceled HTTP/2 request leaves its connection waiting
+  for the acknowledgement of its reset, idle only after the sweep
+  (`TestXMUXDrainClosesTheRetiredConnections`). XMUX counts each packet-up
+  POST in its client until the POST ends, apart from the running count that
+  `maxConcurrency` reads, and closes a client it retires only after its last
+  POST, or once its dials have ended and `xmuxRetiredUploadTimeout` (30 s)
+  has passed, so a peer withholding the responses cannot keep a connection
+  open per rotation; the dialer's `Close` cancels the context of every
+  client it made, retired ones included, and a drain timer never outlives
+  its client. Upstream closes a retired client at
+  once, which ends an HTTP/2 or HTTP/3 POST awaiting its response, and, with
+  the fork's HTTP/1.1 sockets closing with their client, would end an
+  HTTP/1.1 POST still writing its request
+  (`TestXMUXRetirementKeepsAnHTTP11UploadInFlight`,
+  `TestXMUXRetirementKeepsAnHTTP2UploadAwaitingItsResponse`,
+  `TestXMUXRetiredClientClosesAfterItsLastUpload`,
+  `TestXMUXRetiredClientClosesWhenItsUploadsOutlastTheDrain`,
+  `TestXMUXDrainKeepsARetiredClientWithARunningDial`,
+  `TestXMUXDialerCloseEndsUploadsOfARetiredClient`,
+  `TestXMUXDrainTimerStopsOnAClosedClient`). The HTTP proxy client ends
+  only the refused stream of a shared HTTP/2 connection, and its `Close`
+  closes every HTTP/2 connection it dialed, not only the cached one, also
+  one whose first CONNECT the proxy still holds, and the socket of each dial
+  still in its TLS handshake, HTTP/2 preface or HTTP/1.1 CONNECT; a dial
+  whose socket `Close` has taken fails rather than hand over a tunnel, and
+  the caller giving up also ends a preface, which is written with no
+  context. The client counts the tunnels of each HTTP/2 connection, a
+  CONNECT in flight included, and closes one that has had none for
+  `net.ConnIdleTimeout` (300 s), as the XHTTP client's connections close, so
+  one replaced in the cache does not stay open. It does so in place of
+  net/http's idle timeout: RoundTrip stops that timer, then refuses a
+  connection idle past the timeout without starting it again, and the
+  stream counts that net/http reports include a reset awaiting its
+  acknowledgement and a full connection that frees up again, so neither can
+  tell a connection free to close. A refused application protocol closes
+  the socket. Upstream's
+  `Close` closes only the cached connection, so one replaced in the cache
+  stays open until the proxy ends it
+  (`TestHTTP2ClientCloseEndsAPendingConnect`,
+  `TestHTTP2ReplacedConnectionClosesWhenIdle`,
+  `TestHTTP2CachedConnectAcrossTheIdleCloseLeavesNoConnection`,
+  `TestHTTP2PrefaceEndsWithTheClientOrItsCaller`,
+  `TestHTTPClientCloseEndsAPendingHTTP11Connect`,
+  `TestHTTPClientCloseRacingAnAcceptedHTTP11Connect`,
+  `TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout`,
+  `TestHTTP2IdleCloseSparesAConnectionWithATunnel`,
+  `TestHTTPClientClosesASocketOfAnUnsupportedProtocol`,
+  `TestHTTP2RefusedConnectKeepsTheOtherTunnel`,
+  `TestHTTP2ClientCloseClosesEveryConnectionItDialed`). A Hysteria dial also
+  ends with its dialer's context, so the dialer's `Close` does not wait for a
+  dial whose caller never gives up
+  (`TestDialerCloseEndsADialItsCallerNeverCancels`). The Windows readv reader
+  returns `WSARecv`'s errors other than `WSAEWOULDBLOCK`, as 88227214 made the
+  POSIX reader do (`TestReadVReaderReturnsTheReadError`, run on Linux; the
+  Windows build only compiled). The raw `ListenTCP` closes its listener in
+  one deferred call (`TestListenTCPClosesTheListenerOnceOnABadHeader`).
+  Tests that upstream deleted with the old TCP and UDP transport packages
+  stay next to the moved code:
+  `TestGetOriginalDestination`
+  (`transport/internet/original_destination_linux_test.go`) and the three
+  `TestRetrieveOriginalDest*` OpenBSD cases
+  (`transport/internet/original_destination_openbsd_test.go`).
+  `TestSpliceCopyCountsTrafficBeforeTheEnd` (`proxy`) guards 300ad019.
+  Upstream's `TestVMessGCMMux` starts each wave of three connections once
+  the target closed the previous wave's: the client frees a session's slot of
+  `maxInnerConns: 4` only when it reads the connection's EOF, and then sends
+  the END that ends the target's connection (`tcp.Server.ConnClosed`).
+  Started as the test's connections returned, a wave could find the slots
+  taken under load and open a second carrier.
 - The maintained SMUX implementation is the in-tree stack under
   `common/singmux`. Mux-related production code must not directly import
   SagerNet, MetaCubeX, Hashicorp, or another mux implementation.

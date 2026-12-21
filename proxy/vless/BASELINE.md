@@ -413,3 +413,56 @@ holds.
 `BenchmarkVLESSTCPProcessUserEmail`, run as above (three rounds, 15 samples
 per cell, the candidate client against both servers), moved between -1.4%
 and +1.8% per cell with overlapping ranges: no change beyond noise.
+
+## Inbound connection closing through the worker context (2026-12-20)
+
+The sync with XTLS/Xray-core b813aa5f replaces the fork's tracker of live
+inbound connections (`liveConnections`, previous section) with upstream's:
+each connection's context derives from the worker's, and
+`inboundWorker.handle` closes the connection through `context.AfterFunc`.
+The worker still serves the connection inline. Host: Linux 6.18 (WSL2)
+x86_64, 16 CPUs, no frequency governor exposed, go1.27.5, idle apart from
+the benchmark. Baseline `6ca736d7`, candidate `474b8d66`.
+
+```sh
+go test ./app/proxyman/inbound -run '^$' \
+  -bench '^(BenchmarkTCPWorkerAcceptedConnection|BenchmarkTCPWorkerWithChildCancelContext)$' \
+  -benchmem -count=10
+```
+
+| Benchmark | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| Accepted connection | 498.7 ns, 568 B, 4 allocs | 1035 ns, 1081 B, 10 allocs |
+| With child cancel context | 972.9 ns, 1033 B, 9 allocs | 1070 ns, 1177 B, 12 allocs |
+
+A memory profile attributes the candidate's 10 allocations to
+`context.AfterFunc` and its registration with the parent (4), the
+connection's context (2), the parent's done channel (1), the closures of
+`handle` (2) and `session.ContextWithConnection` (1). The budget of 11
+(`TestTCPWorkerAcceptedConnectionAllocationBudget`) holds. For comparison,
+upstream's goroutine per connection on the candidate tree took 2125 ns,
+1129 B and 11 allocations.
+
+Process gate: `BenchmarkVLESSTCPProcessUserEmail` as in "Removed-user
+connection tracking" with `-tags integration` (the branch has no
+`http2legacy`), the candidate client (`2653a196`) against the `6ca736d7`
+and `2653a196` servers, three rounds alternating, 15 samples per cell:
+
+| Server mode | Baseline median | Candidate median | Change |
+| --- | ---: | ---: | ---: |
+| TLS, no flow, email | 2.655 ms | 2.364 ms | -11.0% |
+| TLS, no flow, no email | 2.528 ms | 2.452 ms | -3.0% |
+| TLS, Vision, email | 2.484 ms | 2.383 ms | -4.1% |
+| TLS, Vision, no email | 2.668 ms | 2.385 ms | -10.6% |
+| REALITY, no flow, email | 2.855 ms | 2.781 ms | -2.6% |
+| REALITY, no flow, no email | 2.854 ms | 2.818 ms | -1.3% |
+| REALITY, Vision, email | 2.807 ms | 2.866 ms | +2.1% |
+| REALITY, Vision, no email | 2.878 ms | 2.769 ms | -3.8% |
+
+Every cell's baseline and candidate ranges overlap, and the spread within
+a cell is about 15%: no regression beyond noise, and no evidence of a gain
+either. The first round started under load left by the builds (load
+average 6.6). The 0.5 us per accepted connection the microbenchmark
+measures is about 0.02% of a connection here; the process benchmark cannot
+show it. Not measured: contention on the worker context at accept rates
+above what one client process generates.
