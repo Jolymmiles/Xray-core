@@ -3,10 +3,12 @@ package splithttp
 import (
 	"bytes"
 	"context"
+	gotls "crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -110,6 +112,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 		defer cancelReq()
 		req, err := http.NewRequestWithContext(reqCtx, method, url, nil)
 		if err != nil {
+			buf.ReleaseMulti(payload)
 			return err
 		}
 		c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
@@ -127,10 +130,18 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			return errors.New("bad status code:", resp.Status)
 		}
 	} else {
-		// HTTP/1.1 upload connections are pooled across PostPacket calls (idle timeout TBD), so do not cancel connCtx on return.
-		connCtx, _ := xctx.ContextWithParents(context.WithoutCancel(ctx), c.ctx)
-		req, err := http.NewRequestWithContext(connCtx, method, url, nil)
+		// The client's context closes its pooled sockets from AfterFunc
+		// goroutines: a post after Close must not reach the server on one
+		// still open.
+		if err := c.ctx.Err(); err != nil {
+			buf.ReleaseMulti(payload)
+			return err
+		}
+		// The request is only serialized; its connection comes from the pool
+		// or from dialPooledUploadConn, and lives with the client.
+		req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, nil)
 		if err != nil {
+			buf.ReleaseMulti(payload)
 			return err
 		}
 		c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
@@ -150,11 +161,15 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			uploadConn = c.uploadRawPool.Get()
 			newConnection := uploadConn == nil
 			if newConnection {
-				newConn, err := c.dialUploadConn(connCtx)
+				newConn, err := c.dialPooledUploadConn(ctx)
 				if err != nil {
 					return err
 				}
 				h1UploadConn = NewH1Conn(newConn)
+				// sync.Pool drops an idle socket at a GC without closing
+				// it, and the client's registration keeps the socket
+				// reachable: close it once nothing holds its wrapper.
+				runtime.AddCleanup(h1UploadConn, func(conn net.Conn) { _ = conn.Close() }, newConn)
 				uploadConn = h1UploadConn
 			} else {
 				h1UploadConn = uploadConn.(*H1Conn)
@@ -182,7 +197,10 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			// the connection has been closed in the meantime.
 			if err == nil {
 				break
-			} else if newConnection {
+			}
+			// The socket leaves the pool: release it and its registration.
+			_ = h1UploadConn.Close()
+			if newConnection {
 				return err
 			}
 		}
@@ -191,6 +209,50 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 	}
 
 	return nil
+}
+
+// dialPooledUploadConn dials an HTTP/1.1 upload socket for the pool. The
+// socket outlives the post that dials it: closing the client closes it,
+// pooled or in a write, and closing the socket releases its registration.
+func (c *DefaultDialerClient) dialPooledUploadConn(ctx context.Context) (net.Conn, error) {
+	connCtx, cancel := xctx.ContextWithParents(context.WithoutCancel(ctx), c.ctx)
+	conn, err := c.dialUploadConn(connCtx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	pooled := &pooledUploadConn{Conn: conn}
+	// Through the wrapper's socket guard, so the socket closes once whichever
+	// of the client, a failed write and the cleanup of its dropped H1Conn
+	// closes it first. The callback can run before AfterFunc returns: it
+	// must not reach release, set below.
+	stop := context.AfterFunc(connCtx, func() { _ = pooled.closeSocket() })
+	pooled.release = func() {
+		stop()
+		cancel()
+	}
+	return pooled, nil
+}
+
+// pooledUploadConn releases the client registration of its socket on Close.
+// The client, a failed write and the cleanup of its dropped wrapper can all
+// close it.
+type pooledUploadConn struct {
+	net.Conn
+	release    func()
+	socketOnce sync.Once
+	socketErr  error
+}
+
+// closeSocket closes the socket once.
+func (c *pooledUploadConn) closeSocket() error {
+	c.socketOnce.Do(func() { c.socketErr = c.Conn.Close() })
+	return c.socketErr
+}
+
+func (c *pooledUploadConn) Close() error {
+	c.release()
+	return c.closeSocket()
 }
 
 func (c *DefaultDialerClient) Close() error {
@@ -241,4 +303,60 @@ func (w *WaitReadCloser) Close() error {
 		return (*p).Close()
 	}
 	return nil
+}
+
+// clientOwnedConn is a connection of the client's HTTP transport. It closes
+// with the client's context: the client's Close cancels its requests and
+// closes the connections idle at that moment, but a canceled HTTP/2 request
+// can leave its connection waiting for the acknowledgement of its reset,
+// idle only after the sweep, until the transport's idle timeout.
+type clientOwnedConn struct {
+	net.Conn
+	release   func() bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// ownByClient registers conn on the client's context ctx. A connection that
+// exposes its TLS state keeps it.
+func ownByClient(ctx context.Context, conn net.Conn) net.Conn {
+	owned := &clientOwnedConn{Conn: conn}
+	// The callback can run before AfterFunc returns: it must not reach
+	// release, set by the assignment.
+	owned.release = context.AfterFunc(ctx, func() { _ = owned.closeConn() })
+	if tlsConn, ok := conn.(tlsStateConn); ok {
+		return clientOwnedTLSConn{clientOwnedConn: owned, tls: tlsConn}
+	}
+	return owned
+}
+
+// closeConn closes the connection once, as the transport would: a TLS
+// connection sends its close_notify.
+func (c *clientOwnedConn) closeConn() error {
+	c.closeOnce.Do(func() { c.closeErr = c.Conn.Close() })
+	return c.closeErr
+}
+
+func (c *clientOwnedConn) Close() error {
+	c.release()
+	return c.closeConn()
+}
+
+// tlsStateConn is the TLS side of a connection that net/http reads.
+type tlsStateConn interface {
+	ConnectionState() gotls.ConnectionState
+	HandshakeContext(context.Context) error
+}
+
+type clientOwnedTLSConn struct {
+	*clientOwnedConn
+	tls tlsStateConn
+}
+
+func (c clientOwnedTLSConn) ConnectionState() gotls.ConnectionState {
+	return c.tls.ConnectionState()
+}
+
+func (c clientOwnedTLSConn) HandshakeContext(ctx context.Context) error {
+	return c.tls.HandshakeContext(ctx)
 }

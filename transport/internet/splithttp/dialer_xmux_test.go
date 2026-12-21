@@ -17,7 +17,8 @@ import (
 // managers the test sets up.
 func newTestDialer(t *testing.T, settings *internet.MemoryStreamConfig, managers map[dialerConf]*XmuxManager) *dialer {
 	t.Helper()
-	d := &dialer{ctx: context.Background(), settings: settings, xmux: managers}
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &dialer{ctx: ctx, cancel: cancel, settings: settings, xmux: managers}
 	t.Cleanup(func() { _ = d.Close() })
 	return d
 }

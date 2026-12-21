@@ -37,7 +37,10 @@ type dialerConf struct {
 }
 
 type dialer struct {
+	// ctx is the parent of every client the dialer makes, those XMUX has
+	// retired included; Close cancels it.
 	ctx      context.Context
+	cancel   context.CancelFunc
 	settings *internet.MemoryStreamConfig
 
 	mu     sync.Mutex
@@ -46,8 +49,10 @@ type dialer struct {
 }
 
 func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig) (internet.Dialer, error) {
+	ctx, cancel := context.WithCancel(ctx)
 	return &dialer{
 		ctx:      ctx,
+		cancel:   cancel,
 		settings: streamSettings,
 		xmux:     make(map[dialerConf]*XmuxManager),
 	}, nil
@@ -65,6 +70,9 @@ func (d *dialer) Close() error {
 	d.mu.Unlock()
 
 	closeXmuxClients(clients)
+	// A client XMUX retired is out of the managers, its POSTs in flight
+	// until they end or its drain expires; this ends them.
+	d.cancel()
 	return nil
 }
 
@@ -160,6 +168,9 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 	}
 
 	transportConfig := streamSettings.ProtocolSettings.(*Config)
+	// The client's lifetime: its Close cancels it, which ends its requests and
+	// closes every connection of its transport (ownByClient).
+	clientCtx, cancel := context.WithCancel(parentCtx)
 
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
 		conn, err := streamSettings.FinalMask.DialTCP(ctxInner, dest)
@@ -305,18 +316,22 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 				conn = &ackConn{Conn: conn, prefaceLeft: len(h2Preface)}
 			}
 			if !governed {
-				return conn, nil
+				return ownByClient(clientCtx, conn), nil
 			}
 			client := newFlowClientConn(conn)
 			client.shapeStartup = browserProfile
-			return client, nil
+			return ownByClient(clientCtx, client), nil
 		}
 		h2.IdleConnTimeout = net.ConnIdleTimeout
 		h2.ReadIdleTimeout = keepAlivePeriod
 		transport = h2
 	} else {
 		httpDialContext := func(ctxInner context.Context, network string, addr string) (net.Conn, error) {
-			return dialContext(ctxInner)
+			conn, err := dialContext(ctxInner)
+			if err != nil {
+				return nil, err
+			}
+			return ownByClient(clientCtx, conn), nil
 		}
 
 		transport = &http.Transport{
@@ -329,7 +344,6 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 		}
 	}
 
-	clientCtx, cancel := context.WithCancel(parentCtx)
 	client := &DefaultDialerClient{
 		ctx:             clientCtx,
 		cancel:          cancel,
@@ -578,8 +592,13 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 
 				lastWrite = time.Now()
 
-				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
-					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
+				spent := dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
+					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt)))
+				// The POST counts in its client until it ends, so XMUX retiring
+				// the client for the next POST closes it only after this one.
+				// Another session may have retired the client already.
+				for spent || (dynamicXmuxClient != nil && !dynamicXmuxClient.tryAddUpload()) {
+					spent = false
 					var err error
 					dynamicHTTPClient, dynamicXmuxClient, err = d.getUploadHTTPClient(ctx, dest, streamSettings)
 					if err != nil {
@@ -591,7 +610,7 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 					}
 				}
 
-				go func(hClient DialerClient) {
+				go func(hClient DialerClient, xmuxClient *XmuxClient) {
 					err := hClient.PostPacket(
 						ctx,
 						requestURL.String(),
@@ -599,13 +618,16 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 						seqStr,
 						chunk,
 					)
+					if xmuxClient != nil {
+						xmuxClient.doneUpload()
+					}
 					wroteRequest.Close()
 					if err != nil {
 						errors.LogInfoInner(ctx, err, "failed to send upload")
 						uploadPipeReader.Interrupt()
 						doSplit.Store(false)
 					}
-				}(dynamicHTTPClient)
+				}(dynamicHTTPClient, dynamicXmuxClient)
 
 				if _, ok := dynamicHTTPClient.(*DefaultDialerClient); ok {
 					<-wroteRequest.Wait()
