@@ -2,6 +2,7 @@ package splithttp
 
 import (
 	"context"
+	"crypto/sha256"
 	"io"
 	"net"
 	"net/http"
@@ -220,7 +221,9 @@ func TestXMUXRetirementKeepsAnHTTP2UploadAwaitingItsResponse(t *testing.T) {
 	defer server.CloseClientConnections()
 
 	config := &Config{Mode: "packet-up", Host: server.Listener.Addr().String(), Xmux: &XmuxConfig{HMaxRequestTimes: &RangeConfig{From: 1, To: 1}}}
-	settings := &internet.MemoryStreamConfig{ProtocolSettings: config, SecuritySettings: &xtls.Config{}}
+	// The client's own transport, as shipped: its connections close with it.
+	pin := sha256.Sum256(server.Certificate().Raw)
+	settings := &internet.MemoryStreamConfig{ProtocolSettings: config, SecuritySettings: &xtls.Config{NextProtocol: []string{"h2"}, PinnedPeerCertSha256: [][]byte{pin[:]}}}
 	dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(server.Listener.Addr().(*net.TCPAddr).Port))
 	transport, err := NewDialer(ctx, settings)
 	if err != nil {
@@ -229,9 +232,7 @@ func TestXMUXRetirementKeepsAnHTTP2UploadAwaitingItsResponse(t *testing.T) {
 	d := transport.(*dialer)
 	defer d.Close()
 	d.xmux[dialerConf{dest, settings}] = NewXmuxManager(config.Xmux, func() XmuxConn {
-		client := createHTTPClient(ctx, dest, settings, nil).(*DefaultDialerClient)
-		client.client = &http.Client{Transport: server.Client().Transport.(*http.Transport).Clone()}
-		return client
+		return createHTTPClient(ctx, dest, settings, nil)
 	})
 
 	conn, err := d.Dial(ctx, dest)

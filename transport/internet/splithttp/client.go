@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	gotls "crypto/tls"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptrace"
@@ -42,7 +41,10 @@ type DefaultDialerClient struct {
 	closed          atomic.Bool
 
 	// Raw HTTP/1.1 connections for packet-up.
-	uploadRawPool  *sync.Pool
+	uploadRawPool interface {
+		Get() any
+		Put(any)
+	}
 	dialUploadConn http2.DialFunc
 }
 
@@ -178,21 +180,20 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 				uploadConn = h1UploadConn
 			} else {
 				h1UploadConn = uploadConn.(*H1Conn)
+			}
 
-				// TODO: Replace 0 here with a config value later
-				// Or add some other condition for optimization purposes
-				if h1UploadConn.UnreadedResponsesCount > 0 {
-					resp, err := http.ReadResponse(h1UploadConn.RespBufReader, req)
-					if err != nil {
-						c.closed.Store(true)
-						return fmt.Errorf("error while reading response: %s", err.Error())
-					}
-					io.Copy(io.Discard, resp.Body)
-					defer resp.Body.Close()
-					if resp.StatusCode != 200 {
-						return fmt.Errorf("got non-200 error response code: %d", resp.StatusCode)
-					}
+			// The socket's reader stops at a refused or broken response or
+			// when the socket ends; a socket that ended with every request
+			// answered leaves the pool for another.
+			if h1UploadConn.ended() {
+				h1UploadConn.stop()
+				if err := c.h1UploadFailed(h1UploadConn); err != nil {
+					return err
 				}
+				if newConnection {
+					return errors.New("XHTTP: HTTP/1.1 upload socket ended before its first post")
+				}
+				continue
 			}
 
 			_, err := h1UploadConn.Write(requestBuff.Bytes())
@@ -201,10 +202,15 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			// failed writes to a pooled connection are normal when
 			// the connection has been closed in the meantime.
 			if err == nil {
+				h1UploadConn.written++
 				break
 			}
 			// The socket leaves the pool: release it and its registration.
-			_ = h1UploadConn.Close()
+			// A refusal or broken response that ended it is the post's error.
+			h1UploadConn.stop()
+			if err := c.h1UploadFailed(h1UploadConn); err != nil {
+				return err
+			}
 			if newConnection {
 				return err
 			}
@@ -312,9 +318,9 @@ func (w *WaitReadCloser) Close() error {
 
 // clientOwnedConn is a connection of the client's HTTP transport. It closes
 // with the client's context: the client's Close cancels its requests and
-// closes the connections idle at that moment, but a canceled HTTP/2 request
-// can leave its connection waiting for the acknowledgement of its reset,
-// idle only after the sweep, until the transport's idle timeout.
+// sweeps idle connections. The sweep can still see an active stream before
+// the HTTP/2 writer sends its reset and forgets the stream. A pending reset
+// acknowledgement counts against admission but does not block idle close.
 type clientOwnedConn struct {
 	net.Conn
 	release   func() bool
@@ -366,4 +372,18 @@ func (c clientOwnedTLSConn) ConnectionState() gotls.ConnectionState {
 
 func (c clientOwnedTLSConn) HandshakeContext(ctx context.Context) error {
 	return c.tls.HandshakeContext(ctx)
+}
+
+// h1UploadFailed reports what ended a stopped HTTP/1.1 upload socket, if it
+// ends the upload. A broken socket also retires the client, as a failed
+// HTTP/2 round trip does.
+func (c *DefaultDialerClient) h1UploadFailed(conn *H1Conn) error {
+	failure := conn.endedError()
+	if failure == nil {
+		return nil
+	}
+	if failure.broken {
+		c.closed.Store(true)
+	}
+	return failure
 }

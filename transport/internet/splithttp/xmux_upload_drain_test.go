@@ -277,14 +277,19 @@ func TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce(t *testing.T) {
 	defer cancel()
 	local, peer := net.Pipe()
 	defer peer.Close()
+	defer local.Close()
 	socket := &countingCloseConn{Conn: local, closed: make(chan struct{})}
 	client := &DefaultDialerClient{
 		ctx:    ctx,
 		cancel: cancel,
 		dialUploadConn: func(inner context.Context) (net.Conn, error) {
 			cancel()
-			<-inner.Done()
-			return socket, nil
+			select {
+			case <-inner.Done():
+				return socket, nil
+			case <-time.After(5 * time.Second):
+				return nil, context.DeadlineExceeded
+			}
 		},
 	}
 	conn, err := client.dialPooledUploadConn(t.Context(), client.dialUploadConn)

@@ -1,6 +1,7 @@
 package splithttp
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -77,7 +78,19 @@ func TestHTTP11UploadSocketsLiveWithTheClient(t *testing.T) {
 			}
 			go func() {
 				defer server.Close()
-				_, _ = io.Copy(io.Discard, server)
+				reader := bufio.NewReader(server)
+				for {
+					req, err := http.ReadRequest(reader)
+					if err != nil {
+						return
+					}
+					if err := req.Body.Close(); err != nil {
+						return
+					}
+					if _, err := io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"); err != nil {
+						return
+					}
+				}
 			}()
 			socket := &closeSignalingConn{Conn: local, closed: make(chan struct{})}
 			mu.Lock()
