@@ -14,8 +14,7 @@ import (
 type ServerWorker struct {
 	*carrier
 	dispatch func(context.Context, net.Destination, *buf.Link) error
-	// presence is the user of the connection; zero when untracked. The
-	// worker counts it online for the XUDP flows bound to its sessions.
+	// presence identifies the connection's user and is zero when untracked.
 	presence session.PresenceScope
 }
 
@@ -23,9 +22,9 @@ func NewServerWorker(ctx context.Context, dispatch func(context.Context, net.Des
 	return NewServerWorkerWithPresence(ctx, dispatch, link, session.PresenceScope{})
 }
 
-// NewServerWorkerWithPresence serves a connection of the user scope names.
-// An XUDP flow counts that user online while one of the worker's sessions
-// is bound to it; the dispatcher counts the plain sessions (docs/FORK.md).
+// NewServerWorkerWithPresence serves a connection for the user named by scope.
+// For a tracked user the worker holds one presence lease per plain session
+// and one per XUDP flow while a session is bound to it (docs/FORK.md).
 func NewServerWorkerWithPresence(ctx context.Context, dispatch func(context.Context, net.Destination, *buf.Link) error, link *buf.Link, scope session.PresenceScope) *ServerWorker {
 	w := &ServerWorker{carrier: newCarrier(ctx, *link, 60*time.Second, false), dispatch: dispatch, presence: scope}
 	w.startKeepAlive(ctx)
@@ -33,7 +32,9 @@ func NewServerWorkerWithPresence(ctx context.Context, dispatch func(context.Cont
 	return w
 }
 
-// A non-nil dispatch return rejects admission; accepted backend failures use the link.
+// A non-nil dispatch return rejects admission of this session only; accepted
+// backend failures use the link. Upstream also cancels the connection, and
+// with it every other session it carries (docs/FORK.md).
 func (w *ServerWorker) dispatchFlow(ctx context.Context, dest net.Destination, flow *inboundFlow, output buf.Writer) {
 	if err := w.dispatch(ctx, dest, &buf.Link{Reader: flow, Writer: output}); err != nil {
 		if flow.GlobalID != [8]byte{} {
@@ -43,7 +44,6 @@ func (w *ServerWorker) dispatchFlow(ctx context.Context, dest net.Destination, f
 			}
 			XUDPManager.Unlock()
 		}
-		w.cancel(err)
 		flow.Interrupt()
 		flow.finish(true)
 		errors.LogInfoInner(ctx, err, "failed to dispatch request to ", dest)
@@ -79,7 +79,9 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Source.IsValid() {
 		msg.From = inbound.Source
-		msg.Email = inbound.User.Email
+		if inbound.User != nil {
+			msg.Email = inbound.User.Email
+		}
 	}
 	ctx = log.ContextWithAccessMessage(ctx, msg)
 

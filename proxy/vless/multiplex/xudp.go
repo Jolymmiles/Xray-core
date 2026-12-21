@@ -290,6 +290,10 @@ func (c *carrier) responseTurn(id uint16, s *Session) (buf.MultiBuffer, bool) {
 	return data, false
 }
 
+// startFlowDispatch runs a fresh flow's dispatch. A test runs it at once,
+// to order a rejection before the binding's admission.
+var startFlowDispatch = func(dispatch func()) { go dispatch() }
+
 func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
 	data, err := readPacket(reader, meta.Target)
 	if err != nil {
@@ -357,11 +361,15 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		w.sessions[s.ID] = s
 		XUDPManager.Map[key] = x
 		x.binding, x.Expire = s, time.Time{}
+		// The previous binding's lease stays on the flow while this one
+		// starts, and passes to this carrier only once it opens: a client that
+		// sees the user on this carrier may rebind again at once, and a
+		// rebind that finds this binding still starting is refused.
+		var reservation session.PresenceReservation
 		switch {
-		case tracked && lease != nil:
-			x.lease = w.presence.Prepare().Handoff(lease)
 		case tracked:
-			x.lease = w.presence.Prepare().Activate()
+			reservation = w.presence.Prepare()
+			x.lease = lease
 		case lease != nil:
 			lease.Close()
 		}
@@ -370,7 +378,7 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		x.access.Unlock()
 		XUDPManager.Unlock()
 		if fresh {
-			go w.dispatchFlow(ctx, meta.Target, x, &flowOutput{x})
+			startFlowDispatch(func() { w.dispatchFlow(ctx, meta.Target, x, &flowOutput{x}) })
 		}
 		err = x.accept(data, s)
 
@@ -383,7 +391,13 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		retry := restart && live && (current == x || current == nil)
 		admitted := live && current == x
 		if restart {
-			s.closeLocked(x, false, false)
+			if live && !retry {
+				// Another flow holds the key now: this binding is not
+				// retried, and its peer is owed an END (docs/FORK.md).
+				s.closeLocked(x, true, true)
+			} else {
+				s.closeLocked(x, false, false)
+			}
 			if retry {
 				x.responseErr = io.ErrClosedPipe
 				x.response = buf.ReleaseMulti(x.response)
@@ -395,10 +409,21 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 			if x.responseErr == nil || len(x.response) != 0 {
 				s.phase = outputOpen
 				w.active++
+				if reservation != nil {
+					if x.lease != nil {
+						x.lease = reservation.Handoff(x.lease)
+					} else {
+						x.lease = reservation.Activate()
+					}
+					reservation = nil
+				}
 			} else {
 				s.closeLocked(x, x.responseErr == io.ErrClosedPipe, true)
 			}
 			w.scheduleLocked(s)
+		}
+		if reservation != nil {
+			reservation.Abort()
 		}
 		w.Unlock()
 		x.access.Unlock()
@@ -417,8 +442,15 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 			x.expire()
 		}
 		if restart || !admitted {
-			s.abort()
-			return errors.New("failed to add new session")
+			if w.Closed() {
+				s.abort()
+				return errors.New("failed to add new session")
+			}
+			// A binding that the dispatcher rejected, or another took over,
+			// ends its own session only; an error would end the connection
+			// and its other sessions (docs/FORK.md).
+			s.seal(true, true)
+			return nil
 		}
 		return nil
 	}

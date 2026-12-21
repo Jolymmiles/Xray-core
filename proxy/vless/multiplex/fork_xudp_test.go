@@ -84,13 +84,97 @@ func expectDispatch(t *testing.T, dispatched chan xudpDispatch, email, what stri
 	}
 }
 
-func expectNoDispatch(t *testing.T, dispatched chan xudpDispatch, what string) {
-	t.Helper()
-	select {
-	case got := <-dispatched:
-		t.Fatalf("%s: a new flow was dispatched for %q, want the existing one", what, got.email)
-	case <-time.After(300 * time.Millisecond):
+// xudpBinding is where one flow of a global ID is bound, read under the
+// manager, flow and carrier locks.
+type xudpBinding struct {
+	carrier *carrier
+	session uint16
+	phase   byte
+	// flow is the bound flow; a wanted binding with none matches any.
+	flow *inboundFlow
+}
+
+func xudpBindings(globalID [8]byte) []xudpBinding {
+	XUDPManager.Lock()
+	defer XUDPManager.Unlock()
+	var bindings []xudpBinding
+	for _, x := range XUDPManager.Map {
+		if x.GlobalID != globalID {
+			continue
+		}
+		x.access.Lock()
+		if s := x.binding; s != nil {
+			s.parent.Lock()
+			bindings = append(bindings, xudpBinding{s.parent, s.ID, s.phase, x})
+			s.parent.Unlock()
+		} else {
+			bindings = append(bindings, xudpBinding{flow: x})
+		}
+		x.access.Unlock()
 	}
+	return bindings
+}
+
+// waitXUDPBindings waits until the flows of globalID are bound exactly as
+// want, in any order: positive evidence that a frame was processed, where a
+// wait for no dispatch only shows that none came in time.
+func waitXUDPBindings(t *testing.T, globalID [8]byte, what string, want ...xudpBinding) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := xudpBindings(globalID)
+		if sameXUDPBindings(got, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: bindings %+v, want %+v", what, got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func sameXUDPBindings(got, want []xudpBinding) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	left := append([]xudpBinding(nil), want...)
+	for _, b := range got {
+		found := false
+		for i, w := range left {
+			if w.carrier == b.carrier && w.session == b.session && w.phase == b.phase && (w.flow == nil || w.flow == b.flow) {
+				left = append(left[:i], left[i+1:]...)
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func openOn(w *ServerWorker, id uint16) xudpBinding {
+	return xudpBinding{carrier: w.carrier, session: id, phase: outputOpen}
+}
+
+// flowOf returns the flow of globalID bound to a session of w.
+func flowOf(t *testing.T, globalID [8]byte, w *ServerWorker) *inboundFlow {
+	t.Helper()
+	for _, b := range xudpBindings(globalID) {
+		if b.carrier == w.carrier {
+			return b.flow
+		}
+	}
+	t.Fatal("no flow is bound to the connection")
+	return nil
+}
+
+// sameFlow is binding with the flow it must keep: a rebind reuses its flow,
+// it does not dispatch a new one.
+func sameFlow(binding xudpBinding, flow *inboundFlow) xudpBinding {
+	binding.flow = flow
+	return binding
 }
 
 var xudpTarget = net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 53}), 53)
@@ -101,18 +185,15 @@ func TestForkXUDPIsolatesTheFlowsOfDifferentUsers(t *testing.T) {
 	globalID := newGlobalID()
 	dispatched := make(chan xudpDispatch, 4)
 	alice, aliceLink := xudpServer(t, vlessUser("alice", "11111111-1111-1111-1111-111111111111"), dispatched)
-	_, bobLink := xudpServer(t, vlessUser("bob", "22222222-2222-2222-2222-222222222222"), dispatched)
+	bob, bobLink := xudpServer(t, vlessUser("bob", "22222222-2222-2222-2222-222222222222"), dispatched)
 
 	common.Must(aliceLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "a")))
 	expectDispatch(t, dispatched, "alice", "alice")
+	waitXUDPBindings(t, globalID, "alice's flow", openOn(alice, 1))
 	common.Must(bobLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "b")))
 	expectDispatch(t, dispatched, "bob", "bob, with alice's global ID")
-	alice.RLock()
-	aliceSession := alice.sessions[1]
-	alice.RUnlock()
-	if aliceSession == nil || aliceSession.phase != outputOpen {
-		t.Fatal("bob's session closed alice's binding of her flow")
-	}
+	// Bob's binding opens while alice's stays open.
+	waitXUDPBindings(t, globalID, "bob's session with alice's global ID", openOn(alice, 1), openOn(bob, 1))
 }
 
 // The same user rebinds its flow through another connection, also of
@@ -121,26 +202,35 @@ func TestForkXUDPRebindsTheFlowOfTheSameUserThroughAnotherInbound(t *testing.T) 
 	const id = "33333333-3333-3333-3333-333333333333"
 	globalID := newGlobalID()
 	dispatched := make(chan xudpDispatch, 4)
-	_, direct := xudpServer(t, vlessUser("alice", id), dispatched)
-	_, viaCDN := xudpServer(t, vlessUser("alice", id), dispatched)
-	common.Must(direct.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "a")))
+	direct, directLink := xudpServer(t, vlessUser("alice", id), dispatched)
+	viaCDN, viaCDNLink := xudpServer(t, vlessUser("alice", id), dispatched)
+	common.Must(directLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "a")))
 	expectDispatch(t, dispatched, "alice", "alice")
-	common.Must(viaCDN.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "b")))
-	expectNoDispatch(t, dispatched, "alice through another inbound")
+	waitXUDPBindings(t, globalID, "alice's flow", openOn(direct, 1))
+	flow := flowOf(t, globalID, direct)
+	common.Must(viaCDNLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "b")))
+	// The same flow, now bound through the other inbound: no second flow.
+	waitXUDPBindings(t, globalID, "alice through another inbound", sameFlow(openOn(viaCDN, 1), flow))
 }
 
 // Without a user, a flow belongs to the connection that opened it.
 func TestForkXUDPIsolatesTheFlowsOfConnectionsWithoutAUser(t *testing.T) {
 	globalID := newGlobalID()
 	dispatched := make(chan xudpDispatch, 4)
-	_, first := xudpServer(t, nil, dispatched)
-	_, second := xudpServer(t, nil, dispatched)
-	common.Must(first.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "a")))
+	first, firstLink := xudpServer(t, nil, dispatched)
+	second, secondLink := xudpServer(t, nil, dispatched)
+	common.Must(firstLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "a")))
 	expectDispatch(t, dispatched, "no user", "the first connection")
-	common.Must(second.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "b")))
+	waitXUDPBindings(t, globalID, "the first connection's flow", openOn(first, 1))
+	common.Must(secondLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "b")))
 	expectDispatch(t, dispatched, "no user", "another connection without a user")
-	common.Must(first.Writer.WriteMultiBuffer(xudpOpening(2, globalID, xudpTarget, "c")))
-	expectNoDispatch(t, dispatched, "a new session of the first connection")
+	waitXUDPBindings(t, globalID, "another connection without a user", openOn(first, 1), openOn(second, 1))
+	firstFlow, secondFlow := flowOf(t, globalID, first), flowOf(t, globalID, second)
+	common.Must(firstLink.Writer.WriteMultiBuffer(xudpOpening(2, globalID, xudpTarget, "c")))
+	// The first connection's new session rebinds its own flow; the second
+	// connection's flow keeps its binding.
+	waitXUDPBindings(t, globalID, "a new session of the first connection",
+		sameFlow(openOn(first, 2), firstFlow), sameFlow(openOn(second, 1), secondFlow))
 }
 
 // A rebind names the flow's target: a session that names another one is
@@ -153,10 +243,18 @@ func TestForkXUDPRefusesARebindToAnotherTarget(t *testing.T) {
 	second, secondLink := xudpServer(t, vlessUser("alice", id), dispatched)
 	common.Must(firstLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "a")))
 	expectDispatch(t, dispatched, "alice", "alice")
+	waitXUDPBindings(t, globalID, "alice's flow", openOn(first, 1))
+	flow := flowOf(t, globalID, first)
 	other := net.UDPDestination(net.DomainAddress("other.example"), 53)
 	common.Must(secondLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, other, "b")))
-	expectNoDispatch(t, dispatched, "a rebind to another target")
-	if first.ActiveConnections() != 1 || second.ActiveConnections() != 0 {
-		t.Fatalf("after a rebind to another target: first has %d sessions, second %d; want 1 and 0", first.ActiveConnections(), second.ActiveConnections())
+	// The worker reads its frames in order: once a later flow of the second
+	// connection opens, the refused rebind has been handled.
+	probe := newGlobalID()
+	common.Must(secondLink.Writer.WriteMultiBuffer(xudpOpening(2, probe, xudpTarget, "p")))
+	expectDispatch(t, dispatched, "alice", "a later flow of the second connection")
+	waitXUDPBindings(t, probe, "a later flow of the second connection", openOn(second, 2))
+	waitXUDPBindings(t, globalID, "a rebind to another target", sameFlow(openOn(first, 1), flow))
+	if first.ActiveConnections() != 1 || second.ActiveConnections() != 1 {
+		t.Fatalf("after a rebind to another target: first has %d sessions, second %d; want 1 and 1 (the later flow)", first.ActiveConnections(), second.ActiveConnections())
 	}
 }

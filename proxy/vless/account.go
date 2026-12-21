@@ -97,6 +97,12 @@ func (config *Multiplex) ValidateConfig() error {
 	return nil
 }
 
+// HasPool reports whether config opens a TCP or an XUDP pool. XDRIVE opens a
+// TCP pool without one.
+func (config *Multiplex) HasPool() bool {
+	return config != nil && (config.MaxInnerConns > 0 || config.XudpMaxInnerConns > 0)
+}
+
 // NormalizeConfig applies pool defaults in place and returns nil when both pools are off.
 func (config *Multiplex) NormalizeConfig() (*Multiplex, error) {
 	if err := config.ValidateConfig(); err != nil {

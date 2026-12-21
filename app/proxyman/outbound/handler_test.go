@@ -3,6 +3,7 @@ package outbound_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,17 +16,73 @@ import (
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/proxy/vless"
+	vlessoutbound "github.com/xtls/xray-core/proxy/vless/outbound"
+	"github.com/xtls/xray-core/proxy/vmess"
+	vmessoutbound "github.com/xtls/xray-core/proxy/vmess/outbound"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 func TestInterfaces(t *testing.T) {
 	_ = outbound.Handler(new(Handler))
 	var _ outbound.Manager = new(Manager)
+}
+
+func TestNewHandlerRefusesSMuxWithMultiplex(t *testing.T) {
+	const id = "00112233-4455-6677-8899-aabbccddeeff"
+	endpoint := func(account *serial.TypedMessage) *protocol.ServerEndpoint {
+		return &protocol.ServerEndpoint{
+			Address: net.NewIPOrDomain(net.LocalHostIP),
+			Port:    443,
+			User:    &protocol.User{Account: account},
+		}
+	}
+	multiplex := &vless.Multiplex{MaxInnerConns: 4}
+	for name, settings := range map[string]*serial.TypedMessage{
+		"VLESS": serial.ToTypedMessage(&vlessoutbound.Config{
+			Vnext:     endpoint(serial.ToTypedMessage(&vless.Account{Id: id})),
+			Multiplex: multiplex,
+		}),
+		"VMess": serial.ToTypedMessage(&vmessoutbound.Config{
+			Receiver:  endpoint(serial.ToTypedMessage(&vmess.Account{Id: id})),
+			Multiplex: multiplex,
+		}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			newHandler := func(enabled bool) (outbound.Handler, error) {
+				return NewHandler(t.Context(), &core.OutboundHandlerConfig{
+					SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+						SmuxSettings: &proxyman.SmuxConfig{Enabled: enabled, Protocol: "smux"},
+					}),
+					ProxySettings: settings,
+				}, proxy.Dependencies{Policy: &policy.Instance{}}, core.NewOutboundProxy)
+			}
+			h, err := newHandler(false)
+			if err != nil {
+				t.Fatalf("disabled smux: %v", err)
+			}
+			if err := h.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			h, err = newHandler(true)
+			if h != nil {
+				if closeErr := h.Close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+				t.Fatal("NewHandler accepted settings.multiplex together with smux from protobuf")
+			}
+			if err == nil || !strings.Contains(err.Error(), "settings.multiplex") || !strings.Contains(err.Error(), "smux") {
+				t.Fatalf("error must name both settings: %v", err)
+			}
+		})
+	}
 }
 
 func TestOutboundWithoutStatCounter(t *testing.T) {

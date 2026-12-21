@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
 	presencefixture "github.com/xtls/xray-core/testing/presence"
+	"google.golang.org/protobuf/proto"
 )
 
 // A reverse data session counts its bridge's user online while it lasts: the
@@ -23,14 +24,22 @@ import (
 func TestRVSDataSlotIsVisibleThroughStatsService(t *testing.T) {
 	fixture := presencefixture.New(t)
 	scope := fixture.Scope(t, "reverse@example.com", "192.0.2.44")
-	endpoint := reverse.NewPublicEndpoint("reverse", nil)
+	registered := make(registrations, 1)
+	endpoint := reverse.NewPublicEndpoint("reverse", registered)
 	defer endpoint.Close()
 	carrierReader, carrierWriter := pipe.New(pipe.WithoutSizeLimit())
 	_, peerWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer common.Close(carrierWriter)
+	accepted := make(chan error, 1)
 	go func() {
-		_ = endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, scope)
+		accepted <- endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, scope)
 	}()
+	select {
+	case <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the endpoint did not register the bridge's connection")
+	}
+	// The registered connection carries no session yet, so no one is online.
 	fixture.AssertIPs(t, "reverse@example.com")
 
 	requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -40,22 +49,47 @@ func TestRVSDataSlotIsVisibleThroughStatsService(t *testing.T) {
 	}})
 	dispatched := make(chan error, 1)
 	go func() {
-		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-			err := endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
-			if err == nil || time.Now().After(deadline) {
-				dispatched <- err
-				return
-			}
-		}
+		dispatched <- endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
 	}()
 
 	fixture.WaitIPs(t, "reverse@example.com", "192.0.2.44")
 	common.Must(requestWriter.Close())
 	fixture.WaitIPs(t, "reverse@example.com")
-	if err := <-dispatched; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-dispatched:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the data session did not end")
+	}
+	select {
+	case err := <-accepted:
+		t.Fatalf("the bridge's connection ended: %v", err)
+	default:
+	}
+	// The bridge closes its connection: the endpoint serves it to a clean end.
+	common.Must(carrierWriter.Close())
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatalf("the bridge's connection ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bridge's connection did not end after the bridge closed it")
 	}
 }
+
+// registrations is an observatory that the endpoint asks to check its
+// connections each time it has registered one.
+type registrations chan struct{}
+
+func (registrations) Start() error { return nil }
+func (registrations) Close() error { return nil }
+func (registrations) GetObservation(context.Context) (proto.Message, error) {
+	return nil, nil
+}
+func (r registrations) Check([]string) { r <- struct{}{} }
 
 func TestGetStats(t *testing.T) {
 	m, err := stats.NewManager(context.Background(), &stats.Config{})

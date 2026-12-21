@@ -384,14 +384,15 @@ func holdLog(t *testing.T, text string) (*heldLog, func()) {
 // reported after the sessions have been ended, so that a slow handler does
 // not keep them open.
 func TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader(t *testing.T) {
-	held, _ := holdLog(t, "failed to process multiplex frame")
+	// A status no other test sends picks this carrier's report.
+	held, _ := holdLog(t, "unknown status: 123")
 	pool, carriers := testPool(t, ClientStrategy{})
 	a := pipeApp(t, pool)
 	c := receiveCarrier(t, carriers)
 	frames := serveFrames(c)
 	frameUntil(t, frames, 1, SessionStatusNew, "the session")
 	bad := buf.New()
-	common.Must((FrameMetadata{SessionID: 1, SessionStatus: 0x7f}).WriteTo(bad))
+	common.Must((FrameMetadata{SessionID: 1, SessionStatus: 0x7b}).WriteTo(bad))
 	common.Must(c.down.WriteMultiBuffer(buf.MultiBuffer{bad}))
 	select {
 	case <-held.entered:

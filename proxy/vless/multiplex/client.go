@@ -29,6 +29,10 @@ func NewClient(ctx context.Context, config *vless.Multiplex, network string, ope
 		if network == "xdrive" {
 			maxInnerConns = max(maxInnerConns, 128)
 			maxReuseTimes = 65535
+		} else if maxReuseTimes == 0 {
+			// JSON applies this default too; a protobuf config or a
+			// HandlerService call arrives without it (docs/FORK.md).
+			maxReuseTimes = 1024
 		}
 		return NewPool(ctx, ClientStrategy{MaxInnerConns: uint32(maxInnerConns), MaxReuseTimes: uint32(maxReuseTimes)}, open)
 	}
@@ -218,12 +222,16 @@ func (c *ClientWorker) TotalConnections() uint32 {
 	return uint32(c.count)
 }
 
-func writeFirstPayload(s *Session) error {
-	err := buf.CopyOnceTimeout(s.input, s, time.Millisecond*100)
+// writeFirstPayload sends the NEW frame with what the input has within
+// 100 ms. ended reports an input that ended with that read: CopyFirstTimeout
+// has sent its last batch, and the session ends normally without another
+// read (docs/FORK.md).
+func writeFirstPayload(s *Session) (ended bool, err error) {
+	ended, err = buf.CopyFirstTimeout(s.input, s, time.Millisecond*100)
 	if err == buf.ErrNotTimeoutReader || err == buf.ErrReadTimeout {
-		return s.WriteMultiBuffer(nil)
+		return false, s.WriteMultiBuffer(nil)
 	}
-	return err
+	return ended, err
 }
 
 func fetchInput(ctx context.Context, s *Session) {
@@ -238,7 +246,8 @@ func fetchInput(ctx context.Context, s *Session) {
 		}
 	}()
 	errors.LogInfo(ctx, "dispatching request to ", s.target)
-	if err = writeFirstPayload(s); err != nil {
+	var ended bool
+	if ended, err = writeFirstPayload(s); err != nil || ended {
 		failure = "failed to write first payload"
 		return
 	}

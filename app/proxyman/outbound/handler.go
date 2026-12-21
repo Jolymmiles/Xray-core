@@ -6,6 +6,7 @@ import (
 	goerrors "errors"
 	"io"
 	"math/big"
+	"sync"
 
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
@@ -21,31 +22,85 @@ import (
 	"github.com/xtls/xray-core/common/singmux"
 	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"google.golang.org/protobuf/proto"
 )
 
-func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter) {
+// counterClaims tracks, per stats manager and counter name, the outbound
+// handlers being built that use the counter. When the last of them is done
+// the entry goes, so it holds no manager past construction; the counter is
+// unregistered then only if those handlers created it and none of them was
+// accepted, also when several with one tag were built at once
+// (docs/FORK.md).
+var counterClaims = struct {
+	sync.Mutex
+	entries map[counterClaim]*counterClaimEntry
+}{entries: make(map[counterClaim]*counterClaimEntry)}
+
+type counterClaim struct {
+	stats *stats.Instance
+	name  string
+}
+
+type counterClaimEntry struct {
+	building int
+	created  bool // the counter did not exist when the first claim began
+	accepted bool
+}
+
+// getStatCounter returns the handler's traffic counters and a function that
+// the handler calls once it is accepted (true) or rejected (false).
+func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter, func(accepted bool)) {
 	var uplinkCounter stats.Counter
 	var downlinkCounter stats.Counter
-
-	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundUplink {
-		name := "outbound>>>" + tag + ">>>traffic>>>uplink"
+	var claims []counterClaim
+	counterClaims.Lock()
+	counter := func(name string) stats.Counter {
+		existed := statsManager.GetCounter(name) != nil
 		c, _ := statsManager.GetOrRegisterCounter(name)
 		if c != nil {
+			claim := counterClaim{statsManager, name}
+			entry := counterClaims.entries[claim]
+			if entry == nil {
+				entry = &counterClaimEntry{created: !existed}
+				counterClaims.entries[claim] = entry
+			}
+			entry.building++
+			claims = append(claims, claim)
+		}
+		return c
+	}
+
+	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundUplink {
+		if c := counter("outbound>>>" + tag + ">>>traffic>>>uplink"); c != nil {
 			uplinkCounter = c
 		}
 	}
 	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundDownlink {
-		name := "outbound>>>" + tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
+		if c := counter("outbound>>>" + tag + ">>>traffic>>>downlink"); c != nil {
 			downlinkCounter = c
 		}
 	}
+	counterClaims.Unlock()
 
-	return uplinkCounter, downlinkCounter
+	return uplinkCounter, downlinkCounter, func(accepted bool) {
+		counterClaims.Lock()
+		defer counterClaims.Unlock()
+		for _, claim := range claims {
+			entry := counterClaims.entries[claim]
+			entry.building--
+			entry.accepted = entry.accepted || accepted
+			if entry.building > 0 {
+				continue
+			}
+			delete(counterClaims.entries, claim)
+			if entry.created && !entry.accepted {
+				_ = claim.stats.UnregisterCounter(claim.name)
+			}
+		}
+	}
 }
 
 // Handler implements outbound.Handler.
@@ -76,6 +131,9 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 		}
 		switch s := senderSettings.(type) {
 		case *proxyman.SenderConfig:
+			if err := checkLegacyMultiplex(s); err != nil {
+				return nil, err
+			}
 			h.senderSettings = s
 			mss, err := internet.ToMemoryStreamConfig(s.StreamSettings)
 			if err != nil {
@@ -87,7 +145,10 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 		}
 	}
 
-	h.uplinkCounter, h.downlinkCounter = getStatCounter(deps.Policy, deps.Stats, config.Tag)
+	var settleCounters func(accepted bool)
+	h.uplinkCounter, h.downlinkCounter, settleCounters = getStatCounter(deps.Policy, deps.Stats, config.Tag)
+	accepted := false
+	defer func() { settleCounters(accepted) }()
 
 	ctx = session.ContextWithFullHandler(ctx, h)
 	if h.streamSettings != nil {
@@ -102,6 +163,11 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 	if h.senderSettings != nil && h.senderSettings.SmuxSettings != nil {
 		config := h.senderSettings.SmuxSettings
 		if config.Enabled {
+			m, ok := proxyConfig.(interface{ GetMultiplex() *vless.Multiplex })
+			xdrive := h.streamSettings != nil && h.streamSettings.ProtocolName == "xdrive"
+			if ok && (m.GetMultiplex().HasPool() || xdrive) {
+				return nil, errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`).Base(common.Close(proxyHandler))
+			}
 			var brutal singmux.BrutalOptions
 			if config.Brutal != nil {
 				brutal = singmux.BrutalOptions{
@@ -122,13 +188,16 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 				Brutal:           brutal,
 			})
 			if err != nil {
-				return nil, errors.New("failed to create SMUX client").Base(err)
+				// The proxy is not handed over: close it, as the conflict
+				// above does; a VLESS reverse has started dialing.
+				return nil, errors.New("failed to create SMUX client").Base(errors.New(err).Base(common.Close(proxyHandler)))
 			}
 		}
 	}
 
 	h.proxy = proxyHandler
 	h.proxyConfig = proxyConfig
+	accepted = true
 	return h, nil
 }
 

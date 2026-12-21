@@ -23,15 +23,22 @@ import (
 func TestRVSThousandSlotsEndAtZero(t *testing.T) {
 	const email = "slots@example.com"
 	fixture := presencefixture.New(t)
-	endpoint := reverse.NewPublicEndpoint("reverse", nil)
+	registered := make(registrations, 1)
+	endpoint := reverse.NewPublicEndpoint("reverse", registered)
 	defer endpoint.Close()
 	carrierReader, carrierWriter := pipe.New(pipe.WithoutSizeLimit())
 	_, peerWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer common.Close(carrierWriter)
 	accepted := make(chan error, 1)
+	scope := fixture.Scope(t, email, "192.0.2.44")
 	go func() {
-		accepted <- endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, fixture.Scope(t, email, "192.0.2.44"))
+		accepted <- endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, scope)
 	}()
+	select {
+	case <-registered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the endpoint did not register the bridge's connection")
+	}
 
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: X.TCPDestination(X.DomainAddress("public.example"), 443),
@@ -40,19 +47,10 @@ func TestRVSThousandSlotsEndAtZero(t *testing.T) {
 		requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, responseWriter := pipe.New(pipe.WithoutSizeLimit())
 		link := &buf.Link{Reader: requestReader, Writer: responseWriter}
-		// HandleConnection serves the session until it ends. The endpoint
-		// takes sessions once AcceptWithPresence has registered the bridge's
-		// connection.
+		// HandleConnection serves the session until it ends; the bridge's
+		// connection is registered, so the first call takes it.
 		handled := make(chan error, 1)
-		go func() {
-			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-				err := endpoint.HandleConnection(ctx, link)
-				if err == nil || index > 0 || time.Now().After(deadline) {
-					handled <- err
-					return
-				}
-			}
-		}()
+		go func() { handled <- endpoint.HandleConnection(ctx, link) }()
 		fixture.WaitIPs(t, email, "192.0.2.44")
 		common.Must(requestWriter.Close())
 		select {
@@ -69,6 +67,24 @@ func TestRVSThousandSlotsEndAtZero(t *testing.T) {
 	case err := <-accepted:
 		t.Fatalf("the bridge's connection ended: %v", err)
 	default:
+	}
+	// The bridge closes its connection: the endpoint serves it to a clean end.
+	common.Must(carrierWriter.Close())
+	expectBridgesEnd(t, accepted, 1)
+}
+
+// expectBridgesEnd waits for n bridge connections to end without an error.
+func expectBridgesEnd(t *testing.T, accepted chan error, n int) {
+	t.Helper()
+	for range n {
+		select {
+		case err := <-accepted:
+			if err != nil {
+				t.Fatalf("a bridge's connection ended with %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a bridge's connection did not end after the bridge closed it")
+		}
 	}
 }
 
@@ -94,12 +110,16 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 	defer endpoint.Close()
 	// The endpoint gives a session to the connection with the fewest, the
 	// first registered on a tie.
+	accepted := make(chan error, 2)
+	var carrierWriters []*pipe.Writer
 	for _, ip := range []string{"192.0.2.10", "198.51.100.20"} {
 		carrierReader, carrierWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, peerWriter := pipe.New(pipe.WithoutSizeLimit())
 		defer common.Close(carrierWriter)
+		carrierWriters = append(carrierWriters, carrierWriter)
+		scope := fixture.Scope(t, email, ip)
 		go func() {
-			_ = endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, fixture.Scope(t, email, ip))
+			accepted <- endpoint.AcceptWithPresence(context.Background(), &buf.Link{Reader: carrierReader, Writer: peerWriter}, scope)
 		}()
 		select {
 		case <-registered:
@@ -111,14 +131,27 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: X.TCPDestination(X.DomainAddress("public.example"), 443),
 	}})
+	// open starts a data session and returns a function that ends it and
+	// checks that it ended without an error.
 	open := func(want ...string) func() {
 		requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, responseWriter := pipe.New(pipe.WithoutSizeLimit())
+		handled := make(chan error, 1)
 		go func() {
-			_ = endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
+			handled <- endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})
 		}()
 		fixture.WaitIPs(t, email, want...)
-		return func() { common.Must(requestWriter.Close()) }
+		return func() {
+			common.Must(requestWriter.Close())
+			select {
+			case err := <-handled:
+				if err != nil {
+					t.Fatalf("the data session ended with %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the data session did not end")
+			}
+		}
 	}
 	closeFirst := open("192.0.2.10")
 	closeSecond := open("192.0.2.10", "198.51.100.20")
@@ -126,4 +159,13 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 	fixture.WaitIPs(t, email, "198.51.100.20")
 	closeSecond()
 	fixture.WaitIPs(t, email)
+	select {
+	case err := <-accepted:
+		t.Fatalf("a bridge's connection ended: %v", err)
+	default:
+	}
+	for _, w := range carrierWriters {
+		common.Must(w.Close())
+	}
+	expectBridgesEnd(t, accepted, 2)
 }

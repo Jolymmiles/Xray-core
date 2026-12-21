@@ -78,8 +78,18 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			return nil, err
 		}
 	}
+	network := ""
+	if settings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
+		network = settings.ProtocolName
+	}
+	// XDRIVE multiplexes every client connection, also when a protobuf config
+	// or a HandlerService call names no multiplex (docs/FORK.md).
+	xdrivePool := network == "xdrive" && a.Reverse == nil
+	if xdrivePool && config.Multiplex.GetXudpProxyUDP443() == "skip" {
+		return nil, errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
+	}
 	dialer, _ := session.FullHandlerFromContext(ctx).(internet.Dialer)
-	if dialer == nil && (a.Reverse != nil || config.Multiplex != nil) {
+	if dialer == nil && (a.Reverse != nil || config.Multiplex != nil || xdrivePool) {
 		return nil, errors.New("VLESS Reverse or multiplex requires an outbound dialer")
 	}
 
@@ -133,12 +143,12 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			})
 	}
 
-	if config.Multiplex != nil {
-		network := ""
-		if settings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
-			network = settings.ProtocolName
+	if config.Multiplex != nil || xdrivePool {
+		m := config.Multiplex
+		if m == nil {
+			m = &vless.Multiplex{}
 		}
-		handler.multiplex = multiplex.NewClient(handler.ctx, config.Multiplex, network,
+		handler.multiplex = multiplex.NewClient(handler.ctx, m, network,
 			func(ctx context.Context) (context.Context, *buf.Link, error) {
 				return handler.process(ctx, nil, dialer, protocol.RequestCommandMux)
 			})
@@ -458,7 +468,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		}
 		multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
 		// A client that half-closes before any payload still sends the
-		// header; the copy below meets the same end of the request. Data that
+		// header, and the upload then ends without another read. Data that
 		// comes with a read error is sent before the error ends the request,
 		// as buf.Copy does.
 		readErr := err1 != nil && err1 != buf.ErrReadTimeout && errors.Cause(err1) != io.EOF
@@ -488,6 +498,11 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		}
 		if readErr {
 			return err1
+		}
+		if errors.Cause(err1) == io.EOF {
+			// The request ended with its first payload, sent above; it ends
+			// without another read (docs/FORK.md).
+			return nil
 		}
 
 		err := buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))
