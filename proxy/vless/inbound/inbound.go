@@ -49,18 +49,21 @@ type Handler struct {
 	decryption    *encryption.ServerInstance
 	// The reverse proxy publishes its endpoint through the manager's
 	// interface, which the tests of its lifecycle stand in for.
-	outboundHandlerManager outbound.Manager
+	outboundHandlerManager reverseOutboundManager
 	observer               observatory.Observatory
 	ctx                    context.Context
 	userMu                 sync.Mutex // serializes AddUser, RemoveUser and publishing a reverse
-	connections            proxy.UserConnections
-	reverseLifecycleMu     sync.Mutex
-	reverseClosed          bool
-	reverseClosing         chan struct{}
-	reverseCalls           sync.WaitGroup
-	closeOnce              sync.Once
-	closeErr               error
-	fallbacks              map[string]map[string]map[string]*Fallback // or nil
+	// reverseEndpoints holds the endpoints this inbound published or joined,
+	// one share per tag; guarded by userMu.
+	reverseEndpoints   map[string]*reverse.PublicEndpoint
+	connections        proxy.UserConnections
+	reverseLifecycleMu sync.Mutex
+	reverseClosed      bool
+	reverseClosing     chan struct{}
+	reverseCalls       sync.WaitGroup
+	closeOnce          sync.Once
+	closeErr           error
+	fallbacks          map[string]map[string]map[string]*Fallback // or nil
 	// regexps               map[string]*regexp.Regexp       // or nil
 }
 
@@ -241,29 +244,58 @@ func (h *Handler) GetReverse(ctx context.Context, u *protocol.MemoryUser) (*reve
 	if h.validator.Get(a.ID.UUID()) != u {
 		return nil, errors.New("reverse: user " + a.ID.String() + " doesn't exist anymore")
 	}
-	r := h.outboundHandlerManager.GetHandler(a.Reverse.Tag)
-	if r == nil {
-		r = reverse.NewPublicEndpoint(a.Reverse.Tag, h.observer)
-		if err := h.outboundHandlerManager.AddHandler(h.ctx, r); err != nil {
-			_ = r.Close()
+	tag := a.Reverse.Tag
+	current := h.outboundHandlerManager.GetHandler(tag)
+	if owned := h.reverseEndpoints[tag]; owned != nil {
+		if current == outbound.Handler(owned) {
+			return owned, nil
+		}
+		// Removed or replaced behind this inbound: give up its share.
+		h.releaseReverse(tag)
+	}
+	var endpoint *reverse.PublicEndpoint
+	if current == nil {
+		endpoint = reverse.NewPublicEndpoint(tag, h.observer)
+		if err := h.outboundHandlerManager.AddHandler(h.ctx, endpoint); err != nil {
+			_ = endpoint.Close()
 			return nil, err
 		}
+	} else {
+		var ok bool
+		if endpoint, ok = current.(*reverse.PublicEndpoint); !ok {
+			return nil, errors.New("reverse: outbound " + tag + " is not type PublicEndpoint")
+		}
+		// Another inbound published it: share it.
+		if !endpoint.Retain() {
+			return nil, errors.New("reverse: outbound " + tag + " is closing")
+		}
 	}
-	if r, ok := r.(*reverse.PublicEndpoint); ok {
-		return r, nil
+	if h.reverseEndpoints == nil {
+		h.reverseEndpoints = make(map[string]*reverse.PublicEndpoint)
 	}
-	return nil, errors.New("reverse: outbound " + a.Reverse.Tag + " is not type PublicEndpoint")
+	h.reverseEndpoints[tag] = endpoint
+	return endpoint, nil
 }
 
-func (h *Handler) RemoveReverse(u *protocol.MemoryUser) {
-	if u != nil {
-		a := u.Account.(*vless.MemoryAccount)
-		if a.Reverse != nil && a.Reverse.Tag != "" {
-			if handler := h.outboundHandlerManager.GetHandler(a.Reverse.Tag); handler != nil {
-				_ = handler.Close()
-			}
-			h.outboundHandlerManager.RemoveHandler(h.ctx, a.Reverse.Tag)
-		}
+// reverseOutboundManager is the outbound manager as the reverse uses it:
+// RemoveHandlerIfCurrent removes an endpoint only while its tag names it.
+type reverseOutboundManager interface {
+	outbound.Manager
+	RemoveHandlerIfCurrent(outbound.Handler)
+}
+
+// releaseReverse gives up this inbound's share of the endpoint of tag; the
+// last share removes and closes it. An outbound of the tag that this inbound
+// did not publish or join stays. The caller holds userMu.
+func (h *Handler) releaseReverse(tag string) {
+	endpoint := h.reverseEndpoints[tag]
+	if endpoint == nil {
+		return
+	}
+	delete(h.reverseEndpoints, tag)
+	if endpoint.Release() {
+		h.outboundHandlerManager.RemoveHandlerIfCurrent(endpoint)
+		_ = endpoint.Close()
 	}
 }
 
@@ -281,9 +313,11 @@ func (h *Handler) Close() error {
 		if h.decryption != nil {
 			h.decryption.Close()
 		}
-		for _, u := range h.validator.GetAll() {
-			h.RemoveReverse(u)
+		h.userMu.Lock()
+		for tag := range h.reverseEndpoints {
+			h.releaseReverse(tag)
 		}
+		h.userMu.Unlock()
 		h.closeErr = errors.Combine(common.Close(h.validator))
 	})
 	return h.closeErr
@@ -300,8 +334,8 @@ func (h *Handler) AddUser(ctx context.Context, u *protocol.MemoryUser) error {
 }
 
 // RemoveUser implements proxy.UserManager.RemoveUser(). It closes the
-// removed user's connections and its reverse, unless another user of this
-// inbound shares the reverse tag.
+// removed user's connections and gives up this inbound's share of its
+// reverse, unless another user of this inbound has the reverse tag.
 func (h *Handler) RemoveUser(ctx context.Context, e string) error {
 	h.userMu.Lock()
 	defer h.userMu.Unlock()
@@ -317,7 +351,7 @@ func (h *Handler) RemoveUser(ctx context.Context, e string) error {
 			return !shared
 		})
 		if !shared {
-			h.RemoveReverse(u)
+			h.releaseReverse(tag)
 		}
 	}
 	return nil

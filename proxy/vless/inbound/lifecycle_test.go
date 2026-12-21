@@ -49,6 +49,12 @@ func (m *vlessReverseOutboundManager) RemoveHandler(_ context.Context, tag strin
 	return nil
 }
 
+func (m *vlessReverseOutboundManager) RemoveHandlerIfCurrent(handler outbound.Handler) {
+	if m.handlers[handler.Tag()] == handler {
+		delete(m.handlers, handler.Tag())
+	}
+}
+
 func (m *vlessReverseOutboundManager) ListHandlers(context.Context) []outbound.Handler {
 	m.mu.Lock()
 	defer m.mu.Unlock()

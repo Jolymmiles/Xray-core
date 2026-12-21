@@ -16,12 +16,14 @@ import (
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
+	"github.com/xtls/xray-core/proxy/vless/reverse"
 )
 
 const revokeWait = 5 * time.Second
@@ -40,7 +42,7 @@ func newRevokeUser(t *testing.T, email, reverseTag string) *protocol.MemoryUser 
 	return &protocol.MemoryUser{Email: email, Account: account}
 }
 
-func newRevokeHandler(t *testing.T, validator vless.Validator, manager outbound.Manager) *Handler {
+func newRevokeHandler(t *testing.T, validator vless.Validator, manager reverseOutboundManager) *Handler {
 	t.Helper()
 	policyManager, err := policyapp.New(context.Background(), &policyapp.Config{})
 	if err != nil {
@@ -473,6 +475,14 @@ func (m *revokeOutboundManager) RemoveHandler(_ context.Context, tag string) err
 	return nil
 }
 
+func (m *revokeOutboundManager) RemoveHandlerIfCurrent(handler outbound.Handler) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handlers[handler.Tag()] == handler {
+		delete(m.handlers, handler.Tag())
+	}
+}
+
 func (m *revokeOutboundManager) ListHandlers(context.Context) []outbound.Handler {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -585,57 +595,101 @@ func (h *closeCountingOutbound) closeCount() int {
 	return h.closes
 }
 
+// publishReverse publishes user's reverse through handler, as its
+// authenticated reverse bridge does, and returns the endpoint.
+func publishReverse(t *testing.T, handler *Handler, user *protocol.MemoryUser) *reverse.PublicEndpoint {
+	t.Helper()
+	endpoint, err := handler.GetReverse(context.Background(), handler.validator.GetByEmail(user.Email))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return endpoint
+}
+
+// requireReverseEnded fails unless endpoint is unregistered and closed.
+func requireReverseEnded(t *testing.T, manager outbound.Manager, endpoint *reverse.PublicEndpoint, what string) {
+	t.Helper()
+	if manager.GetHandler(endpoint.Tag()) != nil {
+		t.Fatalf("%s kept the reverse registered", what)
+	}
+	if endpoint.Retain() {
+		t.Fatalf("%s kept the reverse open", what)
+	}
+	// Retain also fails once the last owner released the endpoint, closed
+	// or not. A closed endpoint refuses a bridge at once; an open one serves
+	// it until the bridge's connection ends.
+	fromBridge, bridgeWriter := pipe.New(pipe.WithoutSizeLimit())
+	_, toBridge := pipe.New(pipe.WithoutSizeLimit())
+	accepted := make(chan error, 1)
+	go func() {
+		accepted <- endpoint.Accept(context.Background(), &buf.Link{Reader: fromBridge, Writer: toBridge})
+	}()
+	wait := time.NewTimer(5 * time.Second)
+	defer wait.Stop()
+	select {
+	case err := <-accepted:
+		// A closed endpoint refuses with no error of its own; one that fails
+		// to set the bridge up returns its error.
+		if err != nil {
+			t.Fatalf("%s: the reverse endpoint failed the bridge: %v", what, err)
+		}
+	case <-wait.C:
+		bridgeWriter.Interrupt()
+		toBridge.Interrupt()
+		ended := time.NewTimer(5 * time.Second)
+		defer ended.Stop()
+		select {
+		case <-accepted:
+			t.Fatalf("%s left the reverse endpoint serving bridges", what)
+		case <-ended.C:
+			t.Fatalf("%s left the reverse endpoint serving bridges, past their end", what)
+		}
+	}
+}
+
 func TestRemoveUserKeepsAReverseAnotherUserShares(t *testing.T) {
 	validator := new(vless.MemoryValidator)
-	manager := &revokeOutboundManager{}
+	manager := &revokeOutboundManager{ready: true}
 	handler := newRevokeHandler(t, validator, manager)
 	first := newRevokeUser(t, "first@example.com", "shared")
 	second := newRevokeUser(t, "second@example.com", "shared")
 	addRevokeUsers(t, handler, first, second)
-	shared := &closeCountingOutbound{tag: "shared"}
-	if err := manager.AddHandler(context.Background(), shared); err != nil {
-		t.Fatal(err)
-	}
+	shared := publishReverse(t, handler, first)
 
 	if err := handler.RemoveUser(context.Background(), first.Email); err != nil {
 		t.Fatal(err)
 	}
-	if manager.GetHandler("shared") != shared || shared.closeCount() != 0 {
-		t.Fatalf("removing one user of a shared reverse tag removed the reverse (closed %d times)", shared.closeCount())
+	if manager.GetHandler("shared") != shared {
+		t.Fatal("removing one user of a shared reverse tag removed the reverse")
 	}
 
 	if err := handler.RemoveUser(context.Background(), second.Email); err != nil {
 		t.Fatal(err)
 	}
-	if manager.GetHandler("shared") != nil || shared.closeCount() == 0 {
-		t.Fatal("removing the last user of a reverse tag kept the reverse")
-	}
+	requireReverseEnded(t, manager, shared, "removing the last user of a reverse tag")
 }
 
 func TestRemoveUserKeepsAReverseAUserWithoutEmailShares(t *testing.T) {
 	validator := new(vless.MemoryValidator)
-	manager := &revokeOutboundManager{}
+	manager := &revokeOutboundManager{ready: true}
 	handler := newRevokeHandler(t, validator, manager)
 	named := newRevokeUser(t, "named@example.com", "shared")
 	// A user without an email cannot be removed, so its reverse must stay.
 	anonymous := newRevokeUser(t, "", "shared")
 	addRevokeUsers(t, handler, named, anonymous)
-	shared := &closeCountingOutbound{tag: "shared"}
-	if err := manager.AddHandler(context.Background(), shared); err != nil {
-		t.Fatal(err)
-	}
+	shared := publishReverse(t, handler, named)
 
 	if err := handler.RemoveUser(context.Background(), named.Email); err != nil {
 		t.Fatal(err)
 	}
-	if manager.GetHandler("shared") != shared || shared.closeCount() != 0 {
-		t.Fatalf("removing a user removed the reverse a user without an email shares (closed %d times)", shared.closeCount())
+	if manager.GetHandler("shared") != shared {
+		t.Fatal("removing a user removed the reverse a user without an email shares")
 	}
 }
 
 func TestRemoveUserKeepsAReverseAUserWithASharedUUIDKeeps(t *testing.T) {
 	validator := new(vless.MemoryValidator)
-	manager := &revokeOutboundManager{}
+	manager := &revokeOutboundManager{ready: true}
 	handler := newRevokeHandler(t, validator, manager)
 	removed := newRevokeUser(t, "removed@example.com", "shared")
 	kept := newRevokeUser(t, "kept@example.com", "shared")
@@ -645,15 +699,73 @@ func TestRemoveUserKeepsAReverseAUserWithASharedUUIDKeeps(t *testing.T) {
 	shadow := newRevokeUser(t, "shadow@example.com", "other")
 	shadow.Account.(*vless.MemoryAccount).ID = kept.Account.(*vless.MemoryAccount).ID
 	addRevokeUsers(t, handler, removed, kept, shadow)
-	shared := &closeCountingOutbound{tag: "shared"}
-	if err := manager.AddHandler(context.Background(), shared); err != nil {
-		t.Fatal(err)
-	}
+	shared := publishReverse(t, handler, removed)
 
 	if err := handler.RemoveUser(context.Background(), removed.Email); err != nil {
 		t.Fatal(err)
 	}
-	if manager.GetHandler("shared") != shared || shared.closeCount() != 0 {
-		t.Fatalf("removing a user removed the reverse of a user whose UUID another user shares (closed %d times)", shared.closeCount())
+	if manager.GetHandler("shared") != shared {
+		t.Fatal("removing a user removed the reverse of a user whose UUID another user shares")
 	}
+}
+
+// Two inbounds whose users share a reverse tag share its endpoint: removing
+// the users of one leaves the endpoint to the other, whose last user ends it.
+func TestRemoveUserKeepsAReverseAnotherInboundShares(t *testing.T) {
+	manager := &revokeOutboundManager{ready: true}
+	first := newRevokeHandler(t, new(vless.MemoryValidator), manager)
+	second := newRevokeHandler(t, new(vless.MemoryValidator), manager)
+	firstUser := newRevokeUser(t, "first@example.com", "shared")
+	secondUser := newRevokeUser(t, "second@example.com", "shared")
+	addRevokeUsers(t, first, firstUser)
+	addRevokeUsers(t, second, secondUser)
+	shared := publishReverse(t, first, firstUser)
+	if joined := publishReverse(t, second, secondUser); joined != shared {
+		t.Fatal("the second inbound published its own endpoint for a registered tag")
+	}
+
+	if err := first.RemoveUser(context.Background(), firstUser.Email); err != nil {
+		t.Fatal(err)
+	}
+	if manager.GetHandler("shared") != shared {
+		t.Fatal("removing the user of one inbound removed the reverse another inbound shares")
+	}
+	if err := second.RemoveUser(context.Background(), secondUser.Email); err != nil {
+		t.Fatal(err)
+	}
+	requireReverseEnded(t, manager, shared, "removing the last user of both inbounds")
+}
+
+// Closing an inbound that never published its users' reverse, such as one
+// the inbound manager refused for a duplicate tag, leaves the outbound of
+// that tag alone, whatever it is.
+func TestCloseKeepsAnOutboundTheInboundDidNotPublish(t *testing.T) {
+	manager := &revokeOutboundManager{ready: true}
+	direct := &closeCountingOutbound{tag: "direct"}
+	if err := manager.AddHandler(context.Background(), direct); err != nil {
+		t.Fatal(err)
+	}
+	handler := newRevokeHandler(t, new(vless.MemoryValidator), manager)
+	addRevokeUsers(t, handler, newRevokeUser(t, "user@example.com", "direct"))
+
+	if err := handler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if manager.GetHandler("direct") != direct || direct.closeCount() != 0 {
+		t.Fatalf("closing the inbound removed an outbound it did not publish (closed %d times)", direct.closeCount())
+	}
+}
+
+// Closing an inbound ends the reverse it published.
+func TestCloseEndsTheReverseTheInboundPublished(t *testing.T) {
+	manager := &revokeOutboundManager{ready: true}
+	handler := newRevokeHandler(t, new(vless.MemoryValidator), manager)
+	user := newRevokeUser(t, "user@example.com", "reverse")
+	addRevokeUsers(t, handler, user)
+	endpoint := publishReverse(t, handler, user)
+
+	if err := handler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireReverseEnded(t, manager, endpoint, "closing the inbound")
 }
