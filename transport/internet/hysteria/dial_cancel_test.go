@@ -707,3 +707,45 @@ func TestCleanerWaitingForCanceledDialFinishes(t *testing.T) {
 		t.Fatalf("the server saw %d connections, want only the canceled holder's", n)
 	}
 }
+
+// Closing the dialer ends a dial that waits for authentication, also when the
+// caller's context never ends, as VLESS's pre-connect with a background one.
+func TestDialerCloseEndsADialItsCallerNeverCancels(t *testing.T) {
+	settings := hysteriaTestSettings(t)
+	server := startAuthServer(t, settings, 0)
+	d, err := NewDialer(t.Context(), settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialed := make(chan error, 1)
+	go func() {
+		conn, err := d.Dial(context.Background(), server.dest)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialed <- err
+	}()
+	server.awaitAuth(t)
+
+	closed := make(chan error, 1)
+	go func() { closed <- d.(*dialer).Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(cleanupTestDeadline):
+		// Let the dial finish so the test ends.
+		server.releaseAuth()
+		<-closed
+		t.Fatal("Close waited for an authentication the dialer had given up")
+	}
+	select {
+	case err := <-dialed:
+		if err == nil {
+			t.Fatal("the dial succeeded after the dialer closed")
+		}
+	case <-time.After(cleanupTestDeadline):
+		t.Fatal("the dial outlived the dialer's Close")
+	}
+}

@@ -73,7 +73,6 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	if tcpSettings.HeaderSettings != nil {
 		auth, err := internet.CreateHeader(tcpSettings.HeaderSettings)
 		if err != nil {
-			_ = listener.Close()
 			return nil, errors.New("invalid header settings.").Base(err)
 		}
 		l.authConfig = auth

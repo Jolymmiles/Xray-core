@@ -12,6 +12,7 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
@@ -390,8 +391,13 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 		d.mu.Unlock()
 	}
 
+	// Close cancels d.ctx: a dial whose caller never gives up, as a
+	// background pre-connect, must not hold the client lock against it. The
+	// pooled client does not keep this context once the dial returns.
+	dialCtx, cancel := xctx.ContextWithParents(ctx, d.ctx)
+	defer cancel()
 	if datagram {
-		return c.udp(ctx)
+		return c.udp(dialCtx)
 	}
-	return c.tcp(ctx)
+	return c.tcp(dialCtx)
 }
