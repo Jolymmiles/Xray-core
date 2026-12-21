@@ -725,8 +725,10 @@ guard it.
   client ends the link when one copy is done while the other may still
   write a reply, so `Close` ranged over the map as a failed write changed
   it, and closed that socket twice. Each socket is closed once, and a write
-  after `Close` ends with `io.ErrClosedPipe`; upstream has the same race
-  (`TestPacketWriterClosesWhileAReplyIsWritten`,
+  after `Close` ends with `io.ErrClosedPipe`, also of a reply without an IP
+  source, which goes to the writer's own socket; upstream has the same race
+  (`TestPacketWriterClosesWhileAReplyIsWritten` and
+  `TestPacketWriterRefusesRepliesWithoutAnIPAfterClose`,
   `proxy/dokodemo/packet_writer_close_test.go`).
 - Packet buffers keep a UDP packet's address in their own pooled slab
   (`buf.SetManagedUDPIPv4`, `SetManagedUDPIPv6`, `SetManagedUDPDomain`; since
@@ -802,7 +804,8 @@ guard it.
   `process` rule and the script's process lookup read the original target
   through it; upstream's 43b357a1 asserts `routing/session.Context`, which
   gave the finder no destination here
-  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView`,
+  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView` and
+  `TestProcessRuleSeesTheOriginalTargetOfEveryRoutingView`,
   `app/router/process_original_target_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
@@ -933,11 +936,13 @@ guard it.
   queues proxy data for the next game tick (upstream's 919d0ae8), so the
   half-close first writes the queued data, under the tick stream's write
   lock, then shuts the write side; no tick, keep-alive or answer goes out
-  after the FIN, and reading goes on. Forwarding the half-close alone sent
-  the FIN before the last record REALITY had written
+  after the FIN, and reading goes on; a tick that failed to write the data
+  it took makes the half-close report that error. Forwarding the half-close
+  alone sent the FIN before the last record REALITY had written
   (`TestServerConnKeepsCloseWrite`, `conn_closewrite_test.go`, and
-  `TestCloseWriteSendsTheQueuedDataBeforeTheFIN`,
-  `closewrite_drain_test.go`, in `transport/internet/finalmask/xmc`).
+  `TestCloseWriteSendsTheQueuedDataBeforeTheFIN` and
+  `TestCloseWriteReportsAFailedTick`, `closewrite_drain_test.go`, in
+  `transport/internet/finalmask/xmc`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
   carry the same bytes and chunk lengths must match the split every sender
@@ -1327,7 +1332,8 @@ guard it.
   of skipping the abandoned batch (`TestSniffCacheInterruptAbandonsAPendingRead`,
   `app/dispatcher/sniff_pending_interrupt_test.go`;
   `TestTimeoutWrapperAbandonsWhileItIsRead`,
-  `TestTimeoutWrapperEndsTheReadsAfterAbandon` and
+  `TestTimeoutWrapperEndsTheReadsAfterAbandon`,
+  `TestTimeoutWrapperReadsStartedAfterAbandonEndAtOnce` and
   `TestTimeoutWrapperInterruptAbandonsAPendingRead`, `common/buf/io_test.go`). After
   SMUX, the outbound handler ends the reader and writer it was given, not
   the UDP endpoint override wrappers it put on them, which pass neither
@@ -1337,12 +1343,20 @@ guard it.
   `Interrupt` through the wrapper dropped them
   (`TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride` and
   `TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride`,
-  `app/proxyman/outbound/smux_endpoint_override_test.go`). A DNS proxy request that ends on
+  `app/proxyman/outbound/smux_endpoint_override_test.go`). The singmux
+  client itself closes the link's writer on a clean end, on UDP and on TCP
+  with or without half-close, and interrupts it only on an error or a
+  cancellation; it interrupted it on every end, which dropped the replies
+  the link still held (`TestDispatchCleanEndKeepsTheAcceptedReplies`,
+  `common/singmux/clean_end_replies_test.go`). A DNS proxy request that ends on
   a refused reply or a failed write releases the queries it had read and not
   answered, and its response the replies read with the last one; a TCP DNS
-  message shorter than its length releases its buffer
-  (`TestRequestReleasesQueriesReadWithAFailedOne`,
-  `proxy/dns/unread_release_test.go`; `TestTCPReaderReleasesAShortMessage`,
+  message shorter than its length releases its buffer, and a TCP writer an
+  empty message it skips (`TestRequestReleasesQueriesReadWithAFailedOne`,
+  `proxy/dns/unread_release_test.go`;
+  `TestRelayRepliesReleasesTheRepliesReadAhead`,
+  `proxy/dns/relay_replies_test.go`; `TestTCPReaderReleasesAShortMessage`
+  and `TestTCPWriterReleasesAnEmptyMessage`,
   `common/protocol/dns/short_message_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool
