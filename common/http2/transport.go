@@ -283,6 +283,8 @@ type ClientConn struct {
 type clientStream struct {
 	cc *ClientConn
 
+	reservationConsumed bool // Fork: writeRequest may fail after release but before assigning an ID.
+
 	// Fields of Request that we may access even after the response body is closed.
 	ctx       context.Context
 	reqCancel <-chan struct{}
@@ -956,10 +958,18 @@ func actualContentLength(req *http.Request) int64 {
 	return -1
 }
 
-func (cc *ClientConn) decrStreamReservations() {
+// Fork: the idle callback can miss a reserved connection. A rejected
+// request has no stream for forgetStreamID to restart the timer on.
+func (cs *clientStream) releaseFailedReservation() {
+	cc := cs.cc
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	cc.decrStreamReservationsLocked()
+	if !cs.reservationConsumed {
+		cc.decrStreamReservationsLocked()
+	}
+	if !cc.closed && cc.streamsReserved == 0 && len(cc.streams) == 0 && cc.tooIdleLocked() {
+		cc.idleTimer.Reset(0)
+	}
 }
 
 func (cc *ClientConn) decrStreamReservationsLocked() {
@@ -1139,6 +1149,7 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 		cc.idleTimer.Stop()
 	}
 	cc.decrStreamReservationsLocked()
+	cs.reservationConsumed = true
 	if err := cc.awaitOpenSlotForStreamLocked(cs); err != nil {
 		cc.mu.Unlock()
 		<-cc.reqHeaderMu
@@ -1305,8 +1316,7 @@ func (cs *clientStream) cleanupWriteRequest(err error) {
 	cc := cs.cc
 
 	if cs.ID == 0 {
-		// We were canceled before creating the stream, so return our reservation.
-		cc.decrStreamReservations()
+		cs.releaseFailedReservation()
 	}
 
 	// TODO: write h12Compare test showing whether
@@ -1742,7 +1752,8 @@ func (cc *ClientConn) forgetStreamID(id uint32) {
 		panic("forgetting unknown stream id")
 	}
 	cc.lastActive = time.Now()
-	if len(cc.streams) == 0 && cc.idleTimer != nil {
+	// Fork: reader cleanup may have already stopped or replaced the timer.
+	if !cc.closed && len(cc.streams) == 0 && cc.idleTimer != nil {
 		cc.idleTimer.Reset(cc.idleTimeout)
 		cc.lastIdle = time.Now()
 	}
@@ -1793,10 +1804,6 @@ func (rl *clientConnReadLoop) cleanup() {
 	defer cc.closeConn()
 	defer close(cc.readerDone)
 
-	if cc.idleTimer != nil {
-		cc.idleTimer.Stop()
-	}
-
 	// Close any response bodies if the server closes prematurely.
 	// TODO: also do this if we've written the headers but not
 	// gotten a response yet.
@@ -1811,6 +1818,8 @@ func (rl *clientConnReadLoop) cleanup() {
 	} else if err == io.EOF {
 		err = io.ErrUnexpectedEOF
 	}
+	// Fork: serialize the final stop with forgetStreamID under cc.mu.
+	cc.stopIdleTimer()
 	cc.closed = true
 
 	// If the connection has never been used, and has been open for only a short time,
