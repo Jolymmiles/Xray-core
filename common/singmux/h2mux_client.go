@@ -111,6 +111,14 @@ func (b *h2RequestBody) Close() error {
 	return b.reader.Close()
 }
 
+// h2StatusError is an H2MUX CONNECT answered with a status other than 200: the
+// server refused the stream on a carrier that works.
+type h2StatusError struct{ code int }
+
+func (e *h2StatusError) Error() string {
+	return fmt.Sprintf("h2mux CONNECT returned HTTP status %d", e.code)
+}
+
 type h2Response struct {
 	done     chan struct{}
 	response *http.Response
@@ -131,7 +139,7 @@ func (r *h2Response) prepare() error {
 			return
 		}
 		if r.response.StatusCode != http.StatusOK {
-			r.readyErr = fmt.Errorf("h2mux CONNECT returned HTTP status %d", r.response.StatusCode)
+			r.readyErr = &h2StatusError{code: r.response.StatusCode}
 			_ = r.response.Body.Close()
 			return
 		}

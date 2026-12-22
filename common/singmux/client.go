@@ -590,6 +590,14 @@ func (c *Client) openTargetStream(ctx context.Context, destination X.Destination
 	return stream, err
 }
 
+// streamRefused reports a stream the server ended before its status on a
+// carrier that works: an SMUX close frame, which ends the read or write with
+// EOF, or an H2MUX CONNECT answered with a status other than 200.
+func streamRefused(cause error) bool {
+	var status *h2StatusError
+	return errors.Is(cause, io.EOF) || errors.As(cause, &status)
+}
+
 func closeClientLinkWriter(writer buf.Writer) error {
 	if bytesWriter, ok := writer.(*buf.BufferToBytesWriter); ok {
 		return common.Close(bytesWriter.Writer)
@@ -606,11 +614,17 @@ func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination
 		return err
 	}
 	var ownerMu sync.Mutex
-	connection := newBoundedRetryConn(ctx, initial, func(openCtx context.Context) (net.Conn, error) {
+	connection := newBoundedRetryConn(ctx, initial, func(openCtx context.Context, cause error) (net.Conn, error) {
 		ownerMu.Lock()
 		failed := owner
 		ownerMu.Unlock()
-		c.retireSession(failed)
+		// A stream the server refused on a carrier that is still open, for
+		// example by a full admission, is replayed on the pool. Retiring that
+		// healthy carrier would cost a new TLS or REALITY handshake per
+		// refused stream. Any other failure retires the carrier.
+		if failed != nil && (failed.IsClosed() || !streamRefused(cause)) {
+			c.retireSession(failed)
+		}
 		stream, next, openErr := c.openTargetStreamWithOwner(openCtx, destination)
 		if openErr != nil {
 			return nil, openErr
