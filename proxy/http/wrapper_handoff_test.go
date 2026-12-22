@@ -2,12 +2,14 @@ package http
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	n "net"
 	stdhttp "net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,10 +38,9 @@ func (rejectingDownload) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return errors.New("download stopped")
 }
 
-// After the request is handed to its copy, only the copy abandons the
-// timeout wrapper, also when Process returns first (docs/FORK.md): Process
-// abandoned it on return while the copy still read through it, a race that
-// -race reports.
+// The read the timeout left pending is handed to the request copy: Process
+// abandons the timeout wrapper only when it returns, never before the copy
+// has taken that read, whose batch would then be dropped (docs/FORK.md).
 func TestClientHandsTheTimeoutWrapperToItsCopy(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, 80)
 	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 1500*time.Millisecond)
@@ -88,13 +89,25 @@ func TestClientHandsTheTimeoutWrapperToItsCopy(t *testing.T) {
 	}
 }
 
+// lateUploadConn reports a write of the late upload on the tunnel.
+type lateUploadConn struct {
+	handoffConn
+	wrote atomic.Bool
+}
+
+func (c *lateUploadConn) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("late upload")) {
+		c.wrote.Store(true)
+	}
+	return c.handoffConn.Write(p)
+}
+
 // Process may return while the request copy still waits on the read the
 // timeout left pending: here the download fails first. Process does not wait
-// for the pending read, and the read still has an owner after Process
-// returned: when it ends, its batch goes back to the pool (docs/FORK.md). A
-// request copy that never took the wrapper left the batch to no one; -race
-// reports a wrapper both sides touch.
-func TestClientProcessReturnsBeforeTheCopyThatOwnsTheWrapper(t *testing.T) {
+// for the pending read; it abandons the wrapper on return, so the copy ends
+// then, not when the read does: the late batch goes back to the pool and
+// never reaches the closed tunnel (docs/FORK.md).
+func TestClientProcessReturnEndsTheCopyOfAPendingRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dest := net.TCPDestination(net.LocalHostIP, 80)
 		ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 3*time.Second)
@@ -104,12 +117,13 @@ func TestClientProcessReturnsBeforeTheCopyThatOwnsTheWrapper(t *testing.T) {
 		defer a.Close()
 		defer b.Close()
 		src := &firstReadSource{gate: make(chan struct{}), b: buf.New()}
-		if _, err := src.b.WriteString("request"); err != nil {
+		if _, err := src.b.WriteString("late upload"); err != nil {
 			t.Fatal(err)
 		}
+		tunnel := &lateUploadConn{handoffConn: handoffConn{a}}
 		result := make(chan error, 1)
 		go func() {
-			c.parent = &proxyman.Handler{Transport: connDialer{handoffConn{a}}}
+			c.parent = &proxyman.Handler{Transport: connDialer{tunnel}}
 			result <- c.Process(ctx, &buf.Link{Reader: src, Writer: rejectingDownload{}})
 		}()
 		br := bufio.NewReader(b)
@@ -137,8 +151,11 @@ func TestClientProcessReturnsBeforeTheCopyThatOwnsTheWrapper(t *testing.T) {
 		}
 		close(src.gate) // the pending read ends after Process returned
 		synctest.Wait()
+		if tunnel.wrote.Load() {
+			t.Error("the request copy outlived Process and wrote the late upload to the closed tunnel")
+		}
 		if src.b.Cap() != 0 {
-			t.Fatalf("the late upload batch keeps %d bytes of capacity after Process returned, want it settled by its owner", src.b.Cap())
+			t.Errorf("the late upload batch keeps %d bytes of capacity after Process returned", src.b.Cap())
 		}
 	})
 }

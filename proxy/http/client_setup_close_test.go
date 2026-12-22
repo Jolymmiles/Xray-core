@@ -1,7 +1,6 @@
 package http
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"io"
@@ -82,7 +81,7 @@ func TestHTTP2CachedConnectAcrossTheIdleCloseLeavesNoConnection(t *testing.T) {
 }
 
 // prefaceGate signals the first write after the TLS handshake: the HTTP/2
-// preface, which blocks while the peer reads nothing.
+// preface.
 type prefaceGate struct {
 	stdnet.Conn
 	armed   atomic.Bool
@@ -109,199 +108,73 @@ func (d *prefaceDialer) Dial(ctx context.Context, _ net.Destination) (stat.Conne
 	return conn, nil
 }
 
-// The HTTP/2 preface is written before the tunnel's CONNECT, with no
-// context: closing the client and the caller giving up must each end a
-// preface the proxy does not read.
-func TestHTTP2PrefaceEndsWithTheClientOrItsCaller(t *testing.T) {
+// The caller giving up ends a dial whose proxy reads nothing after the TLS
+// handshake. The HTTP/2 preface, written with no context as upstream's,
+// fits in the socket's buffers; the CONNECT after it follows the context.
+func TestHTTP2DialEndsWithItsCallerWhenTheProxyReadsNothing(t *testing.T) {
 	certificate := httptest.NewTLSServer(nil)
 	defer certificate.Close()
-	for _, tt := range []struct {
-		name string
-		end  func(*Client, context.CancelFunc) error
-	}{
-		{name: "client Close", end: func(client *Client, _ context.CancelFunc) error { return client.Close() }},
-		{name: "caller cancel", end: func(_ *Client, cancel context.CancelFunc) error { cancel(); return nil }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			local, remote := stdnet.Pipe()
-			defer remote.Close()
-			defer local.Close()
-			socket := &prefaceGate{Conn: local, started: make(chan struct{})}
-			client := &Client{parent: &proxyman.Handler{Transport: &prefaceDialer{socket: socket}}}
-			defer client.Close()
-			caller, cancelCaller := context.WithCancel(ctx)
-			defer cancelCaller()
-			result := make(chan error, 1)
-			go func() {
-				tunnel, err := openTunnel(caller, client)
-				if tunnel != nil {
-					_ = tunnel.Close()
-				}
-				result <- err
-			}()
-			server := tls.Server(remote, &tls.Config{NextProtos: []string{"h2"}, Certificates: certificate.TLS.Certificates, SessionTicketsDisabled: true})
-			if err := server.HandshakeContext(ctx); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-socket.started:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			if err := tt.end(client, cancelCaller); err != nil {
-				t.Fatal(err)
-			}
-			wait := time.NewTimer(5 * time.Second)
-			defer wait.Stop()
-			select {
-			case err := <-result:
-				if err == nil {
-					t.Fatal("the dial opened a tunnel")
-				}
-			case <-wait.C:
-				t.Fatal("the HTTP/2 preface kept the dial waiting for a proxy that reads nothing")
-			}
-		})
-	}
-}
-
-// Close ends a dial whose HTTP/1.1 CONNECT the proxy still holds.
-func TestHTTPClientCloseEndsAPendingHTTP11Connect(t *testing.T) {
-	entered := make(chan struct{})
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(entered)
-		<-r.Context().Done()
-	}))
-	defer proxy.Close()
-	defer proxy.CloseClientConnections()
-	client := &Client{parent: &proxyman.Handler{Transport: addressDialer{address: proxy.Listener.Addr().String()}}}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	local, err := stdnet.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := listener.Accept()
+	if err != nil {
+		_ = local.Close()
+		t.Fatal(err)
+	}
+	defer remote.Close()
+	defer local.Close()
+	socket := &prefaceGate{Conn: local, started: make(chan struct{})}
+	client := &Client{parent: &proxyman.Handler{Transport: &prefaceDialer{socket: socket}}}
+	defer client.Close()
+	caller, cancelCaller := context.WithCancel(ctx)
+	defer cancelCaller()
 	result := make(chan error, 1)
 	go func() {
-		tunnel, err := openTunnel(ctx, client)
+		tunnel, err := openTunnel(caller, client)
 		if tunnel != nil {
 			_ = tunnel.Close()
 		}
 		result <- err
 	}()
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if err := client.Close(); err != nil {
+	server := tls.Server(remote, &tls.Config{NextProtos: []string{"h2"}, Certificates: certificate.TLS.Certificates, SessionTicketsDisabled: true})
+	if err := server.HandshakeContext(ctx); err != nil {
 		t.Fatal(err)
 	}
-	wait := time.NewTimer(5 * time.Second)
-	defer wait.Stop()
-	select {
-	case err := <-result:
-		if err == nil {
-			t.Fatal("a CONNECT pending when the client closed opened a tunnel")
-		}
-	case <-wait.C:
-		t.Fatal("Close left the pending HTTP/1.1 CONNECT waiting")
-	}
-}
-
-// handoffSocket is an HTTP/1.1 proxy socket whose first Close reports that it
-// started and waits for proceed before it closes.
-type handoffSocket struct {
-	stdnet.Conn
-	ctx              context.Context
-	once             sync.Once
-	started, proceed chan struct{}
-}
-
-func (s *handoffSocket) Close() error {
-	s.once.Do(func() {
-		close(s.started)
-		select {
-		case <-s.proceed:
-		case <-s.ctx.Done():
-		}
-	})
-	return s.Conn.Close()
-}
-
-func (s *handoffSocket) Dial(context.Context, net.Destination) (stat.Connection, error) {
-	return s, nil
-}
-
-// Close takes the socket of a CONNECT still in setup; if the proxy accepts the
-// tunnel while Close is closing the socket, the dial must fail, not hand the
-// caller a tunnel that Close then ends.
-func TestHTTPClientCloseRacingAnAcceptedHTTP11Connect(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	local, proxy := stdnet.Pipe()
-	defer local.Close()
-	defer proxy.Close()
-	if err := proxy.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	socket := &handoffSocket{Conn: local, ctx: ctx, started: make(chan struct{}), proceed: make(chan struct{})}
-	client := &Client{parent: &proxyman.Handler{Transport: socket}}
-	type dialed struct {
-		tunnel stdnet.Conn
-		err    error
-	}
-	result := make(chan dialed, 1)
-	go func() {
-		tunnel, err := openTunnel(ctx, client)
-		result <- dialed{tunnel, err}
-	}()
-	request, err := http.ReadRequest(bufio.NewReader(proxy))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if request.Method != http.MethodConnect {
-		t.Fatalf("the proxy got %s, want CONNECT", request.Method)
-	}
-	closing := make(chan error, 1)
-	go func() { closing <- client.Close() }()
 	select {
 	case <-socket.started:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if _, err := io.WriteString(proxy, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
-		t.Fatal(err)
-	}
-	var got dialed
+	cancelCaller()
+	wait := time.NewTimer(5 * time.Second)
+	defer wait.Stop()
 	select {
-	case got = <-result:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	close(socket.proceed)
-	select {
-	case err := <-closing:
-		if err != nil {
-			t.Fatal(err)
+	case err := <-result:
+		if err == nil {
+			t.Fatal("the dial opened a tunnel")
 		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if got.err == nil {
-		_ = got.tunnel.Close()
-		t.Fatal("the dial handed over a tunnel whose socket Close had taken")
+	case <-wait.C:
+		t.Fatal("the dial kept waiting for a proxy that reads nothing after its caller gave up")
 	}
 }
 
-// ackGate holds the reads of the proxy connection, once armed, until allow
-// closes: the proxy's PING ACK for a reset stays unread.
+// ackGate holds every read of the proxy connection once armed, until ctx
+// ends: the proxy's PING ACK for a reset stays unread.
 type ackGate struct {
 	stdnet.Conn
-	ctx         context.Context
-	armed       atomic.Bool
-	once        sync.Once
-	closeOnce   sync.Once
-	closed      chan struct{}
-	held, allow chan struct{}
+	ctx       context.Context
+	armed     atomic.Bool
+	closeOnce sync.Once
+	closed    chan struct{}
 }
 
 func (g *ackGate) Close() error {
@@ -312,12 +185,8 @@ func (g *ackGate) Close() error {
 func (g *ackGate) Read(p []byte) (int, error) {
 	n, err := g.Conn.Read(p)
 	if g.armed.Load() {
-		g.once.Do(func() { close(g.held) })
-		select {
-		case <-g.allow:
-		case <-g.ctx.Done():
-			return 0, g.ctx.Err()
-		}
+		<-g.ctx.Done()
+		return 0, g.ctx.Err()
 	}
 	return n, err
 }
@@ -343,29 +212,25 @@ func (d *ackGateDialer) Dial(ctx context.Context, _ net.Destination) (stat.Conne
 }
 
 // A canceled CONNECT leaves its reset waiting for the proxy's PING ACK, which
-// net/http counts as an active stream; a tunnel then reaches the connection
-// after its idle timeout. Once the tunnels end the connection must close.
+// net/http counts as an active stream. The last tunnel ends while the ACK is
+// still unread: the idle close must close the connection all the same.
 func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 	saved := http2IdleConnTimeout
 	http2IdleConnTimeout = 150 * time.Millisecond
 	defer func() { http2IdleConnTimeout = saved }()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	held, ended, third := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	held := make(chan struct{})
 	var connects atomic.Int32
 	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var first [3]byte
 		if _, err := io.ReadFull(r.Body, first[:]); err != nil {
 			return
 		}
-		switch connects.Add(1) {
-		case 2:
+		if connects.Add(1) == 2 {
+			// The second CONNECT gets no answer until its caller gives up.
 			close(held)
-			defer close(ended)
-		case 3:
-			close(third)
-			fallthrough
-		default:
+		} else {
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
 		}
@@ -379,27 +244,19 @@ func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 	defer proxy.Close()
 	defer proxy.CloseClientConnections()
 	defer cancel()
-	gate := &ackGate{ctx: ctx, held: make(chan struct{}), allow: make(chan struct{}), closed: make(chan struct{})}
+	gate := &ackGate{ctx: ctx, closed: make(chan struct{})}
 	dialer := &ackGateDialer{gate: gate, address: proxy.Listener.Addr().String()}
 	client := &Client{parent: &proxyman.Handler{Transport: dialer}}
 	defer client.Close()
-	await := func(ch chan struct{}) {
-		t.Helper()
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-	}
 
 	first, err := openTunnel(ctx, client)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer first.Close()
 	cc := client.cachedH2.h2Conn
-	if err := first.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// From here on the client reads nothing from the proxy: the PING ACK of
+	// the reset below stays unread for the rest of the test.
 	gate.armed.Store(true)
 	caller, cancelCaller := context.WithCancel(ctx)
 	defer cancelCaller()
@@ -411,7 +268,11 @@ func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 		}
 		canceled <- err
 	}()
-	await(held)
+	select {
+	case <-held:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	cancelCaller()
 	select {
 	case err := <-canceled:
@@ -421,38 +282,19 @@ func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	await(ended)
-	await(gate.held)
-	// The late tunnel reaches the connection past its idle timeout, while the
-	// ACK is still unread. It may fail there, or reach the proxy and need the
-	// connection's reads to finish.
-	late := make(chan error, 1)
-	go func() {
-		tunnel, err := openTunnel(&heldContext{Context: ctx, delay: 3 * http2IdleConnTimeout}, client)
-		if err == nil {
-			_ = tunnel.Close()
-		}
-		late <- err
-	}()
-	select {
-	case <-third:
-		close(gate.allow)
-		select {
-		case <-late:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-	case <-late:
-		close(gate.allow)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	// The open tunnel's stream and the reset awaiting its ACK.
+	if active := cc.State().StreamsActive; active < 2 {
+		t.Fatalf("net/http counts %d active streams, want the tunnel and the pending reset", active)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
 	}
 	wait := time.NewTimer(5 * time.Second)
 	defer wait.Stop()
 	select {
 	case <-gate.closed:
 	case <-wait.C:
-		t.Fatalf("the connection stayed open with no tunnel: %+v", cc.State())
+		t.Fatalf("the connection stayed open with no tunnel and a reset awaiting its ACK: %+v", cc.State())
 	}
 }
 

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -45,5 +46,56 @@ func TestUDPPacketConnReleasesRepliesArrivingAfterClose(t *testing.T) {
 	}
 	if _, _, err := conn.ReadFrom(make([]byte, 64)); err != io.EOF {
 		t.Fatalf("ReadFrom after Close = %v, want io.EOF", err)
+	}
+}
+
+// Replies reach the callback while Close runs. Close drains each reply the
+// cache admitted before it marked the connection done, and the callback
+// releases each later one: none stays in the closed cache. Without cacheMu a
+// callback that checked done just before Close admitted its reply after the
+// final drain. That window is a few instructions wide, so the test closes many
+// connections while four senders deliver replies; it needs two or more CPUs.
+func TestUDPPacketConnAdmitsNoReplyAfterTheFinalDrain(t *testing.T) {
+	const connections, senders, replies = 20000, 4, 16
+	leaked := 0
+	for range connections {
+		conn := newUDPPacketConn(t.Context(), nil).(*udpPacketConn)
+		payloads := make([][]*buf.Buffer, senders)
+		for i := range payloads {
+			payloads[i] = make([]*buf.Buffer, replies)
+			for j := range payloads[i] {
+				payloads[i][j] = buf.NewWithSize(8)
+			}
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, sent := range payloads {
+			wg.Go(func() {
+				<-start
+				for _, payload := range sent {
+					conn.callback(t.Context(), &udp.Packet{Payload: payload})
+				}
+			})
+		}
+		wg.Go(func() {
+			<-start
+			_ = conn.Close()
+		})
+		close(start)
+		wg.Wait()
+		if len(conn.cache) != 0 {
+			leaked++
+			continue
+		}
+		for _, sent := range payloads {
+			for _, payload := range sent {
+				if payload.Cap() != 0 {
+					t.Fatal("a reply that met Close was neither released nor left for ReadFrom")
+				}
+			}
+		}
+	}
+	if leaked != 0 {
+		t.Fatalf("%d of %d closed connections kept a reply admitted after the final drain", leaked, connections)
 	}
 }

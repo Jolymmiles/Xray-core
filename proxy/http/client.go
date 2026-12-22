@@ -5,9 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	goerrors "errors"
 	"io"
-	stdnet "net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -45,10 +43,7 @@ type Client struct {
 	// seen closed. A concurrent dial or a full cached connection replaces
 	// cachedH2; Close must still reach the connection it replaced.
 	ownedH2 []*h2Conn
-	// setup holds the socket of each dial before its tunnel is up: its TLS
-	// handshake, HTTP/2 preface or HTTP/1.1 CONNECT. Close closes them.
-	setup  map[net.Conn]struct{}
-	closed bool
+	closed  bool
 }
 
 // http2IdleConnTimeout closes an HTTP/2 proxy connection that has had no
@@ -90,8 +85,6 @@ func (c *Client) Close() error {
 	for _, conn := range owned {
 		conn.markClosed()
 	}
-	setup := c.setup
-	c.setup = nil
 	c.cachedH2Mu.Unlock()
 	var errs []error
 	for _, conn := range owned {
@@ -99,49 +92,19 @@ func (c *Client) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	for conn := range setup {
-		// The dial may have closed it on an error of its own.
-		if err := conn.Close(); err != nil && !goerrors.Is(err, stdnet.ErrClosed) {
-			errs = append(errs, err)
-		}
-	}
 	return errors.Combine(errs...)
 }
 
-// beginSetup records the socket of a dial until its tunnel is up, for Close.
-// It refuses one once Close has run.
-func (c *Client) beginSetup(conn net.Conn) bool {
-	c.cachedH2Mu.Lock()
-	defer c.cachedH2Mu.Unlock()
-	if c.closed {
-		return false
-	}
-	if c.setup == nil {
-		c.setup = make(map[net.Conn]struct{})
-	}
-	c.setup[conn] = struct{}{}
-	return true
-}
-
-// endSetup hands the socket of a dial from Close to its tunnel or its caller.
-// It reports false if Close has taken the socket first: Close closes it.
-func (c *Client) endSetup(conn net.Conn) bool {
-	c.cachedH2Mu.Lock()
-	defer c.cachedH2Mu.Unlock()
-	_, ok := c.setup[conn]
-	delete(c.setup, conn)
-	return ok
-}
-
-// own records a connection the client dialed, with the tunnel of its first
-// CONNECT, for Close in place of its socket. It refuses one once Close has run.
+// own records a connection the client dialed, once the proxy has accepted
+// its first CONNECT, for Close, and caches it. It refuses one once Close has
+// run, and marks it closed so its tunnel's release starts no idle close.
 func (c *Client) own(conn *h2Conn) bool {
 	c.cachedH2Mu.Lock()
 	defer c.cachedH2Mu.Unlock()
 	if c.closed {
+		conn.markClosed()
 		return false
 	}
-	delete(c.setup, conn.rawConn)
 	c.ownedH2 = slices.DeleteFunc(c.ownedH2, func(owned *h2Conn) bool {
 		if !owned.closed && !owned.h2Conn.State().Closed {
 			return false
@@ -149,19 +112,9 @@ func (c *Client) own(conn *h2Conn) bool {
 		owned.markClosed()
 		return true
 	})
-	conn.tunnels = 1
 	c.ownedH2 = append(c.ownedH2, conn)
+	c.cachedH2 = conn
 	return true
-}
-
-// disown forgets a connection that its caller closes.
-func (c *Client) disown(conn *h2Conn) {
-	c.cachedH2Mu.Lock()
-	defer c.cachedH2Mu.Unlock()
-	conn.closed = true
-	c.ownedH2 = slices.DeleteFunc(c.ownedH2, func(owned *h2Conn) bool {
-		return owned == conn
-	})
 }
 
 // acquireCached counts a tunnel on the cached connection if it can take a
@@ -262,28 +215,20 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	// need one, so give it one here otherwise. A read the timeout leaves pending
 	// ends inside the wrapper, so the request is copied through it as well.
 	reader, ok := link.Reader.(buf.TimeoutReader)
-	var wrapper *buf.TimeoutWrapperReader
 	if !ok {
-		wrapper = &buf.TimeoutWrapperReader{Reader: link.Reader}
+		wrapper := &buf.TimeoutWrapperReader{Reader: link.Reader}
+		// Abandon releases a read an early return left pending when it
+		// ends, and ends a copy still waiting on it when Process returns
+		// first (docs/FORK.md).
+		defer wrapper.Abandon()
 		reader = wrapper
 	}
-	// Until the request is handed to its copy, an early return leaves a
-	// read pending in the wrapper; Abandon releases it when it ends. After
-	// the handoff the copy owns the wrapper and abandons it itself, as
-	// Process may return before the copy does (docs/FORK.md).
-	handedOff := false
-	defer func() {
-		if wrapper != nil && !handedOff {
-			wrapper.Abandon()
-		}
-	}()
 	mbuf, firstErr := reader.ReadMultiBufferTimeout(time.Millisecond * 500)
-	// A request may end with its first payload, which goes with the
-	// request header, or its first read may fail after it returned data,
-	// which goes too: the copy below then reads no more (docs/FORK.md).
-	ended := errors.Cause(firstErr) == io.EOF
+	// A first read may fail after it returned data, which goes with the
+	// request header: the copy below then returns the error and reads no
+	// more (docs/FORK.md). After EOF the copy reads EOF again.
 	var readErr error
-	if firstErr != nil && firstErr != buf.ErrReadTimeout && !ended {
+	if firstErr != nil && firstErr != buf.ErrReadTimeout && errors.Cause(firstErr) != io.EOF {
 		readErr = firstErr
 	}
 	len := mbuf.Len()
@@ -331,14 +276,8 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 
 	requestFunc := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
-		if wrapper != nil {
-			defer wrapper.Abandon()
-		}
 		if readErr != nil {
 			return readErr
-		}
-		if ended {
-			return nil
 		}
 		return buf.Copy(reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
 	}
@@ -352,7 +291,6 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 		return stat.TryCloseWrite(conn)
 	})
 	responseDonePost := task.OnSuccessClose(responseFunc, link.Writer)
-	handedOff = true // task.Run starts requestFunc, which abandons the wrapper
 	if err := task.Run(ctx, requestDoneAndCloseWrite, responseDonePost); err != nil {
 		return errors.New("connection ends").Base(err)
 	}
@@ -506,11 +444,6 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		return nil, err
 	}
 	rawConn = c.parent.WrapStatConn(rawConn)
-	if !c.beginSetup(rawConn) {
-		rawConn.Close()
-		return nil, context.Canceled
-	}
-	defer c.endSetup(rawConn)
 
 	iConn := stat.TryUnwrapStatsConn(rawConn)
 
@@ -531,60 +464,33 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 
 	switch nextProto {
 	case "", "http/1.1":
-		tunnel, err := connectHTTP1(rawConn)
-		if err != nil {
-			return nil, err
-		}
-		if !c.endSetup(rawConn) {
-			// Close took the socket before the tunnel did, and closes it.
-			return nil, context.Canceled
-		}
-		return tunnel, nil
+		return connectHTTP1(rawConn)
 	case "h2":
 		// No IdleConnTimeout: the client closes an idle connection itself.
 		t := http2.Transport{}
-		// NewClientConn writes the preface with no context.
-		stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
 		h2clientConn, err := t.NewClientConn(rawConn)
-		preface := stop()
 		if err != nil {
 			rawConn.Close()
 			return nil, err
 		}
-		if !preface {
-			// The caller gave up and the socket is closed.
-			_ = h2clientConn.Close()
-			return nil, context.Cause(ctx)
-		}
-		// The client owns the connection from its first CONNECT, so Close
-		// ends a CONNECT the proxy holds; the cache gets it once the proxy
-		// has accepted a tunnel.
+		// The first CONNECT follows ctx, which the outbound handler cancels
+		// before it closes the client; its tunnel counts from the start.
 		owned := &h2Conn{
 			rawConn: rawConn,
 			h2Conn:  h2clientConn,
+			tunnels: 1,
 		}
-		if !c.own(owned) {
-			_ = h2clientConn.Close()
-			return nil, context.Canceled
-		}
-
 		proxyConn, err := connectHTTP2(rawConn, h2clientConn, func() { c.releaseTunnel(owned) })
 		if err != nil {
-			c.disown(owned)
 			rawConn.Close()
 			return nil, err
 		}
-
-		c.cachedH2Mu.Lock()
-		if c.closed {
-			// Close has closed the connection under the tunnel.
-			c.cachedH2Mu.Unlock()
+		if !c.own(owned) {
+			// Close ran during the dial.
 			_ = proxyConn.Close()
+			_ = h2clientConn.Close()
 			return nil, context.Canceled
 		}
-		c.cachedH2 = owned
-		c.cachedH2Mu.Unlock()
-
 		return proxyConn, nil
 	default:
 		rawConn.Close()

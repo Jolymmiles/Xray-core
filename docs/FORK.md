@@ -1415,20 +1415,27 @@ guard it.
   flushes (`TestCopyFirstTimeoutMarksAReadError` and
   `TestBufferedWriterReleasesAnEmptyBufferOnFlush`)
   (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/trojan`,
-  `proxy/shadowsocks` and `proxy/vmess/outbound`). The Shadowsocks 2022,
-  direct VLESS and HTTP clients read their first payload themselves and
-  end the same way, without another read
-  (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/shadowsocks_2022`
-  and `proxy/http`; the Shadowsocks 2022 client also ends on an empty EOF,
+  `proxy/shadowsocks` and `proxy/vmess/outbound`). The Shadowsocks 2022
+  and direct VLESS clients read their first payload themselves and end the
+  same way, without another read
+  (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/shadowsocks_2022`;
+  the Shadowsocks 2022 client also ends on an empty EOF,
   sends data that a failing first read returned before the error, releases
   an empty remainder and sends a first buffer longer than `buf.Size` as
   body data, where upstream's put it in the header, whose 16-bit length
   wrapped: `TestClientFirstReadEndsTheRequest` and
-  `TestClientSendsALongFirstPayload`; the HTTP client likewise returns a
-  failing first read's error after sending its data, and releases the read
-  its timeout wrapper leaves pending when the request fails before its copy,
-  which owns the wrapper once it starts: `TestClientSettlesItsFirstRead`,
-  `TestClientHandsTheTimeoutWrapperToItsCopy`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
+  `TestClientSendsALongFirstPayload`; the HTTP client sends a batch its
+  first read returns with EOF with the request header and then reads EOF
+  again, as upstream's (`TestClientEndsWithAFirstPayloadReadWithEOF` in
+  `proxy/http`), likewise returns a failing first read's error after
+  sending its data, and abandons its
+  timeout wrapper when Process returns, not before its copy starts: the
+  read the timeout left pending goes to the copy, a request that fails
+  before its copy releases that read, and a copy still waiting on it when
+  Process returns ends then:
+  `TestClientSettlesItsFirstRead`,
+  `TestClientHandsTheTimeoutWrapperToItsCopy`,
+  `TestClientProcessReturnEndsTheCopyOfAPendingRead`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
   `proxy/vless/outbound`), and the dispatcher's sniffing keeps a batch it
   reads with EOF for the outbound instead of dropping it, then the error
   that ended the input, which a read returns once the cached bytes are read
@@ -1660,8 +1667,9 @@ guard it.
   its context without calling the stop function being assigned, and admits a
   reply under a mutex against `Close`'s final drain; upstream's races on a
   context already done and can keep up to 16 pooled replies after `Close`
-  (`TestUDPPacketConnClosesOnAnAlreadyCanceledContext`,
-  `TestUDPPacketConnReleasesRepliesArrivingAfterClose`). XHTTP's HTTP/1.1
+  (`TestUDPPacketConnClosesOnAnAlreadyCanceledContext`, run under `-race`,
+  `TestUDPPacketConnReleasesRepliesArrivingAfterClose` and
+  `TestUDPPacketConnAdmitsNoReplyAfterTheFinalDrain`). XHTTP's HTTP/1.1
   uploads register the client's lifetime once per pooled socket
   (`dialPooledUploadConn`), closing the client closes the socket, a socket
   the pool drops at a GC closes once nothing holds it, and a post after
@@ -1709,13 +1717,13 @@ guard it.
   `TestXMUXDialerCloseEndsUploadsOfARetiredClient`,
   `TestXMUXDrainTimerStopsOnAClosedClient`). The HTTP proxy client ends
   only the refused stream of a shared HTTP/2 connection, and its `Close`
-  closes every HTTP/2 connection it dialed, not only the cached one, also
-  one whose first CONNECT the proxy still holds, and the socket of each dial
-  still in its TLS handshake, HTTP/2 preface or HTTP/1.1 CONNECT; a dial
-  whose socket `Close` has taken fails rather than hand over a tunnel, and
-  the caller giving up also ends a preface, which is written with no
-  context. The client counts the tunnels of each HTTP/2 connection, a
-  CONNECT in flight included, and closes one that has had none for
+  closes every HTTP/2 connection it dialed, not only the cached one. A dial
+  still in its TLS handshake, HTTP/2 preface or CONNECT ends with its
+  context, which the outbound handler cancels before it closes the client,
+  as upstream's does, also when the proxy reads nothing after the TLS
+  handshake: the HTTP/2 preface, written with no context, fits in the
+  socket's buffers. The client counts the tunnels of each HTTP/2
+  connection, a CONNECT in flight included, and closes one that has had none for
   `net.ConnIdleTimeout` (300 s), as the XHTTP client's connections close, so
   one replaced in the cache does not stay open. Pruning a peer-closed
   connection stops its idle timer and prevents a later tunnel release from
@@ -1729,12 +1737,10 @@ guard it.
   the socket. Upstream's
   `Close` closes only the cached connection, so one replaced in the cache
   stays open until the proxy ends it
-  (`TestHTTP2ClientCloseEndsAPendingConnect`,
+  (`TestHTTPHandlerCloseEndsAPendingConnect`,
   `TestHTTP2ReplacedConnectionClosesWhenIdle`,
   `TestHTTP2CachedConnectAcrossTheIdleCloseLeavesNoConnection`,
-  `TestHTTP2PrefaceEndsWithTheClientOrItsCaller`,
-  `TestHTTPClientCloseEndsAPendingHTTP11Connect`,
-  `TestHTTPClientCloseRacingAnAcceptedHTTP11Connect`,
+  `TestHTTP2DialEndsWithItsCallerWhenTheProxyReadsNothing`,
   `TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout`,
   `TestHTTP2IdleCloseSparesAConnectionWithATunnel`,
   `TestHTTPClientClosesASocketOfAnUnsupportedProtocol`,

@@ -2,13 +2,10 @@ package http
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"fmt"
 	"io"
 	n "net"
 	stdhttp "net/http"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,21 +18,16 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-type lastInput struct {
-	n     int
-	again atomic.Bool
-}
+// lastInput returns its last payload with EOF, then EOF again, as every
+// reader the client gets does.
+type lastInput struct{}
 
 func (r *lastInput) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
-	if r.n != 0 {
-		return buf.MultiBuffer{buf.FromBytes(bytes.Repeat([]byte("x"), r.n))}, nil
-	}
 	return buf.MultiBuffer{buf.FromBytes([]byte("last"))}, io.EOF
 }
 
 func (r *lastInput) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	r.again.Store(true)
-	return nil, fmt.Errorf("read past first")
+	return nil, io.EOF
 }
 
 type connDialer struct{ c stat.Connection }
@@ -45,8 +37,7 @@ func (d connDialer) DestIpAddress() net.IP                                      
 func (d connDialer) SetOutboundGateway(context.Context, *session.Outbound)          {}
 
 // A tunnel request whose first read returns its last payload with EOF sends
-// that payload with the request header and ends without another read
-// (docs/FORK.md).
+// that payload with the request header and ends cleanly (docs/FORK.md).
 func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, 80)
 	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
@@ -79,8 +70,8 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	b.Close()
 	select {
 	case err := <-done:
-		if string(payload[:]) != "last" || r.again.Load() || err != nil {
-			t.Errorf("payload=%q reread=%v result=%v", payload, r.again.Load(), err)
+		if string(payload[:]) != "last" || err != nil {
+			t.Errorf("payload=%q result=%v", payload, err)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

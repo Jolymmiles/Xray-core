@@ -108,58 +108,6 @@ func TestHTTP2ReplacedConnectionClosesWhenIdle(t *testing.T) {
 	}
 }
 
-// Close ends a tunnel whose first CONNECT is still waiting for the proxy.
-func TestHTTP2ClientCloseEndsAPendingConnect(t *testing.T) {
-	entered := make(chan struct{})
-	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(entered)
-		<-r.Context().Done()
-	}))
-	proxy.EnableHTTP2 = true
-	proxy.StartTLS()
-	defer proxy.Close()
-
-	dialer := &recordingProxyDialer{address: proxy.Listener.Addr().String(), protocols: []string{"h2"}}
-	defer dialer.closeAll()
-	client := &Client{parent: &proxyman.Handler{Transport: dialer}}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	result := make(chan error, 1)
-	go func() {
-		tunnel, err := openTunnel(ctx, client)
-		if tunnel != nil {
-			_ = tunnel.Close()
-		}
-		result <- err
-	}()
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if err := client.Close(); err != nil {
-		t.Fatal(err)
-	}
-	wait := time.NewTimer(5 * time.Second)
-	defer wait.Stop()
-	select {
-	case err := <-result:
-		if err == nil {
-			t.Fatal("a CONNECT pending when the client closed opened a tunnel")
-		}
-	case <-wait.C:
-		cancel()
-		after := time.NewTimer(5 * time.Second)
-		defer after.Stop()
-		select {
-		case err := <-result:
-			t.Fatalf("Close left the pending CONNECT waiting; it ended only with its caller (%v)", err)
-		case <-after.C:
-			t.Fatal("the pending CONNECT outlived both Close and its caller")
-		}
-	}
-}
-
 // A dial whose TLS handshake settles on a protocol the client does not speak
 // closes its socket.
 func TestHTTPClientClosesASocketOfAnUnsupportedProtocol(t *testing.T) {

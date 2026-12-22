@@ -19,11 +19,11 @@ usage() {
 usage: testing/gates.sh <tier>... | all
 
 tiers:
-  unit   format check, go vet ./..., go test -short ./...      (iteration)
+  unit   format check, go vet ./..., go test -short ./..., race ./core ./proxy/http
   vless  VLESS TCP and REALITY: tests, race, checkptr, vet, process matrix (36 cells)
   smux   SMUX: tests, race, checkptr, coverage, process matrix (24 cells)
   xhttp  XHTTP: splithttp and Mux.Cool tests, race, vet, process gates
-  race   only the race commands of vless, smux and xhttp
+  race   only the race commands of unit, vless, smux and xhttp
   all    unit vless smux xhttp (their race steps are included)
 
 GATES_LOG_DIR sets the log directory (default: a new directory under $TMPDIR).
@@ -93,6 +93,7 @@ step() {
 }
 
 # Steps shared by a tier and by the race tier.
+race_unit() { step "race core, http" go test -race ./core ./proxy/http -count=1 -timeout 300s; }
 race_vless() { step "race vless" go test -race ./transport/internet/reality ./proxy ./proxy/vless/... -count=1 -timeout 300s; }
 race_smux() { step "race smux" go test -race ./common/singmux/... ./proxy/vless/multiplex -count=1 -timeout 300s; }
 race_xhttp() { step "race splithttp" go test -race ./transport/internet/splithttp -count=1 -timeout 30m; }
@@ -101,6 +102,7 @@ tier_unit() {
 	step "format (vformat)" go run ./infra/vformat/main.go -mode check -pwd ./
 	step "vet ./..." go vet ./...
 	step "test -short ./..." go test -short -count=1 -timeout 30m ./...
+	race_unit
 }
 
 tier_vless() {
@@ -130,6 +132,7 @@ tier_xhttp() {
 }
 
 tier_race() {
+	race_unit
 	race_vless
 	race_smux
 	race_xhttp
