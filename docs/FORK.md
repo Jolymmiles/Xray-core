@@ -1607,7 +1607,10 @@ guard it.
   application that leaves or ends its upload ends its session at once, and
   so does `Close`. A reverse's public endpoint closes its worker when the
   context of the bridge's connection ends, that is when the bridge's user or
-  inbound is removed. The old engine read the connection through a pipe and so did
+  inbound is removed. It also leaves a reply that it has written to its
+  application, where upstream's interrupts the application's writer once the
+  bridge's connection has ended, which empties a pipe the application has
+  not read yet. The old engine read the connection through a pipe and so did
   one thing more: it noticed that a connection had died while the reader was
   held on a session's write. This engine reads the connection itself, as
   upstream's does, and in that state notices it by a write or at the
@@ -1628,6 +1631,7 @@ guard it.
   `TestForkClientBoundsWhatItDoesForAFailedCarrier`,
   `TestForkClientCloseEndsItsSessionsWhileItDrains`
   (`proxy/vless/multiplex/fork_failed_carrier_test.go`),
+  `TestReplyOutlivesTheConnectionOfItsBridge`,
   `TestBridgeConnectionEndsAtOnceWithItsContext`
   (`proxy/vless/reverse/bridge_end_test.go`),
   `TestForkClientDropsARefusedUploadBeforeItReportsIt`,

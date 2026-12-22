@@ -6,17 +6,101 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
 )
 
 type discardLog struct{}
 
 func (discardLog) Handle(log.Message) {}
+
+// A reply that a bridge sent before its connection ended reaches the
+// application, also one that reads it only later: the end of the connection
+// must not take back what the application's side already holds, nor what
+// arrived with it. The connection ends with the session's END or without it,
+// or fails: its uplink refuses what the application still sends.
+func TestReplyOutlivesTheConnectionOfItsBridge(t *testing.T) {
+	log.RegisterHandler(discardLog{})
+	for name, end := range map[string]func(bridge *pipe.Writer, uplink *pipe.Reader, upload *pipe.Writer){
+		"END, then the end of the connection": func(bridge *pipe.Writer, _ *pipe.Reader, _ *pipe.Writer) {
+			frame := buf.New()
+			common.Must((multiplex.FrameMetadata{SessionID: 2, SessionStatus: multiplex.SessionStatusEnd}).WriteTo(frame))
+			common.Must(bridge.WriteMultiBuffer(buf.MultiBuffer{frame}))
+			common.Must(bridge.Close())
+		},
+		"end of the connection alone": func(bridge *pipe.Writer, _ *pipe.Reader, _ *pipe.Writer) {
+			common.Must(bridge.Close())
+		},
+		"refused upload": func(_ *pipe.Writer, uplink *pipe.Reader, upload *pipe.Writer) {
+			uplink.Interrupt()
+			common.Must(upload.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("refused"))}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				registered := make(registrations, 1)
+				endpoint := reverse.NewPublicEndpoint("reverse", registered)
+				defer endpoint.Close()
+				downlink, bridge := pipe.New(pipe.WithoutSizeLimit())
+				defer bridge.Close()
+				uplink, toBridge := pipe.New(pipe.WithoutSizeLimit())
+				go func() {
+					_ = endpoint.Accept(t.Context(), &buf.Link{Reader: downlink, Writer: toBridge})
+				}()
+				<-registered
+
+				uploaded, upload := pipe.New(pipe.WithoutSizeLimit())
+				reply, output := pipe.New(pipe.WithSizeLimit(0))
+				defer reply.Interrupt()
+				ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+					Target: X.TCPDestination(X.LocalHostIP, 80),
+				}})
+				handled := make(chan error, 1)
+				go func() { handled <- endpoint.HandleConnection(ctx, &buf.Link{Reader: uploaded, Writer: output}) }()
+				// The opening frame waits 100 ms for data to go with it.
+				time.Sleep(time.Second)
+
+				// The application's side holds the first frame; the endpoint
+				// is held on the second.
+				for _, text := range []string{"first", "last"} {
+					frame := buf.New()
+					common.Must((multiplex.FrameMetadata{SessionID: 2, SessionStatus: multiplex.SessionStatusKeep, Option: multiplex.OptionData}).WriteTo(frame))
+					common.Must2(frame.Write([]byte{0, byte(len(text))}))
+					common.Must2(frame.WriteString(text))
+					common.Must(bridge.WriteMultiBuffer(buf.MultiBuffer{frame}))
+				}
+				synctest.Wait()
+				end(bridge, uplink, upload)
+				time.Sleep(5 * time.Second)
+
+				var got string
+				for {
+					data, err := reply.ReadMultiBuffer()
+					got += data.String()
+					buf.ReleaseMulti(data)
+					if err != nil {
+						break
+					}
+					// Whatever the end of the connection still does to the
+					// session happens before the next read.
+					synctest.Wait()
+				}
+				if got != "firstlast" {
+					t.Fatalf("the application read %q, want the whole reply %q", got, "firstlast")
+				}
+				if err := <-handled; err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
 
 // deafReader is a connection whose close does not wake a read, as gRPC's.
 type deafReader struct{ buf.Reader }

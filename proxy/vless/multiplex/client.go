@@ -98,7 +98,10 @@ func Dispatch(ctx context.Context, link *buf.Link, admit func(context.Context, *
 		if writingResponse {
 			go finish[0](s.parent.ctx)
 		} else {
-			finish[0](s.parent.ctx)
+			// The application's side has the whole reply. The end of the
+			// connection, which may be what ended the session, is no reason
+			// to take it back (docs/FORK.md).
+			finish[0](context.WithoutCancel(s.parent.ctx))
 		}
 	} else if writingResponse {
 		return deferredWriterClose{}
