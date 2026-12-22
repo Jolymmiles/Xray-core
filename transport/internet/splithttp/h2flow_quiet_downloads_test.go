@@ -63,9 +63,7 @@ func fireAndAck(t *testing.T, h *flowHarness) {
 			}
 		}
 	})
-	h.c.fireGuard()
-	h.sync()
-	receiveAndAck(t, h, h.conn.take(), 0)
+	h.fireGuardOnce(t)
 }
 
 // openResponse opens a download on id and the server answers its headers.
@@ -118,13 +116,14 @@ func heldOf(c *flowConn, id uint32) int64 {
 	return int64(c.clientShown) + s.downForwarded - s.down.returned
 }
 
-// oneStoppedAtLevel is one download that sent its window, returned 8 KiB
-// of it and nothing more.
+// oneStoppedAtLevel is one download that used its window and whose reader
+// returned 8 KiB of it and nothing more; the server has used that too.
 func oneStoppedAtLevel(t *testing.T) *flowHarness {
 	h := openStreams(t, flowServerSendWindow, 4<<20, 1)
 	h.manualGuard()
-	sendOn(t, h, 1, h.toServer.streams[1])
+	sendAll(t, h)
 	creditOn(h, 1, 8<<10)
+	sendAll(t, h)
 	return h
 }
 
@@ -159,16 +158,20 @@ func TestFlowQuietDownloadsLeaveTheBudgetUntilTheyCredit(t *testing.T) {
 	})
 }
 
-// A reader that returned credit holding a megabyte, and then none while it
-// holds as much: it stopped, or has what it needs. The guard raises it no
-// further; in rounds 2, 4 and 8 of its silence it gets an eighth of that
-// more, in case its reader's point lies a little past it, and once as 5 s
-// went by since its credit: Chromium returns credit on its timer only at a
-// read.
+// A reader that returned credit, and then none while its download holds what
+// it held then and more: it stopped, or has what it needs. In the first round
+// after its credit nobody knows yet, and it gets what a reader needs that
+// credits at half its window. From then on the guard raises it no further; in
+// rounds 2, 4 and 8 of its silence it gets an eighth of what it held more, in
+// case its reader's point lies a little past it, and once as 5 s went by
+// since its credit: Chromium returns credit on its timer only at a read.
 func TestFlowDownloadAtItsCreditLevelGetsOnlyATrickle(t *testing.T) {
 	h := oneStoppedAtLevel(t)
-	var level int64
-	h.locked(func(c *flowConn) { level = c.streams[1].down.creditLevel })
+	var level, first int64
+	h.locked(func(c *flowConn) {
+		level = c.streams[1].down.creditLevel
+		first = c.readerPoint() - heldOf(c, 1)
+	})
 	if level <= 0 {
 		t.Fatal("no credit level noted")
 	}
@@ -184,12 +187,16 @@ func TestFlowDownloadAtItsCreditLevelGetsOnlyATrickle(t *testing.T) {
 				t.Fatalf("round %d: parked %v, stopped %v", round, s.down.parked, s.down.stopped)
 			}
 		})
+		sendAll(t, h)
 	}
 	trickle := max(level/8, h2MinMaxFrameSize)
 	var rounds []int
-	for i, g := range given {
+	if given[0] != first {
+		t.Fatalf("round 1 gave %d, want its reader's point, %d more", given[0], first)
+	}
+	for i, g := range given[1:] {
 		if g > 0 {
-			rounds = append(rounds, i+1)
+			rounds = append(rounds, i+2)
 		}
 		if g > trickle {
 			t.Fatalf("given %v, past a trickle of %d", given, trickle)
@@ -221,6 +228,7 @@ func TestFlowDownloadAtItsCreditLevelGetsTheTimersTrickleOnce(t *testing.T) {
 		if after > before {
 			rounds = append(rounds, round)
 		}
+		sendAll(t, h)
 	}
 	if !slices.Equal(rounds, []int{3, 5, 7, 9}) {
 		t.Fatalf("trickles in rounds %v", rounds)
@@ -242,6 +250,7 @@ func TestFlowGuardLeavesAStoppedDownloadAfterItsLastTrickle(t *testing.T) {
 		if back {
 			last = round
 		}
+		sendAll(t, h)
 	}
 	h.locked(func(c *flowConn) {
 		if s := c.streams[1].down; !s.parked || !s.stopped {
@@ -278,6 +287,7 @@ func TestFlowTimersTrickleWaitsForRoom(t *testing.T) {
 		unstickAt(t, h, credited.Add(time.Duration(5*round)*time.Second))
 		h.locked(func(c *flowConn) { after = c.streams[1].downForwarded })
 		given = append(given, after-before)
+		sendAll(t, h)
 	}
 	if given[1] != 0 || given[2] != 0 {
 		t.Fatalf("given %v with no room", given)
@@ -287,9 +297,10 @@ func TestFlowTimersTrickleWaitsForRoom(t *testing.T) {
 	}
 }
 
-// The guard comes back while a download is parked, even with nothing
-// waiting: the silence that may stop it is counted in its rounds. Rounds
-// that give nothing come back ever later, up to flowGuardIdleMax.
+// The guard comes back while a parked download is out of window, even with
+// nothing waiting: the silence that may stop it is counted in its rounds.
+// Rounds that give nothing come back ever later, up to flowGuardIdleMax, and
+// send no PING: there is nothing for its ACK to carry.
 func TestFlowGuardComesBackForParkedDownloadsEverLater(t *testing.T) {
 	h := stuckAtLimit(t, true)
 	var waits []time.Duration
@@ -321,15 +332,44 @@ func TestFlowGuardComesBackForParkedDownloadsEverLater(t *testing.T) {
 		if !c.guardArmed {
 			t.Fatal("with nothing waiting parked downloads do not bring the guard back")
 		}
-		for _, s := range c.streams {
-			s.down.waiting = time.Time{}
-		}
 	})
+	for range 40 {
+		h.locked(func(c *flowConn) { c.guardArmed = false })
+		h.fireGuardOnce(t)
+		sendAll(t, h)
+	}
+}
+
+// fireGuardOnce runs the guard's timer and has the client answer. A PING goes
+// if and only if there is credit for its ACK to carry.
+func (h *flowHarness) fireGuardOnce(t *testing.T) {
+	t.Helper()
+	before := h.forwarded()
 	h.c.fireGuard()
 	h.sync()
-	if len(pings(t, h.conn.take())) == 0 {
-		t.Fatal("the guard sent no PING for parked downloads")
+	h.answerGuard(t, before)
+}
+
+// answerGuard has the client answer what the guard sent since before was
+// forwarded.
+func (h *flowHarness) answerGuard(t *testing.T, before int64) {
+	t.Helper()
+	out := h.conn.take()
+	sent := len(pings(t, out))
+	receiveAndAck(t, h, out, 0)
+	if given := h.forwarded() - before; sent > 1 || (sent == 1) != (given > 0) {
+		t.Fatalf("the guard sent %d PINGs and gave %d", sent, given)
 	}
+}
+
+// forwarded is all the credit the server's stack was handed for downloads.
+func (h *flowHarness) forwarded() (n int64) {
+	h.locked(func(c *flowConn) {
+		for _, s := range c.streams {
+			n += s.downForwarded
+		}
+	})
+	return
 }
 
 // Raises go in the order downloads got stuck: those raised are the first
@@ -425,6 +465,7 @@ func TestFlowReadersThatStopInTurnHoldNoMoreThanTheLimit(t *testing.T) {
 func TestFlowARaiseStopsAtTheReadersCreditLevel(t *testing.T) {
 	h := openStreams(t, flowServerSendWindow, 6<<20, 1)
 	h.manualGuard()
+	sendOn(t, h, 1, 4<<10)
 	creditOn(h, 1, 4<<10)
 	const level = 1 << 20
 	var before, after int64
@@ -444,6 +485,93 @@ func TestFlowARaiseStopsAtTheReadersCreditLevel(t *testing.T) {
 	if after <= before || after > level+flowSmallCredit {
 		t.Fatalf("raised %d -> %d, want up to %d", before, after, level)
 	}
+}
+
+// A client whose streams may each hold more than its whole connection window
+// (h2Params: 16 MiB a stream, 6 MiB the connection): what the raises leave
+// free is measured by the smaller. By the stream's it was more than there is,
+// so no trickle ever had room, with the connection's window nearly unused.
+func TestFlowRaisesOnAStreamWindowPastTheConnections(t *testing.T) {
+	h := openStreams(t, flowServerSendWindow, 16<<20, 0)
+	h.manualGuard()
+	creditOn(h, 0, 6<<20-h2InitWindow)
+	h.openRequest(1)
+	sendAll(t, h)
+	creditOn(h, 1, 8<<10)
+	creditOn(h, 0, 8<<10)
+	h.locked(func(c *flowConn) {
+		c.streams[1].down.steps, c.smallStep = flowStepRun, true
+		if limit, window := c.raiseLimit(), int64(6<<20); limit <= 0 || limit > window {
+			t.Fatalf("raises go up to %d of a connection window of %d", limit, window)
+		}
+	})
+	sendAll(t, h)
+	before := h.forwarded()
+	for round := 1; round <= 9; round++ {
+		guardRoundAt(t, h, round)
+		sendAll(t, h)
+	}
+	if h.forwarded() == before {
+		t.Fatal("a stopped download got no trickle in 9 rounds")
+	}
+}
+
+// What a round gives a download within the budget is held by the client too:
+// a parked one raised after it in the same round gets what that leaves of the
+// limit, not what there was before.
+func TestFlowGuardRoundStaysWithinTheLimit(t *testing.T) {
+	h := openStreams(t, flowServerSendWindow, 4<<20, 2)
+	h.manualGuard()
+	sendOn(t, h, 1, 8<<10)
+	creditOn(h, 1, 8<<10)
+	sendAll(t, h)
+	var limit, holds int64
+	h.locked(func(c *flowConn) {
+		long := time.Now().Add(-time.Hour)
+		live, parked := c.streams[1], c.streams[3]
+		live.down.stuckSince, live.down.waiting = long, long
+		parked.down.stuckSince, parked.down.waiting = long.Add(time.Second), long.Add(time.Second)
+		parked.down.quiet = 2
+		c.park(parked)
+		// Ended bodies leave the limit room for one of them.
+		limit = c.clientLimit()
+		c.downEndedUnread += limit - c.totalHolds() - 2<<20
+	})
+	var out []byte
+	h.locked(func(c *flowConn) {
+		out = c.raiseStuck(time.Now(), nil)
+		holds = c.totalHolds()
+	})
+	h.toServer.receive(t, out)
+	if h.toServer.streams[1] <= 0 {
+		t.Fatal("fixture: the live download got nothing")
+	}
+	if holds > limit {
+		t.Fatalf("a round left the client %d to hold, %d past the limit", holds, holds-limit)
+	}
+}
+
+// The guard lifts the limit of a client that has returned nothing in small
+// steps. Downloads it had parked by then are no longer: one that stopped
+// waits again, or nothing would look at it any more.
+func TestFlowLiftedLimitParksNothing(t *testing.T) {
+	h := openStreams(t, flowServerSendWindow, 4<<20, 2)
+	h.manualGuard()
+	sendAll(t, h)
+	h.locked(func(c *flowConn) {
+		s := c.streams[1]
+		c.park(s)
+		s.down.stopped, s.down.waiting = true, time.Time{}
+	})
+	guardRoundAt(t, h, 1)
+	h.locked(func(c *flowConn) {
+		if c.sendWindow != 0 {
+			t.Fatalf("fixture: the limit is %d", c.sendWindow)
+		}
+		if s := c.streams[1].down; s.parked || s.stopped || s.waiting.IsZero() || !c.guardArmed {
+			t.Fatalf("parked %v, stopped %v, waiting %v, guard armed %v", s.parked, s.stopped, !s.waiting.IsZero(), c.guardArmed)
+		}
+	})
 }
 
 // Chromium's windows (6 MiB a stream, 15 MiB the connection, which it

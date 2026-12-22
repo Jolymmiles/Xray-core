@@ -139,10 +139,8 @@ func TestFlowRecognisesEveryOutstandingPing(t *testing.T) {
 	h := newFlowHarness(t)
 	h.openStream(4 << 20)
 	periodic := governorPing(t, h)
-	// The guard probes only while a stream waits for credit (item E).
-	h.c.mu.Lock()
-	h.c.streams[1].down.waiting = time.Now()
-	h.c.mu.Unlock()
+	// The guard probes only for a stream that waited out its delay.
+	h.waitedOut(1)
 	h.c.fireGuard()
 	h.sync()
 	probes := pings(t, h.conn.take())
@@ -244,9 +242,7 @@ func TestFlowGuardProbeQueuedOnce(t *testing.T) {
 	h := newFlowHarness(t)
 	h.openStream(4 << 20)
 	h.conn.take()
-	h.c.mu.Lock()
-	h.c.streams[1].down.waiting = time.Now()
-	h.c.mu.Unlock()
+	h.waitedOut(1)
 	h.c.wmu.Lock()
 	h.c.fireGuard()
 	h.c.mu.Lock()

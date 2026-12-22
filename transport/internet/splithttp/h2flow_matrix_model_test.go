@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -15,8 +16,9 @@ import (
 // Each scenario runs once without a budget and once with one; whatever
 // finishes without the budget has to finish with it, in no more than three
 // times the rounds, and what the client holds unread stays bounded. A round
-// is 200 ms: the guard fires when its own time comes, backing off as it
-// does, and a reader's credit is as old as the rounds since it.
+// is 200 ms of a synctest bubble's clock, which is the governor's too: the
+// guard is its own timer, backing off as it does, and the client answers its
+// PING at once.
 
 type mxKind int
 
@@ -50,7 +52,10 @@ type mxDl struct {
 
 func mxdl(size, speed int64) mxDl { return mxDl{size: size, speed: speed} }
 
-const mxTimerRounds = 25
+const (
+	mxRound       = 200 * time.Millisecond
+	mxTimerRounds = int(flowCreditTimer / mxRound)
+)
 
 type mxState struct {
 	id                  uint32
@@ -60,7 +65,31 @@ type mxState struct {
 	lastWU              int
 }
 
-func mxRun(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (int, error) {
+// mxRun returns how many rounds the downloads took to finish.
+func mxRun(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (took int, err error) {
+	inBubble(t, func(t *testing.T) { took, err = mxRounds(t, kind, dls, rounds, budget) })
+	return took, err
+}
+
+// passRound lets a round's time go by. The guard fires when its own time
+// comes, and the client answers its PING then, see answerGuard.
+func (h *flowHarness) passRound(t *testing.T) {
+	t.Helper()
+	for end := time.Now().Add(mxRound); time.Now().Before(end); {
+		next := end
+		h.locked(func(c *flowConn) {
+			if c.guardArmed && c.guardAt.Before(next) {
+				next = c.guardAt
+			}
+		})
+		before := h.forwarded()
+		time.Sleep(time.Until(next))
+		synctest.Wait()
+		h.answerGuard(t, before)
+	}
+}
+
+func mxRounds(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (int, error) {
 	var streamWin, connWin int64
 	switch kind {
 	case mxFirefox:
@@ -75,8 +104,8 @@ func mxRun(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (int
 		settingsWin = 128 << 10
 	}
 	h := newFlowHarnessWindow(t, budget)
+	t.Cleanup(func() { h.c.Close() })
 	h.track()
-	h.manualGuard()
 	h.fromClient(func(fr *http2.Framer) {
 		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: uint32(settingsWin)})
 		fr.WriteWindowUpdate(0, uint32(connWin-h2InitWindow))
@@ -107,12 +136,12 @@ func mxRun(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (int
 	reserve := max(int64(flowServerSendWindow), streamWin)
 	bound := flowServerSendWindow + reserve + 2*streamWin + int64(len(dls)+1)*(64<<10)
 	var worst int64
-	type guardAt struct {
-		armed bool
-		at    time.Time
+	unread := func() (n int64) {
+		for _, s := range st {
+			n += s.got - s.read
+		}
+		return
 	}
-	var seen guardAt
-	fireAt := 0
 	trace := os.Getenv("MX_TRACE") == kind.String() && budget > 0
 	for round := range rounds {
 		for _, s := range st {
@@ -141,6 +170,9 @@ func mxRun(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (int
 				s.ended = true
 			}
 		}
+		// What the client holds is most before its readers take their share.
+		held := unread()
+		worst = max(worst, held)
 		// the readers
 		var connReadNow int64
 		for _, s := range st {
@@ -192,47 +224,11 @@ func mxRun(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (int
 				connLastWU = round
 			}
 		}
-		// The guard fires once its time comes.
-		var now guardAt
-		h.locked(func(c *flowConn) { now = guardAt{c.guardArmed, c.guardAt} })
-		if !now.armed {
-			now.at = time.Time{}
-		}
-		if now != seen {
-			seen = now
-			if now.armed {
-				ms := int(max(time.Until(now.at), 0) / time.Millisecond)
-				fireAt = round + max((ms+199)/200, 1)
-			}
-		}
-		if now.armed && round >= fireAt {
-			// a guard delay passes, and the rounds since each reader's credit
-			h.locked(func(c *flowConn) {
-				at := time.Now().Add(-c.guardDelay() - time.Second)
-				for _, s := range c.streams {
-					if !s.down.waiting.IsZero() {
-						s.down.waiting = at
-					}
-				}
-				for _, x := range st {
-					if f := c.streams[x.id]; f != nil && !f.down.creditedAt.IsZero() {
-						f.down.creditedAt = time.Now().Add(-time.Duration(round-x.lastWU) * 200 * time.Millisecond)
-					}
-				}
-			})
-			h.c.fireGuard()
-			h.sync()
-			receiveAndAck(t, h, h.conn.take(), 0)
-		}
-		var unread int64
-		for _, s := range st {
-			unread += s.got - s.read
-		}
-		worst = max(worst, unread)
+		h.passRound(t)
 		if trace {
 			h.locked(func(c *flowConn) {
 				var b strings.Builder
-				fmt.Fprintf(&b, "r%d total %d limit %d sw %d unread %d:", round, c.totalHolds(), c.clientLimit(), c.sendWindow, unread)
+				fmt.Fprintf(&b, "r%d total %d limit %d sw %d unread %d:", round, c.totalHolds(), c.clientLimit(), c.sendWindow, held)
 				for _, s := range st {
 					if f := c.streams[s.id]; f != nil {
 						fmt.Fprintf(&b, " [%d h%d c%d %v%v L%d q%d]", s.id, heldOf(c, s.id)>>10, f.down.cap>>10, f.down.parked, f.down.stopped, f.down.creditLevel>>10, f.down.quiet)
@@ -241,8 +237,8 @@ func mxRun(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (int
 				t.Log(b.String())
 			})
 		}
-		if budget > 0 && unread > bound {
-			return round, fmt.Errorf("%v: round %d: the client holds %d unread, past %d", kind, round, unread, bound)
+		if budget > 0 && held > bound {
+			return round, fmt.Errorf("%v: round %d: the client holds %d unread, past %d", kind, round, held, bound)
 		}
 		finished := true
 		for _, s := range st {

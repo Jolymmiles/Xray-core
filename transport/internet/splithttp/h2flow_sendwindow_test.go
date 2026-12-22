@@ -480,6 +480,7 @@ func stuckAtLimit(t *testing.T, creditFirst bool) *flowHarness {
 	t.Helper()
 	h := openStreams(t, flowServerSendWindow, 4<<20, 20)
 	h.manualGuard()
+	creditOn(h, 0, 1<<30-h2InitWindow) // a Go client's connection window
 	for id := uint32(1); id < 40; id += 2 {
 		n := h.toServer.streams[id]
 		h.fromServer(func(fr *http2.Framer) { writeDataSplit(fr, id, int(n)) })
@@ -586,7 +587,9 @@ func TestFlowStuckDownloadsPastASpentBudgetAllGetThrough(t *testing.T) {
 			if slices.Contains(ended, id) {
 				continue
 			}
-			sendOn(t, h, id, n)
+			var conn int64
+			h.locked(func(c *flowConn) { conn = h2InitWindow + c.downConnWindow })
+			sendOn(t, h, id, min(n, conn))
 			var sent int64
 			done := false
 			h.locked(func(c *flowConn) {
@@ -681,14 +684,30 @@ func feedFrames(tb testing.TB, h *flowHarness, frame []byte, n int) {
 //
 // The number of frames is found first: doubled until two hundred streams
 // take long enough for the clock to tell, which on Windows is milliseconds.
+//
+// Nor does one parked download make each look a walk, with SETTINGS that
+// change the window each time: what parked ones hold was summed over all the
+// streams for every stream looked at.
 func TestFlowSendWindowSettingsCost(t *testing.T) {
+	for _, parked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "none parked", true: "one parked"}[parked], func(t *testing.T) { settingsCost(t, parked) })
+	}
+}
+
+func settingsCost(t *testing.T, parked bool) {
 	const enough, mostFrames = 2 * time.Millisecond, 1 << 16
 	settings := frames(func(fr *http2.Framer) {
 		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20})
+		if parked {
+			fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4<<20 + 1})
+		}
 	})
 	connection := func(streams int) *flowHarness {
 		h := openStreams(t, flowServerSendWindow, 4<<20, streams)
 		t.Cleanup(func() { h.c.Close() })
+		if parked {
+			h.locked(func(c *flowConn) { c.park(c.streams[1]) })
+		}
 		return h
 	}
 	cost := func(h *flowHarness, n int) time.Duration {
@@ -803,7 +822,7 @@ func BenchmarkFlowConnectionCredit(b *testing.B) {
 // BenchmarkFlowClientFrame is the cost of one frame from the client on a
 // server connection with many streams open, with and without the limit.
 func BenchmarkFlowClientFrame(b *testing.B) {
-	for _, kind := range []string{"settings", "windowupdate"} {
+	for _, kind := range []string{"settings", "windowupdate", "windowupdate, one parked"} {
 		for _, n := range []int{100, 1000} {
 			for _, sendWindow := range []int64{0, flowServerSendWindow} {
 				b.Run(fmt.Sprintf("%s/streams=%d/sendWindow=%d", kind, n, sendWindow), func(b *testing.B) {
@@ -819,6 +838,12 @@ func BenchmarkFlowClientFrame(b *testing.B) {
 							fr.WriteHeaders(http2.HeadersFrameParam{StreamID: uint32(2*i + 1), BlockFragment: []byte{0x82}, EndHeaders: true})
 						})
 					}
+					if kind == "windowupdate, one parked" {
+						h.locked(func(c *flowConn) { c.park(c.streams[1]) })
+					}
+					// A reader's credit is for data it was sent.
+					h.c.streams[uint32(2*n-1)].downSent += 1 << 50
+					h.c.downOpenSent += 1 << 50
 					frame := frames(func(fr *http2.Framer) {
 						if kind == "settings" {
 							fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20})

@@ -123,11 +123,12 @@ func TestFlowStoppedReadersKeepAnAggregateBound(t *testing.T) {
 // endedBodies sends 21 responses of body each, all readers stopped after
 // the first 16 KiB, and returns what the client got and how many ended.
 // With readLater the application reads the ended bodies after all and, as
-// a Go client, returns them on the connection only.
+// a Go client, returns them on the connection only; what open ones hold stays
+// unread.
 func endedBodies(t *testing.T, body int64, readLater, connSmall bool) (received, ended int64, h *flowHarness) {
 	h = stockGoClientWith(t, connSmall)
-	credited := int64(16 << 10)
 	for range 100 {
+		var read int64
 		for id, unread := range unreadEach(h) {
 			received += sendAllowed(t, h, id, body-unread)
 			unread = unreadEach(h)[id]
@@ -142,11 +143,11 @@ func endedBodies(t *testing.T, body int64, readLater, connSmall bool) (received,
 					}
 				})
 				ended++
+				read += unread
 			}
 		}
-		if owed := received + 16<<10 - credited; readLater && owed > 0 {
-			creditOn(h, 0, owed)
-			credited += owed
+		if readLater && read > 0 {
+			creditOn(h, 0, read)
 		}
 		fireAndAck(t, h)
 	}
@@ -188,6 +189,158 @@ func TestFlowEndedBodiesReadFreeTheLimit(t *testing.T) {
 	h.locked(func(c *flowConn) {
 		if s := c.streams[1].down; !s.parked || !s.stopped {
 			t.Fatalf("the first: parked %v, stopped %v", s.parked, s.stopped)
+		}
+	})
+}
+
+// TestFlowCreditOnAnEndedResponseArmsNoGuard: the client's credit for what it
+// read of a response comes after the server ended it, its upload still open,
+// while other downloads hold the whole budget. Nothing waits for that credit.
+// Held back by the budget it armed the guard for the ended stream, and the
+// guard, on a client that had returned nothing in small steps, lifted the
+// connection's limit for good.
+func TestFlowCreditOnAnEndedResponseArmsNoGuard(t *testing.T) {
+	h := openStreams(t, flowServerSendWindow, 4<<20, 35)
+	h.manualGuard()
+	creditOn(h, 0, 1<<30)
+	sendOn(t, h, 1, h.toServer.streams[1])
+	h.fromServer(func(fr *http2.Framer) { fr.WriteData(1, true, nil) })
+	creditOn(h, 1, 64<<10)
+	h.locked(func(c *flowConn) {
+		if c.anyWaiting() {
+			t.Fatal("an ended download waits for credit")
+		}
+	})
+	before := h.forwarded()
+	fireAndAck(t, h)
+	h.locked(func(c *flowConn) {
+		if c.sendWindow != flowServerSendWindow {
+			t.Fatalf("the limit is %d, want %d", c.sendWindow, flowServerSendWindow)
+		}
+	})
+	if after := h.forwarded(); after != before {
+		t.Fatalf("the guard gave %d with nothing stuck", after-before)
+	}
+}
+
+// firefoxClient opens a connection with Firefox's windows: 128 KiB in its
+// SETTINGS, 12 MiB for the connection, and each stream raised to 12 MiB as it
+// opens, before it carries any DATA.
+func firefoxClient(t *testing.T) *flowHarness {
+	t.Helper()
+	h := newFlowHarnessWindow(t, flowServerSendWindow)
+	h.track()
+	h.manualGuard()
+	h.fromClient(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 128 << 10})
+		fr.WriteWindowUpdate(0, firefoxWindow-h2InitWindow)
+	})
+	receiveAndAck(t, h, h.fromServer(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
+	}), 0)
+	return h
+}
+
+const firefoxWindow = 12 << 20
+
+func openFirefox(t *testing.T, h *flowHarness, id uint32) {
+	t.Helper()
+	h.openRequest(id)
+	creditOn(h, id, firefoxWindow-128<<10)
+	receiveAndAck(t, h, h.fromServer(func(fr *http2.Framer) {
+		fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: []byte{0x88}, EndHeaders: true})
+	}), 0)
+}
+
+// TestFlowRaisedStreamWindowIsNoCredit: a raise before any DATA returns
+// nothing. Taken for data read, it had the client hold 12 MiB less than
+// nothing for every open stream: no cap and no budget held a Firefox client,
+// a body that ended unread did not count, and one read afterwards counted for
+// good.
+func TestFlowRaisedStreamWindowIsNoCredit(t *testing.T) {
+	h := firefoxClient(t)
+	openFirefox(t, h, 1)
+	for range 2 * flowStepRun {
+		creditOn(h, 1, 1<<10)
+	}
+	h.locked(func(c *flowConn) {
+		if c.incremental || c.smallStep || c.bulkStep || !c.streams[1].down.creditedAt.IsZero() {
+			t.Fatal("a raise was taken for credit a reader returned")
+		}
+	})
+	if got, want := h.toServer.streams[1], openingWindow(flowServerSendWindow); got != want {
+		t.Fatalf("the download opened with %d, want %d as any other", got, want)
+	}
+	total := func() (n int64) {
+		h.locked(func(c *flowConn) { n = c.totalHolds() })
+		return
+	}
+	window := total()
+	if window < openingWindow(flowServerSendWindow) {
+		t.Fatalf("the client holds %d with a window of %d open", window, openingWindow(flowServerSendWindow))
+	}
+	// It ends unread: the client holds the body, and no more window.
+	body := h.toServer.streams[1]
+	sendOn(t, h, 1, body)
+	receiveAndAck(t, h, h.fromServer(func(fr *http2.Framer) { fr.WriteData(1, true, nil) }), 1)
+	if got := total(); got != body {
+		t.Fatalf("the client holds %d with %d unread", got, body)
+	}
+	// Another ends and is read, returned on the connection only.
+	openFirefox(t, h, 3)
+	sendOn(t, h, 3, 64<<10)
+	receiveAndAck(t, h, h.fromServer(func(fr *http2.Framer) { fr.WriteData(3, true, nil) }), 3)
+	creditOn(h, 0, 64<<10)
+	if got := total(); got != body {
+		t.Fatalf("the client holds %d once it read the second body, want the first's %d", got, body)
+	}
+}
+
+// TestFlowRaisedStreamWindowIsTheReadersWindow: the guard raises a Firefox
+// download to where a reader on its 12 MiB window returns credit, in one
+// round, and the client's window takes all the server may send.
+func TestFlowRaisedStreamWindowIsTheReadersWindow(t *testing.T) {
+	h := firefoxClient(t)
+	openFirefox(t, h, 1)
+	sendAll(t, h)
+	fireAndAck(t, h)
+	if got := h.toServer.streams[1]; got < 4<<20-flowStartWindow {
+		t.Fatalf("a round gave %d, short of the 4 MiB after which Firefox returns credit", got)
+	}
+	var sent int64
+	for range 12 {
+		sendAll(t, h)
+		fireAndAck(t, h)
+	}
+	h.locked(func(c *flowConn) {
+		sent = c.streams[1].downSent
+		if owed := c.downOwed(c.streams[1]); owed != firefoxWindow-c.streams[1].downForwarded-int64(c.clientShown) {
+			t.Errorf("the client's window still has %d, forwarded %d", owed, c.streams[1].downForwarded)
+		}
+	})
+	if sent > firefoxWindow {
+		t.Fatalf("the server sent %d on a window of %d", sent, firefoxWindow)
+	}
+}
+
+// TestFlowLoweredWindowCountsTheRaise: a SETTINGS that lowers the initial
+// window takes the change off a raised stream and leaves its raise, as in the
+// client: nothing is given up while the stream has window for what the server
+// was forwarded.
+func TestFlowLoweredWindowCountsTheRaise(t *testing.T) {
+	h := firefoxClient(t)
+	openFirefox(t, h, 1)
+	sendAll(t, h)
+	h.fromClient(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 64 << 10})
+	})
+	if h.readErr != nil || h.c.isBroken() {
+		t.Fatalf("the connection was given up: %v", h.readErr)
+	}
+	h.locked(func(c *flowConn) {
+		s := c.streams[1]
+		if window := int64(64<<10) + firefoxWindow - 128<<10; c.downHeld(s)+c.downOwed(s) != window {
+			t.Fatalf("the stream's window is %d, want %d", c.downHeld(s)+c.downOwed(s), window)
 		}
 	})
 }

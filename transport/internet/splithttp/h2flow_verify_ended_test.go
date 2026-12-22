@@ -93,8 +93,9 @@ func TestFlowGuardForgetsEndedDownload(t *testing.T) {
 }
 
 // TestFlowGuardProbesOnlyWaitingStreams fires the guard with no stream
-// waiting for credit any more, then with one waiting: only the second may
-// send a PING.
+// waiting for credit any more, then with one that has only just begun to wait,
+// as a slow reader's does with every credit, then with one that waited out the
+// guard's delay: only the last may send a PING.
 func TestFlowGuardProbesOnlyWaitingStreams(t *testing.T) {
 	h := newFlowHarness(t)
 	h.openStream(4 << 20)
@@ -114,7 +115,20 @@ func TestFlowGuardProbesOnlyWaitingStreams(t *testing.T) {
 	h.c.mu.Unlock()
 	h.c.fireGuard()
 	h.sync()
+	if got := len(pings(t, h.conn.take())); got != 0 {
+		t.Fatalf("guard sent %d PINGs for a stream that has just begun to wait", got)
+	}
+	h.waitedOut(1)
+	h.c.fireGuard()
+	h.sync()
 	if got := len(pings(t, h.conn.take())); got != 1 {
 		t.Fatalf("guard sent %d PINGs for a waiting stream, want 1", got)
 	}
+}
+
+// waitedOut has stream id waiting for credit longer than the guard's delay.
+func (h *flowHarness) waitedOut(id uint32) {
+	h.c.mu.Lock()
+	defer h.c.mu.Unlock()
+	h.c.streams[id].down.waiting = time.Now().Add(-2 * h.c.guardDelay())
 }

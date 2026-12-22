@@ -6,7 +6,6 @@ import (
 	gotls "crypto/tls"
 	"encoding/binary"
 	"errors"
-	"math"
 	"math/rand/v2"
 	"net"
 	"slices"
@@ -433,10 +432,12 @@ type flowWindow struct {
 	// stuckSince is when the download got stuck, kept over the guard's
 	// rounds until it goes on: the one stuck longest is raised first.
 	stuckSince time.Time
-	// quiet counts the guard rounds the download lived through whole
-	// without returning credit, plus one: 0 until the first round after
-	// its last credit (or its start), at most 256. One such round is a
-	// guard delay or more without credit. See quietRounds.
+	// quiet counts the guard rounds the download lived through whole, out
+	// of window and without returning credit, plus one: 0 until the first
+	// round after its last credit (or its start), at most 256. One such
+	// round is a guard delay or more without credit. A round that finds the
+	// server with window left is none of its reader's silence and leaves the
+	// count as it is. See quietRounds.
 	quiet int
 	// creditLevel is the most the download held, sent and not returned,
 	// when credit came back on it: where its reader returns credit, half
@@ -729,8 +730,11 @@ type flowStream struct {
 	upForwarded   int64
 	downSent      int64
 	downForwarded int64
-	clientDone    bool
-	serverDone    bool
+	// downRaised is how far the client raised the stream's window past the
+	// one its SETTINGS announce, see splitCredit.
+	downRaised int64
+	clientDone bool
+	serverDone bool
 }
 
 type flowConn struct {
@@ -783,8 +787,8 @@ type flowConn struct {
 	// it at half or more of their window; the client is never smallStep
 	// again.
 	smallStep, bulkStep bool
-	guard       *time.Timer
-	guardProbe  bool
+	guard               *time.Timer
+	guardProbe          bool
 	// guardArmed says the guard is set to fire for a stream that waits, at
 	// guardAt.
 	guardArmed bool
@@ -871,9 +875,13 @@ type flowConn struct {
 	downEndedUnread     int64
 	downConnReturned    int64
 	downStreamsReturned int64
-	// downParked counts the parked streams, so that parkedHolds walks the
-	// streams only when there are some.
-	downParked int
+	// downParked counts the parked streams, and downParkedOut is what they
+	// were forwarded and have not returned, see parkedHolds.
+	downParked    int
+	downParkedOut int64
+	// downRaisedMost is the most the client raised a stream's window by, see
+	// clientWindow.
+	downRaisedMost int64
 	// shownLimited says the server's stack was shown flowShownLimited for
 	// the client's initial window, see shownDown and downRelease.
 	shownLimited bool
@@ -1326,7 +1334,7 @@ func (c *flowConn) releaseLocked() {
 	}
 	c.streams = map[uint32]*flowStream{}
 	c.downOpen, c.downOpenForwarded, c.downOpenSent, c.downOpenReturned = 0, 0, 0, 0
-	c.downParked = 0
+	c.downParked, c.downParkedOut = 0, 0
 	c.opened = nil
 	c.wqueue = nil
 	clear(c.wcredit)
@@ -1434,12 +1442,12 @@ func (c *flowConn) writeToServer(b []byte) (int, error) {
 
 // injectToClient queues frames for the client without ever waiting for a
 // write in progress: whoever holds wmu drains the queue after letting go.
-// Only the guard's PING comes this way, and only one is ever queued.
-// Like creditClient it is a server's alone: a client arms no guard and
-// governs no upload, so writeToServer has no queue to drain after it.
+// Only the guard's PING comes this way, and only one is ever queued, see
+// fireGuard. Like creditClient it is a server's alone: a client arms no guard
+// and governs no upload, so writeToServer has no queue to drain after it.
 func (c *flowConn) injectToClient(frames []byte) {
 	c.mu.Lock()
-	if c.closed || len(c.wqueue) > 0 {
+	if c.closed {
 		c.mu.Unlock()
 		return
 	}
@@ -1554,6 +1562,7 @@ func (c *flowConn) park(s *flowStream) {
 	if !s.down.parked {
 		s.down.parked = true
 		c.downParked++
+		c.downParkedOut += s.downForwarded - s.down.returned
 	}
 }
 
@@ -1563,6 +1572,7 @@ func (c *flowConn) unpark(s *flowStream) {
 	if s.down.parked {
 		s.down.parked = false
 		c.downParked--
+		c.downParkedOut -= s.downForwarded - s.down.returned
 	}
 }
 
@@ -1586,13 +1596,18 @@ func (c *flowConn) totalHolds() int64 {
 	return c.clientHolds() + c.endedUnread()
 }
 
-// clientLimit is the most the client may hold of the server's data,
-// whatever its downloads: the budget and three reserves (a budget or one
-// window of the client's, whichever is more). Downloads that return credit
-// share the budget; those that went quiet hold the rest. 16 MiB with the
-// defaults and Go's 4 MiB stream window. A smallStep client holds what it
-// has not read, so three budgets at most (12 MiB), or the budget and one
-// window of the client's, up to 6 MiB, where that is more.
+// clientLimit is the most the client may hold of the server's data, but for
+// what every stream may hold whatever the limit, see downRelease: a frame, or
+// what the stack is shown, for each open stream, and what ended ones left
+// unread of theirs. Many short responses nobody reads go past the limit by
+// that much each.
+//
+// It is the budget and three reserves (a budget or one window of the
+// client's, whichever is more). Downloads that return credit share the
+// budget; those that went quiet hold the rest. 16 MiB with the defaults and
+// Go's 4 MiB stream window. A smallStep client holds what it has not read, so
+// three budgets at most (12 MiB), or the budget and one window of the
+// client's, up to 6 MiB, where that is more.
 func (c *flowConn) clientLimit() int64 {
 	if c.smallStep && c.sendWindow > 0 {
 		// Credit comes back as the client reads, so what it holds is in its
@@ -1605,10 +1620,10 @@ func (c *flowConn) clientLimit() int64 {
 		// credits, delivered together, look like small steps): a browser's
 		// window, no more, so that a client that asks for a larger one
 		// (x/net through h2Params) keeps three budgets.
-		window := min(int64(c.clientInit), flowBrowserWindow)
+		window := min(c.clientWindow(), flowBrowserWindow)
 		return max(3*c.sendWindow, c.sendWindow+window)
 	}
-	reserve := max(c.sendWindow, int64(c.clientInit))
+	reserve := max(c.sendWindow, c.clientWindow())
 	return c.sendWindow + 3*reserve
 }
 
@@ -1617,48 +1632,83 @@ func (c *flowConn) clientLimit() int64 {
 // window. A client that returns connection credit only as it reads (x/net
 // at half its window, Chromium) would otherwise have none for a reader once
 // parked downloads held all of it; half a stream window is where a reader
-// that credits at half reads.
+// that credits at half reads. A client whose stream window is wider than its
+// connection's can hold no more than the connection's, so there it is half of
+// that.
 func (c *flowConn) raiseLimit() int64 {
 	limit := c.clientLimit()
 	if c.downConnHigh <= h2InitWindow {
 		// Not raised: the client holds no more than the protocol's 65535.
 		return limit
 	}
-	point := int64(c.clientInit)/2 + flowSmallCredit
-	return min(limit, c.downConnHigh-point)
+	return min(limit, c.downConnHigh-min(c.readerPoint(), c.downConnHigh/2))
 }
 
-// parkedHolds is what parked downloads hold: of those not yet ended, and
-// of all.
-func (c *flowConn) parkedHolds() (open, all int64) {
-	if c.downParked == 0 {
-		return 0, 0
-	}
-	for _, s := range c.streams {
-		if s.down.parked {
-			held := int64(c.clientShown) + s.downForwarded - s.down.returned
-			all += held
-			if !s.serverDone {
-				open += held
-			}
-		}
-	}
-	return open, all
+// parkedHolds is what parked downloads hold. It is counted as the streams
+// change, not by a walk over them: every credit from the client asks for it.
+// A download that ends is unparked, so none of them has ended.
+func (c *flowConn) parkedHolds() int64 {
+	return int64(c.downParked)*int64(c.clientShown) + c.downParkedOut
 }
 
 // liveHolds is what the client holds within the budget: all but parked
 // downloads.
 func (c *flowConn) liveHolds() int64 {
-	open, _ := c.parkedHolds()
-	return c.clientHolds() - open
+	return c.clientHolds() - c.parkedHolds()
 }
 
 // forwardDown hands the server rel of credit on s.
 func (c *flowConn) forwardDown(s *flowStream, rel int64) {
 	s.downForwarded += rel
+	if s.down.parked {
+		c.downParkedOut += rel
+	}
 	if !s.serverDone {
 		c.downOpenForwarded += rel
 	}
+}
+
+// downHeld is what the client holds of s: data it has not returned and window
+// the server has left.
+func (c *flowConn) downHeld(s *flowStream) int64 {
+	return int64(c.clientShown) + s.downForwarded - s.down.returned
+}
+
+// downUnsent is the window the server has left on s.
+func (c *flowConn) downUnsent(s *flowStream) int64 {
+	return int64(c.clientShown) + s.downForwarded - s.downSent
+}
+
+// downOwed is what the client's own window on s still has for the server and
+// the governor holds back.
+func (c *flowConn) downOwed(s *flowStream) int64 {
+	return int64(c.clientInit) + s.downRaised - c.downHeld(s)
+}
+
+// clientWindow is the widest window the client gives a stream: what its
+// SETTINGS announce and what it raised a stream by on top.
+func (c *flowConn) clientWindow() int64 {
+	return int64(c.clientInit) + c.downRaisedMost
+}
+
+// readerPoint is what a download has to hold for a reader that returns
+// credit only once half of its window is read to return any.
+func (c *flowConn) readerPoint() int64 {
+	return c.clientWindow()/2 + flowSmallCredit
+}
+
+// splitCredit takes inc of credit on s apart: what it returns of the data s
+// was sent, and what it raises the window by. A client cannot return data it
+// never got, so what goes past that is a raise: Firefox announces 128 KiB in
+// its SETTINGS and gives each stream the rest of 12 MiB as it opens it. Taken
+// for data read, a raise had the client hold less than nothing, and neither a
+// cap nor the budget held it. A raise that comes while data lies unread counts
+// as that data returned, as in noteConnCredit.
+func (c *flowConn) splitCredit(s *flowStream, inc int64) (read int64) {
+	raise := max(s.down.returned+inc-s.downSent, 0)
+	s.downRaised += raise
+	c.downRaisedMost = max(c.downRaisedMost, s.downRaised)
+	return inc - raise
 }
 
 // clientHolds is what the connection's client holds of the server's data, as
@@ -1881,9 +1931,10 @@ const flowCreditTimer = 5 * time.Second
 
 const (
 	// flowStepGap is the most between two small credits of a download for
-	// them to be in a row: a reader that returns credit as it reads, not
-	// Chromium's timer.
-	flowStepGap = time.Second
+	// them to be in a row: a reader that returns credit as it reads, however
+	// slowly (x/net at 1 KiB/s returns 4 KiB in 4 s), not Chromium's timer,
+	// see flowCreditTimer.
+	flowStepGap = 4 * time.Second
 	// flowStepRun is how many small credits in a row make a client
 	// smallStep.
 	flowStepRun = 4
@@ -1898,10 +1949,11 @@ const (
 	flowBrowserWindow = 6 << 20
 )
 
-// readsInSteps is whether s, quiet over a guard round, stopped reading: the
+// readsInSteps is whether the reader of s returns credit as it reads: the
 // client credits as it reads and so did s, a run of small credits of its
-// own. Such a download gets no raises until its own credit, and its
-// trickles are a frame. One that never made such a run may be a reader
+// own. It waits for its reader, not for more window, so the guard raises it
+// neither before it is quiet over a round nor after, when it stopped reading,
+// and its trickles are a frame. One that never made such a run may be a reader
 // that credits only at half its window: the connection's other credit says
 // nothing of it (Chromium's timer credits on a quiet stream, delivered
 // together after a stall, look like a run), so it is raised as before.
@@ -1929,7 +1981,11 @@ func (c *flowConn) noteStep(s *flowStream, inc int64, now time.Time) {
 		}
 		return
 	case inc >= flowSmallCredit:
-		// A few frames read at once: neither.
+		// A few frames read at once: neither. A run not yet made starts
+		// over, one made stands.
+		if s.down.steps < flowStepRun {
+			s.down.steps = 0
+		}
 		return
 	}
 	if last := s.down.creditedAt; last.IsZero() || now.Sub(last) > flowStepGap {
@@ -1961,27 +2017,23 @@ func (c *flowConn) guardDelay() time.Duration {
 // gets probed whatever the connection's other streams credit: a small credit
 // there, or earlier on this stream, says nothing of what this download waits
 // for (a Chromium reader credits a quiet stream in a timed small step and a
-// bulk one at half its window). Its own credit ends the wait.
+// bulk one at half its window). Its own credit ends the wait. A download the
+// server has ended waits for nothing, though its stream may still be open for
+// the upload and get credit for what the client reads of it.
 func (c *flowConn) armGuard(s *flowStream) {
-	if c.client || !s.down.waiting.IsZero() {
-		return
-	}
-	if int64(c.clientShown)+s.downForwarded-s.downSent > 0 {
-		return
-	}
-	if int64(c.clientInit)+s.down.returned-int64(c.clientShown)-s.downForwarded <= 0 {
-		// It sent all of the client's window: no guard helps it, but one
-		// that finds it so a delay on parks it, see unstick.
-		if s.down.stuckSince.IsZero() {
-			s.down.stuckSince = time.Now()
-		}
+	if c.client || s.serverDone || !s.down.waiting.IsZero() || c.downUnsent(s) > 0 {
 		return
 	}
 	now := time.Now()
-	s.down.waiting = now
 	if s.down.stuckSince.IsZero() {
 		s.down.stuckSince = now
 	}
+	if c.downOwed(s) <= 0 {
+		// It sent all of the client's window: no guard helps it, but one
+		// that finds it so a delay on parks it, see guardRound.
+		return
+	}
+	s.down.waiting = now
 	// A guard already armed for a stream that waits longer stays as it is:
 	// moved for each stream that gets stuck after it, it would never fire
 	// while they keep coming. One backed off after idle rounds comes back
@@ -2000,20 +2052,31 @@ func (c *flowConn) armGuard(s *flowStream) {
 	c.guardArmed = true
 }
 
-// fireGuard asks the client for a PING: its ACK arrives on the read side,
-// where stuck streams can then be given more room in order with other
-// frames, and downloads that went quiet are taken out of the budget.
+// fireGuard is the guard's timer. It counts a round of silence, and asks the
+// client for a PING if the round has credit to give: the ACK arrives on the
+// read side, where stuck streams can be given more room in order with other
+// frames, and shows that a path that stalled is not taken for a client that
+// owes nothing. A round with nothing to give sends nothing. A download that
+// waits for a slow reader is out of window most of the time, and a PING for
+// each of its rounds would beat beside it for as long as it lasts, for an
+// observer of the connection to see.
 func (c *flowConn) fireGuard() {
 	c.mu.Lock()
 	c.guardArmed = false
-	// A probe still queued behind a write in progress answers for this one
-	// too: another would be dropped, see injectToClient, and noted as sent.
-	if c.closed || c.downParked == 0 && !c.anyWaiting() || len(c.wqueue) > 0 {
+	// The ACK of a probe on its way answers for this round too.
+	if c.closed || c.guardProbe || c.downParked == 0 && !c.anyWaiting() {
+		c.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	c.guardRound()
+	if !c.guardGives(now) {
+		c.raiseStuck(now, nil)
 		c.mu.Unlock()
 		return
 	}
 	c.guardProbe = true
-	c.pingSentAt = time.Now()
+	c.pingSentAt = now
 	ping := c.appendPingFrame(nil)
 	c.mu.Unlock()
 	c.injectToClient(ping)
@@ -2030,235 +2093,242 @@ func (c *flowConn) anyWaiting() bool {
 	return false
 }
 
-// unstick is one round of the guard, a guard delay or more after the last.
-//
-// Downloads that returned no credit over a whole round leave the budget
-// (parked): a reader that stopped holds what it was sent for good, and
-// within the budget it would leave the others a frame a round. What every
-// download holds still counts against clientLimit, so the client holds no
-// more than that however many readers stop, and the downloads that read
-// share the budget until stopped ones hold all of the limit.
-//
-// A stuck download is one that ran the server out of window while the
-// client still owes it credit. Past the guard delay one that returns credit
-// gets what the budget has for it; one that is parked is raised by its cap,
-// at least to half the client's window and then doubling each round, within
-// the limit and no further than it held when its reader last returned
-// credit: a client that credits only once half of its window is read
-// (Chromium), or 4 MiB (Firefox), returns nothing below that. One a round
-// is raised to half a window, the one stuck longest first; past that,
-// raises leave the client's connection window half a stream window
-// (raiseLimit). A parked download that holds as much as it held then, or
-// all of the client's window, gets no more but a trickle in rounds 2, 4,
-// 8 ... of its silence, and one as Chromium's credit timer comes due.
+// unstick is one round of the guard, a guard delay or more after the last:
+// its count, see guardRound, and what it gives, see raiseStuck.
 func (c *flowConn) unstick(now time.Time, out []byte) []byte {
-	c.guardProbe = false
-	delay := c.guardDelay()
-	again := false
-	clientInit, shown := int64(c.clientInit), int64(c.clientShown)
-	budget := c.sendWindow > 0
-	type trickle struct {
-		id    uint32
-		s     *flowStream
-		n     int64
-		timer bool
-	}
-	var parked []*flowStream
-	var nudged []trickle
-	ids := make([]uint32, 0, len(c.streams))
-	for id, s := range c.streams {
-		if !s.down.waiting.IsZero() {
-			ids = append(ids, id)
-		}
+	c.guardRound()
+	return c.raiseStuck(now, out)
+}
+
+// guardRound counts a round of silence. Downloads that returned no credit
+// over a whole round leave the budget (parked): a reader that stopped holds
+// what it was sent for good, and within the budget it would leave the others
+// a frame a round. What every download holds still counts against
+// clientLimit, so the client holds no more than that however many readers
+// stop, and the downloads that read share the budget until stopped ones hold
+// all of the limit. One the server has window left on is parked as well: the
+// window it does not use would keep the budget from the others.
+//
+// It gives nothing, so it needs no word from the client. A path that stalled
+// for a round parks downloads whose credit is only late, and the credit
+// brings them back.
+func (c *flowConn) guardRound() {
+	for _, s := range c.streams {
 		if s.serverDone {
 			continue
 		}
 		quiet, whole := s.down.quietRounds()
-		if whole {
+		if whole && c.downUnsent(s) <= 0 {
 			quiet = min(quiet+1, 255)
-		} else {
-			quiet = 0
 		}
 		s.down.quiet = quiet + 1
-		held := shown + s.downForwarded - s.down.returned
-		if !budget || !whole || held <= shown {
+		held, steps := c.downHeld(s), c.readsInSteps(s)
+		// With no limit there is no budget to leave, but one that credits as
+		// it reads still stops: it gets no raise, and its trickles come only
+		// to a stopped one.
+		if !whole || held <= int64(c.clientShown) || c.sendWindow == 0 && !steps {
 			continue
 		}
-		owed := clientInit + s.down.returned - shown - s.downForwarded
-		unsent := shown + s.downForwarded - s.downSent
 		level := s.down.creditLevel
-		// One that credits as it reads stopped wherever it holds, and gets
-		// a frame for a read, should its credits have been Chromium's timer
-		// ones a stall delivered together: the timer fires only at a read.
-		steps := c.readsInSteps(s)
-		switch {
-		case owed <= 0 && unsent <= 0:
+		if c.downOwed(s) <= 0 && c.downUnsent(s) <= 0 || steps || level > 0 && held >= level {
 			s.down.stopped = true
 			s.down.waiting = time.Time{}
-		case steps || level > 0 && held >= level:
-			s.down.stopped = true
-			s.down.waiting = time.Time{}
-			// Its level may be short of its reader's point, as one Chromium
-			// returned on its 5 s timer, which fires only at a read: in
-			// rounds 2, 4, 8 ... of its silence it gets an eighth of it
-			// more, and once as the timer is due, so that a reader on it
-			// reads and returns credit.
-			timer := !s.down.creditedAt.IsZero() && now.Sub(s.down.creditedAt) >= flowCreditTimer
-			if (timer || quiet >= 2 && quiet&(quiet-1) == 0) && owed > 0 {
-				n := max(level/8, h2MinMaxFrameSize)
-				if steps {
-					n = h2MinMaxFrameSize
-				}
-				nudged = append(nudged, trickle{id, s, n, timer})
-			}
 		}
-		if !s.down.parked {
-			parked = append(parked, s)
-		}
-	}
-	for _, s := range parked {
 		c.park(s)
 	}
+}
+
+// trickle is what the guard gives a download stopped at its credit level in
+// this round, and whether for Chromium's credit timer. The level may be short
+// of its reader's point, as one Chromium returned on its 5 s timer, which
+// fires only at a read: in rounds 2, 4, 8 ... 128 of its silence it gets an
+// eighth of the level more, and once as the timer is due, so that a reader on
+// it reads and returns credit. One that credits as it reads stopped wherever
+// it holds, and gets a frame for a read, should its credits have been
+// Chromium's timer ones a stall delivered together: none before the timer is
+// due, or a slow reader would get one with every few KiB it reads. A download
+// the server has window left on needs none.
+func (c *flowConn) trickle(s *flowStream, now time.Time) (n int64, timer bool) {
+	if !s.down.stopped || s.serverDone || c.downUnsent(s) > 0 {
+		return 0, false
+	}
+	quiet, _ := s.down.quietRounds()
+	timer = !s.down.creditedAt.IsZero() && now.Sub(s.down.creditedAt) >= flowCreditTimer
+	steps := c.readsInSteps(s)
+	if !timer && (quiet < 2 || quiet&(quiet-1) != 0 || steps && !s.down.creditedAt.IsZero()) {
+		return 0, false
+	}
+	n = h2MinMaxFrameSize
+	if !steps {
+		n = max(n, s.down.creditLevel/8)
+	}
+	return min(n, c.windowRelease(s, c.trickleCap(s, n))), timer
+}
+
+// trickleCap is the cap that lets s hold n more.
+func (c *flowConn) trickleCap(s *flowStream, n int64) int32 {
+	return int32(min(int64(c.down.max), max(c.downHeld(s)+n, int64(s.down.cap))))
+}
+
+// raiseOf is what a round gives s, which waited out the guard delay, and the
+// cap that lets it hold that. own is what s could take by its window and its
+// cap, whatever the others hold.
+//
+// A download that returns credit gets what the budget has for it. One that is
+// parked is raised by its cap, at least to half the client's window and then
+// doubling each round, no further than it held when its reader last returned
+// credit, once that is known: a client that credits only once half of its
+// window is read (Chromium), or 4 MiB (Firefox), returns nothing below that.
+// It is raised within back, what the limit has left, up to its reader's
+// point, and past it within room, which leaves the client's connection window
+// a reader's point.
+func (c *flowConn) raiseOf(s *flowStream, room, back int64) (rel, own int64, cap int32) {
+	held, point := c.downHeld(s), c.readerPoint()
+	steps := c.readsInSteps(s)
+	cap = s.down.cap
+	if !steps {
+		// At least where a reader that credits at half its window does, then
+		// twice what it has once it holds all of that.
+		grown := int64(cap)
+		if held >= grown {
+			grown *= 2
+		}
+		cap = int32(min(int64(c.down.max), max(grown, point)))
+	}
+	own = c.windowRelease(s, cap)
+	switch {
+	case !c.incremental || c.sendWindow == 0:
+		// No limit, or one this round lifts, see raiseStuck.
+		return own, own, cap
+	case !s.down.parked:
+		return c.withinBudget(s, own), own, cap
+	case steps:
+		// Stopped until its own credit.
+		return 0, 0, cap
+	}
+	if level := s.down.creditLevel; level > 0 {
+		own = min(own, level+flowSmallCredit-held)
+	}
+	if held < max(s.down.creditLevel, point) {
+		room = back
+	}
+	return min(own, room), own, cap
+}
+
+// guardRoom is what a round may give parked downloads: back within the limit,
+// up to a reader's point or back to where it returned credit before; room,
+// past that and for a trickle, leaving the client's connection window a
+// reader's point. Without a limit it is all a window can be given.
+func (c *flowConn) guardRoom() (room, back int64) {
+	if c.sendWindow == 0 {
+		return h2MaxWindow, h2MaxWindow
+	}
 	total := c.totalHolds()
-	// Within the limit up to a reader's point, or back to where it returned
-	// credit before; past that, and for a trickle, leaving the client's
-	// connection window a reader's point.
-	back, room := c.clientLimit()-total, c.raiseLimit()-total
-	slices.SortFunc(nudged, func(a, b trickle) int { return cmp.Compare(a.id, b.id) })
-	for _, n := range nudged {
-		s := n.s
-		held := shown + s.downForwarded - s.down.returned
-		s.down.cap = int32(min(int64(c.down.max), max(held+n.n, int64(s.down.cap))))
-		if rel := min(c.windowRelease(s), n.n, room); rel > 0 {
-			room -= rel
-			back -= rel
-			// The timer's trickle went: once, until its next credit.
-			if n.timer {
-				s.down.creditedAt = time.Time{}
+	return c.raiseLimit() - total, c.clientLimit() - total
+}
+
+// stuck is whether s has waited out the guard delay for credit.
+func (c *flowConn) stuck(s *flowStream, now time.Time) bool {
+	return !s.down.waiting.IsZero() && now.Sub(s.down.waiting) >= c.guardDelay()
+}
+
+// guardGives is whether raiseStuck would give any download credit now. What
+// it gives one only takes from what it can give the next, so it gives some if
+// and only if there is a download that alone would get some.
+func (c *flowConn) guardGives(now time.Time) bool {
+	room, back := c.guardRoom()
+	for _, s := range c.streams {
+		if n, _ := c.trickle(s, now); min(n, room) > 0 {
+			return true
+		}
+		if c.stuck(s, now) {
+			if rel, _, _ := c.raiseOf(s, room, back); rel > 0 {
+				return true
 			}
-			c.forwardDown(s, rel)
-			out = appendWindowUpdate(out, n.id, rel)
 		}
 	}
-	slices.SortFunc(ids, func(a, b uint32) int {
-		x, y := c.streams[a].down.stuckSince, c.streams[b].down.stuckSince
-		switch {
-		case x.IsZero() != y.IsZero():
-			if x.IsZero() {
-				return 1
-			}
-			return -1
-		case !x.Equal(y):
-			return x.Compare(y)
+	return false
+}
+
+// raiseStuck gives a round's credit: trickles, see trickle, and to the
+// downloads that waited out the guard delay what raiseOf has for them, the one
+// stuck longest first. One a round is raised to half a window. Then it arms
+// the guard again if another round may be needed.
+func (c *flowConn) raiseStuck(now time.Time, out []byte) []byte {
+	c.guardProbe = false
+	again := false
+	room, back := c.guardRoom()
+	var stopped, ids []uint32
+	for id, s := range c.streams {
+		if s.down.stopped {
+			stopped = append(stopped, id)
 		}
-		return cmp.Compare(a, b)
+		if !s.down.waiting.IsZero() {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(stopped)
+	for _, id := range stopped {
+		s := c.streams[id]
+		n, timer := c.trickle(s, now)
+		if n = min(n, room); n <= 0 {
+			continue
+		}
+		room, back = room-n, back-n
+		// The timer's trickle went: once, until its next credit.
+		if timer {
+			s.down.creditedAt = time.Time{}
+		}
+		s.down.cap = c.trickleCap(s, n)
+		c.forwardDown(s, n)
+		out = appendWindowUpdate(out, id, n)
+	}
+	slices.SortFunc(ids, func(a, b uint32) int {
+		return cmp.Or(c.streams[a].down.stuckSince.Compare(c.streams[b].down.stuckSince), cmp.Compare(a, b))
 	})
 	progress, raisedNew := false, false
 	for _, id := range ids {
 		s := c.streams[id]
-		if s.down.waiting.IsZero() {
-			// Parked and found stopped above.
-			continue
-		}
-		if now.Sub(s.down.waiting) < delay {
+		if !c.stuck(s, now) {
 			again = true
 			continue
 		}
+		short := c.downHeld(s) < c.readerPoint()
+		rel, own, cap := c.raiseOf(s, room, back)
 		// A client that waits for half of its window never gets it at a
 		// full budget; one that returned nothing in small steps may be such
 		// a client, so the budget cannot hold for it.
-		if !c.incremental {
-			c.sendWindow = 0
+		if rel > 0 && !c.incremental {
+			c.liftLimit()
 		}
-		// At least where a reader that credits at half its window does, then
-		// twice what it has once it holds all of that.
-		point := clientInit/2 + flowSmallCredit
-		held := shown + s.downForwarded - s.down.returned
-		grown := int64(s.down.cap)
-		if held >= grown {
-			grown *= 2
+		raise := s.down.parked && c.sendWindow > 0 && c.incremental
+		// One short of its reader's point a round, or downloads raised part
+		// of the way could fill the limit with none at its reader's point, or
+		// none past it; one past it goes on into all the room.
+		if raise && short && raisedNew {
+			rel = 0
 		}
-		s.down.cap = int32(min(int64(c.down.max), max(grown, point)))
-		steps := c.readsInSteps(s)
-		raise := s.down.parked && c.sendWindow > 0 && !steps
-		// What the download itself could take: its window and cap, and no
-		// further than where its reader returned credit before, once that is
-		// known.
-		var own, rel int64
-		if raise {
-			to := int64(math.MaxInt64)
-			if level := s.down.creditLevel; level > 0 {
-				to = level + flowSmallCredit - held
-			}
-			own = min(c.windowRelease(s), to)
-			// One short of its reader's point a round, the one stuck longest
-			// first, or downloads raised part of the way could fill the limit
-			// with none at its reader's point, or none past it; one past it
-			// goes on into all the room.
-			r := room
-			if held < max(s.down.creditLevel, point) {
-				r = back
-			}
-			if held >= point || !raisedNew {
-				rel = min(own, r)
-			}
-		} else {
-			rel = c.downRelease(s)
-		}
-		owed := clientInit + s.down.returned - shown - s.downForwarded
 		switch {
 		case rel > 0:
 			progress = true
-			if raise {
-				room -= rel
-				back -= rel
-				raisedNew = raisedNew || held < point
-			}
-			s.down.waiting = time.Time{}
-			s.down.stuckSince = time.Time{}
+			raisedNew = raisedNew || raise && short
+			room, back = room-rel, back-rel
+			s.down.waiting, s.down.stuckSince = time.Time{}, time.Time{}
+			s.down.cap = cap
 			c.forwardDown(s, rel)
 			out = appendWindowUpdate(out, id, rel)
-		case s.down.parked && steps:
-			// A reader that credits as it reads, parked: stopped until its
-			// own credit.
-			s.down.stopped = true
-			s.down.waiting = time.Time{}
-			s.down.stuckSince = time.Time{}
 		case raise && own <= 0:
-			// Raised as far as it goes and nothing came back.
+			// Raised as far as it goes and nothing came back, or its reader
+			// credits as it reads and stopped.
 			s.down.stopped = true
-			s.down.waiting = time.Time{}
-			s.down.stuckSince = time.Time{}
-		case c.incremental && owed > 0 && !s.down.stopped:
+			s.down.waiting, s.down.stuckSince = time.Time{}, time.Time{}
+		case c.incremental && c.downOwed(s) > 0:
 			// The budget, or the limit, has nothing for it yet, the client's
 			// window has: the guard comes back for it.
 			s.down.waiting = now
 			again = true
 		default:
-			s.down.waiting = time.Time{}
-			s.down.stuckSince = time.Time{}
-		}
-	}
-	// Parked downloads bring the guard back while a round may still give
-	// them something: their silence is counted in its rounds, and one
-	// stopped at its level gets its trickles until round 128 of it (and the
-	// one as Chromium's timer comes due, until round 255). Past that, or
-	// holding all the client's window, a round gives a stopped one nothing:
-	// its own credit, or a newly stuck download, brings the guard back.
-	// Rounds that give nothing come back ever later, so downloads the budget
-	// holds back do not cost the connection a PING per delay.
-	if c.downParked > 0 && !again {
-		for _, s := range c.streams {
-			if !s.down.parked || s.serverDone {
-				continue
-			}
-			owed := clientInit + s.down.returned - shown - s.downForwarded
-			quiet, _ := s.down.quietRounds()
-			trickle := quiet < 128 || quiet < 255 && !s.down.creditedAt.IsZero()
-			if !s.down.stopped || owed > 0 && trickle {
-				again = true
-				break
-			}
+			s.down.waiting, s.down.stuckSince = time.Time{}, time.Time{}
 		}
 	}
 	if progress {
@@ -2266,13 +2336,53 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 	} else {
 		c.guardIdle++
 	}
-	if again && c.guard != nil {
+	if (again || c.parkedNeedGuard()) && c.guard != nil {
+		// Rounds that give nothing come back ever later.
+		delay := c.guardDelay()
 		wait := min(delay<<min(c.guardIdle, 5), max(flowGuardIdleMax, delay))
 		c.guard.Reset(wait)
 		c.guardAt = time.Now().Add(wait)
 		c.guardArmed = true
 	}
 	return out
+}
+
+// liftLimit ends the limit on what the client may hold for good. Downloads it
+// had parked are as any other again, and those that stopped wait once more.
+func (c *flowConn) liftLimit() {
+	c.sendWindow = 0
+	if c.downParked == 0 {
+		return
+	}
+	for _, s := range c.streams {
+		if s.down.parked {
+			c.unpark(s)
+			c.armGuard(s)
+		}
+	}
+}
+
+// parkedNeedGuard is whether a round to come may give a parked download
+// something. Its silence is counted in the guard's rounds, and one stopped at
+// its level gets its trickles until round 128 of it (and the one as
+// Chromium's timer comes due, until round 255). Past that, or holding all the
+// client's window, a round gives it nothing: its own credit, or a newly stuck
+// download, brings the guard back. So does running out of window for one the
+// server has window left on, see armGuard: an idle stream needs no guard.
+func (c *flowConn) parkedNeedGuard() bool {
+	if c.downParked == 0 {
+		return false
+	}
+	for _, s := range c.streams {
+		if !s.down.parked || c.downUnsent(s) > 0 || c.downOwed(s) <= 0 {
+			continue
+		}
+		quiet, _ := s.down.quietRounds()
+		if !s.down.stopped || quiet < 128 || quiet < 255 && !s.down.creditedAt.IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 // upRelease is how much credit the client may be given on s: no more than the
@@ -2301,17 +2411,21 @@ func (c *flowConn) upRelease(s *flowStream) int64 {
 // Parked downloads get nothing within the budget (the guard raises them,
 // unstick), and all the client holds stays within clientLimit.
 func (c *flowConn) downRelease(s *flowStream) int64 {
-	rel := c.windowRelease(s)
+	rel := c.windowRelease(s, s.down.cap)
 	if rel <= 0 || c.client || c.sendWindow == 0 {
 		return rel
 	}
-	held := int64(c.clientShown) + s.downForwarded - s.down.returned
+	return c.withinBudget(s, rel)
+}
+
+// withinBudget is what the budget and the limit leave of rel for s.
+func (c *flowConn) withinBudget(s *flowStream, rel int64) int64 {
 	// Whatever the client holds, a stream may hold a frame: what the stack
 	// was shown for it, or forwarded up to that where a client's lowering of
 	// its window left the stack shown less. With less, a stream at a full
 	// limit sent less than a Go client returns credit for, or nothing, and
 	// nothing looked at it again when the limit freed.
-	floor := max(int64(c.clientShown), flowShownLimited) - held
+	floor := max(int64(c.clientShown), flowShownLimited) - c.downHeld(s)
 	if s.down.parked {
 		return min(rel, floor)
 	}
@@ -2321,11 +2435,9 @@ func (c *flowConn) downRelease(s *flowStream) int64 {
 }
 
 // windowRelease is downRelease but for the budget and the limit: what the
-// client's window and the download's cap allow.
-func (c *flowConn) windowRelease(s *flowStream) int64 {
-	bank := int64(c.clientInit) + s.down.returned - int64(c.clientShown) - s.downForwarded
-	held := int64(c.clientShown) + s.downForwarded - s.down.returned
-	rel := min(bank, int64(s.down.cap)-held, h2MaxWindow)
+// client's window and a cap of cap allow.
+func (c *flowConn) windowRelease(s *flowStream, cap int32) int64 {
+	rel := min(c.downOwed(s), int64(cap)-c.downHeld(s), h2MaxWindow)
 	if c.shownLimited {
 		// A stack shown less has to be forwarded more for the same window,
 		// and credit it has not used is what a client's lowering of its
@@ -2337,7 +2449,7 @@ func (c *flowConn) windowRelease(s *flowStream) int64 {
 		// lowering that could be passed on before any data still can. A
 		// stream at the lowest cap is forwarded what it was shown less all
 		// the same, or its window would stay at one frame.
-		ahead := max(int64(s.down.cap)-flowShownFull, flowShownFull-flowShownLimited)
+		ahead := max(int64(cap)-flowShownFull, flowShownFull-flowShownLimited)
 		rel = min(rel, s.downSent+ahead-s.downForwarded)
 	}
 	if c.client && (c.restock || !c.peerGoverned && !c.serverReplied) {
@@ -2506,7 +2618,7 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 				c.settingsOwn = append(c.settingsOwn, false)
 			}
 			if c.down.enabled() && !c.changeInitialWindow(payload, c.shownDown(initialWindow(payload)), &c.clientInit, &c.clientShown, func(s *flowStream) (int64, int64, bool) {
-				return s.down.returned, s.downForwarded, s.serverDone
+				return s.down.returned + s.downRaised, s.downForwarded, s.serverDone
 			}) {
 				c.giveUp()
 				return out
@@ -2535,7 +2647,7 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 	case h2Ping:
 		if !c.client && c.pingAck(f, payload) {
 			if c.guardProbe {
-				return c.unstick(time.Now(), out)
+				return c.raiseStuck(time.Now(), out)
 			}
 			return out
 		}
@@ -2549,8 +2661,18 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 			break
 		}
 		now := c.fedNow()
-		held := int64(c.clientShown) + s.downForwarded - s.down.returned
-		s.down.creditLevel = max(s.down.creditLevel, held)
+		if inc = c.splitCredit(s, inc); inc == 0 {
+			// All of it raised the window: no word of its reader.
+			rel := c.downRelease(s)
+			if rel <= 0 {
+				return out
+			}
+			c.forwardDown(s, rel)
+			return appendWindowUpdate(out, f.stream, rel)
+		}
+		// Its reader goes on: back into the budget.
+		c.unpark(s)
+		s.down.creditLevel = max(s.down.creditLevel, c.downHeld(s))
 		c.noteStep(s, inc, now)
 		s.down.creditedAt = now
 		s.down.returned += inc
@@ -2578,8 +2700,6 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 			c.governDown(now, s)
 		}
 		c.downLearned.note(now, c.down.init, s.down.cap)
-		// Its reader goes on: back into the budget.
-		c.unpark(s)
 		rel := c.downRelease(s)
 		if rel <= 0 {
 			// Credit the budget holds back leaves a download out of window:
@@ -2877,7 +2997,7 @@ func (c *flowConn) governDown(now time.Time, s *flowStream) {
 		// guard would lift it.
 		floor := c.down.init
 		if !c.incremental {
-			floor = int32(min(int64(c.down.max), max(int64(floor), int64(c.clientInit)/2+flowSmallCredit)))
+			floor = int32(min(int64(c.down.max), max(int64(floor), c.readerPoint())))
 		}
 		s.down.cap = max(min(floor, before), before-int32(c.cutGain(now)*float64(before-before/4*3)))
 		if !s.serverDone {
