@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/testing/interop"
 	"golang.org/x/net/http2"
 )
 
@@ -151,12 +150,7 @@ func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 // 512 such streams, and an inbound 512 besides 8 per carrier (ENGINE_SPEC.md).
 func TestSilentStreamFloodProcess(t *testing.T) {
 	workDir := t.TempDir()
-	xrayRoot, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	xray := buildE2EBinary(t, "XRAY_E2E_BIN", filepath.Join(workDir, "xray"), xrayRoot, "./main")
-	singBox := buildPeerE2EBinary(t, interop.SingBox, filepath.Join(workDir, "sing-box"), xrayRoot, "./cmd/sing-box", "-tags=with_utls,with_quic")
+	binaries := buildE2EBinaries(t, workDir)
 	echo := startTCPEcho(t).(*net.TCPAddr)
 
 	for _, test := range []struct {
@@ -176,8 +170,8 @@ func TestSilentStreamFloodProcess(t *testing.T) {
 			serverPath, clientPath := directory+"-server.json", directory+"-client.json"
 			writeConfig(t, serverPath, xrayConfig(t, true, "vless", serverPort, 0, test.protocol, false, "", ""))
 			writeConfig(t, clientPath, singBoxClientConfig(t, "vless", serverPort, socksPort, test.protocol, false))
-			server := startReadyE2EServer(t, xray, []string{"run", "-config", serverPath}, serverPort, "")
-			client := startReadyE2EClient(t, "sing-box", singBox, []string{"run", "-c", clientPath}, socksPort)
+			server := startReadyE2EServer(t, binaries.xray, []string{"run", "-config", serverPath}, serverPort, "")
+			client := startReadyE2EClient(t, "sing-box", binaries.singBox, []string{"run", "-c", clientPath}, socksPort)
 			t.Cleanup(func() {
 				if t.Failed() {
 					t.Logf("server logs:\n%s", server.logs.String())
