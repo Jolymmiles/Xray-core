@@ -18,8 +18,10 @@ type streamResponseError struct{ message string }
 func (e *streamResponseError) Error() string { return e.message }
 
 type retryConn struct {
-	ctx    context.Context
-	opener func(context.Context) (net.Conn, error)
+	ctx context.Context
+	// opener opens the replacement stream; cause is the error that ended the
+	// failed one.
+	opener func(ctx context.Context, cause error) (net.Conn, error)
 
 	readMu      sync.Mutex
 	writePermit chan struct{}
@@ -32,19 +34,22 @@ type retryConn struct {
 	replayAllowed bool
 	retries       int
 	maxRetries    int
-	halfClose     bool
-	writeClosed   bool
-	closed        bool
+	// replayErr is why the current stream did not take the replay. The stream
+	// is closed then, and itself reports only that.
+	replayErr error
+
+	halfClose   bool
+	writeClosed bool
+	closed      bool
 }
 
-func newRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context) (net.Conn, error)) *retryConn {
+func newRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context, error) (net.Conn, error)) *retryConn {
 	return newBoundedRetryConn(ctx, initial, opener, 1)
 }
 
-func newBoundedRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context) (net.Conn, error), maxRetries int) *retryConn {
-	if maxRetries < 1 {
-		maxRetries = 1
-	}
+// newBoundedRetryConn opens at most maxRetries replacements; with 0 it never
+// replaces the initial stream.
+func newBoundedRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context, error) (net.Conn, error), maxRetries int) *retryConn {
 	halfClose := false
 	if _, ok := initial.(interface{ CloseWrite() error }); ok {
 		halfClose = true
@@ -58,7 +63,7 @@ func newBoundedRetryConn(ctx context.Context, initial net.Conn, opener func(cont
 		writePermit:   make(chan struct{}, 1),
 		conn:          initial,
 		replaced:      make(chan struct{}, 1),
-		replayAllowed: true,
+		replayAllowed: maxRetries > 0,
 		maxRetries:    maxRetries,
 		halfClose:     halfClose,
 	}
@@ -97,7 +102,7 @@ func (c *retryConn) remember(payload []byte) {
 	c.replay = append(c.replay, payload...)
 }
 
-func (c *retryConn) replaceLocked(failed net.Conn) (net.Conn, []byte, error) {
+func (c *retryConn) replaceLocked(failed net.Conn, cause error) (net.Conn, []byte, error) {
 	c.stateMu.Lock()
 	if c.closed || c.conn != failed || c.confirmed || c.retries >= c.maxRetries || !c.replayAllowed {
 		current := c.conn
@@ -107,34 +112,78 @@ func (c *retryConn) replaceLocked(failed net.Conn) (net.Conn, []byte, error) {
 		}
 		return nil, nil, errors.New("stream replay is unavailable")
 	}
-	c.retries++
-	if c.retries >= c.maxRetries {
-		c.replayAllowed = false
-	}
 	replay := append([]byte(nil), c.replay...)
-	if c.retries >= c.maxRetries {
-		c.replay = nil
-	}
+	c.spendRetryLocked()
 	c.stateMu.Unlock()
 
 	_ = failed.Close()
-	replacement, err := c.opener(c.ctx)
-	if err != nil {
-		return nil, nil, err
+	replacement, err := c.opener(c.ctx, cause)
+	for refusedWhileOpening(err) && c.spendRetry() {
+		replacement, err = c.opener(c.ctx, err)
 	}
 	c.stateMu.Lock()
+	if err != nil {
+		// The other direction meets the closed stream next and must not try
+		// again: a failed dial is not repeated.
+		c.replayAllowed = false
+		c.replay = nil
+		c.stateMu.Unlock()
+		return nil, nil, err
+	}
 	if c.closed {
 		c.stateMu.Unlock()
 		_ = replacement.Close()
 		return nil, nil, net.ErrClosed
 	}
 	c.conn = replacement
+	c.replayErr = nil
 	c.stateMu.Unlock()
 	select {
 	case c.replaced <- struct{}{}:
 	default:
 	}
 	return replacement, replay, nil
+}
+
+// spendRetry takes one more replacement from the budget, for a replacement
+// the server refused while it opened.
+func (c *retryConn) spendRetry() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.closed || c.retries >= c.maxRetries {
+		return false
+	}
+	c.spendRetryLocked()
+	return true
+}
+
+func (c *retryConn) spendRetryLocked() {
+	c.retries++
+	if c.retries >= c.maxRetries {
+		c.replayAllowed = false
+		c.replay = nil
+	}
+}
+
+// failReplay closes a replacement that did not take the replay, which also
+// ends a read that waits on it.
+func (c *retryConn) failReplay(replacement net.Conn, err error) {
+	c.stateMu.Lock()
+	c.replayErr = err
+	c.stateMu.Unlock()
+	_ = replacement.Close()
+}
+
+// streamError returns why the current stream ended: the error of the replay it
+// did not take, or else err. The caller holds the write permit, so no replay
+// is under way.
+func (c *retryConn) streamError(err error) error {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.replayErr != nil {
+		return c.replayErr
+	}
+	return err
 }
 
 func (c *retryConn) Write(payload []byte) (int, error) {
@@ -167,14 +216,13 @@ func (c *retryConn) Write(payload []byte) (int, error) {
 		if writeErr == nil {
 			continue
 		}
-		replacement, replay, retryErr := c.replaceLocked(connection)
+		writeErr = c.streamError(writeErr)
+		replacement, replay, retryErr := c.replaceLocked(connection, writeErr)
 		if retryErr != nil {
 			return total, writeErr
 		}
 		if replayErr := writeFull(replacement, replay); replayErr != nil {
-			_ = replacement.Close()
-			writeErr = replayErr
-			continue
+			c.failReplay(replacement, replayErr)
 		}
 	}
 	return total, nil
@@ -269,7 +317,8 @@ func (c *retryConn) awaitResponse(connection net.Conn) error {
 		if !ownsWrite {
 			return err
 		}
-		replacement, replay, retryErr := c.replaceLocked(connection)
+		err = c.streamError(err)
+		replacement, replay, retryErr := c.replaceLocked(connection, err)
 		if retryErr != nil {
 			c.releaseWrite()
 			return err
@@ -277,7 +326,7 @@ func (c *retryConn) awaitResponse(connection net.Conn) error {
 		connection = replacement
 		go func() {
 			if replayErr := writeFull(replacement, replay); replayErr != nil {
-				_ = replacement.Close()
+				c.failReplay(replacement, replayErr)
 			}
 			c.releaseWrite()
 		}()

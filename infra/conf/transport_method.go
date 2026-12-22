@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"maps"
-	"math"
 	"math/big"
 	"net/netip"
 	"net/url"
@@ -786,8 +785,7 @@ func (b Bandwidth) Bps() (uint64, error) {
 	numStr := s[:idx]
 	unit := strings.TrimSpace(s[idx:])
 
-	val, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
+	if _, err := strconv.ParseFloat(numStr, 64); err != nil {
 		return 0, err
 	}
 
@@ -807,9 +805,6 @@ func (b Bandwidth) Bps() (uint64, error) {
 		return 0, errors.New("unsupported unit: " + unit)
 	}
 
-	if math.IsInf(val, 0) {
-		return 0, errors.New("bandwidth out of range: " + string(b))
-	}
 	// The bytes per second, rounded down, computed exactly: a float rounds
 	// a rate near 2^64 bytes per second across the limit either way. A rate
 	// that does not fit a uint64 is a config error, as in Hysteria 2.14.1;
