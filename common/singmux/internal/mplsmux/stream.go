@@ -77,6 +77,10 @@ func (s *Stream) Read(destination []byte) (int, error) {
 
 	for {
 		s.stateMu.Lock()
+		if deadlineExpired(s.readDeadline) {
+			s.stateMu.Unlock()
+			return 0, ErrTimeout
+		}
 		if len(s.chunks) > 0 {
 			chunk := &s.chunks[0]
 			count := copy(destination, chunk.buffer.data(chunk.offset))
@@ -141,6 +145,10 @@ func (s *Stream) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	for {
 		s.stateMu.Lock()
+		if deadlineExpired(s.readDeadline) {
+			s.stateMu.Unlock()
+			return nil, ErrTimeout
+		}
 		if len(s.chunks) > 0 {
 			chunk := s.chunks[0]
 			count := chunk.buffer.Len() - chunk.offset

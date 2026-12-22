@@ -373,6 +373,10 @@ func (s *Session) submitWithStateResult(command frameCommand, streamID uint32, p
 			releaseFrameBuffer(encoded)
 			return err
 		}
+		if deadlineExpired(deadline) {
+			releaseFrameBuffer(encoded)
+			return ErrTimeout
+		}
 		deadlineChannel, stopTimer := deadlineSignal(deadline)
 		s.submitMu.Lock()
 		if s.IsClosed() {
@@ -690,6 +694,13 @@ func (s *Session) acceptState() (time.Time, <-chan struct{}) {
 	s.acceptMu.Lock()
 	defer s.acceptMu.Unlock()
 	return s.acceptDeadline, s.acceptChanged
+}
+
+// deadlineExpired reports a set deadline that has passed. An operation checks
+// it before it takes buffered data or a free queue slot, as a net.Conn fails
+// once its deadline passed even when it could proceed.
+func deadlineExpired(deadline time.Time) bool {
+	return !deadline.IsZero() && !time.Now().Before(deadline)
 }
 
 func deadlineSignal(deadline time.Time) (<-chan time.Time, func()) {
