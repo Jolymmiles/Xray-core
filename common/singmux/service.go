@@ -5,9 +5,11 @@ package singmux
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -128,6 +130,12 @@ func (s *Service) releaseCarrier(carrier *serviceCarrier) {
 	delete(s.carriers, carrier)
 	s.lifecycleCond.Broadcast()
 	s.lifecycleMu.Unlock()
+}
+
+// carrierHandshakeTimeout reports a carrier closed at its handshake deadline,
+// with the error the handshake met.
+func carrierHandshakeTimeout(cause error) error {
+	return errors.Join(fmt.Errorf("SMUX carrier handshake: %w", os.ErrDeadlineExceeded), cause)
 }
 
 func abnormalCloseError(err error) error {
@@ -255,8 +263,15 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 		deadline = contextDeadline
 	}
 	_ = connection.SetDeadline(deadline)
+	// A carrier built around a link (cnc.Connection) ignores SetDeadline, so a
+	// timer also closes it at the deadline.
+	handshakeTimer := time.AfterFunc(time.Until(deadline), func() { _ = carrier.Close() })
+	defer handshakeTimer.Stop()
 	request, err := readCarrierRequest(connection)
 	if err != nil {
+		if !handshakeTimer.Stop() {
+			return carrierHandshakeTimeout(err)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -270,12 +285,18 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 			status = carrierNegotiationNoFeatures
 		}
 		if err := writeCarrierNegotiationResponse(connection, status, selected, request.Nonce); err != nil {
+			if !handshakeTimer.Stop() {
+				return carrierHandshakeTimeout(err)
+			}
 			return err
 		}
 		if status != carrierNegotiationAccepted {
 			return errors.New("no common SMUX carrier features")
 		}
 		logicalHalfClose = selected&carrierFeatureLogicalHalfClose != 0
+	}
+	if !handshakeTimer.Stop() {
+		return carrierHandshakeTimeout(nil)
 	}
 	_ = connection.SetDeadline(time.Time{})
 	// Version 1 option 0 explicitly keeps the carrier raw.
