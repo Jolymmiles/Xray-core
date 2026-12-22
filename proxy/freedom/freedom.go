@@ -64,6 +64,9 @@ func reloadEnvSettings() error {
 }
 
 func New(ctx context.Context, config *Config) (*Handler, error) {
+	if err := checkLegacyProxyProtocol(config); err != nil {
+		return nil, err
+	}
 	parent := proxyman.FromContext(ctx)
 	instance := runtime.MustFromContext(ctx)
 	streamSettings := parent.StreamSettings

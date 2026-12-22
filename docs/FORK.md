@@ -1067,6 +1067,18 @@ guard it.
   (`transport/internet/proxy_protocol_mask_test.go`) and
   `TestPhysicalPeerFromConnTrustsTheProxyProtocolMask`
   (`app/proxyman/inbound/worker_presence_test.go`).
+- Upstream's 7daa8e4b moved freedom's `proxyProtocol` to the
+  `proxy-protocol` TCP mask and reserved `proxy_protocol` (field 6 of its
+  `Config`). The JSON loader adds the mask and logs a warning, as upstream's
+  does. A saved protobuf config or a HandlerService AddOutbound that sets the
+  field to 1 or 2 is refused with an error that names the mask, where
+  upstream ignores the field: the backend behind such an outbound would get
+  no PROXY header and take the proxy's address for every client's
+  (`proxy/freedom/legacy_proxy_protocol.go`,
+  `TestNewRefusesTheRemovedProxyProtocol`,
+  `TestFreedomProxyProtocolBecomesTheMask` in `infra/conf`). The mask covers
+  TCP only; the old setting also put the header in front of UDP as a
+  datagram of its own.
 - A connection that freedom or the `blackhole` protocol blocks is held for
   upstream's 30 to 90 s (or the rule's `delay`), so that a probe cannot tell
   a blocked target from a slow one by the time to the close. Here the hold,
