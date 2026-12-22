@@ -879,19 +879,17 @@ go test ./common/singmux/internal/mplsmux -run '^$' \
 
 | Revision | Median | Range | Allocations |
 | --- | --- | --- | --- |
-| `a53a2adc`, before | 4941 ns/op | 4902-5027 | 0 |
-| `71c02812`, bounded aborts, deadlines and admission | 5069 ns/op | 4976-5131 | 0 |
-| `363ecf51`, with close frames past a deadline | 5109 ns/op | 5018-5196 | 0 |
+| `a53a2adc`, before | 5006 ns/op | 4942-5098 | 0 |
+| `71c02812`, bounded aborts, deadlines and admission | 5159 ns/op | 5082-5304 | 0 |
+| `bf5ba980`, with close frames past a deadline and shared submits | 5157 ns/op | 5008-5790 | 0 |
 
-The engine takes 3.4% longer per 32 KiB round trip over an in-memory carrier.
+The engine takes 3.0% longer per 32 KiB round trip over an in-memory carrier.
 The third case that the close backlog adds to the writer's `select` is a likely
-cause; it was not measured alone. A repeat with 11 more rounds, in which the
-last binary also dropped one lock per received frame, gave 4913, 5020 and
-5059 ns/op, so that lock was kept.
+cause; it was not measured alone.
 
-The process comparison does not show it. `363ecf51` against `v26.8.25-1457`,
+The process comparison does not show it. `bf5ba980` against `v26.8.25-1457`,
 `TestCandidatePerformanceAgainstPreviousRelease` with `-count=3`, two carriers
-each, gave candidate-to-release ratios of the median cycle time of 1.048,
-0.956, 0.924, 0.948, 1.026 and 1.007, inside the 10% budget. The host was
+each, gave candidate-to-release ratios of the median cycle time of 1.008,
+1.019, 1.066, 0.953, 0.977 and 1.030, inside the 10% budget. The host was
 shared, and `XRAY_NATIVE_LINUX_RELEASE` was not set, so the run records the
 numbers and does not enforce the release budget.
