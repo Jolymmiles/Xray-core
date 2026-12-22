@@ -3,6 +3,7 @@ package tls_test
 import (
 	gotls "crypto/tls"
 	stdnet "net"
+	"slices"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ func TestDefaultServerTakesTheKeyShareOfAFingerprint(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(conn.HandshakeState.Hello.KeyShares) == 0 {
+			if !slices.Contains(conn.HandshakeState.Hello.SupportedVersions, gotls.VersionTLS13) {
 				t.Skip("offers no TLS 1.3")
 			}
 			if err := conn.Handshake(); err != nil {
