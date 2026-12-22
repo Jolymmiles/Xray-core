@@ -7,6 +7,8 @@ import (
 	stdnet "net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -326,6 +328,45 @@ func TestHTTP2ConnectEndsWithItsCallerWhenTheProxyTakesNoPayload(t *testing.T) {
 					}
 				default:
 					t.Fatal("the setup outlives its caller")
+				}
+			})
+		})
+	}
+}
+
+// A proxy that refuses a CONNECT need not read the payload that came with it.
+// The setup ends with the proxy's answer then, without waiting for the
+// HTTP/2 body writer, which stops by itself for an answer from 300 on only.
+func TestHTTP2RefusedConnectReportsTheAnswerOfTheProxy(t *testing.T) {
+	certificate := httptest.NewTLSServer(nil)
+	defer certificate.Close()
+	for _, status := range []int{http.StatusNoContent, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &Client{parent: &proxyman.Handler{Transport: &memoryH2ProxyDialer{
+					certificate: certificate.TLS.Certificates[0],
+					handler: func(w http.ResponseWriter, r *http.Request) {
+						w.WriteHeader(status)
+						w.(http.Flusher).Flush()
+						<-r.Context().Done()
+					},
+				}}}
+				defer client.Close()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, err := client.setUpHTTPTunnel(ctx, net.TCPDestination(net.LocalHostIP, 443), "example.com:443", nil, nil, make([]byte, 128<<10))
+					done <- err
+				}()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if err == nil || !strings.Contains(err.Error(), strconv.Itoa(status)) {
+						t.Fatalf("the setup returned %v, want the proxy's status %d", err, status)
+					}
+				default:
+					t.Fatal("the setup still waits after the proxy refused it")
 				}
 			})
 		})

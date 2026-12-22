@@ -462,8 +462,8 @@ guard it.
   multiplex server's (`proxy/vless/multiplex/keepalive.go`), and upstream's
   engine has none. Mux.Cool TCP sessions over XHTTP, which the fork allowed
   where upstream (XTLS/Xray-core#4128) limited XHTTP to XUDP, are upstream's
-  behavior again since 35805f93, which drops that limit for XHTTP and MASQUE
-  and warns the client instead. Covered
+  behavior again since 35805f93, which drops that limit; the JSON loader warns
+  about `settings.multiplex` of a VLESS outbound over XHTTP instead. Covered
   by `proxy/vless/multiplex/fork_keepalive_test.go` and
   `common/singmux/xhttp_muxcool_integration_test.go`.
 - A stream-up response pads its downlink at once and then after an interval
@@ -2179,7 +2179,9 @@ guard it.
   handshake: the HTTP/2 preface, written with no context, fits in the
   socket's buffers. The same holds when the proxy accepts a CONNECT but
   never takes the payload that came with it, where upstream waits until the
-  connection ends. A CONNECT that fails returns only once the HTTP/2 body
+  connection ends. A CONNECT that the proxy refuses fails with the proxy's
+  answer at once, whether or not the proxy takes the payload. A CONNECT that
+  fails returns only once the HTTP/2 body
   writer has let go of that payload, whose buffer is pooled; upstream's does
   not wait, and the next user of the buffer could write into the request.
   The client counts the tunnels of each HTTP/2
@@ -2202,6 +2204,7 @@ guard it.
   `TestHTTP2CachedConnectAcrossTheIdleCloseLeavesNoConnection`,
   `TestHTTP2DialEndsWithItsCallerWhenTheProxyReadsNothing`,
   `TestHTTP2ConnectEndsWithItsCallerWhenTheProxyTakesNoPayload`,
+  `TestHTTP2RefusedConnectReportsTheAnswerOfTheProxy`,
   `TestHTTP2CanceledConnectLeavesTheFirstPayloadAlone` (with `-race`),
   `TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout`,
   `TestHTTP2IdleCloseSparesAConnectionWithATunnel`,

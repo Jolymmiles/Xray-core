@@ -967,7 +967,7 @@ func (cs *clientStream) releaseFailedReservation() {
 	if !cs.reservationConsumed {
 		cc.decrStreamReservationsLocked()
 	}
-	if cc.closed || cc.streamsReserved != 0 || len(cc.streams) != 0 {
+	if cc.closed || cc.streamsReserved != 0 || cc.pendingRequests != 0 || len(cc.streams) != 0 {
 		cc.mu.Unlock()
 		return
 	}

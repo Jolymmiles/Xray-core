@@ -201,6 +201,41 @@ func TestFailedReservationKeepsTheIdleTimeout(t *testing.T) {
 		}
 		synctest.Wait()
 	}
+	t.Run("beside a request that waits for a stream", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cc, peer := newConn(t, true)
+			allowNoStreams(t, peer)
+			reserve(t, cc)
+			waiting, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			request, err := http.NewRequestWithContext(waiting, http.MethodGet, "https://example.test/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := cc.RoundTrip(request)
+				done <- err
+			}()
+			synctest.Wait()
+
+			reserve(t, cc)
+			ctx, cancelSecond := context.WithTimeout(t.Context(), time.Minute)
+			defer cancelSecond()
+			roundTrip(t, ctx, cc, context.DeadlineExceeded)
+			time.Sleep(2 * timeout)
+			synctest.Wait()
+			select {
+			case <-cc.readerDone:
+				t.Fatal("the failed request closed the connection under the one that waits")
+			default:
+			}
+			cancel()
+			if err := <-done; err != context.Canceled {
+				t.Fatalf("the waiting request returned %v, want %v", err, context.Canceled)
+			}
+		})
+	})
 	for _, test := range []struct {
 		name string
 		// fail fails a reserved request on a new connection and returns how

@@ -414,23 +414,24 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			return nil, err
 		}
 
-		// RoundTrip has returned and watches ctx no longer, and a proxy may
-		// answer without ever taking the payload.
+		// rawConn may carry other tunnels: a failure ends this stream only.
+		// The caller closes a connection it dialed for this request.
+		fail := func(err error) (net.Conn, error) {
+			_ = pr.CloseWithError(err)
+			wg.Wait()
+			_ = resp.Body.Close()
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fail(errors.New("Proxy responded with non 200 code: " + resp.Status))
+		}
+		// The stream ends with ctx, but not while its body writer waits for a
+		// window, and a proxy may answer without ever taking the payload.
 		stop := context.AfterFunc(ctx, func() { _ = pr.CloseWithError(ctx.Err()) })
 		wg.Wait()
 		stop()
-		// rawConn may carry other tunnels: a failure ends this stream only.
-		// The caller closes a connection it dialed for this request.
 		if pErr != nil {
-			_ = pw.Close()
-			_ = resp.Body.Close()
-			return nil, pErr
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			_ = pw.Close()
-			_ = resp.Body.Close()
-			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
+			return fail(pErr)
 		}
 		return newHTTP2Conn(rawConn, pw, resp.Body, release), nil
 	}
