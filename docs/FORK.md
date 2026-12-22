@@ -1605,14 +1605,19 @@ guard it.
   the write that was under way if that was its own, and is closed after it;
   every other session is closed. So neither the connection nor another
   session waits for an application, which has five minutes, the default idle
-  timeout, to read its rest. An upload that the failed connection refuses
+  timeout, to read its rest. Reading on also ends with the last session it is
+  for. An upload that the failed connection refuses
   does not end its session, since the application ended nothing: it is read
   on and dropped while the session lasts, as left unread it would hold an
-  application that sends before it reads and hide one that goes away. An
-  application that leaves or ends its upload ends its session at once, and
-  so does `Close`. A reverse's public endpoint closes its worker when the
-  context of the bridge's connection ends, that is when the bridge's user or
-  inbound is removed. It also leaves a reply that it has written to its
+  application that sends before it reads and hide one that goes away. A session
+  whose opening frame the connection refused has no reply to wait for and ends
+  at once. So does one whose application leaves or ends its upload, and every
+  session at `Close`, also one that already gets its rest, and when the pool's
+  context ends, as with its outbound. A reverse's public endpoint closes its
+  worker when the
+  context of the bridge's connection ends: when the bridge's user or inbound is
+  removed, and with XHTTP or gRPC also when the request that carries the
+  connection ends. It also leaves a reply that it has written to its
   application, where upstream's interrupts the application's writer once the
   bridge's connection has ended, which empties a pipe the application has
   not read yet. The old engine read the connection through a pipe and so did
@@ -1634,10 +1639,15 @@ guard it.
   `TestForkClientKeepsDatagramsApartBehindASessionThatDoesNotRead`,
   `TestForkClientDropsWhatFollowsAWriteThatFailed`,
   `TestForkClientBoundsWhatItDoesForAFailedCarrier`,
-  `TestForkClientCloseEndsItsSessionsWhileItDrains`
+  `TestForkClientCloseEndsItsSessionsWhileItDrains`,
+  `TestForkClientCloseEndsASessionThatStillGetsItsReply`,
+  `TestForkClientReadsNothingInPlaceOfAHeldReaderAfterClose`,
+  `TestForkClientEndsASessionWhoseOpeningFrameIsRefused`,
+  `TestForkPoolEndsItsSessionsWithItsContext`
   (`proxy/vless/multiplex/fork_failed_carrier_test.go`),
   `TestReplyOutlivesTheConnectionOfItsBridge`,
-  `TestBridgeConnectionEndsAtOnceWithItsContext`
+  `TestBridgeConnectionEndsAtOnceWithItsContext`,
+  `TestRemovedBridgeUserEndsASessionThatStillGetsItsReply`
   (`proxy/vless/reverse/bridge_end_test.go`),
   `TestForkClientDropsARefusedUploadBeforeItReportsIt`,
   `TestForkClientKeepsTheDownlinkInOrderWhileItsCarrierLives`,
@@ -1915,9 +1925,7 @@ guard it.
   `TestTakeoverLeavesAReaderThatStoppedAlone`,
   `TestClientWorkerReleasesWhatItsReaderHeldWhenItEnds`,
   `TestDialingWorkerIsNotIdleWhileASessionWaitsForItsReply`,
-  `TestDialingWorkerEndsAWaitingSessionWhenItsWriteFailsOrTheWorkerCloses`,
   `TestDialingWorkerEndsAnUnansweredSessionWhenCarrierFails`,
-  `TestDialingWorkerEndsASessionWhoseOpeningFrameIsRefused`,
   `TestDialingWorkerEndsASessionWhoseRefusalReturnsAfterItsCarrier`,
   `TestClientWorkerMarksTheEndAfterAFailedFirstRead` and
   `TestDialingWorkerHandsOutTheRestBeforeItClosesTheOthers`; there is no

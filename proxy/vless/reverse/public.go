@@ -85,10 +85,16 @@ func (p *PublicEndpoint) AcceptWithPresence(ctx context.Context, link *buf.Link,
 	worker := &PublicWorker{
 		client: client,
 		scope:  scope,
-		timer:  signal.CancelAfterInactivity(ctx, func() { client.Close() }, 24*time.Hour),
+		timer: signal.CancelAfterInactivity(ctx, func() {
+			if !client.Closed() {
+				client.Close()
+			}
+		}, 24*time.Hour),
 	}
 	defer func() {
-		worker.Close()
+		// Not Close: a connection that has ended by itself can still leave
+		// sessions the rest of their reply (docs/FORK.md).
+		worker.timer.SetTimeout(0)
 		p.access.Lock()
 		p.workers = slices.DeleteFunc(p.workers, func(current *PublicWorker) bool { return current == worker })
 		p.access.Unlock()
@@ -96,6 +102,7 @@ func (p *PublicEndpoint) AcceptWithPresence(ctx context.Context, link *buf.Link,
 	p.access.Lock()
 	if p.closed || ctx.Err() != nil || client.Closed() {
 		p.access.Unlock()
+		client.Close()
 		return client.Err()
 	}
 	p.workers = append(p.workers, worker)

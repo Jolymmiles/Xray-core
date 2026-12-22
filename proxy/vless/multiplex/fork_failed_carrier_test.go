@@ -6,6 +6,7 @@ import (
 	"io"
 	gonet "net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -103,6 +104,13 @@ func openApps(t *testing.T, pool *Pool, carriers chan *testCarrier, targets ...n
 	pool.access.Lock()
 	defer pool.access.Unlock()
 	return pool.workers[0], c, apps
+}
+
+// awaitOpeningFrames waits until the opening frames of sessions without an
+// upload are sent, which wait 100 ms for data.
+func awaitOpeningFrames() {
+	time.Sleep(200 * time.Millisecond)
+	synctest.Wait()
 }
 
 // fail has the connection's uplink refuse an upload of a, and waits until the
@@ -416,10 +424,7 @@ func TestForkClientKeepsDatagramsApartBehindASessionThatDoesNotRead(t *testing.T
 		reply, output := pipe.New()
 		defer reply.Interrupt()
 		dispatchTo(t, pool, packetTarget, &buf.Link{Reader: uploaded, Writer: output})
-		synctest.Wait()
-		for w.ActiveConnections() != 2 {
-			time.Sleep(time.Millisecond) // the opening frame waits 100 ms for data
-		}
+		awaitOpeningFrames()
 
 		sources := []net.Destination{
 			net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 53),
@@ -702,7 +707,7 @@ func TestForkClientBoundsWhatItDoesForAFailedCarrier(t *testing.T) {
 					pool := NewPool(t.Context(), ClientStrategy{}, nil)
 					pool.workers = []*ClientWorker{w}
 					a, sibling := openHeldApp(t, pool, streamTarget), openHeldApp(t, pool, streamTarget)
-					synctest.Wait()
+					awaitOpeningFrames()
 					start := time.Now()
 					(&testCarrier{up: upR}).fail(t, w, a)
 					if took := time.Since(start); took != drainTimeout {
@@ -776,4 +781,164 @@ func TestForkClientCloseEndsItsSessionsWhileItDrains(t *testing.T) {
 			t.Fatal("Close waited for the drain")
 		}
 	})
+}
+
+// So it does for a session that already gets the rest of its reply from a
+// goroutine of its own, while the client reads on for another one or after it
+// has given its connection up.
+func TestForkClientCloseEndsASessionThatStillGetsItsReply(t *testing.T) {
+	quietLogs(t)
+	for name, drained := range map[string]bool{"while it drains": false, "after it drained": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool, carriers := testPool(t, ClientStrategy{})
+				w, c, apps := openApps(t, pool, carriers, streamTarget, streamTarget)
+				slow, other := apps[0], apps[1]
+				c.send(responseFrame(slow.id, "first"), responseFrame(slow.id, "last"), endFrame(slow.id, false))
+				c.up.Interrupt()
+				common.Must(other.upload(1))
+				synctest.Wait()
+				if drained {
+					waitFailed(t, w)
+				}
+				if slow.ended() {
+					t.Fatal("the session ended before its application read the reply")
+				}
+				w.Close()
+				synctest.Wait()
+				if !slow.ended() {
+					t.Fatal("the session outlives Close")
+				}
+			})
+		})
+	}
+}
+
+// countedReader counts the reads of a link. It heeds no interrupt.
+type countedReader struct {
+	buf.Reader
+	reads atomic.Int32
+}
+
+func (r *countedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	r.reads.Add(1)
+	return r.Reader.ReadMultiBuffer()
+}
+
+// Close finds the client's reader held on a session's write in the middle of
+// a frame. Nobody reads the rest of the frame in its place then, as after a
+// failure: that read would last as long as a link that heeds no interrupt.
+func TestForkClientReadsNothingInPlaceOfAHeldReaderAfterClose(t *testing.T) {
+	quietLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		downR, down := pipe.New(pipe.WithoutSizeLimit())
+		defer down.Close()
+		upR, up := pipe.New(pipe.WithoutSizeLimit())
+		link := &countedReader{Reader: downR}
+		w := NewClientWorker(t.Context(), buf.Link{Reader: link, Writer: up}, ClientStrategy{})
+		pool := NewPool(t.Context(), ClientStrategy{}, nil)
+		pool.workers = []*ClientWorker{w}
+		c := &testCarrier{up: upR, down: down}
+		reply, output := pipe.New(pipe.WithSizeLimit(0))
+		defer reply.Interrupt()
+		sink := &heldWriter{Writer: output, writing: make(chan struct{}), resume: make(chan struct{})}
+		defer close(sink.resume)
+		startApp(t, pool, sink, reply)
+		id := frameUntil(t, serveFrames(c), 1, SessionStatusNew, "the session").meta.SessionID
+		frame := oneRead(responseFrame(id, "a frame in two pieces"))[0].Bytes()
+		c.send(buf.MultiBuffer{buf.FromBytes(frame[:len(frame)-3])})
+		<-sink.writing
+
+		reads := link.reads.Load()
+		w.Close()
+		<-w.WaitClosed()
+		synctest.Wait()
+		if got := link.reads.Load(); got != reads {
+			t.Fatalf("the client read its link %d times after Close", got-reads)
+		}
+	})
+}
+
+// A session whose opening frame never reached the server has no reply to wait
+// for: it ends when its connection refuses that frame, and its application
+// learns that its upload is lost. The session is the only one, or another
+// session's application holds the client's reader meanwhile.
+func TestForkClientEndsASessionWhoseOpeningFrameIsRefused(t *testing.T) {
+	quietLogs(t)
+	t.Run("alone", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			downR, down := pipe.New(pipe.WithoutSizeLimit())
+			defer down.Close()
+			upR, up := pipe.New(pipe.WithoutSizeLimit())
+			upR.Interrupt()
+			w := NewClientWorker(t.Context(), buf.Link{Reader: downR, Writer: up}, ClientStrategy{})
+			pool := NewPool(t.Context(), ClientStrategy{}, nil)
+			pool.workers = []*ClientWorker{w}
+			a := openHeldApp(t, pool, streamTarget)
+			start := time.Now()
+			// The client takes the first block, and the pipe holds the second.
+			if err := a.upload(3); err == nil {
+				t.Fatal("the client took an upload that it cannot send")
+			}
+			<-w.WaitClosed()
+			synctest.Wait()
+			if took := time.Since(start); took != 0 || !a.ended() {
+				t.Fatalf("the client held its connection for %v; session ended: %t", took, a.ended())
+			}
+		})
+	})
+	t.Run("beside a session that does not read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pool, carriers := testPool(t, ClientStrategy{})
+			_, c, apps := openApps(t, pool, carriers, streamTarget)
+			slow := apps[0]
+			c.send(responseFrame(slow.id, "s1"), responseFrame(slow.id, "s2"))
+			late := openHeldApp(t, pool, streamTarget)
+			synctest.Wait()
+			c.up.Interrupt()
+			common.Must(slow.upload(1))
+			awaitOpeningFrames()
+			if !late.ended() {
+				t.Fatal("the session is still open")
+			}
+		})
+	})
+}
+
+// The end of a pool's context, as when its outbound is removed, is no failure
+// to read on after: the sessions end at once, whatever the connection's reader
+// does and whatever is left of their replies.
+func TestForkPoolEndsItsSessionsWithItsContext(t *testing.T) {
+	quietLogs(t)
+	for name, deaf := range map[string]bool{"": false, "/that heeds no interrupt": true} {
+		t.Run("reader"+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, remove := context.WithCancel(t.Context())
+				carriers := make(chan *testCarrier, 1)
+				pool := NewPool(ctx, ClientStrategy{}, func(ctx context.Context) (context.Context, *buf.Link, error) {
+					upR, up := pipe.New(pipe.WithoutSizeLimit())
+					downR, down := pipe.New(pipe.WithoutSizeLimit())
+					ctx, cancel := context.WithCancel(ctx)
+					carriers <- &testCarrier{ctx: ctx, cancel: cancel, up: upR, down: down}
+					if deaf {
+						return ctx, &buf.Link{Reader: struct{ buf.Reader }{downR}, Writer: up}, nil
+					}
+					context.AfterFunc(ctx, func() { downR.Interrupt(); upR.Interrupt() })
+					return ctx, &buf.Link{Reader: downR, Writer: up}, nil
+				})
+				w, c, apps := openApps(t, pool, carriers, streamTarget, streamTarget)
+				defer c.down.Close()
+				slow, silent := apps[0], apps[1]
+				c.send(responseFrame(slow.id, "first"), responseFrame(slow.id, "last"), endFrame(slow.id, false))
+
+				start := time.Now()
+				remove()
+				<-w.WaitClosed()
+				synctest.Wait()
+				if took := time.Since(start); took != 0 || !slow.ended() || !silent.ended() {
+					t.Fatalf("the connection ended after %v; sessions ended: %t, %t", took, slow.ended(), silent.ended())
+				}
+			})
+		})
+	}
 }

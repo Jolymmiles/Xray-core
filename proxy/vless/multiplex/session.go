@@ -25,6 +25,7 @@ type Session struct {
 	globalID  [8]byte
 	inbound   *session.Inbound
 	first     bool
+	opened    bool             // the opening frame was written; its writer's goroutine owns this
 	dropped   *net.Destination // the first packet dropped before the session opened
 	endFailed bool             // immutable after the first local terminal transition
 	phase     byte
@@ -81,9 +82,11 @@ func (s *Session) WriteMultiBuffer(raw buf.MultiBuffer) error {
 		if live {
 			frames, err = s.encodeBatch(&raw)
 		}
+		sent := len(frames) != 0
 		if err = c.writeAndUnlock(frames, err); err != nil {
 			return err
 		}
+		s.opened = s.opened || sent
 		if !live || c.Closed() {
 			return io.ErrClosedPipe
 		}
@@ -164,7 +167,7 @@ func (s *Session) closeLocked(x *inboundFlow, failed, local bool) {
 	}
 	registered := c.sessions[s.ID] == s
 	if s.phase == outputOpen && registered {
-		c.active--
+		c.releaseActiveLocked()
 	}
 	s.phase = outputDone
 	// A terminal row retained in the registry owns a pending END.

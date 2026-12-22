@@ -193,6 +193,9 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 		}
 		return err
 	}
+	// The end of the pool is no failure to read on after, as that of the
+	// connection is: the sessions end with it.
+	stopClose := context.AfterFunc(p.ctx, func() { worker.Close() })
 	context.AfterFunc(worker.ctx, func() {
 		p.access.Lock()
 		p.workers = slices.DeleteFunc(p.workers, func(current *ClientWorker) bool { return current == worker })
@@ -200,6 +203,7 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 		// The connection ends with its context: a worker whose uplink failed
 		// first reads what the server had sent (docs/FORK.md).
 		<-worker.WaitClosed()
+		stopClose()
 		cancel()
 	})
 	return nil
@@ -253,8 +257,9 @@ func fetchInput(ctx context.Context, s *Session) {
 		err = buf.Copy(input, s)
 	}
 	// A failed carrier refused the upload, not the application: the session
-	// stays for the reply its server had sent, and shutdown ends it.
-	refused := err != nil && !buf.IsReadError(err) && s.parent.Closed()
+	// stays for the reply its server had sent, and shutdown ends it. A server
+	// that never got the opening frame sent none.
+	refused := err != nil && s.opened && !buf.IsReadError(err) && s.parent.Closed()
 	if !refused || !s.dropInput(input.err) {
 		s.CloseWithError(err)
 	}

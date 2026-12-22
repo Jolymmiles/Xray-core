@@ -180,6 +180,15 @@ func (c *carrier) writeAndUnlock(frames buf.MultiBuffer, err error) error {
 	return err
 }
 
+// releaseActiveLocked takes a session out of the count. A client carrier that
+// has failed reads on for its sessions only, so the last one ends the drain.
+func (c *carrier) releaseActiveLocked() {
+	c.active--
+	if c.client && c.active == 0 && c.Closed() {
+		c.downlink.end()
+	}
+}
+
 func (c *carrier) ActiveConnections() uint32 {
 	c.RLock()
 	defer c.RUnlock()
@@ -197,7 +206,8 @@ func (c *carrier) Err() error {
 	return err
 }
 
-// Close ends the carrier and its sessions at once, also while it drains.
+// Close ends the carrier and its sessions at once, also while it drains and
+// those that still get the rest of their reply after that.
 func (c *carrier) Close() error {
 	if c.client {
 		c.downlink.abandon()

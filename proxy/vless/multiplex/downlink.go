@@ -3,6 +3,8 @@ package multiplex
 import (
 	"bytes"
 	"io"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -40,9 +42,10 @@ type downlink struct {
 
 	sorting   bool // the carrier has failed
 	over      bool // the tails are handed out: what still comes is dropped
-	abandoned bool // Close was called: the tails are not handed out
+	abandoned bool // Close was called: nothing more is read or handed out
 	tails     map[*Session]buf.MultiBuffer
 	sorted    int32
+	finishing map[*Session]struct{} // sessions that still get their tail
 
 	// writing is the session the reader is writing to, reader what it reads
 	// and left how much of that write's frame is still there.
@@ -55,17 +58,22 @@ type downlink struct {
 }
 
 func newDownlink() *downlink {
-	d := &downlink{ended: make(chan struct{})}
+	d := &downlink{ended: make(chan struct{}), finishing: make(map[*Session]struct{})}
 	d.end = sync.OnceFunc(func() { close(d.ended) })
 	return d
 }
 
-// abandon ends a drain, also one that has not begun, without its result.
+// abandon ends a drain, also one that has not begun, without its result, and
+// the sessions that still get their tails.
 func (d *downlink) abandon() {
 	d.Lock()
 	d.abandoned = true
+	finishing := slices.Collect(maps.Keys(d.finishing))
 	d.Unlock()
 	d.end()
+	for _, s := range finishing {
+		s.abort()
+	}
 }
 
 // errDownlinkTaken tells a reader that wrote to a session while the carrier
@@ -127,6 +135,10 @@ func (c *carrier) drain() bool {
 	}
 	d := c.downlink
 	d.Lock()
+	if d.abandoned {
+		d.Unlock()
+		return false
+	}
 	d.sorting, d.tails = true, make(map[*Session]buf.MultiBuffer)
 	if d.writing != nil {
 		d.written = make(chan error, 1)
@@ -159,9 +171,9 @@ func (c *carrier) readOn(s *Session, reader *buf.BufferedReader, left int32) {
 func (c *carrier) wanted() bool {
 	d := c.downlink
 	d.Lock()
-	full := d.sorted >= drainLimit
+	over := d.abandoned || d.sorted >= drainLimit
 	d.Unlock()
-	return !full && c.ActiveConnections() != 0
+	return !over && c.ActiveConnections() != 0
 }
 
 // endByPeer ends a session that its peer has ended. What a server sent a
@@ -177,7 +189,7 @@ func (c *carrier) endByPeer(s *Session) {
 	owned := c.sessions[s.ID] == s
 	if owned {
 		delete(c.sessions, s.ID)
-		c.active--
+		c.releaseActiveLocked()
 	}
 	c.Unlock()
 	if owned {
@@ -201,12 +213,22 @@ func (c *carrier) handOut(s *Session) {
 	if d.written != nil && d.writing == s {
 		underWay, d.writing = d.written, nil
 	}
+	finish := !d.abandoned && (len(tail) != 0 || underWay != nil)
+	if finish {
+		d.finishing[s] = struct{}{}
+	}
 	d.Unlock()
-	if len(tail) == 0 && underWay == nil {
+	if !finish {
+		buf.ReleaseMulti(tail)
 		s.abort()
 		return
 	}
-	go s.finishResponse(tail, underWay)
+	go func() {
+		s.finishResponse(tail, underWay)
+		d.Lock()
+		delete(d.finishing, s)
+		d.Unlock()
+	}()
 }
 
 // finishResponse writes the rest of a session's reply and ends the session.

@@ -14,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
+	"github.com/xtls/xray-core/testing/presence"
 )
 
 type discardLog struct{}
@@ -137,6 +138,82 @@ func TestBridgeConnectionEndsAtOnceWithItsContext(t *testing.T) {
 		<-handled
 		if took := time.Since(start); took != 0 {
 			t.Fatalf("the bridge's connection and its session ended %v after the removal", took)
+		}
+	})
+}
+
+// The removal of a bridge's user also ends a session that still gets the rest
+// of its reply after the connection failed, and the user goes offline with it.
+func TestRemovedBridgeUserEndsASessionThatStillGetsItsReply(t *testing.T) {
+	log.RegisterHandler(discardLog{})
+	fixture := presence.New(t)
+	const email = "bridge@example.com"
+	scope := fixture.Scope(t, email, "192.0.2.99")
+	synctest.Test(t, func(t *testing.T) {
+		registered := make(registrations, 1)
+		endpoint := reverse.NewPublicEndpoint("reverse", registered)
+		defer endpoint.Close()
+		downlink, bridge := pipe.New(pipe.WithoutSizeLimit())
+		defer bridge.Close()
+		uplink, toBridge := pipe.New(pipe.WithoutSizeLimit())
+		connection, remove := context.WithCancel(t.Context())
+		defer remove()
+		accepted := make(chan error, 1)
+		go func() {
+			accepted <- endpoint.AcceptWithPresence(connection, &buf.Link{Reader: downlink, Writer: toBridge}, scope)
+		}()
+		<-registered
+
+		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+			Target: X.TCPDestination(X.LocalHostIP, 80),
+		}})
+		open := func() (upload *pipe.Writer, handled chan error) {
+			uploaded, upload := pipe.New(pipe.WithoutSizeLimit())
+			reply, output := pipe.New(pipe.WithSizeLimit(0))
+			t.Cleanup(reply.Interrupt)
+			handled = make(chan error, 1)
+			go func() { handled <- endpoint.HandleConnection(ctx, &buf.Link{Reader: uploaded, Writer: output}) }()
+			// The opening frame waits 100 ms for data to go with it.
+			time.Sleep(time.Second)
+			return upload, handled
+		}
+		_, slow := open()
+		upload, other := open()
+		for _, text := range []string{"first", "last", ""} {
+			frame := buf.New()
+			meta := multiplex.FrameMetadata{SessionID: 2, SessionStatus: multiplex.SessionStatusEnd}
+			if text != "" {
+				meta.SessionStatus, meta.Option = multiplex.SessionStatusKeep, multiplex.OptionData
+			}
+			common.Must(meta.WriteTo(frame))
+			if text != "" {
+				common.Must2(frame.Write([]byte{0, byte(len(text))}))
+				common.Must2(frame.WriteString(text))
+			}
+			common.Must(bridge.WriteMultiBuffer(buf.MultiBuffer{frame}))
+			synctest.Wait()
+		}
+		// The connection refuses the other session's upload and fails.
+		uplink.Interrupt()
+		common.Must(upload.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("refused"))}))
+		synctest.Wait()
+		select {
+		case <-slow:
+			t.Fatal("the session ended before its application read the reply")
+		default:
+		}
+
+		start := time.Now()
+		remove()
+		<-accepted
+		<-slow
+		<-other
+		synctest.Wait()
+		if took := time.Since(start); took != 0 {
+			t.Fatalf("the sessions ended %v after the removal", took)
+		}
+		if online := fixture.Manager().GetOnlineMap("user>>>" + email + ">>>online"); online != nil && online.Count() != 0 {
+			t.Fatalf("the removed user is online from %d addresses", online.Count())
 		}
 	})
 }
