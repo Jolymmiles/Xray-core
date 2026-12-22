@@ -256,12 +256,25 @@ func TestFlowIdleStreamDoesNotKeepTheGuard(t *testing.T) {
 // download that needs it: one that holds no more than its frame, and whose
 // reader returns nothing before half its window, waits for them alone.
 func TestFlowIdleWindowsLeaveTheBudgetToADownload(t *testing.T) {
-	const idle = 40
+	// 320, less the first, take the budget with the frame every stream may hold alone.
+	for _, idle := range []int{40, 320} {
+		t.Run(fmt.Sprint(idle), func(t *testing.T) { idleWindowsLeaveTheBudget(t, idle) })
+	}
+}
+
+func idleWindowsLeaveTheBudget(t *testing.T, idle int) {
 	h := openStreams(t, flowServerSendWindow, 6<<20, idle)
 	h.manualGuard()
 	sendOn(t, h, 1, 16<<10)
 	creditOn(h, 1, 16<<10)
-	const id = 2*idle + 1
+	if idle > 40 { // those that got more than the frame are gone
+		h.fromClient(func(fr *http2.Framer) {
+			for id := uint32(1); id < 80; id += 2 {
+				fr.WriteRSTStream(id, http2.ErrCodeCancel)
+			}
+		})
+	}
+	id := uint32(2*idle + 1)
 	openResponse(t, h, id)
 	if got := h.toServer.streams[id]; got != flowShownLimited {
 		t.Fatalf("fixture: the download opened with %d", got)
@@ -409,7 +422,7 @@ func guardRandomWalk(t *testing.T, r *rand.Rand, sendWindow int64) (steps, given
 			}
 		case 9:
 			if r.IntN(3) == 0 {
-				h.fromServer(func(fr *http2.Framer) { fr.WriteData(id, true, nil) })
+				receiveAndAck(t, h, h.fromServer(func(fr *http2.Framer) { fr.WriteData(id, true, nil) }), 0)
 				creditOn(h, id, max(unread, 1))
 				forget(i)
 			}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -174,6 +175,45 @@ func TestFlowGuardUsesThePingOnItsWay(t *testing.T) {
 	if h.forwarded() == before {
 		t.Fatal("the ACK of the PING in flight gave the stuck download nothing")
 	}
+}
+
+// TestFlowGuardWantsAPingSentAfterTheData has the ACK of a PING that went
+// before a download's DATA come once the guard fired: the client had not got
+// that DATA, so it says nothing of the credit for it. It lifted the limit for
+// good. So does the ACK of the guard's own PING, and an older PING that never
+// got one does not stand in for it.
+func TestFlowGuardWantsAPingSentAfterTheData(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		h := openStreams(t, flowServerSendWindow, 4<<20, 1)
+		defer h.c.Close()
+		creditOn(h, 0, 16<<20)
+		lost, early := governorPing(t, h), governorPing(t, h)
+		time.Sleep(time.Millisecond)
+		sendAll(t, h)
+		time.Sleep(2 * time.Second) // the round trip is not known: 800 ms
+		synctest.Wait()
+		own := pings(t, h.conn.take())
+		if len(own) != 1 {
+			t.Fatalf("the guard sent %d PINGs behind one that says nothing", len(own))
+		}
+		before := h.forwarded()
+		h.fromClient(func(fr *http2.Framer) { fr.WritePing(true, early) })
+		h.locked(func(c *flowConn) {
+			if c.sendWindow == 0 || !c.guardProbe {
+				t.Fatalf("the earlier ACK: limit %d, the guard still waits %v", c.sendWindow, c.guardProbe)
+			}
+			if len(c.pings) != 1 {
+				t.Fatalf("%d PINGs due, %x is among them", len(c.pings), lost)
+			}
+		})
+		if h.forwarded() != before {
+			t.Fatal("the earlier ACK gave credit")
+		}
+		h.fromClient(func(fr *http2.Framer) { fr.WritePing(true, own[0]) })
+		if h.forwarded() == before {
+			t.Fatal("the ACK of the guard's own PING gave none")
+		}
+	})
 }
 
 // TestFlowForgetsOldestPings is not transplanted: it tests flowPingSlots, a

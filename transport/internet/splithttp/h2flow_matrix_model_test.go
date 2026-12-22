@@ -98,18 +98,21 @@ func (h *flowHarness) pass(t *testing.T, d time.Duration) {
 // nobodyForgotten checks that somebody will look again at every download that
 // is out of window while the client's window is not used up: it stopped, and
 // its own credit brings it back once its trickles went, or it waits and the
-// guard comes.
+// guard comes. The client has answered every PING by then.
 func (h *flowHarness) nobodyForgotten(t *testing.T) {
 	t.Helper()
 	h.locked(func(c *flowConn) {
+		if c.guardProbe || len(c.pings) != 0 {
+			t.Fatalf("%d PINGs unanswered, the guard waits for one: %v", len(c.pings), c.guardProbe)
+		}
 		for id, s := range c.streams {
-			if s.serverDone || c.downUnsent(s) > 0 || c.downOwed(s) <= 0 {
+			if s.serverDone || c.downUnsent(s) > 0 || c.downMore(s) <= 0 {
 				continue
 			}
 			if s.down.waiting.IsZero() && !s.down.stopped {
 				t.Fatalf("stream %d is out of window and does not wait", id)
 			}
-			if (!s.down.stopped || s.down.tricklesLeft()) && !c.guardArmed && !c.guardProbe {
+			if (!s.down.stopped || s.down.tricklesLeft()) && !c.guardArmed {
 				t.Fatalf("stream %d needs a guard that does not come, stopped %v", id, s.down.stopped)
 			}
 		}

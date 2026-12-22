@@ -306,6 +306,36 @@ func TestFlowBulkCreditBringsBackDownloadsStoppedInSmallSteps(t *testing.T) {
 	})
 }
 
+// The same for a download that had made such a run and was not stopped yet as
+// the bulk credit came: what it held at those credits is no longer where its
+// reader credits, or the next round stops it there.
+func TestFlowBulkCreditClearsRunsOfDownloadsNotStopped(t *testing.T) {
+	h := openStreams(t, flowServerSendWindow, 6<<20, 2)
+	h.manualGuard()
+	creditOn(h, 0, 15<<20-h2InitWindow)
+	sendAll(t, h)
+	readInSteps(h, 1, flowStepRun)
+	sendAll(t, h)
+	guardRoundAt(t, h, 0) // its silence is counted from here
+	readAtOnce(t, h, 3, 3<<20)
+	h.locked(func(c *flowConn) {
+		// The budget is another's: the download gets nothing within it.
+		c.downEndedUnread += c.sendWindow
+		if s := c.streams[1]; s.down.stopped || s.down.quiet == 0 && s.down.steps != 0 {
+			t.Fatalf("fixture: stopped %v, quiet %d, steps %d", s.down.stopped, s.down.quiet, s.down.steps)
+		}
+	})
+	for round := 1; round <= 4; round++ {
+		guardRoundAt(t, h, round)
+		sendAll(t, h)
+	}
+	h.locked(func(c *flowConn) {
+		if s := c.streams[1]; s.downSent-s.down.returned < 3<<20 {
+			t.Fatalf("%d unread, short of 3 MiB: level %d, stopped %v", s.downSent-s.down.returned, s.down.creditLevel, s.down.stopped)
+		}
+	})
+}
+
 // A download stopped as one that credits as it reads, whose run of small
 // credits may have been Chromium's timer credits delivered together, still
 // gets a frame now and then: Chromium's timer returns credit only at a

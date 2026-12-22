@@ -279,7 +279,14 @@ func (m *flowModel) deliverToServer(b []byte) {
 			}
 		case *http2.WindowUpdateFrame:
 			if s := m.streams[f.StreamID]; s != nil && f.StreamID != 0 {
-				s.server.sendView += int64(f.Increment)
+				if s.server.sendView += int64(f.Increment); s.server.sendView > h2MaxWindow {
+					// As the Go server: the stream's error. The governor has
+					// it raise this for a client past its window, see
+					// appendResets.
+					id := f.StreamID
+					m.forget(id)
+					m.fromServer(func(fr *http2.Framer) { fr.WriteRSTStream(id, http2.ErrCodeFlowControl) })
+				}
 			}
 		}
 	})
@@ -750,15 +757,6 @@ func (m *flowModel) check(q *[]rawFrame, b []byte, to string) {
 		if got.typ == h2Ping && got.flags == 0 && !modelPing(got.payload) {
 			if got.stream != 0 || len(got.payload) != 8 {
 				m.t.Fatalf("to the %s: malformed PING %+v", to, got)
-			}
-			continue
-		}
-		// A stream whose client sent past its window is reset by the governor
-		// with FLOW_CONTROL_ERROR, to both ends, see appendResets.
-		if got.typ == h2RSTStream && len(got.payload) == 4 && binary.BigEndian.Uint32(got.payload) == h2ErrFlowControl &&
-			(len(*q) == 0 || !sameFrame((*q)[0], got)) {
-			if to == "server" {
-				m.forget(got.stream)
 			}
 			continue
 		}

@@ -453,10 +453,9 @@ func TestFlowReadersThatStopInTurnHoldNoMoreThanTheLimit(t *testing.T) {
 		})
 		guardRoundAt(t, h, 2*wave+2)
 		guardRoundAt(t, h, 2*wave+3)
-		// A download that holds no more than its frame stays in the budget.
 		h.locked(func(c *flowConn) {
-			if pastFrame := took[wave] > int64(c.clientShown); c.streams[id].down.parked != pastFrame {
-				t.Fatalf("wave %d: parked %v, took %v", wave, c.streams[id].down.parked, took)
+			if !c.streams[id].down.parked {
+				t.Fatalf("wave %d: not parked, took %v", wave, took)
 			}
 		})
 	}
@@ -616,6 +615,60 @@ func widenedWindowGoesOn(t *testing.T, widen func(fr *http2.Framer)) {
 		if s := c.streams[3]; s.downSent < 3<<20 {
 			t.Fatalf("%d sent on a window of 6 MiB: parked %v, stopped %v, waiting %v, guard armed %v",
 				s.downSent, s.down.parked, s.down.stopped, !s.down.waiting.IsZero(), c.guardArmed)
+		}
+	})
+}
+
+// A download can hold no more than the governor's own most, whatever window
+// the client gives: past 1 GiB there is nothing for the guard to come back for.
+func TestFlowGuardLeavesADownloadAtTheMostACapAllows(t *testing.T) {
+	for _, small := range []bool{false, true} {
+		h := openStreams(t, 0, 4<<20, 1)
+		h.manualGuard()
+		h.c.down.max = 1 << 20
+		creditOn(h, 0, 1<<30)
+		sendOn(t, h, 1, 8<<10)
+		if small {
+			creditOn(h, 1, 8<<10)
+		}
+		for round := 1; round <= 12; round++ {
+			sendAll(t, h)
+			guardRoundAt(t, h, round)
+		}
+		h.locked(func(c *flowConn) {
+			s := c.streams[1]
+			if held := c.downHeld(s); held != 1<<20 {
+				t.Fatalf("small credit %v: holds %d of the 1 MiB it may", small, held)
+			}
+			if c.guardArmed || !s.down.waiting.IsZero() {
+				t.Fatalf("small credit %v: guard armed %v, waiting %v", small, c.guardArmed, !s.down.waiting.IsZero())
+			}
+		})
+	}
+}
+
+// A download that holds more than twice its cap, as after the cap fell, and
+// more than half the client's window: the guard has nothing for it at first,
+// but its rounds raise the cap until they do.
+func TestFlowGuardRaisesACapThatFellFarUnderWhatIsHeld(t *testing.T) {
+	h := openStreams(t, 0, 16<<20, 1)
+	h.manualGuard()
+	creditOn(h, 0, 1<<30-h2InitWindow)
+	const held = 9 << 20
+	h.locked(func(c *flowConn) {
+		s := c.streams[1]
+		more := held - c.downHeld(s)
+		c.forwardDown(s, more)
+		h.toServer.streams[1] += more
+		s.down.cap = h2InitWindow
+	})
+	sendAll(t, h)
+	for round := 1; round <= 3; round++ {
+		guardRoundAt(t, h, round)
+	}
+	h.locked(func(c *flowConn) {
+		if got := c.downHeld(c.streams[1]); got <= held {
+			t.Fatalf("the download still holds %d of a window of 16 MiB after 3 rounds", got)
 		}
 	})
 }

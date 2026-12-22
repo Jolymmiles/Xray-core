@@ -222,18 +222,20 @@ with the default limit; "never" is not within 3000:
 | An event stream turns into a download | Firefox | 53 | 61 |
 | An event stream turns into a download | Chromium, 5 s timer | 96 | 61 |
 
-Every other pair of scenario and reader is within 7 rounds of #97 or faster,
+Every other pair of scenario and reader is within 3 rounds of #97 or faster,
 and no Go row moves by more than one. Firefox gains because its downloads
 are held to the limit at last: it raises each stream to 12 MiB before any
 DATA, which counted as data read, so one stopped reader took all of the
 connection's 12 MiB window from the others.
 
 Two properties hold after every step of the matrix and of a random walk over
-opens, sends, credits, raises, resets and SETTINGS (`TestFlowGuardRandomWalk`,
-1.5 million steps in one long run), where the client answers at once: a PING
-goes if and only if its ACK carries credit, and a download out of window has
+opens, sends, credits, raises, resets and SETTINGS
+(`TestFlowGuardRandomWalk`, 45,000 steps at most as committed, more with
+other seeds in longer runs), where the client answers at once: a PING goes
+if and only if its ACK carries credit, and a download out of window has
 stopped or waits for a guard that comes. On a path, credit or a new stream
-that arrives between the PING and its ACK can leave the ACK nothing to carry.
+that arrives between the PING and its ACK can leave the ACK nothing to
+carry.
 
 Cost, linux/amd64, AMD Ryzen 9 9950X, Go 1.27.5, `bench-run`, medians of six
 interleaved runs (`BenchmarkFlowRead`, `BenchmarkFlowWrite`,
@@ -254,12 +256,12 @@ download is out of window after every credit, which arms the guard: that is
 Camouflage, for an observer who sees record sizes and times on a REALITY
 connection and cannot read frames:
 
-- A guard PING is a record of 17 bytes of plaintext from the server, answered
-  by one of the same size a round trip later. It goes when there is credit
-  for its ACK to carry and no other PING of the governor is on its way, so
-  DATA follows it on a download that had stood still for a guard delay (four
-  round trips, 200 ms at least). A download that goes on, at whatever pace,
-  and an idle connection draw none.
+- A guard PING is a record of 17 bytes of plaintext from the server,
+  answered by one of the same size a round trip later. It goes when there is
+  credit for its ACK to carry and no other PING of the governor on its way
+  will do, so DATA follows it on a download that had stood still for a guard
+  delay (four round trips, 200 ms at least). A download that goes on, at
+  whatever pace, and an idle connection draw none.
 - What is left to see: that pair before a stalled download goes on, and up to
   8 of them, each with a frame of DATA or an eighth of what the download
   held, at growing distances over ten minutes on a reader that stopped. main
@@ -269,9 +271,11 @@ connection and cannot read frames:
   the governor still sends one PING a second while streams are open, as
   before (`appendPing`).
 - TLS handshake, lifecycle and answers to probes are not touched, but for
-  one that is now stock's: credit that takes a stream's window past 2^31-1
-  resets that stream with FLOW_CONTROL_ERROR, where the governor kept silent
-  (`TestFlowStreamWindowPastTheMostIsAStreamError`). A prober that cannot
+  those that are now stock's: credit that takes a stream's window past 2^31-1
+  resets that stream, and SETTINGS that do so end the connection, both with
+  FLOW_CONTROL_ERROR, where the governor kept silent; and the stream's reset
+  is the stack's own frame, where one of the governor's could come ahead of
+  DATA of that stream (`h2flow_overflow_test.go`). A prober that cannot
   authenticate never reaches the governor under REALITY.
 - Not measured: a trace against a classifier, or a real path.
 

@@ -424,13 +424,14 @@ guard it.
   `h2flow_matrix_model_test.go` (Chromium with and without its 5s credit
   timer, Firefox and Go readers over 21 scenarios, on a synctest clock),
   `h2flow_mixed_credit_test.go` and `h2flow_ended_bodies_test.go`.
-  The guard sends a PING only when its ACK has credit to carry. Rounds that
-  count silence and park send nothing and back off to 5s, and a download the
-  server has window left on does not bring the guard back: a reader that
-  paces its download, or an idle stream, draws no PING, and one that stopped
-  for good draws 8 at most. Keep it so: a PING per round beats beside every
-  slow download, for an observer of a REALITY connection to see. Covered by
-  `h2flow_guard_pings_test.go`.
+  The guard sends a PING only when, as it goes, there is credit for its ACK
+  to carry, and none if another of the governor's on its way will do. Rounds
+  that count silence and park send nothing and back off to 5s, and a
+  download the server has window left on does not bring the guard back: a
+  reader that paces its download, or an idle stream, draws no PING, and one
+  that stopped for good draws 8 at most. Keep it so: a PING per round beats
+  beside every slow download, for an observer of a REALITY connection to
+  see. Covered by `h2flow_guard_pings_test.go`.
   A client that credits as it reads (four stream credits in a row under
   64 KiB, each within 4s of the last, and none of 256 KiB or more, as
   Go's x/net) holds what it holds unread: its downloads get no raise from
@@ -449,6 +450,10 @@ guard it.
   A stream's WINDOW_UPDATE past what the stream was sent raises its window
   and is no credit: Firefox gives each stream 12 MiB that way as it opens
   it. Its downloads are governed as Chromium's are (`splitCredit`).
+  A client that breaks flow control gets the stack's own error: the governor,
+  which alone sees the client's windows, hands the stack credit that
+  overflows the window it does see (`appendResets`). Covered by
+  `h2flow_overflow_test.go` against a stock server.
   `transport/internet/splithttp/BASELINE.md` holds its benchmarks and gates.
   Covered by the `h2flow*_test.go` tests and
   `common/singmux/xhttp_flow_verify_integration_test.go`.

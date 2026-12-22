@@ -50,9 +50,6 @@ const (
 	h2WindowUpdate = 0x8
 	h2Continuation = 0x9
 
-	// h2ErrFlowControl is FLOW_CONTROL_ERROR.
-	h2ErrFlowControl = 0x3
-
 	h2FlagEndStream  = 0x1
 	h2FlagAck        = 0x1
 	h2FlagEndHeaders = 0x4
@@ -788,7 +785,9 @@ type flowConn struct {
 	// again.
 	smallStep, bulkStep bool
 	guard               *time.Timer
-	guardProbe          bool
+	// guardProbe says the guard waits for the ACK of guardPing.
+	guardProbe bool
+	guardPing  uint64
 	// guardArmed says the guard is set to fire for a stream that waits, at
 	// guardAt.
 	guardArmed bool
@@ -812,7 +811,7 @@ type flowConn struct {
 	pingTagged bool
 	// resets are streams whose client broke flow control, to be reset, see
 	// appendResets.
-	resets []uint32
+	resets []flowReset
 	// group is what a client shares with its other connections to the server,
 	// see flowGroup; probeSince is when its downloads were last seen to sit
 	// at init under a raised round trip, and wide that a probe widens them.
@@ -1340,7 +1339,7 @@ func (c *flowConn) releaseLocked() {
 	c.streams = map[uint32]*flowStream{}
 	c.downOpen, c.downOpenForwarded, c.downOpenSent, c.downOpenReturned = 0, 0, 0, 0
 	c.downParked, c.downParkedOut = 0, 0
-	c.opened = nil
+	c.opened, c.resets = nil, nil
 	c.wqueue = nil
 	clear(c.wcredit)
 	c.closed = true
@@ -1690,6 +1689,12 @@ func (c *flowConn) downOwed(s *flowStream) int64 {
 	return int64(c.clientInit) + s.downRaised - c.downHeld(s)
 }
 
+// downMore is what the server may yet be given on s, however far its cap is
+// raised.
+func (c *flowConn) downMore(s *flowStream) int64 {
+	return min(c.downOwed(s), int64(c.down.max)-c.downHeld(s))
+}
+
 // clientWindow is the widest window the client gives a stream: what its
 // SETTINGS announce and what it raised a stream by on top.
 func (c *flowConn) clientWindow() int64 {
@@ -1708,6 +1713,21 @@ func (c *flowConn) overflows(s *flowStream, inc int64) bool {
 	return c.downOwed(s)+c.downUnsent(s)+inc > h2MaxWindow
 }
 
+// allOverflow is whether an initial window of real takes the client's window on
+// any stream past the most HTTP/2 allows, which is the connection's error.
+// Only a stream the client raised can get there.
+func (c *flowConn) allOverflow(real int32) bool {
+	if int64(real)+c.downRaisedMost <= h2MaxWindow {
+		return false
+	}
+	for _, s := range c.streams {
+		if c.overflows(s, int64(real)-int64(c.clientInit)) {
+			return true
+		}
+	}
+	return false
+}
+
 // splitCredit takes inc of credit on s apart: what it returns of the data s
 // was sent, and what it raises the window by. A client cannot return data it
 // never got, so what goes past that is a raise: Firefox announces 128 KiB in
@@ -1715,18 +1735,30 @@ func (c *flowConn) overflows(s *flowStream, inc int64) bool {
 // for data read, a raise had the client hold less than nothing, and neither a
 // cap nor the budget held it.
 //
-// A raise may come while data lies unread, as Firefox's does if the server
-// answered before it arrived. Credit that is more raise than data returned is
-// taken for a raise alone; otherwise the unread data counts as returned, as
-// in noteConnCredit.
-func (c *flowConn) splitCredit(s *flowStream, inc int64) (read int64) {
-	raise := max(s.down.returned+inc-s.downSent, 0)
-	if read = inc - raise; raise > read {
-		raise, read = inc, 0
-	}
+// A raise that comes while data lies unread counts as that data returned, as
+// in noteConnCredit, and what the reader returns of it later as a raise: the
+// window is right all along, and what the client holds is again once its
+// reader is done.
+func (c *flowConn) splitCredit(s *flowStream, inc int64) (read, raise int64) {
+	raise = max(s.down.returned+inc-s.downSent, 0)
 	s.downRaised += raise
 	c.downRaisedMost = max(c.downRaisedMost, s.downRaised)
-	return read
+	return inc - raise, raise
+}
+
+// noteReturned counts n of s as returned by the client. Credit for an ended
+// download's body, its stream still open for the upload, is that body read: it
+// stays out of the streams' credit, so the connection credit that goes with it
+// repays the body, see endedUnread.
+func (c *flowConn) noteReturned(s *flowStream, n int64) {
+	s.down.returned += n
+	if s.down.parked {
+		c.downParkedOut -= n
+	}
+	if !s.serverDone {
+		c.downStreamsReturned += n
+		c.downOpenReturned += n
+	}
 }
 
 // clientHolds is what the connection's client holds of the server's data, as
@@ -1924,7 +1956,9 @@ func (c *flowConn) pingAck(f h2Frame, payload []byte) bool {
 		if p.data != data {
 			continue
 		}
-		c.pings = append(c.pings[:i], c.pings[i+1:]...)
+		// ACKs come in the order of the PINGs: none is due any more for the
+		// ones before it.
+		c.pings = append(c.pings[:0], c.pings[i+1:]...)
 		now := time.Now()
 		c.sampleRTT(now, now.Sub(p.at))
 		if !c.pingSentAt.After(p.at) {
@@ -1933,6 +1967,11 @@ func (c *flowConn) pingAck(f h2Frame, payload []byte) bool {
 		return true
 	}
 	return false
+}
+
+// pingDue is whether the ACK of the PING with data is still to come.
+func (c *flowConn) pingDue(data uint64) bool {
+	return slices.ContainsFunc(c.pings, func(p flowPing) bool { return p.data == data })
 }
 
 // flowGuardMin is the least time a downlink stream sits with the server out
@@ -1988,14 +2027,18 @@ func (c *flowConn) noteStep(s *flowStream, inc int64, now time.Time) {
 		was := c.smallStep
 		c.bulkStep, c.smallStep = true, false
 		if was {
-			// Downloads stopped as readers that credit as they read are
-			// raised again, as any parked one. What they held at those
-			// credits, a timer's as it turns out, is not where their reader
-			// credits, and their silence was not that of one who has to.
+			// What downloads held at credits taken for those of a reader
+			// that credits as it reads, a timer's as it turns out, is not
+			// where their reader credits. Those stopped for that are raised
+			// again, as any parked one: their silence was not that of a
+			// reader who has to credit.
 			for _, t := range c.streams {
-				if t.down.stopped && t.down.steps >= flowStepRun {
+				if t.down.steps < flowStepRun {
+					continue
+				}
+				t.down.creditLevel, t.down.steps, t.down.quiet = 0, 0, 0
+				if t.down.stopped {
 					t.down.stopped = false
-					t.down.creditLevel, t.down.steps, t.down.quiet = 0, 0, 0
 					c.armGuard(t)
 				}
 			}
@@ -2056,7 +2099,7 @@ func (c *flowConn) armGuard(s *flowStream) {
 		return
 	}
 	if s.down.stopped {
-		if s.down.tricklesLeft() && c.downOwed(s) > 0 {
+		if s.down.tricklesLeft() && c.downMore(s) > 0 {
 			c.setGuard(time.Now(), c.guardWait())
 		}
 		return
@@ -2065,7 +2108,7 @@ func (c *flowConn) armGuard(s *flowStream) {
 	if s.down.stuckSince.IsZero() {
 		s.down.stuckSince = now
 	}
-	if c.downOwed(s) <= 0 {
+	if c.downMore(s) <= 0 {
 		// It sent all of the client's window: no guard helps it, but one
 		// that finds it so a delay on parks it, see guardRound.
 		return
@@ -2107,8 +2150,10 @@ func (c *flowConn) guardWait() time.Duration {
 // owes nothing. A round with nothing to give sends nothing. A download that
 // waits for a slow reader is out of window most of the time, and a PING for
 // each of its rounds would beat beside it for as long as it lasts, for an
-// observer of the connection to see. Nor does it send one while another of
-// ours is on its way: the ACK of that one does as well.
+// observer of the connection to see. Nor does it send one if another of ours
+// went after the downloads it looks after had sent all they may: the ACK of
+// that one says as much. That of an earlier one does not, it may be ahead of
+// the credit for what the client got after it.
 func (c *flowConn) fireGuard() {
 	c.mu.Lock()
 	c.guardArmed = false
@@ -2125,12 +2170,14 @@ func (c *flowConn) fireGuard() {
 		return
 	}
 	c.guardProbe = true
-	if len(c.pings) > 0 {
+	if n := len(c.pings); n > 0 && c.pings[n-1].at.After(c.guardDue) {
+		c.guardPing = c.pings[n-1].data
 		c.mu.Unlock()
 		return
 	}
 	c.pingSentAt = now
 	ping := c.appendPingFrame(nil)
+	c.guardPing = c.pingData
 	c.mu.Unlock()
 	c.injectToClient(ping)
 }
@@ -2159,8 +2206,9 @@ func (c *flowConn) unstick(now time.Time, out []byte) []byte {
 // a frame a round. What every download holds still counts against
 // clientLimit, so the client holds no more than that however many readers
 // stop, and the downloads that read share the budget until stopped ones hold
-// all of the limit. One the server has window left on is parked as well: the
-// window it does not use would keep the budget from the others.
+// all of the limit. One the server has window left on is parked as well, down
+// to the frame every stream may hold: the window it does not use would keep
+// the budget from the others.
 //
 // It gives nothing, so it needs no word from the client. A path that stalled
 // for a round parks downloads whose credit is only late, and the credit
@@ -2180,11 +2228,11 @@ func (c *flowConn) guardRound(now time.Time) {
 		// With no limit there is no budget to leave, but one that credits as
 		// it reads still stops: it gets no raise, and its trickles come only
 		// to a stopped one.
-		if !whole || held <= int64(c.clientShown) || c.sendWindow == 0 && !steps {
+		if !whole || c.sendWindow == 0 && !steps {
 			continue
 		}
 		level := s.down.creditLevel
-		if c.downOwed(s) <= 0 && c.downUnsent(s) <= 0 || steps || level > 0 && held >= level {
+		if c.downMore(s) <= 0 && c.downUnsent(s) <= 0 || steps || level > 0 && held >= level {
 			s.down.stopped = true
 			s.down.waiting = time.Time{}
 		}
@@ -2378,9 +2426,12 @@ func (c *flowConn) raiseStuck(now time.Time, out []byte) []byte {
 			// credits as it reads and stopped.
 			s.down.stopped = true
 			s.down.waiting, s.down.stuckSince = time.Time{}, time.Time{}
-		case c.incremental && c.downOwed(s) > 0:
-			// The budget, or the limit, has nothing for it yet, the client's
-			// window has: the guard comes back for it.
+		case c.downMore(s) > 0:
+			// The budget, the limit or its cap has nothing for it yet, the
+			// client's window has: the guard comes back for it.
+			if own <= 0 {
+				s.down.cap = cap
+			}
 			s.down.waiting = now
 			again = true
 		default:
@@ -2424,7 +2475,7 @@ func (c *flowConn) parkedNeedGuard() bool {
 		return false
 	}
 	for _, s := range c.streams {
-		if !s.down.parked || c.downUnsent(s) > 0 || c.downOwed(s) <= 0 {
+		if !s.down.parked || c.downUnsent(s) > 0 || c.downMore(s) <= 0 {
 			continue
 		}
 		if !s.down.stopped || s.down.tricklesLeft() {
@@ -2654,8 +2705,7 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 			// An empty frame takes no window and is past none, though a
 			// lowered window may leave what came before it past.
 			if up && f.length > 0 && s.upSent > int64(c.serverShown)+s.upForwarded {
-				c.resets = append(c.resets, f.stream)
-				c.drop(f.stream)
+				c.refuse(f.stream, s)
 				c.upConnSent -= int64(f.length)
 				return true
 			}
@@ -2678,6 +2728,10 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 			init, shown := c.clientInit, c.clientShown
 			if c.client {
 				c.settingsOwn = append(c.settingsOwn, false)
+			} else if real, found := initialWindow(payload); found && c.down.enabled() && c.allOverflow(real) {
+				// The connection's error, and as the stream's one the stack
+				// cannot tell: it is handed one it can.
+				return appendOverflow(out, 0, h2InitWindow+c.downConnWindow)
 			}
 			if c.down.enabled() && !c.changeInitialWindow(payload, c.shownDown(initialWindow(payload)), &c.clientInit, &c.clientShown, func(s *flowStream) (int64, int64, bool) {
 				return s.down.returned + s.downRaised, s.downForwarded, s.serverDone
@@ -2711,7 +2765,7 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 		}
 	case h2Ping:
 		if !c.client && c.pingAck(f, payload) {
-			if c.guardProbe {
+			if c.guardProbe && !c.pingDue(c.guardPing) {
 				return c.raiseStuck(time.Now(), out)
 			}
 			return out
@@ -2726,32 +2780,28 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 			break
 		}
 		if !c.client && c.overflows(s, inc) {
-			// The stack never sees the client's window, so it cannot tell:
-			// the stream is reset as it would, see appendResets.
-			c.resets = append(c.resets, f.stream)
-			c.drop(f.stream)
+			// The stack never sees the client's window and cannot tell, see
+			// appendResets.
+			c.refuse(f.stream, s)
 			return out
 		}
 		now := c.fedNow()
-		if inc = c.splitCredit(s, inc); inc == 0 {
-			// All of it raised the window: no word of its reader.
+		read, raise := c.splitCredit(s, inc)
+		if raise > read {
+			// It meant to raise the window, as Firefox does once for each
+			// stream, before its DATA or a little into it: no word of its
+			// reader.
+			c.noteReturned(s, read)
 			s.down.stopped = false
 			return c.appendDownRelease(out, f.stream, s)
 		}
+		inc = read
 		// Its reader goes on: back into the budget.
 		c.unpark(s)
 		s.down.creditLevel = max(s.down.creditLevel, c.downHeld(s))
 		c.noteStep(s, inc, now)
 		s.down.creditedAt = now
-		s.down.returned += inc
-		// Credit for an ended download's body, its stream still open for the
-		// upload, is that body read: it stays out of the streams' credit, so
-		// the connection credit that goes with it repays the body, see
-		// endedUnread.
-		if !s.serverDone {
-			c.downStreamsReturned += inc
-			c.downOpenReturned += inc
-		}
+		c.noteReturned(s, inc)
 		s.down.waiting = time.Time{}
 		s.down.stuckSince = time.Time{}
 		s.down.quiet = 0
@@ -2803,28 +2853,46 @@ func (c *flowConn) appendRestock(out []byte) []byte {
 	return out
 }
 
-// appendResets resets the streams whose client sent past the window it was
-// shown, or raised its own past what HTTP/2 allows, with FLOW_CONTROL_ERROR,
-// as a stack that saw the windows would: to the stack, as if from the client,
-// so the handler ends, and to the client.
+// appendResets has the stack reset the streams whose client sent past the
+// window it was shown, or raised its own past what HTTP/2 allows, with
+// FLOW_CONTROL_ERROR, as a stack that saw the windows would. The stack sees
+// neither, so it is handed credit that overflows the window it does see. The
+// reset is then the stack's own, in its place among what it writes, and there
+// is none where it had closed the stream already; one written by the governor
+// came ahead of DATA the stack was writing.
 func (c *flowConn) appendResets(out []byte) []byte {
-	if len(c.resets) == 0 {
-		return out
-	}
-	for _, id := range c.resets {
-		out = appendRSTStream(out, id, h2ErrFlowControl)
-		c.wqueue = appendRSTStream(c.wqueue, id, h2ErrFlowControl)
+	for _, r := range c.resets {
+		out = appendOverflow(out, r.stream, r.unsent)
 	}
 	c.resets = c.resets[:0]
-	c.wakeQueue()
 	return out
 }
 
-// appendRSTStream adds an RST_STREAM for id with code to out.
-func appendRSTStream(out []byte, id, code uint32) []byte {
-	out = append(out, 0, 0, 4, h2RSTStream, 0)
-	out = binary.BigEndian.AppendUint32(out, id&0x7fffffff)
-	return binary.BigEndian.AppendUint32(out, code)
+// flowReset is a stream to be reset, and the window its stack had left on it
+// then.
+type flowReset struct {
+	stream uint32
+	unsent int64
+}
+
+// refuse ends the governor's part in a stream whose client broke flow
+// control, see appendResets.
+func (c *flowConn) refuse(id uint32, s *flowStream) {
+	c.resets = append(c.resets, flowReset{id, c.downUnsent(s)})
+	c.drop(id)
+}
+
+// appendOverflow adds credit on stream, 0 being the connection, that takes a
+// window of at most unsent past the most HTTP/2 allows once: a stack that is
+// told twice before it wrote the first reset writes two. The first credit
+// opens the window as far as it goes, for DATA on its way from the stack may
+// have used up what the governor sees, and the second overflows it. Between
+// the two the stack may write a frame or so of DATA on it.
+func appendOverflow(out []byte, stream uint32, unsent int64) []byte {
+	if open := h2MaxWindow - max(unsent, 0); open > 0 {
+		out = appendWindowUpdate(out, stream, open)
+	}
+	return appendWindowUpdate(out, stream, h2MaxWindow)
 }
 
 func (r *flowReader) boundary(out []byte) []byte {
