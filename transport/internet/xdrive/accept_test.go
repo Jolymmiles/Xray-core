@@ -43,10 +43,10 @@ func TestListenerAcceptsWhileAnEarlierSessionIsServed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = listener.Close() })
 	t.Cleanup(func() {
 		close(served)
-		sessions.Wait() // Closing a session writes to the directory.
+		_ = listener.Close() // It starts no session after this.
+		sessions.Wait()      // Closing a session writes to the directory.
 	})
 
 	for session := 1; session <= 2; session++ {

@@ -10,8 +10,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	xnet "github.com/xtls/xray-core/common/net"
 )
 
 // oneConnListener hands out one connection.
@@ -33,7 +31,7 @@ func (h2Conn) ConnectionState() gotls.ConnectionState {
 	return gotls.ConnectionState{HandshakeComplete: true, NegotiatedProtocol: "h2"}
 }
 
-// A connection can die without a sign. Its unanswered PING ends it a minute
+// A connection can die without a sign. Its unanswered PING ends it seconds
 // later, and the requests on it must go out again: a WAL reader ends the whole
 // session with the first error of its storage.
 func TestS3RepeatsARequestOfASilentlyLostConnection(t *testing.T) {
@@ -71,7 +69,7 @@ func TestS3RepeatsARequestOfASilentlyLostConnection(t *testing.T) {
 		if data, err := storage.Get(t.Context(), "streams/s/c2s/000000000.seg"); err != nil || string(data) != "data" {
 			t.Errorf("Get returned %q, %v", data, err)
 		}
-		if took, limit := time.Since(start), xnet.ChromeH2KeepAlivePeriod+15*time.Second+driveInitialBackoff; took > limit {
+		if took, limit := time.Since(start), 4*time.Second+driveInitialBackoff; took > limit {
 			t.Errorf("Get took %v, want at most %v", took, limit)
 		}
 		transport.CloseIdleConnections()

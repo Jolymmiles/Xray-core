@@ -2037,18 +2037,21 @@ guard it.
   error, and the first final error of a read ends the session's WAL reader.
   Covered by `TestS3RepeatsARequestOfASilentlyLostConnection`
   (`transport/internet/xdrive/s3_test.go`).
-- XDRIVE sends an HTTP/2 PING after 45 s without a frame, as Chrome does and
-  as it did before the sync, for every service; a positive
-  `xmux.hKeepAlivePeriod` replaces the 45 s and a negative one turns the PINGs
-  off. Upstream (c932fd8f) waits 1.5 s for S3 and template storage and 10 s
-  for Google Drive, also on a connection without a request, so an observer of
-  the path sees a pair of small records at that fixed period until the idle
-  timeout of 300 s, which no browser does. The price is that a connection that
-  died without a sign is found after up to 60 s instead of 4 s or 20 s, and
-  the session pauses that long. A Drive session with an unfinished write on
-  such a connection ends, with upstream's values as well, because XDRIVE does
-  not repeat a Drive update. Covered by `TestServiceClientPingsAsChromeDoes`
-  (`transport/internet/xdrive/client_test.go`).
+- XDRIVE takes upstream's HTTP/2 PING periods (c932fd8f), and they cost
+  camouflage. The client sends a PING after 1.5 s without a frame on a
+  connection to S3 or template storage and after 10 s on one to Google Drive,
+  where the fork waited 45 s before, as Chrome does. It does so on a connection
+  without a request too, so an observer of the path sees a pair of small
+  records at that fixed period until the connection has been idle for 300 s,
+  which no browser shows. The short periods stay because only an unanswered
+  PING shows that a connection died without a sign, and the other side of a
+  session does not wait for 45 s and the 15 s of an answer: it gives up a
+  missing segment after 30 s and Drive's full slot ring after a minute. A
+  positive `xmux.hKeepAlivePeriod` sets another period and a negative one turns
+  the PINGs off, for a client that would rather lose such a session. A PING
+  only while a request waits for its answer would serve both, but net/http
+  offers none. Covered by `TestSessionSurvivesASilentlyCutConnection`
+  (`transport/internet/xdrive/silent_cut_test.go`).
 - XDRIVE over HTTP/3 has Chrome's ClientHello and transport parameters and its
   zero-length source connection ID (ChromeParrot) for S3 and template storage,
   unless `quicParams.disableChromeParrot` is set. Upstream (ea4ba94d) turned

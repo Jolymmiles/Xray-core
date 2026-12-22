@@ -247,7 +247,12 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 	defer context.AfterFunc(connCtx, t.CloseIdleConnections)
 	// No server offers h3 by ALPN over TCP, so use it only when asked for alone.
 	if !slices.Equal(tlsConfig.NextProtocol, []string{http3.NextProtoH3}) {
-		h2 := &http.HTTP2Config{SendPingTimeout: net.ChromeH2KeepAlivePeriod} // An observer sees the PINGs (docs/FORK.md).
+		h2 := &http.HTTP2Config{SendPingTimeout: 1500 * time.Millisecond, PingTimeout: 2500 * time.Millisecond}
+		if config.GetService() == "google-drive" || config.GetService() == "Google Drive" {
+			h2.SendPingTimeout, h2.PingTimeout = 10*time.Second, 10*time.Second
+		} else if period != 0 {
+			h2.PingTimeout = 0
+		}
 		if period != 0 {
 			h2.SendPingTimeout = h3KeepAlive
 		}
