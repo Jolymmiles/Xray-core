@@ -78,3 +78,34 @@ func TestPacketWriterKeepsTheSessionTargetForTheDatagramsOfItsAddress(t *testing
 		}
 	}
 }
+
+// The VLESS outbound writes a batch of one nil buffer to have Vision pad a
+// request header whose first payload did not come in time. That is no
+// datagram: the writer sends nothing for it, and the session's first datagram
+// opens the session with the target it was dialed for.
+func TestPacketWriterTakesANilBufferForNoDatagram(t *testing.T) {
+	target := net.UDPDestination(net.DomainAddress("example.com"), 443)
+	sniffed := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 443)
+	var frames buf.MultiBufferContainer
+	writer := xudp.NewPacketWriter(&frames, target, [8]byte{1, 2, 3, 4, 5, 6, 7, 8})
+	common.Must(writer.WriteMultiBuffer(make(buf.MultiBuffer, 1)))
+	if frames.Len() != 0 {
+		t.Fatalf("the writer sent %d bytes for a nil buffer, want none", frames.Len())
+	}
+
+	first := buf.New()
+	first.Extend(100)
+	first.UDP = &sniffed
+	common.Must(writer.WriteMultiBuffer(buf.MultiBuffer{nil, first}))
+	var meta mux.FrameMetadata
+	common.Must(meta.Unmarshal(&frames, false))
+	if meta.SessionStatus != mux.SessionStatusNew || meta.Target != target {
+		t.Fatalf("the first frame has status %d and target %v, want a new session to %v", meta.SessionStatus, meta.Target, target)
+	}
+	mb, err := mux.NewPacketReader(&frames, &meta.Target).ReadMultiBuffer()
+	common.Must(err)
+	if mb.Len() != 100 || frames.Len() != 0 {
+		t.Fatalf("the server got a datagram of %d bytes and %d bytes after it, want 100 and none", mb.Len(), frames.Len())
+	}
+	buf.ReleaseMulti(mb)
+}

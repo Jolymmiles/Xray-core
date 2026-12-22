@@ -150,9 +150,10 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 // noteSkipped records the address of a datagram skipped before the session
-// opened, if it is the first such datagram.
+// opened, if it is the first such datagram. A nil buffer is none: the VLESS
+// outbound writes one to have Vision pad a header that has no payload.
 func (w *PacketWriter) noteSkipped(b *buf.Buffer) {
-	if w.Dest.Network != net.Network_UDP || w.skipped != nil || b.UDP == nil {
+	if w.Dest.Network != net.Network_UDP || w.skipped != nil || b == nil || b.UDP == nil {
 		return
 	}
 	// b.UDP can point into b's pooled metadata, which the next packet reuses.
