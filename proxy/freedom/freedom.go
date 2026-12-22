@@ -288,8 +288,11 @@ func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Wr
 		mbc := buf.MultiBufferContainer{}
 		common.Must2(mbc.Write(rule.reply))
 		output.WriteMultiBuffer(mbc.MultiBuffer)
-		// Sleep a little here to make sure the reply is sent to client.
-		time.Sleep(time.Second)
+		// Wait a little here to make sure the reply is sent to client.
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+		}
 	}
 	done := make(chan struct{})
 	go func() { // a DispatchLink inbound's reader ignores Interrupt, so don't wait for this copy
@@ -302,6 +305,9 @@ func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Wr
 		common.Interrupt(input)
 		common.Interrupt(output)
 		rule.log(ctx, "closed blackholed connection to blocked target: ", *dest)
+	case <-ctx.Done(): // the outbound is removed or the connection is gone
+		common.Interrupt(input)
+		common.Interrupt(output)
 	}
 	return nil
 }

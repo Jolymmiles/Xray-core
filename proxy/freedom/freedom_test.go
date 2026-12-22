@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
@@ -40,6 +43,64 @@ func TestUnconditionalBlockFastPath(t *testing.T) {
 				t.Fatalf("reply = %q, want %q", output.String(), reply)
 			}
 		})
+	}
+}
+
+// deafReader ignores Interrupt, as the reader of a DispatchLink inbound may,
+// and ends with its connection only.
+type deafReader struct {
+	closed chan struct{}
+}
+
+func (r deafReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	<-r.closed
+	return nil, io.EOF
+}
+
+func TestBlockedConnectionEndsWithItsContext(t *testing.T) {
+	reply := &Reply{Type: "custom", CustomResponseData: []byte("blocked")}
+	for _, test := range []struct {
+		name     string
+		reply    *Reply
+		cancel   time.Duration // 0 leaves the context alone
+		min, max time.Duration
+	}{
+		{name: "held", min: 30 * time.Second, max: 90 * time.Second},
+		{name: "held after the reply", reply: reply, min: 31 * time.Second, max: 91 * time.Second},
+		{name: "canceled", cancel: 10 * time.Second, min: 10 * time.Second, max: 10 * time.Second},
+		{name: "canceled after the reply", reply: reply, cancel: 10 * time.Second, min: 10 * time.Second, max: 10 * time.Second},
+		{name: "canceled while the reply is sent", reply: reply, cancel: time.Millisecond, min: time.Millisecond, max: time.Millisecond},
+	} {
+		for _, network := range []net.Network{net.Network_TCP, net.Network_UDP} {
+			t.Run(test.name+"/"+network.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					h := new(Handler)
+					if err := h.Init(&Config{Firewall: []*FirewallConfig{{Action: RuleAction_Block, Reply: test.reply}}}, nil); err != nil {
+						t.Fatal(err)
+					}
+					ctx, cancel := context.WithCancel(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{
+						Target: net.Destination{Network: network, Address: net.LocalHostIP, Port: 443},
+					}}))
+					defer cancel()
+					reader := deafReader{closed: make(chan struct{})}
+					defer close(reader.closed)
+					var output bytes.Buffer
+					start := time.Now()
+					if test.cancel > 0 {
+						time.AfterFunc(test.cancel, cancel)
+					}
+					if err := h.Process(ctx, &buf.Link{Reader: reader, Writer: &buf.BufferToBytesWriter{Writer: &output}}); err != nil {
+						t.Fatal(err)
+					}
+					if held := time.Since(start); held < test.min || held > test.max {
+						t.Errorf("the connection was held for %v, want %v to %v", held, test.min, test.max)
+					}
+					if want := test.reply.GetCustomResponseData(); !bytes.Equal(output.Bytes(), want) {
+						t.Errorf("reply = %q, want %q", output.Bytes(), want)
+					}
+				})
+			})
+		}
 	}
 }
 

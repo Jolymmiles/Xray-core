@@ -1062,6 +1062,18 @@ guard it.
   (`transport/internet/proxy_protocol_mask_test.go`) and
   `TestPhysicalPeerFromConnTrustsTheProxyProtocolMask`
   (`app/proxyman/inbound/worker_presence_test.go`).
+- A connection that freedom or the `blackhole` protocol blocks is held for
+  upstream's 30 to 90 s (or the rule's `delay`), so that a probe cannot tell
+  a blocked target from a slow one by the time to the close. Here the hold,
+  and the second that follows a `reply`, end with the connection's context:
+  upstream's 7daa8e4b looks at the timer only, so removing the outbound left
+  a connection whose reader ignores `Interrupt` open for the rest of the
+  hold. Only a removed outbound or a connection that has ended cuts it
+  short (`TestBlockedConnectionEndsWithItsContext`, `proxy/freedom`). A
+  UDP/443 flow that VLESS refuses is drained until it was idle for 30 to
+  89 s, as upstream's; when the flow ends earlier, the timer stops with it
+  (`TestDropUDPLeavesAnEndedFlowAlone`,
+  `TestDropUDPReleasesTheContextOfAnEndedFlow`, `proxy/drop_test.go`).
 - The XHTTP server captures each connection's physical peer in its HTTP
   server's `ConnContext` (`internet.ContextWithPhysicalPeer`), which presence
   counts instead of a trusted `X-Forwarded-For` address. With sockopt
