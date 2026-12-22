@@ -690,7 +690,14 @@ guard it.
   datagram with the address of the peer that sent it, where upstream's
   gives every datagram the address of the conn's first peer, so a reply
   that freedom's unconnected UDP gets from a second peer carries its real
-  source (`TestConnReportsThePeerADatagramCameFrom`).
+  source (`TestConnReportsThePeerADatagramCameFrom`). As upstream, the
+  conns of one TURN mask config share one allocation, and so one relayed
+  address, and each conn dialed to a peer, or that wrote to it, gets a copy
+  of every datagram from it: concurrent sessions to one peer read each
+  other's replies, which behind freedom may belong to different users. TURN
+  cannot tell them apart; an allocation per conn would multiply the
+  allocations a TURN server sees and counts against its quota, so the fork
+  keeps upstream's.
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used
