@@ -34,19 +34,22 @@ type retryConn struct {
 	replayAllowed bool
 	retries       int
 	maxRetries    int
-	halfClose     bool
-	writeClosed   bool
-	closed        bool
+	// replayErr is why the current stream did not take the replay. The stream
+	// is closed then, and itself reports only that.
+	replayErr error
+
+	halfClose   bool
+	writeClosed bool
+	closed      bool
 }
 
 func newRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context, error) (net.Conn, error)) *retryConn {
 	return newBoundedRetryConn(ctx, initial, opener, 1)
 }
 
+// newBoundedRetryConn opens at most maxRetries replacements; with 0 it never
+// replaces the initial stream.
 func newBoundedRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context, error) (net.Conn, error), maxRetries int) *retryConn {
-	if maxRetries < 1 {
-		maxRetries = 1
-	}
 	halfClose := false
 	if _, ok := initial.(interface{ CloseWrite() error }); ok {
 		halfClose = true
@@ -60,7 +63,7 @@ func newBoundedRetryConn(ctx context.Context, initial net.Conn, opener func(cont
 		writePermit:   make(chan struct{}, 1),
 		conn:          initial,
 		replaced:      make(chan struct{}, 1),
-		replayAllowed: true,
+		replayAllowed: maxRetries > 0,
 		maxRetries:    maxRetries,
 		halfClose:     halfClose,
 	}
@@ -109,18 +112,19 @@ func (c *retryConn) replaceLocked(failed net.Conn, cause error) (net.Conn, []byt
 		}
 		return nil, nil, errors.New("stream replay is unavailable")
 	}
-	c.retries++
-	if c.retries >= c.maxRetries {
-		c.replayAllowed = false
+	if c.replayErr != nil {
+		cause = c.replayErr
+		c.replayErr = nil
 	}
 	replay := append([]byte(nil), c.replay...)
-	if c.retries >= c.maxRetries {
-		c.replay = nil
-	}
+	c.spendRetryLocked()
 	c.stateMu.Unlock()
 
 	_ = failed.Close()
 	replacement, err := c.opener(c.ctx, cause)
+	for refusedWhileOpening(err) && c.spendRetry() {
+		replacement, err = c.opener(c.ctx, err)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -137,6 +141,35 @@ func (c *retryConn) replaceLocked(failed net.Conn, cause error) (net.Conn, []byt
 	default:
 	}
 	return replacement, replay, nil
+}
+
+// spendRetry takes one more replacement from the budget, for a replacement
+// the server refused while it opened.
+func (c *retryConn) spendRetry() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.closed || c.retries >= c.maxRetries {
+		return false
+	}
+	c.spendRetryLocked()
+	return true
+}
+
+func (c *retryConn) spendRetryLocked() {
+	c.retries++
+	if c.retries >= c.maxRetries {
+		c.replayAllowed = false
+		c.replay = nil
+	}
+}
+
+// failReplay closes a replacement that did not take the replay, which also
+// ends a read that waits on it.
+func (c *retryConn) failReplay(replacement net.Conn, err error) {
+	c.stateMu.Lock()
+	c.replayErr = err
+	c.stateMu.Unlock()
+	_ = replacement.Close()
 }
 
 func (c *retryConn) Write(payload []byte) (int, error) {
@@ -174,9 +207,7 @@ func (c *retryConn) Write(payload []byte) (int, error) {
 			return total, writeErr
 		}
 		if replayErr := writeFull(replacement, replay); replayErr != nil {
-			_ = replacement.Close()
-			writeErr = replayErr
-			continue
+			c.failReplay(replacement, replayErr)
 		}
 	}
 	return total, nil
@@ -279,7 +310,7 @@ func (c *retryConn) awaitResponse(connection net.Conn) error {
 		connection = replacement
 		go func() {
 			if replayErr := writeFull(replacement, replay); replayErr != nil {
-				_ = replacement.Close()
+				c.failReplay(replacement, replayErr)
 			}
 			c.releaseWrite()
 		}()

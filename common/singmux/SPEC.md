@@ -102,11 +102,13 @@ replacement stream, and replays those bytes. A stream the server refused on a
 carrier that is still open, with an SMUX close frame before the status or an
 H2MUX status other than 200, is replayed the same way but leaves its carrier
 in the pool. A stream refused while it opens, before the client holds it, is
-opened again within the same budget; a failed carrier dial is not retried. Recovery may reuse a different
-healthy pooled session and dials a new carrier only when the remaining pool
-cannot serve the stream. A protocol status error is never retried, and payload
-beyond the bounded replay
-window disables replay rather than allocating without limit.
+opened again; a failed carrier dial is not retried. One dispatch reopens its
+stream at most `maxConnections` times, 4 times when that is unlimited, and
+every reopen counts, whichever way the stream before it ended. Recovery may
+reuse a different healthy pooled session and dials a new carrier only when the
+remaining pool cannot serve the stream. A protocol status error is never
+retried, and payload beyond the bounded replay window disables replay rather
+than allocating without limit.
 
 ## Brutal bandwidth exchange
 

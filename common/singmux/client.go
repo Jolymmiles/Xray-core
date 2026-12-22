@@ -620,6 +620,11 @@ type refusedStreamError struct{ cause error }
 func (e *refusedStreamError) Error() string { return "stream refused: " + e.cause.Error() }
 func (e *refusedStreamError) Unwrap() error { return e.cause }
 
+func refusedWhileOpening(err error) bool {
+	var refused *refusedStreamError
+	return errors.As(err, &refused)
+}
+
 func closeClientLinkWriter(writer buf.Writer) error {
 	if bytesWriter, ok := writer.(*buf.BufferToBytesWriter); ok {
 		return common.Close(bytesWriter.Writer)
@@ -633,10 +638,11 @@ func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination
 	}
 	initial, owner, err := c.openTargetStreamWithOwner(ctx, destination)
 	// A stream refused while it opens, as an H2MUX 503 that arrives before the
-	// CONNECT returns, is opened again within the budget the retry decorator
-	// has for a stream refused after it opened. A failed dial is not retried.
-	var refused *refusedStreamError
-	for attempt := 0; errors.As(err, &refused) && attempt < c.recoveryAttempts(); attempt++ {
+	// CONNECT returns, is opened again. The retry decorator gets what is left
+	// of the budget for a stream refused after it opened. A failed dial is not
+	// retried.
+	budget := c.recoveryAttempts()
+	for ; budget > 0 && refusedWhileOpening(err); budget-- {
 		initial, owner, err = c.openTargetStreamWithOwner(ctx, destination)
 	}
 	if err != nil {
@@ -662,7 +668,7 @@ func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination
 		owner = next
 		ownerMu.Unlock()
 		return stream, nil
-	}, c.recoveryAttempts())
+	}, budget)
 	defer connection.Close()
 
 	var remoteReader buf.Reader = buf.NewReader(connection)
