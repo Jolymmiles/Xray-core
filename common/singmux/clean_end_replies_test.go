@@ -34,21 +34,24 @@ func (w *replyObserver) Close() error { return common.Close(w.Writer) }
 
 // A clean end closes the link's writer: a reply the link accepted before the
 // upload ended reaches its reader, then the end of the link. Interrupting
-// the writer dropped the reply, on UDP, on TCP and on TCP with half-close
+// the writer dropped the reply, on UDP, on TCP and on TCP with half-close,
+// over SMUX and over H2MUX, whose streams take the half-close path
 // (docs/FORK.md).
 func TestDispatchCleanEndKeepsTheAcceptedReplies(t *testing.T) {
 	for _, test := range []struct {
-		name, halfClose string
-		tcp             bool
+		name, protocol, halfClose string
+		tcp                       bool
 	}{
-		{"udp", "off", false},
-		{"tcp", "off", true},
-		{"tcp-half-close", "require", true},
+		{"udp", "smux", "off", false},
+		{"tcp", "smux", "off", true},
+		{"tcp-half-close", "smux", "require", true},
+		{"h2mux-udp", "h2mux", "off", false},
+		{"h2mux-tcp", "h2mux", "off", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service := NewService(&echoDispatcher{target: make(chan X.Destination, 1)})
 			defer service.Close()
-			client, err := NewClient(Options{Dialer: &serviceDialer{service: service}, Protocol: "smux", MaxConnections: 1, LogicalHalfClose: test.halfClose})
+			client, err := NewClient(Options{Dialer: &serviceDialer{service: service}, Protocol: test.protocol, MaxConnections: 1, LogicalHalfClose: test.halfClose})
 			if err != nil {
 				t.Fatal(err)
 			}
