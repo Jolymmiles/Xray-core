@@ -294,8 +294,8 @@ guard it.
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
 - Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and, as
   upstream's do, no `http2legacy` tag: x/net's `http2.Transport` and
-  `http2.Server` wrap net/http (H2MUX and DoH among them; MASQUE uses only
-  x/net's framer). The XHTTP client uses neither since 58d5fcd6: it runs on
+  `http2.Server` wrap net/http (H2MUX among them; MASQUE uses only x/net's
+  framer). The XHTTP client uses neither since 58d5fcd6: it runs on
   `common/http2`, upstream's copy of x/net's own HTTP/2 client (below).
   From b98f8a0a until this sync the fork built with the tag, which keeps
   x/net's own HTTP/2 stack: Go 1.27's wrapped
@@ -324,7 +324,7 @@ guard it.
     path before it is read. The first eligible retry is immediate.
     Further eligible retries wait 1, 2, 4, 8, 16 and 32 seconds unless
     the request context is canceled.
-  - H2MUX and DoH run on net/http's HTTP/2 server and client. The XHTTP
+  - H2MUX runs on net/http's HTTP/2 server and client. The XHTTP
     server always ran on net/http and does not change: it advertises
     `MAX_FRAME_SIZE` 1048576, or 16384 with the h2Flow governor
     (`xhttpSettings.extra.h2Flow`). The H2MUX server advertises
@@ -342,7 +342,7 @@ guard it.
   `testing/release/structural_presence.sh`, AGENTS.md and TESTING.md),
   since an explicit `-tags` replaces the tags in `GOFLAGS`; and turn
   `TestShippedBuildsUseOneHTTP2Stack` around to require the tag.
-  The tag does not reach the XHTTP client. Covered by
+  The tag does not reach the clients on `common/http2`. Covered by
   `transport/internet/splithttp/http2_dial_test.go` (one dial while a
   handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
   (the XHTTP client's SETTINGS) and `testing/release/build_contract_test.go` (Go
