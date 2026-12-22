@@ -1132,19 +1132,19 @@ guard it.
   source that the header names, so it has to wait for the header. Upstream's
   filter waits in the accept loop, where one connection that sends nothing
   holds up every other client of the port for 10 s; and after a malformed or
-  missing header it judges the socket's address, the reverse proxy's, which
-  an allowlist may hold. Here each connection waits for its own header, up to
-  1024 at once (`filter/proxied.go`; the next ones stay in the kernel's
-  backlog), and one without a valid header is refused whatever the lists say.
-  A valid header without a source (`UNKNOWN`, `LOCAL`) still stands for the
-  socket's address. A filter below the header, or without one, is upstream's.
-  A peer that reaches the port past the reverse proxy gets no byte: the
-  connection closes after 10 s of silence, and at once after a malformed
-  header or a refused source, as before for the first two. The gRPC server
-  had the same stall without a filter: the fork carries each connection's
-  peers in its address (`net.CarryPhysicalPeerInRemoteAddr`) and read the
-  address in the accept loop. It now reads it when gRPC asks for it, in the
-  connection's goroutine. Covered by
+  missing header it judges the socket's address, the reverse proxy's, which an
+  allowlist may hold. Here each connection waits for its own header, up to 1024
+  at once (`transport/internet/finalmask/filter/proxied.go`; the next ones stay
+  in the kernel's backlog), and one without a valid header is refused whatever
+  the lists say. A valid header without a source (`UNKNOWN`, `LOCAL`) still
+  stands for the socket's address. A filter below the header, or without one,
+  is upstream's. A peer that reaches the port past the reverse proxy gets no
+  byte: the connection closes after 10 s of silence, and at once after a
+  malformed header or a refused source, as before for the first two. The gRPC
+  server had the same stall without a filter: the fork carries each
+  connection's peers in its address (`net.CarryPhysicalPeerInRemoteAddr`) and
+  read the address in the accept loop. It now reads it when gRPC asks for it,
+  in the connection's goroutine. Covered by
   `TestFilterAboveProxyHeaderServesPastASilentConnection`,
   `TestFilterAboveProxyHeaderJudgesTheHeader` and
   `TestFilterBelowProxyHeaderJudgesTheSocket`
