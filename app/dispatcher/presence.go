@@ -8,7 +8,6 @@ import (
 
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/stats"
-	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/session"
 )
@@ -111,7 +110,7 @@ func formatPresenceIP(ip netip.Addr) string {
 }
 
 func exactMapFromOnlineMap(onlineMap stats.OnlineMap) exactOnlineMap {
-	exactMap, ok := onlineMap.(*appstats.ExactOnlineMap)
+	exactMap, ok := onlineMap.(*stats.ExactOnlineMap)
 	if !ok {
 		return nil
 	}

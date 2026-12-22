@@ -11,7 +11,6 @@ import (
 
 	"github.com/xtls/xray-core/app/policy"
 	appstats "github.com/xtls/xray-core/app/stats"
-	featurestats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/session"
 )
 
@@ -20,15 +19,15 @@ type presenceTestPolicy struct {
 }
 
 type presenceTestStatsManager struct {
-	onlineMap featurestats.OnlineMap
+	onlineMap appstats.OnlineMap
 	err       error
 }
 
-func (m *presenceTestStatsManager) GetOrRegisterOnlineMap(string) (featurestats.OnlineMap, error) {
+func (m *presenceTestStatsManager) GetOrRegisterOnlineMap(string) (appstats.OnlineMap, error) {
 	return m.onlineMap, m.err
 }
 
-func (m *presenceTestStatsManager) GetOnlineMap(string) featurestats.OnlineMap {
+func (m *presenceTestStatsManager) GetOnlineMap(string) appstats.OnlineMap {
 	return m.onlineMap
 }
 
@@ -135,7 +134,7 @@ func (m *recordingLegacyOnlineMap) ForEach(fn func(string, int64) bool) {
 	}
 }
 
-var _ featurestats.OnlineMap = (*recordingLegacyOnlineMap)(nil)
+var _ appstats.OnlineMap = (*recordingLegacyOnlineMap)(nil)
 
 func onlineMapIPSet(live map[uint64]string) map[string]bool {
 	ips := make(map[string]bool)
@@ -486,7 +485,7 @@ func TestPresenceTrackerRateLimitsSanitizedCrossGenerationWarning(t *testing.T) 
 	}
 }
 
-func assertOnlineMap(t *testing.T, manager *featurestats.Instance, name string, count int, wantIPs ...string) {
+func assertOnlineMap(t *testing.T, manager *appstats.Instance, name string, count int, wantIPs ...string) {
 	t.Helper()
 	onlineMap := manager.GetOnlineMap(name)
 	if onlineMap == nil {
@@ -495,7 +494,7 @@ func assertOnlineMap(t *testing.T, manager *featurestats.Instance, name string, 
 	assertOnlineMapValue(t, onlineMap, count, wantIPs...)
 }
 
-func assertOnlineMapValue(t *testing.T, onlineMap featurestats.OnlineMap, count int, wantIPs ...string) {
+func assertOnlineMapValue(t *testing.T, onlineMap appstats.OnlineMap, count int, wantIPs ...string) {
 	t.Helper()
 	if got := onlineMap.Count(); got != count {
 		t.Fatalf("online count = %d, want %d", got, count)
