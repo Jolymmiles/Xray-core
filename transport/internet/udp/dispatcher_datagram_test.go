@@ -39,6 +39,32 @@ func dialDispatcherLink(t *testing.T) (gonet.PacketConn, *pipe.Reader, *pipe.Wri
 	return conn, uplinkReader, downlinkWriter
 }
 
+// readFromWithin reads one datagram from conn, whose SetReadDeadline does
+// nothing. If none comes within timeout it closes conn, which ends the read,
+// and fails the test.
+func readFromWithin(t *testing.T, conn gonet.PacketConn, p []byte, timeout time.Duration) (int, gonet.Addr, error) {
+	t.Helper()
+	type read struct {
+		n      int
+		source gonet.Addr
+		err    error
+	}
+	done := make(chan read, 1)
+	go func() {
+		n, source, err := conn.ReadFrom(p)
+		done <- read{n, source, err}
+	}()
+	select {
+	case got := <-done:
+		return got.n, got.source, got.err
+	case <-time.After(timeout):
+		conn.Close()
+		<-done
+		t.Fatalf("no datagram within %v", timeout)
+		return 0, nil, nil
+	}
+}
+
 // The packet connection of DialDispatcher copied what it was written into a
 // regular buffer: of a datagram above buf.Size it dispatched the first 8192
 // bytes as a whole one and reported a short write without an error. It
@@ -209,7 +235,7 @@ func TestDispatcherConnHandlesDomainSourceWithoutPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	var p [4]byte
-	n, addr, err := conn.ReadFrom(p[:])
+	n, addr, err := readFromWithin(t, conn, p[:], 5*time.Second)
 	if err != nil || string(p[:n]) != "pong" {
 		t.Fatalf("read %q from %v, %v", p[:n], addr, err)
 	}
