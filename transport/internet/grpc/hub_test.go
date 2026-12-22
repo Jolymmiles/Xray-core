@@ -27,6 +27,7 @@ func TestListenerServesPastASilentProxiedConnection(t *testing.T) {
 		name  string
 		masks []internet.TCPMask
 	}{
+		{"no filter", nil},
 		{"filtered", []internet.TCPMask{&filter.Config{AllowedSourceIps: rules}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -3,6 +3,7 @@ package net
 import (
 	"net/netip"
 	"slices"
+	"sync"
 	"syscall"
 )
 
@@ -328,17 +329,21 @@ func CarryPhysicalPeerInRemoteAddr(conn Conn) Conn {
 		return conn
 	}
 	return &physicalPeerRemoteAddrConn{
-		Conn:   conn,
-		remote: withPeerProvenanceAddress(conn.RemoteAddr(), peer, netip.Addr{}, acceptedProxyPeerSource),
+		Conn: conn,
+		// RemoteAddr waits for a PROXY header, and the caller may be the
+		// accept loop that all connections of a listener share.
+		remote: sync.OnceValue(func() Addr {
+			return withPeerProvenanceAddress(conn.RemoteAddr(), peer, netip.Addr{}, acceptedProxyPeerSource)
+		}),
 	}
 }
 
 type physicalPeerRemoteAddrConn struct {
 	Conn
-	remote Addr
+	remote func() Addr
 }
 
-func (c *physicalPeerRemoteAddrConn) RemoteAddr() Addr { return c.remote }
+func (c *physicalPeerRemoteAddrConn) RemoteAddr() Addr { return c.remote() }
 
 // CanonicalPhysicalPeer removes transport details and rejects peers that
 // cannot identify a remote network host.

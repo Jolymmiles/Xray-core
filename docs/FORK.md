@@ -1132,7 +1132,11 @@ guard it.
   socket's address. A filter below the header, or without one, is upstream's.
   A peer that reaches the port past the reverse proxy gets no byte: the
   connection closes after 10 s of silence, and at once after a malformed
-  header or a refused source, as before for the first two. Covered by
+  header or a refused source, as before for the first two. The gRPC server
+  had the same stall without a filter: the fork carries each connection's
+  peers in its address (`net.CarryPhysicalPeerInRemoteAddr`) and read the
+  address in the accept loop. It now reads it when gRPC asks for it, in the
+  connection's goroutine. Covered by
   `TestFilterAboveProxyHeaderServesPastASilentConnection`,
   `TestFilterAboveProxyHeaderJudgesTheHeader` and
   `TestFilterBelowProxyHeaderJudgesTheSocket`
