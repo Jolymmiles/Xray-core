@@ -1814,6 +1814,11 @@ guard it.
   `TestTemplateTokenRequestStaysWithItsHost`,
   `TestTemplateRedirectLeavesSecretsBehind` and `TestTemplateErrorsHoldNoURL`
   (`transport/internet/xdrive/template_test.go`).
+- XDRIVE repeats an S3 request whose HTTP/2 connection was closed for an
+  unanswered PING. Upstream took `http2: client connection lost` for a final
+  error, and the first final error of a read ends the session's WAL reader.
+  Covered by `TestS3RepeatsARequestOfASilentlyLostConnection`
+  (`transport/internet/xdrive/s3_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,
   and the fork checks the config it ends up with. A `settings.multiplex`
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool

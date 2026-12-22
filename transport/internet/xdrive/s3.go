@@ -308,7 +308,8 @@ func retryS3Error(err error) bool {
 	}
 	var op *net.OpError
 	var network net.Error
-	return stderrors.Is(err, io.EOF) || stderrors.Is(err, io.ErrUnexpectedEOF) || stderrors.Is(err, errStalled) ||
+	lostPing := strings.Contains(err.Error(), "http2: client connection lost") // net/http gives it no type.
+	return lostPing || stderrors.Is(err, io.EOF) || stderrors.Is(err, io.ErrUnexpectedEOF) || stderrors.Is(err, errStalled) ||
 		stderrors.As(err, &op) || stderrors.As(err, &network) && network.Timeout()
 }
 
