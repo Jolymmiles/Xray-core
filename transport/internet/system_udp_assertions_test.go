@@ -46,8 +46,15 @@ func TestOnlyListedCodeAssertsUDPConn(t *testing.T) {
 			return err
 		}
 		if entry.IsDir() {
-			switch entry.Name() {
-			case ".git", "third_party", "testdata", "vendor":
+			name := entry.Name()
+			// The go tool ignores directories whose names begin with "." or
+			// "_" (.git, and worktrees of other checkouts under .claude), so
+			// no code of this module lives there.
+			if path != root && (strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+				return filepath.SkipDir
+			}
+			switch name {
+			case "third_party", "testdata", "vendor":
 				return filepath.SkipDir
 			}
 			return nil
