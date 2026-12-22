@@ -113,6 +113,11 @@ func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The answer follows the server's SETTINGS, which allow 250 streams; before
+	// them the client opens at most 100.
+	if err := client.Ping(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	carrier := &floodCarrier{ended: make(chan struct{})}
 	var ended atomic.Bool
 	for range streams {
