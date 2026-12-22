@@ -72,6 +72,9 @@ func (p *PublicEndpoint) Accept(ctx context.Context, link *buf.Link) error {
 // online while the session lasts; the control session does not.
 func (p *PublicEndpoint) AcceptWithPresence(ctx context.Context, link *buf.Link, scope session.PresenceScope) error {
 	client := multiplex.NewClientWorker(ctx, *link, multiplex.ClientStrategy{})
+	// ctx ends when the bridge's user or its inbound is removed. That is no
+	// failure to read on after: its sessions end at once.
+	defer context.AfterFunc(ctx, func() { client.Close() })()
 	target := net.UDPDestination(net.DomainAddress(internalDomain), 0)
 	controlCtx := session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}})
 	s := multiplex.NewSession(controlCtx, &buf.Link{Writer: buf.Discard})

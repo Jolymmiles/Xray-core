@@ -584,3 +584,33 @@ Limitations: one op is one datagram through an in-memory peer, with no
 socket, syscall or cipher, so these nanosecond costs say nothing by
 themselves about a server's throughput; the process gates are the
 regression check. The host is WSL2, not the pinned native release host.
+
+## Mux.Cool client downlink with a drainable reader (2026-12-22)
+
+A Mux.Cool client worker whose connection failed hands its sessions what the
+server had sent (docs/FORK.md, `carrier.drain`). For that its reader notes,
+under a lock of its own, which session it writes to: two uncontended lock
+pairs a frame, on the client role only (the VLESS and VMess outbounds, XDRIVE
+and a reverse's public endpoint); a server worker does not take them.
+
+`BenchmarkClientWorkerDownlink` (`proxy/vless/multiplex`, ported from
+`common/mux`) reads frames of 8192 bytes from an in-memory link for one or
+eight sessions whose outputs never wait. One op is one frame.
+
+| Sessions | Old engine `ad7d519b` | Before `6b169c45` | With the drain |
+| --- | ---: | ---: | ---: |
+| 1 | 439.1 ns, 11 allocs, 293 B | 374.4 ns, 8 allocs, 250 B | 407.2 ns, 8 allocs, 250 B |
+| 8 | 433.0 ns, 11 allocs, 293 B | 381.5 ns, 8 allocs, 250 B | 401.6 ns, 8 allocs, 250 B |
+
+Linux 7.2.12 (Debian 13) x86_64, AMD Ryzen 9 9950X, go1.27.5, the test
+binaries of the three revisions run in turn ten times on reserved cores
+(`bench-run`), medians:
+
+```sh
+go test ./proxy/vless/multiplex -run '^$' -bench '^BenchmarkClientWorkerDownlink$' \
+  -benchtime 400ms -count=1 -timeout 60s
+```
+
+Reading: the lock costs about 20 to 35 ns for 8 KB, with samples that span
+20 to 30%, and the reader stays faster than the old engine's. No socket or
+cipher is involved, so this says nothing by itself about throughput.

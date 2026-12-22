@@ -3,9 +3,9 @@ package multiplex
 import (
 	"context"
 	"errors"
-	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -47,19 +47,26 @@ func testPool(t *testing.T, strategy ClientStrategy) (*Pool, chan *testCarrier) 
 }
 
 func tcpOutboundContext() context.Context {
-	return session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
-		Target: net.TCPDestination(net.LocalHostIP, 80),
-	}})
+	return outboundContext(net.TCPDestination(net.LocalHostIP, 80))
 }
 
-// dispatchSession starts a session on pool and returns when it is admitted.
+func outboundContext(target net.Destination) context.Context {
+	return session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
+}
+
+// dispatchSession starts a TCP session on pool and returns its result.
 func dispatchSession(t *testing.T, pool *Pool, link *buf.Link) chan error {
+	t.Helper()
+	return dispatchTo(t, pool, net.TCPDestination(net.LocalHostIP, 80), link)
+}
+
+func dispatchTo(t *testing.T, pool *Pool, target net.Destination, link *buf.Link) chan error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() {
 		// The caller owns the application endpoints and ends them as
 		// app/proxyman/outbound's Handler.Dispatch does after Process.
-		err := Dispatch(tcpOutboundContext(), link, pool.Admit)
+		err := Dispatch(outboundContext(target), link, pool.Admit)
 		var deferred interface{ DeferWriterClose() bool }
 		switch {
 		case errors.As(err, &deferred) && deferred.DeferWriterClose():
@@ -163,67 +170,79 @@ func (w *heldWriter) WriteMultiBuffer(data buf.MultiBuffer) error {
 	return w.Writer.WriteMultiBuffer(data)
 }
 
+// oneRead puts frames in one buffer, as one TLS record brings them.
+func oneRead(frames ...buf.MultiBuffer) buf.MultiBuffer {
+	var wire []byte
+	for _, frame := range frames {
+		for _, b := range frame {
+			wire = append(wire, b.Bytes()...)
+		}
+		buf.ReleaseMulti(frame)
+	}
+	return buf.MultiBuffer{buf.FromBytes(wire)}
+}
+
 // A response the server had sent reaches its session when the connection
-// then ends cleanly. The old engine also delivered what its carrier had read
-// into the pipe before the outbound gave the connection up; this engine
-// reads the connection itself, so what it has read is delivered already and
-// what it has not is still in the socket (docs/FORK.md).
+// then ends: cleanly, with an error such as another session's failed write,
+// or given up by its owner, as at its idle timeout. The frames come one by
+// one, or together in the one read that also brings the frame the session's
+// application is slow to take (docs/FORK.md).
 func TestForkPoolDeliversWhatItsCarrierWroteBeforeEnding(t *testing.T) {
-	for name, fail := range map[string]bool{"clean end": false} {
-		t.Run(name, func(t *testing.T) {
-			pool, carriers := testPool(t, ClientStrategy{})
-			input, inputWriter := pipe.New()
-			defer inputWriter.Close()
-			reader, output := pipe.New()
-			sink := &heldWriter{Writer: output, writing: make(chan struct{}), resume: make(chan struct{})}
-			resume := sync.OnceFunc(func() { close(sink.resume) })
-			defer resume()
-			dispatchSession(t, pool, &buf.Link{Reader: input, Writer: sink})
-			c := receiveCarrier(t, carriers)
-			id := openingSessionID(t, c)
+	quietLogs(t)
+	ends := map[string]func(t *testing.T, c *testCarrier, other app){
+		"clean end": func(_ *testing.T, c *testCarrier, _ app) { common.Must(c.down.Close()) },
+		"failure": func(t *testing.T, c *testCarrier, other app) {
+			c.up.Interrupt()
+			common.Must(other.input.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("refused"))}))
+		},
+		"given up": func(_ *testing.T, c *testCarrier, _ app) { c.cancel() },
+	}
+	for how, end := range ends {
+		for reads, together := range map[string]bool{"frame by frame": false, "in one read": true} {
+			t.Run(how+"/"+reads, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					pool, carriers := testPool(t, ClientStrategy{})
+					reader, output := pipe.New()
+					sink := &heldWriter{Writer: output, writing: make(chan struct{}), resume: make(chan struct{})}
+					resume := sync.OnceFunc(func() { close(sink.resume) })
+					defer resume()
+					slow := startApp(t, pool, sink, reader)
+					c := receiveCarrier(t, carriers)
+					defer c.cancel()
+					frames := serveFrames(c)
+					id := frameUntil(t, frames, 1, SessionStatusNew, "the session").meta.SessionID
+					other := pipeApp(t, pool)
+					frameUntil(t, frames, 2, SessionStatusNew, "another session")
+					worker := pool.workers[0]
 
-			common.Must(c.down.WriteMultiBuffer(responseFrame(id, "first")))
-			select {
-			case <-sink.writing:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the first frame was not delivered")
-			}
-			common.Must(c.down.WriteMultiBuffer(responseFrame(id, "last")))
-			end := buf.New()
-			common.Must((FrameMetadata{SessionID: id, SessionStatus: SessionStatusEnd}).WriteTo(end))
-			common.Must(c.down.WriteMultiBuffer(buf.MultiBuffer{end}))
-			if fail {
-				pool.access.Lock()
-				worker := pool.workers[0]
-				pool.access.Unlock()
-				c.cancel()
-				select {
-				case <-worker.WaitClosed():
-				case <-time.After(5 * time.Second):
-					t.Fatal("the connection did not end after its context did")
-				}
-			} else {
-				common.Must(c.down.Close())
-			}
-			resume()
-
-			type read struct {
-				data []byte
-				err  error
-			}
-			done := make(chan read, 1)
-			go func() {
-				data, err := io.ReadAll(&buf.BufferedReader{Reader: reader})
-				done <- read{data, err}
-			}()
-			select {
-			case got := <-done:
-				if got.err != nil && !errors.Is(got.err, io.EOF) || string(got.data) != "firstlast" {
-					t.Fatalf("the application read %q (%v), want %q", got.data, got.err, "firstlast")
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("the session did not end after its carrier did")
-			}
-		})
+					reply := []buf.MultiBuffer{responseFrame(id, "first"), responseFrame(id, "last"), endFrame(id, false)}
+					if together {
+						reply = []buf.MultiBuffer{oneRead(reply...)}
+					}
+					for i, frame := range reply {
+						common.Must(c.down.WriteMultiBuffer(frame))
+						if i == 0 {
+							<-sink.writing
+						}
+					}
+					end(t, c, other)
+					if how != "clean end" {
+						// Only then does the application read on.
+						select {
+						case <-worker.WaitClosed():
+						case <-time.After(5 * time.Second):
+							t.Fatal("the connection was not given up while an application does not read")
+						}
+					}
+					resume()
+					if got := slow.readAll(t, "the session"); got != "firstlast" {
+						t.Fatalf("the application read %q, want %q", got, "firstlast")
+					}
+					if got := other.readAll(t, "the session without a reply"); got != "" {
+						t.Fatalf("the session without a reply read %q", got)
+					}
+				})
+			})
+		}
 	}
 }

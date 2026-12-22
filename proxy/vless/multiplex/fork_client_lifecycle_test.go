@@ -87,6 +87,7 @@ func frameUntil(t *testing.T, frames chan serverFrame, id uint16, status Session
 type app struct {
 	input      *pipe.Writer
 	output     *pipe.Reader
+	reader     buf.Reader // the reply, if output is nil
 	dispatched chan error
 }
 
@@ -117,9 +118,13 @@ func (a app) waitDispatched(t *testing.T, what string) error {
 // readAll reads the application's reply to its end, or fails after 5s.
 func (a app) readAll(t *testing.T, what string) string {
 	t.Helper()
+	reply := a.reader
+	if a.output != nil {
+		reply = a.output
+	}
 	done := make(chan []byte, 1)
 	go func() {
-		data, _ := io.ReadAll(&buf.BufferedReader{Reader: a.output})
+		data, _ := io.ReadAll(&buf.BufferedReader{Reader: reply})
 		done <- data
 	}()
 	select {
@@ -420,4 +425,40 @@ func TestForkClientClosesASessionBeforeItReportsItsFailedUpload(t *testing.T) {
 	}
 	frameUntil(t, frames, id, SessionStatusEnd, "the END while the failure is being reported")
 	a.waitDispatched(t, "while the failed upload is being reported")
+}
+
+// What stopped an upload is reported after its session has been dealt with,
+// also when a failed connection refused it: held ahead of that, the report
+// would keep the application on its upload, with its reply unread.
+func TestForkClientDropsARefusedUploadBeforeItReportsIt(t *testing.T) {
+	held, _ := holdLog(t, "failed to fetch all input")
+	pool, carriers := testPool(t, ClientStrategy{})
+	inputReader, input := pipe.New(pipe.WithSizeLimit(0))
+	reply, output := pipe.New(pipe.WithSizeLimit(0))
+	defer reply.Interrupt()
+	a := app{input: input, output: reply, dispatched: dispatchSession(t, pool, &buf.Link{Reader: inputReader, Writer: output})}
+	c := receiveCarrier(t, carriers)
+	frameUntil(t, serveFrames(c), 1, SessionStatusNew, "the session")
+	for _, frame := range []buf.MultiBuffer{responseFrame(1, "first"), responseFrame(1, "last"), endFrame(1, false)} {
+		common.Must(c.down.WriteMultiBuffer(frame))
+	}
+	c.up.Interrupt()
+	sent := make(chan error, 1)
+	go func() { sent <- errors.Join(a.upload(4), input.Close()) }()
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the application is held on its upload")
+	}
+	if got := a.readAll(t, "the session"); got != "firstlast" {
+		t.Fatalf("the application read %q, want its whole reply %q", got, "firstlast")
+	}
+	select {
+	case <-held.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refused upload was not reported")
+	}
 }

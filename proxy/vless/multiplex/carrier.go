@@ -24,6 +24,7 @@ type carrier struct {
 	client     bool
 	reuseLimit uint32 // sessions a client carrier admits in its life; 0 is no limit
 	link       buf.Link
+	downlink   *downlink // nil on a server
 	writeMutex sync.Mutex
 	control    *sync.Cond
 	ctx        context.Context
@@ -44,6 +45,9 @@ func newCarrier(parent context.Context, link buf.Link, idle time.Duration, clien
 	c.control = sync.NewCond(&c.RWMutex)
 	c.ready = make(map[uint16]*Session)
 	c.done = make(chan struct{})
+	if client {
+		c.downlink = newDownlink()
+	}
 	c.Lock()
 	checkSize, checkCount := c.active, c.count
 	c.timer = time.AfterFunc(idle, func() {
@@ -191,13 +195,24 @@ func (c *carrier) Err() error {
 	return err
 }
 
+// Close ends the carrier and its sessions at once, also while it drains.
 func (c *carrier) Close() error {
+	if c.client {
+		c.downlink.abandon()
+	}
 	c.cancel(nil)
 	return nil
 }
 
 func (c *carrier) shutdown() {
 	defer close(c.done)
+	end := (*Session).abort
+	if c.client {
+		defer c.downlink.dropTails()
+		if c.drain() {
+			end = c.handOut
+		}
+	}
 	common.Interrupt(c.link.Reader)
 	c.Lock()
 	c.timer.Stop()
@@ -207,7 +222,7 @@ func (c *carrier) shutdown() {
 	c.sessions, c.active = nil, 0
 	c.Unlock()
 	for _, s := range sessions {
-		s.abort()
+		end(s)
 	}
 	common.Interrupt(c.link.Writer)
 }
@@ -238,7 +253,7 @@ func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *bu
 		s := c.sessions[meta.SessionID]
 		c.RUnlock()
 		if s != nil {
-			s.abort()
+			c.endByPeer(s)
 		}
 	case SessionStatusKeepAlive:
 	default:
@@ -251,34 +266,48 @@ func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *bu
 }
 
 func (c *carrier) run(ctx context.Context, accept func(context.Context, *FrameMetadata, *buf.BufferedReader) error) {
-	var err error
-	defer func() {
-		c.cancel(err)
-		// A client reports what ended its reader once the cancel has
-		// started ending its sessions, so a log handler that takes its
-		// time does not hold them open (docs/FORK.md). A server reports
-		// first, as upstream does.
-		if c.client && err != nil {
-			errors.LogInfoInner(ctx, err, "failed to process multiplex frame")
-		}
-	}()
 	reader := &buf.BufferedReader{Reader: c.link.Reader}
-	defer func() { buf.ReleaseMulti(reader.Buffer) }()
-	for !c.Closed() {
+	c.endRun(ctx, reader, c.readFrames(ctx, reader, accept))
+}
+
+// readFrames reads frames until the link or the carrier ends. A client
+// carrier that has failed still reads what its sessions are owed (drain).
+func (c *carrier) readFrames(ctx context.Context, reader *buf.BufferedReader, accept func(context.Context, *FrameMetadata, *buf.BufferedReader) error) error {
+	for !c.Closed() || c.client && c.wanted() {
 		var meta FrameMetadata
-		err = meta.Unmarshal(reader, session.IsReverseMuxFromContext(ctx))
+		err := meta.Unmarshal(reader, session.IsReverseMuxFromContext(ctx))
 		if errors.Cause(err) == io.EOF {
-			err = nil // clean EOF before the next metadata prefix
-			return
+			return nil // clean EOF before the next metadata prefix
 		}
 		if err == nil {
 			err = frameReadError(c.readFrame(ctx, &meta, reader, accept))
 		}
 		if err != nil {
-			if !c.client {
-				errors.LogInfoInner(ctx, err, "failed to process multiplex frame")
-			}
-			return
+			return err
 		}
 	}
+	return nil
+}
+
+// endRun ends the carrier with the result of its reader.
+func (c *carrier) endRun(ctx context.Context, reader *buf.BufferedReader, err error) {
+	if err == errDownlinkTaken {
+		return
+	}
+	buf.ReleaseMulti(reader.Buffer)
+	report := func() {
+		if err != nil {
+			errors.LogInfoInner(ctx, err, "failed to process multiplex frame")
+		}
+	}
+	// A client reports what ended its reader once the cancel has started
+	// ending its sessions, so a log handler that takes its time does not hold
+	// them open (docs/FORK.md). A server reports first, as upstream does.
+	if c.client {
+		c.downlink.end()
+		defer report()
+	} else {
+		report()
+	}
+	c.cancel(err)
 }

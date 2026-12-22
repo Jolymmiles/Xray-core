@@ -93,28 +93,35 @@ func (s *Session) WriteMultiBuffer(raw buf.MultiBuffer) error {
 	}
 }
 
-func (s *Session) writePayload(data buf.MultiBuffer) error {
+// writePayload takes a part of a frame, of which reader still holds left
+// bytes.
+func (s *Session) writePayload(data buf.MultiBuffer, reader *buf.BufferedReader, left int32) error {
 	// The flow validates server admission for this immutable binding.
 	x := s.flow
 	if x == nil {
-		s.parent.RLock()
-		live := s.phase == outputOpen || s.phase == outputStarting
-		if live {
-			s.writingResponse.Store(true)
-		}
-		s.parent.RUnlock()
-		if !live {
-			buf.ReleaseMulti(data)
-			return io.ErrClosedPipe
-		}
-		defer s.writingResponse.Store(false)
-		return s.output.WriteMultiBuffer(data)
+		return s.parent.downlink.deliver(s, data, reader, left)
 	}
 	err := x.accept(data, s)
 	if err != nil {
 		buf.ReleaseMulti(data)
 	}
 	return err
+}
+
+// writeResponse writes a part of the reply to a client session's application.
+func (s *Session) writeResponse(data buf.MultiBuffer) error {
+	s.parent.RLock()
+	live := s.phase == outputOpen || s.phase == outputStarting
+	if live {
+		s.writingResponse.Store(true)
+	}
+	s.parent.RUnlock()
+	if !live {
+		buf.ReleaseMulti(data)
+		return io.ErrClosedPipe
+	}
+	defer s.writingResponse.Store(false)
+	return s.output.WriteMultiBuffer(data)
 }
 
 func (s *Session) Close() error {

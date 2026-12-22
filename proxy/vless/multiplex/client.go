@@ -191,10 +191,13 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 		return err
 	}
 	context.AfterFunc(worker.ctx, func() {
-		cancel()
 		p.access.Lock()
 		p.workers = slices.DeleteFunc(p.workers, func(current *ClientWorker) bool { return current == worker })
 		p.access.Unlock()
+		// The connection ends with its context: a worker whose uplink failed
+		// first reads what the server had sent (docs/FORK.md).
+		<-worker.WaitClosed()
+		cancel()
 	})
 	return nil
 }
@@ -238,23 +241,24 @@ func writeFirstPayload(s *Session) error {
 }
 
 func fetchInput(ctx context.Context, s *Session) {
-	var err error
-	var failure string
-	defer func() {
-		// The session closes before the report, which a log handler can
-		// hold (docs/FORK.md).
-		s.CloseWithError(err)
-		if err != nil {
-			errors.LogInfoInner(ctx, err, failure)
-		}
-	}()
 	errors.LogInfo(ctx, "dispatching request to ", s.target)
-	if err = writeFirstPayload(s); err != nil {
-		failure = "failed to write first payload"
-		return
-	}
-	if err = buf.Copy(s.input, s); err != nil {
+	input := &lastRead{Reader: s.input}
+	failure := "failed to write first payload"
+	err := writeFirstPayload(s)
+	if err == nil {
 		failure = "failed to fetch all input"
+		err = buf.Copy(input, s)
+	}
+	// A failed carrier refused the upload, not the application: the session
+	// stays for the reply its server had sent, and shutdown ends it.
+	refused := err != nil && !buf.IsReadError(err) && s.parent.Closed()
+	if !refused || !s.dropInput(input.err) {
+		s.CloseWithError(err)
+	}
+	// The session is dealt with before the report, which a log handler can
+	// hold (docs/FORK.md).
+	if err != nil {
+		errors.LogInfoInner(ctx, err, failure)
 	}
 }
 

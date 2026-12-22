@@ -1582,21 +1582,55 @@ guard it.
   `TestRVSDataSlotIsVisibleThroughStatsService` (`app/stats/command`).
 - A client worker (the reverse's public endpoint on the server, and the
   VLESS and VMess outbounds) ends its sessions when its connection ends and
-  delivers what it had read first; the end of an upload ends its session,
-  Mux.Cool having no half-close, and a failed upload marks its END as an
-  error after the last batch is sent. Unlike the old engine, which read its
-  carrier through a pipe the outbound filled and took that pipe over when
-  the outbound returned, the upstream engine reads the connection itself:
-  what it has read is delivered already and what it has not is still in the
-  socket. Two old guarantees do not hold on it. A connection that dies
-  under a session whose application does not read, with the reader held on
-  that session's write, is noticed only by a write or the outbound's idle
-  timeout, where the old engine noticed it while the pipe had room; the
-  siblings of such a session end when the outbound gives the connection up.
-  And there is no takeover to deliver a reply the reader had not reached.
+  delivers first what the server had sent for them; the end of an upload
+  ends its session, Mux.Cool having no half-close, and a failed upload marks
+  its END as an error after the last batch is sent. Upstream's worker ends
+  its sessions the moment a write to its connection fails or the
+  connection's context ends, and drops the frames that came in one read with
+  the one it is delivering and the replies still queued on the connection.
+  Here (`carrier.drain` in `proxy/vless/multiplex/downlink.go`) a worker
+  whose connection failed admits no session, refuses uploads and reads on,
+  until the connection ends, for at most one second and 64 KB, and the pool
+  keeps the connection's context until then. Once that context has ended, as
+  at the outbound's idle timeout, nothing more can be read of a real
+  connection, and what had been read is delivered. The frames are sorted by
+  session; if the reader is held on a write to a session whose application
+  does not read, another goroutine reads on from the middle of that frame.
+  A session with something left gets it from a goroutine of its own, after
+  the write that was under way if that was its own, and is closed after it;
+  every other session is closed. So neither the connection nor another
+  session waits for an application, which has five minutes, the default idle
+  timeout, to read its rest. An upload that the failed connection refuses
+  does not end its session, since the application ended nothing: it is read
+  on and dropped while the session lasts, as left unread it would hold an
+  application that sends before it reads and hide one that goes away. An
+  application that leaves or ends its upload ends its session at once, and
+  so does `Close`. A reverse's public endpoint closes its worker when the
+  context of the bridge's connection ends, that is when the bridge's user or
+  inbound is removed. The old engine read the connection through a pipe and so did
+  one thing more: it noticed that a connection had died while the reader was
+  held on a session's write. This engine reads the connection itself, as
+  upstream's does, and in that state notices it by a write or at the
+  outbound's idle timeout, which then ends the siblings.
   Covered by `TestForkPoolEndsSessionsWhenCarrierFails`,
   `TestForkPoolDeliversWhatItsCarrierWroteBeforeEnding`
   (`proxy/vless/multiplex/fork_carrier_failure_test.go`),
+  `TestForkClientKeepsQueuedReplyWhenUploadIsRefusedAfterCarrierFails`,
+  `TestForkClientKeepsQueuedReplyWhenFirstUploadIsCutShort`,
+  `TestForkClientDealsWithARefusedLastBatch`,
+  `TestForkClientStopsReadingARefusedInputOnceItsSessionEnded`,
+  `TestForkClientEndsAnAbandonedSessionWhileItsReplyWaits`,
+  `TestForkClientHandsOutRepliesPastASessionThatDoesNotRead`,
+  `TestForkClientDeliversTheRestOfAFrameItWasWriting`,
+  `TestForkClientSortsWhatItsFailedCarrierLeft`,
+  `TestForkClientKeepsDatagramsApartBehindASessionThatDoesNotRead`,
+  `TestForkClientDropsWhatFollowsAWriteThatFailed`,
+  `TestForkClientBoundsWhatItDoesForAFailedCarrier`,
+  `TestForkClientCloseEndsItsSessionsWhileItDrains`
+  (`proxy/vless/multiplex/fork_failed_carrier_test.go`),
+  `TestBridgeConnectionEndsAtOnceWithItsContext`
+  (`proxy/vless/reverse/bridge_end_test.go`),
+  `TestForkClientDropsARefusedUploadBeforeItReportsIt`,
   `TestForkClientKeepsTheDownlinkInOrderWhileItsCarrierLives`,
   `TestForkClientEndsSiblingsOfASessionThatDoesNotRead`,
   `TestForkClientClosesASessionWhoseOutputFailsAndGoesOn`,
@@ -1864,42 +1898,33 @@ guard it.
     `TestMuxCoolMaxReuseTimesProcess` count the TCP connections the client
     opens over TLS and REALITY to verify the budget reaches the pool.
 - Old-engine tests with no counterpart on the multiplex engine, by reason.
-  The pipe takeover and its sorting, which the engine has no pipe for:
-  `TestDialingWorkerDeliversTheRestOfAFrameItWasWriting`,
-  `TestDialingWorkerSortsWhatItsCarrierLeft`,
+  The old engine's internals, whose properties the tests of the client
+  worker above check through the new ones:
   `TestDialingWorkerSortsTheFramesItHandsNothingOutOf`,
-  `TestDialingWorkerKeepsDatagramsApartBehindASessionThatDoesNotRead`,
-  `TestDialingWorkerEndsAWaitingSessionWhenItsWriteFailsOrTheWorkerCloses`,
-  `TestDialingWorkerDropsWhatFollowsAWriteThatFailed`,
-  `TestDialingWorkerIsNotIdleWhileASessionWaitsForItsReply`,
-  `TestDialingWorkerHandsTheDownlinkOutWhileAFailedWriteIsReported`,
-  `TestDialingWorkerHandsTheDownlinkOutBeforeItReportsItsCarrier`,
-  `TestDialingWorkerReportsAFailedWriteAtItsFramesEnd`,
-  `TestDialingWorkerHandsOutTheRestBeforeItClosesTheOthers`,
   `TestDialingWorkerLeavesTheDownlinkAloneAfterItWasTaken`,
-  `TestClientWorkerLeavesASessionWhoseOutputEnded`,
   `TestTakeoverReleasesTheDownlinkAndKeepsALateReaderOut`,
   `TestTakeoverLeavesAReaderThatStoppedAlone`,
   `TestClientWorkerReleasesWhatItsReaderHeldWhenItEnds`,
-  `TestTailReportsAFailedWriteAfterItsSessionCloses` and
-  `BenchmarkClientWorkerDownlink`. Uploads refused by a closed worker, which
-  the engine does not refuse (a session's input is read by the engine and
-  ends with it): `TestDialingWorkerKeepsQueuedReplyWhenUploadIsRefusedAfterCarrierFails`,
-  `TestDialingWorkerEndsAnAbandonedSessionWhileItsReplyWaits`,
-  `TestDialingWorkerEndsASessionWhoseInputFailsOnce`,
-  `TestDialingWorkerStopsReadingAnInputOnceItsSessionEnded`,
-  `TestDialingWorkerDropsARefusedUploadBeforeItReportsIt`,
-  `TestDialingWorkerReleasesTheUploadItDrops`,
-  `TestDialingWorkerEndsASessionRefusedWhileOpenThoughItsCarrierReturnsMeanwhile`,
-  `TestDialingWorkerKeepsQueuedReplyWhenTheRefusedBatchIsTheLast`,
-  `TestDialingWorkerKeepsQueuedReplyWhenFirstUploadIsCutShort`,
-  `TestDialingWorkerEndsASessionWhoseOpeningFrameIsRefused`,
-  `TestClientWorkerEndsASessionWhoseUploadIsRefusedWhileOpen`,
+  `TestDialingWorkerIsNotIdleWhileASessionWaitsForItsReply`,
+  `TestDialingWorkerEndsAWaitingSessionWhenItsWriteFailsOrTheWorkerCloses`,
   `TestDialingWorkerEndsAnUnansweredSessionWhenCarrierFails`,
+  `TestDialingWorkerEndsASessionWhoseOpeningFrameIsRefused`,
   `TestDialingWorkerEndsASessionWhoseRefusalReturnsAfterItsCarrier`,
-  `TestDialingWorkerEndsASessionWhoseFirstPayloadIsRefusedWhileOpen`,
-  `TestDialingWorkerDropsTheRestOfACutFirstPayload` and
-  `TestClientWorkerMarksTheEndAfterAFailedFirstRead`. The old session
+  `TestClientWorkerMarksTheEndAfterAFailedFirstRead` and
+  `TestDialingWorkerHandsOutTheRestBeforeItClosesTheOthers`; there is no
+  finished worker left to close under a session that still gets its reply.
+  Reports of a failed write to a session, which the engine does not log:
+  `TestDialingWorkerHandsTheDownlinkOutWhileAFailedWriteIsReported`,
+  `TestDialingWorkerHandsTheDownlinkOutBeforeItReportsItsCarrier`,
+  `TestDialingWorkerReportsAFailedWriteAtItsFramesEnd` and
+  `TestTailReportsAFailedWriteAfterItsSessionCloses`. A write that meets the
+  end of its output, which closes the session here as any failed write does:
+  `TestClientWorkerLeavesASessionWhoseOutputEnded`. Uploads refused while
+  the connection lives, a state the engine does not have, since it writes to
+  the connection itself and a refused write is the connection's failure:
+  `TestDialingWorkerEndsASessionRefusedWhileOpenThoughItsCarrierReturnsMeanwhile`,
+  `TestClientWorkerEndsASessionWhoseUploadIsRefusedWhileOpen` and
+  `TestDialingWorkerEndsASessionWhoseFirstPayloadIsRefusedWhileOpen`. The old session
   registry, XUDP runtime and response sink, which the engine replaces with
   its carrier and flow table: the `registry_test.go`, `runtime_test.go`,
   `response_sink_shutdown_test.go` and `xudp_runtime_test.go` tests not named

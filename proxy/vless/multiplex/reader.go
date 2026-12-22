@@ -55,38 +55,53 @@ func readPacket(reader io.Reader, dest net.Destination) (buf.MultiBuffer, error)
 
 // copyFramePayload publishes stream data as it arrives and keeps packets whole.
 // A closed child discards the remainder without crossing the frame boundary.
-func copyFramePayload(reader *buf.BufferedReader, s *Session, dest net.Destination) (err error) {
-	packet := s != nil && s.target.Network == net.Network_UDP
-	var left int32
-	if !packet {
-		size, sizeErr := serial.ReadUint16(reader)
-		if sizeErr != nil {
-			return sizeErr
+func copyFramePayload(reader *buf.BufferedReader, s *Session, dest net.Destination) error {
+	if s != nil && s.target.Network == net.Network_UDP {
+		mb, err := readPacket(reader, dest)
+		if werr := publish(s, mb, reader, 0); werr == errDownlinkTaken {
+			return werr
 		}
-		left = int32(size)
+		return err
 	}
-	for packet || left > 0 {
-		var mb buf.MultiBuffer
-		if packet {
-			mb, err = readPacket(reader, dest)
-		} else {
-			mb, err = reader.ReadAtMost(left)
-			left -= mb.Len()
-			// Coalesce cached pieces without reading more from the transport.
-			for s != nil && left > 0 && reader.BufferedBytes() > 0 {
-				var part buf.MultiBuffer
-				part, err = reader.ReadAtMost(left)
-				left -= part.Len()
-				mb = append(mb, part...)
-			}
+	size, err := serial.ReadUint16(reader)
+	if err != nil {
+		return err
+	}
+	return copyStream(reader, s, int32(size))
+}
+
+// publish gives data to s and ends s if it does not take it. Without a
+// session it drops data.
+func publish(s *Session, data buf.MultiBuffer, reader *buf.BufferedReader, left int32) error {
+	if s == nil || data.IsEmpty() {
+		buf.ReleaseMulti(data)
+		return nil
+	}
+	err := s.writePayload(data, reader, left)
+	if err != nil && err != errDownlinkTaken {
+		s.Interrupt()
+	}
+	return err
+}
+
+// copyStream publishes the left bytes that reader still holds of a frame.
+func copyStream(reader *buf.BufferedReader, s *Session, left int32) error {
+	for left > 0 {
+		mb, err := reader.ReadAtMost(left)
+		left -= mb.Len()
+		// Coalesce cached pieces without reading more from the transport.
+		for s != nil && left > 0 && reader.BufferedBytes() > 0 {
+			var part buf.MultiBuffer
+			part, err = reader.ReadAtMost(left)
+			left -= part.Len()
+			mb = append(mb, part...)
 		}
-		if s == nil || mb.IsEmpty() {
-			buf.ReleaseMulti(mb)
-		} else if werr := s.writePayload(mb); werr != nil {
-			s.Interrupt()
+		if werr := publish(s, mb, reader, left); werr == errDownlinkTaken {
+			return werr
+		} else if werr != nil {
 			s = nil
 		}
-		if packet || err != nil {
+		if err != nil {
 			return err
 		}
 	}
