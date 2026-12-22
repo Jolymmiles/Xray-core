@@ -2057,7 +2057,7 @@ func (c *flowConn) armGuard(s *flowStream) {
 	}
 	if s.down.stopped {
 		if s.down.tricklesLeft() && c.downOwed(s) > 0 {
-			c.setGuard(c.guardWait())
+			c.setGuard(time.Now(), c.guardWait())
 		}
 		return
 	}
@@ -2076,12 +2076,12 @@ func (c *flowConn) armGuard(s *flowStream) {
 	// while they keep coming. One backed off after idle rounds comes back
 	// for a newly stuck download.
 	c.guardIdle = 0
-	c.setGuard(c.guardDelay())
+	c.setGuard(now, c.guardDelay())
 }
 
 // setGuard has the guard fire in wait, or when it was to if that is sooner.
-func (c *flowConn) setGuard(wait time.Duration) {
-	at := time.Now().Add(wait)
+func (c *flowConn) setGuard(now time.Time, wait time.Duration) {
+	at := now.Add(wait)
 	switch {
 	case c.guard == nil:
 		c.guard = time.AfterFunc(wait, c.fireGuard)
@@ -2393,7 +2393,7 @@ func (c *flowConn) raiseStuck(now time.Time, out []byte) []byte {
 		c.guardIdle++
 	}
 	if (again || c.parkedNeedGuard()) && c.guard != nil {
-		c.setGuard(c.guardWait())
+		c.setGuard(time.Now(), c.guardWait())
 	}
 	return out
 }
