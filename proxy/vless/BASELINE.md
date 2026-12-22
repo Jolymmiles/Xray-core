@@ -422,7 +422,7 @@ each connection's context derives from the worker's, and
 `inboundWorker.handle` closes the connection through `context.AfterFunc`.
 The worker still serves the connection inline. Host: Linux 6.18 (WSL2)
 x86_64, 16 CPUs, no frequency governor exposed, go1.27.5, idle apart from
-the benchmark. Baseline `6ca736d7`, candidate `474b8d66`.
+the benchmark. Baseline `a6a67647`, candidate `2bec34c1`.
 
 ```sh
 go test ./app/proxyman/inbound -run '^$' \
@@ -445,8 +445,8 @@ upstream's goroutine per connection on the candidate tree took 2125 ns,
 
 Process gate: `BenchmarkVLESSTCPProcessUserEmail` as in "Removed-user
 connection tracking" with `-tags integration` (the branch has no
-`http2legacy`), the candidate client (`2653a196`) against the `6ca736d7`
-and `2653a196` servers, three rounds alternating, 15 samples per cell:
+`http2legacy`), the candidate client (`027322a2`) against the `a6a67647`
+and `027322a2` servers, three rounds alternating, 15 samples per cell:
 
 | Server mode | Baseline median | Candidate median | Change |
 | --- | ---: | ---: | ---: |
@@ -489,9 +489,9 @@ datagram), 8192 (`buf.Size`) and 9000 (above it).
 
 Two more isolate fixes of the same branch on these paths:
 `BenchmarkTimeoutWrapperReaderReadMultiBuffer` (`common/buf`), the abandon
-lock a read without a deadline now takes (2bf0c9d4, 138ceffe),
+lock a read without a deadline now takes (6401a4cc, 539bbe61),
 and `BenchmarkPacketWriterWriteMultiBuffer` (`proxy/dokodemo`), the lock
-around the TPROXY reply sockets (3c949672).
+around the TPROXY reply sockets (b7528f40).
 
 Run baseline and candidate on the same idle Linux host, one package at a
 time, and compare medians with `benchstat` (main builds with
@@ -514,3 +514,73 @@ What a baseline at main `e4b6136b`, before this change, can run:
 - There freedom's `NewPacketWriter` takes no context and a `*FinalRule`: a
   baseline drops the context argument.
 - Every other benchmark above runs there unchanged.
+
+### Results, main `e4b6136b` against `f829fc78` (2026-12-22)
+
+Linux 6.18 (WSL2) x86_64, AMD Ryzen 7 5700X, 16 threads, no frequency
+governor exposed, go1.27.5, idle host. Main built with
+`GOFLAGS=-tags=http2legacy`, the candidate without tags. Each benchmark ran
+`-count=5` twice, alternating main and candidate (10 samples each), and
+`benchstat` compared the medians. A change in time or memory is listed when
+p < 0.05; "~" means no significant difference.
+
+| Benchmark | Size | Main | Candidate |
+| --- | --- | ---: | ---: |
+| `LengthPacketReader` | 64, 1200 | 60.3, 69.6 ns | +2.5%, ~ |
+| | 8192 | 147.1 ns, 64 B | -15%, 56 B |
+| | 9000 | 188.9 ns, 3 allocs, 112 B | 389.4 ns, 4 allocs, 153 B |
+| `AuthenticationReaderPacket` | 64 | 187.3 ns | +10% |
+| | 1200, 8192 | | ~ |
+| | 9000 | 599.8 ns, 8 allocs, 362 B | 787.4 ns, 8 allocs, 386 B |
+| `AuthenticationWriterPacket` | 64 | 112.4 ns | +11% |
+| | 1200, max | | ~ |
+| Trojan `PacketReader` | 64 to 8192 | | ~ |
+| | 9000 | fails | 527.5 ns, 9 allocs |
+| Trojan `PacketWriter` | 64, 1200 | 122.2, 139.1 ns | +8.4%, +4.7% |
+| | 8192 | fails | 260.4 ns |
+| Mux.Cool `ReadPacket` | 64, 1200 | 162 B | ~; 138 B |
+| | 8192 | 352.6 ns, 218 B | +4.9%, 194 B |
+| | 9000 | fails | 733.2 ns, 10 allocs |
+| Mux.Cool `EncodeBatchPacket` | 64, 1200, 8192 | 209.5, 220.2, 276.8 ns; 8 allocs, 148 B | +2.5%, +3.7%, +13%; 10 allocs, 164 B |
+| XUDP `PacketReader` | 64 to 8192 | | ~ |
+| | 9000 | fails | 568.9 ns |
+| XUDP `PacketWriter` | 64, 1200, max | | +3.1%, +2.0%, ~ |
+| freedom `PacketWriterWrite` connected | 64, 1200, 8192 | 70.8, 73.9, 184.6 ns | -13%, ~, -34% |
+| | 9000 | 139.8 ns, 4 allocs, 104 B | ~, 3 allocs, 80 B |
+| freedom unconnected | 64, 1200, 8192 | 97.7, 106.0, 205.5 ns | +18%, +23%, ~ |
+| | 9000 | 176.7 ns, 6 allocs, 156 B | +13%, 5 allocs, 132 B |
+| `UDPConnClientRead` | 64, 1200, 8192 | 160.5, 169.0, 224.3 ns | -48%, -42%, -9% |
+| | 9000+1200 | returns the 9000 cut | 213.1 ns, 4 allocs, 84 B |
+| `TimeoutWrapperReaderReadMultiBuffer` | plain, counted | 5.3, 7.1 ns | 10.9, 12.2 ns; 0 allocs |
+| dokodemo `PacketWriterWriteMultiBuffer` | target, no source | 82.8, 46.4 ns; 2, 1 allocs; 72, 48 B | 93.4, 56.9 ns; 3, 2 allocs; 80, 56 B |
+
+Reading: datagrams above `buf.Size` cost about 200 ns more, because they
+are read whole instead of cut or refused; the VLESS reader takes one more
+allocation for them, VMess 24 more bytes. The timeout wrapper's abandon
+lock costs about 5 ns a read, and the TPROXY reply sockets' lock about
+10 ns and one 8-byte allocation a reply. The Mux.Cool writer's two extra
+allocations come with upstream's engine rewrite: this benchmark, run on
+upstream `f964526e`'s code, also makes 10; its time was not compared there.
+In `UDPConnClientRead` 9000+1200 the candidate drops the 9000-byte reply
+and returns the next; debug log lines split 8 of its 10 result lines, so
+benchstat missed them, and its median is taken from all 10 by hand.
+
+Freedom's unconnected writer, which a full-cone session uses, is slower in
+every sample at 64, 1200 and 9000 bytes, by 18 to 24 ns a datagram, while
+main's samples span 2 to 5%. Its new per-datagram size check is on that
+path; no profile has attributed the cost.
+
+The 64-byte VMess reader and writer are slower in both rounds of the run,
+by 2 to 17% from round to round, so the size of that cost is not settled.
+Both paths changed: the reader reads a chunk with `buf.ReadDatagram`, and
+the writer refuses a chunk that may not fit before it takes the padding.
+
+Within the run's spread, not changes: freedom's connected writer at 64 and
+8192 bytes and `LengthPacketReader` at 8192 (main's samples span 25 to 89%
+there), and Mux.Cool `EncodeBatchPacket` at 8192, whose +13% comes from the
+first round only.
+
+Limitations: one op is one datagram through an in-memory peer, with no
+socket, syscall or cipher, so these nanosecond costs say nothing by
+themselves about a server's throughput; the process gates are the
+regression check. The host is WSL2, not the pinned native release host.
