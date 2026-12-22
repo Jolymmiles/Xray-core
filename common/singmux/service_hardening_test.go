@@ -77,7 +77,8 @@ func TestServiceReleasesAdmissionSlotAfterHandshake(t *testing.T) {
 	releaseHandlers := func() { releaseOnce.Do(func() { close(dispatcher.release) }) }
 	defer releaseHandlers()
 	service := NewService(dispatcher)
-	service.maxPendingHandshakes = 2
+	// One slot in all: the second and third stream need the first one's.
+	service.carrierPendingHandshakes = 1
 	service.streamHandshakeTimeout = time.Second
 	clientConn, serverConn := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())

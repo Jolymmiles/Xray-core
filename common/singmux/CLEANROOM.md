@@ -34,8 +34,8 @@ the rest share one pool per inbound (`ENGINE_SPEC.md`).
 
 The first-response retry path is a connection decorator with independent read,
 write, and state locks. It retains at most 2 MiB of bytes accepted before the
-response, permits one replacement stream, and serializes replacement with
-writers so replay has a stable prefix. Padding has separate read and write
+response, permits a bounded number of replacement streams (`SPEC.md`), and
+serializes replacement with writers so replay has a stable prefix. Padding has separate read and write
 state and switches each direction to the raw carrier after sixteen frames.
 
 ## Behaviour comparison (2026-12-22)

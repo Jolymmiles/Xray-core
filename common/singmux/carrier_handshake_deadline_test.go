@@ -18,7 +18,7 @@ import (
 )
 
 // linkCarrier builds a carrier the way Xray builds one around a link
-// (app/proxyman/inbound/smux_dispatcher.go, outbound/singmux_dialer.go): a
+// (common/mux/server.go, app/proxyman/outbound/singmux_dialer.go): a
 // cnc.Connection, whose SetDeadline does nothing. peer reads what the carrier
 // writes and writes what it reads.
 func linkCarrier(t *testing.T) (net.Conn, *transport.Link) {
