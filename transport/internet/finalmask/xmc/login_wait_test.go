@@ -105,9 +105,15 @@ func loginUntilSessionCheck(t *testing.T, sessions http.HandlerFunc) (client std
 // the client had sent more before it left: nobody waits for the answer, and a
 // peer needs no account to get here.
 func TestSessionCheckEndsWithTheClient(t *testing.T) {
-	for _, tc := range []struct{ name, sent string }{
-		{"silent", ""},
-		{"with data unread", "x"},
+	for _, tc := range []struct {
+		name string
+		sent []string
+	}{
+		{"silent", nil},
+		{"with data unread", []string{"x"}},
+		{"with data in many pieces", strings.Split(strings.Repeat("x", 20), "")},
+		{"with a buffer of data", []string{strings.Repeat("x", 4096)}},
+		{"with more than the login takes", []string{strings.Repeat("x", 4*readAheadLimit)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			asked := make(chan struct{}, 1)
@@ -119,12 +125,11 @@ func TestSessionCheckEndsWithTheClient(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 			})
 			<-asked
-			if _, err := io.WriteString(client, tc.sent); err != nil {
-				t.Fatal(err)
+			for _, piece := range tc.sent {
+				_, _ = io.WriteString(client, piece) // the server may have closed the connection
+				time.Sleep(time.Millisecond)
 			}
-			if err := client.Close(); err != nil {
-				t.Fatal(err)
-			}
+			_ = client.Close()
 			select {
 			case err := <-handshake:
 				if err == nil {

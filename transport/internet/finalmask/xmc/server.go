@@ -501,7 +501,7 @@ func (c *serverConn) login() error {
 		return fmt.Errorf("decrypt shared secret")
 	}
 
-	ahead := &readAhead{source: c.reader}
+	ahead := newReadAhead(c.reader)
 	c.reader = newCryptoReaderWithBlock(ahead, blockCipher, sharedSecret)
 	c.writer = newCryptoWriterWithBlock(c.writer, blockCipher, sharedSecret)
 
@@ -525,9 +525,8 @@ func (c *serverConn) login() error {
 		serverID := minecraftServerID(string(serverId), sharedSecret, c.rsaPublicKey)
 		ctx, stop := ahead.watch(c.ctx)
 		profile, err = c.verifyYggdrasilLogin(ctx, string(username), uuid, serverID)
-		stop()
-		if cause := context.Cause(ctx); cause == errClientGone {
-			return cause
+		if clientErr := stop(); clientErr != nil {
+			return clientErr
 		}
 		if err != nil {
 			reason = yggdrasilRejectReason(err)
