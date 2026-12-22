@@ -1758,8 +1758,8 @@ guard it.
   connection under the pool lock (`AddRunning` in `client.go`), as 8713d6a4
   did; `TestSessionsReserveTheirConnection` (`session_reserve_test.go`) is
   ported to the rewritten client and catches a reservation made after the
-  lock in about half its runs. `template.go` is upstream's: the delay
-  62cbb7a6 copied per storage is now a constant.
+  lock in about half its runs. The retry delay that 62cbb7a6 copied per
+  template storage is a constant now.
 - `Close` on an XDRIVE Google Drive connection ends at the latest one minute
   (`slotStallTimeout`) after the last progress of this side's own data.
   Upstream restarted that minute with every credit it wrote for the peer's
@@ -1770,6 +1770,22 @@ guard it.
   `TestSlotConnCloseDoesNotWaitForAPeerThatKeepsSending` and
   `TestSlotConnCloseDeliversItsLastDataToASlowPeer`
   (`transport/internet/xdrive/close_test.go`).
+- An XDRIVE template expands its placeholders in one pass, and `{name}` and
+  `{prefix}` are percent-encoded in a URL except for their `/`. Upstream
+  expanded the values again and put names in as they were. With `flatten` the
+  server's `Delete` takes names from a listing, so anyone who can write to the
+  storage could name an object `streams~id~{secret0}` and find the server's
+  secret in the URL of the DELETE, or add a query or a path to it. XDRIVE's own
+  names go out unchanged. A listed name with `/`, `\`, `%`, `&`, `"` or a
+  control character is not deleted: the template does not say whether its
+  listing has the escapes of a WebDAV href, of XML or of JSON, so the name
+  could mean another object. `Delete` removes the rest of the session and
+  reports the name, and the operator deletes such an object by hand. Covered
+  by `TestTemplateDeletePlacesListedNamesAsData`,
+  `TestTemplateDeleteRefusesAmbiguousListedNames`,
+  `TestTemplateKeepsTheTargetsOfItsOwnNames` and
+  `TestSubstExpandsTheTemplateOnce`
+  (`transport/internet/xdrive/template_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,
   and the fork checks the config it ends up with. A `settings.multiplex`
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool

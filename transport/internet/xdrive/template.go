@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/transport/internet"
@@ -202,15 +204,35 @@ func (s *templateStorage) baseVars() map[string]string {
 	return vars
 }
 
+// subst expands tmpl in one pass: a placeholder inside a value stays as it is.
 func subst(tmpl string, vars map[string]string) string {
 	if tmpl == "" || !strings.ContainsRune(tmpl, '{') {
 		return tmpl
 	}
-	out := tmpl
+	pairs := make([]string, 0, 2*len(vars))
 	for k, v := range vars {
-		out = strings.ReplaceAll(out, "{"+k+"}", v)
+		pairs = append(pairs, "{"+k+"}", v)
 	}
-	return out
+	return strings.NewReplacer(pairs...).Replace(tmpl)
+}
+
+// Object names are data in a URL, in its path as in its query, and only their
+// "/" separates. Other values are the config author's and can hold URL syntax.
+func substURL(tmpl string, vars map[string]string) string {
+	vars = maps.Clone(vars)
+	for _, k := range []string{"name", "prefix"} {
+		if v, ok := vars[k]; ok {
+			vars[k] = s3EscapePath(v)
+		}
+	}
+	return subst(tmpl, vars)
+}
+
+// A listing hands out names in an encoding the template does not declare: with
+// the escapes of a WebDAV href, of XML or of JSON. A name that contains such an
+// escape, or a separator that flattening removes, could address another object.
+func ambiguousName(name string) bool {
+	return strings.ContainsAny(name, `/\%&"`) || strings.ContainsFunc(name, unicode.IsControl)
 }
 
 func (s *templateStorage) storedName(name string) string {
@@ -399,7 +421,7 @@ func (s *templateStorage) do(ctx context.Context, op *opTemplate, vars map[strin
 
 	url := op.URL
 	if !op.presigned {
-		url = subst(url, vars)
+		url = substURL(url, vars)
 	}
 
 	for attempt := 0; attempt < driveMaxAttempts; attempt++ {
@@ -602,12 +624,20 @@ func (s *templateStorage) Delete(ctx context.Context, name string) error {
 	}); err != nil {
 		return err
 	}
+	var refused error
 	for _, name := range descendants {
+		if ambiguousName(name) {
+			refused = errors.New("cannot tell which object the listed name ", strconv.Quote(name), " means")
+			continue
+		}
 		if err := s.deleteStoredObject(ctx, name); err != nil {
 			return err
 		}
 	}
-	return s.deleteStoredObject(ctx, flat)
+	if err := s.deleteStoredObject(ctx, flat); err != nil {
+		return err
+	}
+	return refused
 }
 
 func (s *templateStorage) listStoredNames(ctx context.Context, prefix string, visit func(string)) error {
