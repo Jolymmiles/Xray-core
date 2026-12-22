@@ -431,12 +431,50 @@ guard it.
   a dial that was already canceled. A rejected authentication closes the
   QUIC connection with H3_GENERAL_PROTOCOL_ERROR (0x101) before it closes
   the response body and the HTTP/3 transport, as the official Hysteria
-  client (v2.13.0) closes it; upstream closes the transport first, which
-  ends the connection with code 0, after closing the unread body, which can
-  send a stream cancellation first. Covered by
+  client v2.13.0 to v2.14.0 closes it; upstream closes the transport first,
+  which ends the connection with code 0, after closing the unread body,
+  which can send a stream cancellation first. The official client v2.14.1
+  closes the body first too (apernet/hysteria#1697, to release it); the
+  fork keeps the connection's close first, which releases the body as well
+  and sends no cancellation before the protocol error. These frames are
+  inside QUIC's encryption, so only the server sees the order. Covered by
   `TestCanceledDialGetsNoConnection` and
   `TestRejectedAuthenticationClosesWithProtocolError` in
   `transport/internet/hysteria/dial_cancel_test.go`.
+- From Hysteria 2.14.1 (apernet/hysteria#1744) the string and file
+  masquerades answer CONNECT with 405 Method Not Allowed, as a web server
+  that is no forward proxy does; their 200 read as an open tunnel to a
+  prober. Upstream Xray answers 200 (`TestMasqueradeRefusesConnect`,
+  `transport/internet/hysteria/masquerade_connect_test.go`). The default
+  404 masquerade keeps its answer. The proxy masquerade answers CONNECT
+  with 502 and an empty body, whatever the site behind it would say:
+  `httputil.ReverseProxy` refuses the method before it dials, and the error
+  handler answers 502, as in Hysteria 2.14.1 and on `main`. From the same
+  release (apernet/hysteria#1746) a `brutalUp` or `brutalDown` whose bytes
+  per second exceed a uint64 is a config error; upstream Xray converts the
+  overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
+  `infra/conf/bandwidth_overflow_test.go`).
+- Packet buffers keep a UDP packet's address in their own pooled slab
+  (`buf.SetManagedUDPIPv4`, `SetManagedUDPIPv6`, `SetManagedUDPDomain`; since
+  `5e7bb42e`). Only the Hysteria UDP reader stores them, which saves an
+  allocation per packet. Upstream has no such types. A slab address is a
+  pointer into memory the next packet reuses, so code handling `b.UDP` must:
+  - compare addresses with `net.AddressEqual`, not `==`
+    (`buf.EndpointOverrideReader`/`Writer`);
+  - key maps by value, such as `netip.AddrPort`, not by `net.Destination`
+    (dokodemo's TPROXY `PacketWriter`);
+  - copy an address that outlives the packet with `net.OwnedAddress`
+    (`transport/internet/udp` dispatcher's `dest`).
+
+  `ManagedUDPIPv4` and `ManagedUDPDomain` answer only while `b.UDP` still
+  points at the slab. Keep this when syncing upstream code that touches
+  `b.UDP`. Covered by:
+  - `TestEndpointOverrideMatchesManagedAddresses` (`common/buf/override_test.go`);
+  - `TestManagedUDPAccessorsFollowReplacedDestination` (`common/buf/writer_test.go`);
+  - `TestPacketWriterReusesTargetSocketForSlabAddresses` (`proxy/dokodemo`);
+  - `TestDispatcherSourceOutlivesPacketBuffer` (`transport/internet/udp`);
+  - `TestUDPReaderPacketsFollowSniffedTargetOverride` and
+    `TestUDPWriterSendsSniffedTargetOverride` (`proxy/hysteria`).
 - The dispatcher gives an outbound link's reader a timeout
   (`buf.TimeoutWrapperReader`) only where sniffing or user uplink stats need
   one (`aa7aaf17`); upstream's `WrapLink` always does. Upstream code that
