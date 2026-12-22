@@ -69,7 +69,7 @@ func (s *Service) serveH2Mux(ctx context.Context, carrier net.Conn, owner *servi
 	server.ServeConn(carrier, &http2.ServeConnOpts{
 		Context: ctx,
 		Handler: owner.wrapH2MuxHandler(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			s.handleH2MuxStream(writer, request, carrier, brutal, presence)
+			s.handleH2MuxStream(writer, request, carrier, owner, brutal, presence)
 		})),
 	})
 	if err := ctx.Err(); err != nil {
@@ -78,18 +78,17 @@ func (s *Service) serveH2Mux(ctx context.Context, carrier net.Conn, owner *servi
 	return net.ErrClosed
 }
 
-func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Request, carrier net.Conn, brutal *serverBrutalController, presence session.PresenceScope) {
+func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Request, carrier net.Conn, owner *serviceCarrier, brutal *serverBrutalController, presence session.PresenceScope) {
 	if request.Method != http.MethodConnect {
 		http.Error(writer, "CONNECT required", http.StatusMethodNotAllowed)
 		return
 	}
 
-	handshakeSlots := s.pendingHandshakeSlots()
-	select {
-	case handshakeSlots <- struct{}{}:
-	case <-request.Context().Done():
+	if request.Context().Err() != nil {
 		return
-	default:
+	}
+	slot, admitted := s.admitStream(owner)
+	if !admitted {
 		http.Error(writer, "too many pending handshakes", http.StatusServiceUnavailable)
 		return
 	}
@@ -99,7 +98,7 @@ func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Re
 	writer.WriteHeader(http.StatusOK)
 	if err := controller.Flush(); err != nil {
 		_ = controller.SetWriteDeadline(time.Time{})
-		<-handshakeSlots
+		slot.release()
 		return
 	}
 	_ = controller.SetWriteDeadline(time.Time{})
@@ -111,7 +110,7 @@ func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Re
 		localAddr:  carrier.LocalAddr(),
 		remoteAddr: carrier.RemoteAddr(),
 	}
-	s.handleStream(request.Context(), stream, handshakeSlots, brutal, presence)
+	s.handleStream(request.Context(), stream, slot, brutal, presence)
 }
 
 type h2MuxServerStream struct {

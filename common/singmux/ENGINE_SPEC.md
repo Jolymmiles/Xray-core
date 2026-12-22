@@ -58,9 +58,19 @@ sends, in one carrier write, after the frame it is writing. Only a full backlog,
 which a peer reaches by opening streams while it stops reading the carrier,
 fails the session.
 
-The Xray server bounds active SMUX stream handlers at 512. Carrier and stream
-handshakes each have a 10-second deadline, and context cancellation closes a
-blocked carrier immediately.
+The Xray server bounds the streams that wait for their stream request, not
+the active ones. Each carrier holds at most 128 such pending handshakes. Its
+first 8 take slots of its own; the rest take slots of a pool of 512 that every
+carrier of the inbound shares, SMUX and H2MUX alike. A stream past its
+carrier's cap, or past its slots while the pool is full, is refused at once:
+an SMUX close frame, or HTTP 503 on H2MUX. The own slots keep every carrier
+admitting streams while others hold the whole pool, so one client cannot
+refuse every user's new streams; the pending handshakes of an inbound are
+bounded by 512 plus 8 per carrier. A stream returns its slot when its
+handshake ends. Active streams are bounded by outbound policy timeouts, and
+on H2MUX by the HTTP/2 limit of 250 concurrent streams per carrier. Carrier
+and stream handshakes each have a 10-second deadline, and context
+cancellation closes a blocked carrier immediately.
 
 Keepalive is configurable and disabled by the Xray SMUX integration. When
 enabled, each side sends a stream-zero keepalive at the configured interval and

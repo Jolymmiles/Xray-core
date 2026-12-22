@@ -21,7 +21,20 @@ import (
 	"github.com/xtls/xray-core/transport"
 )
 
-const defaultMaxPendingHandshakes = 512
+const (
+	// defaultMaxPendingHandshakes bounds the shared pool of an inbound: the
+	// streams that wait for their stream request beyond their carrier's
+	// reserved slots.
+	defaultMaxPendingHandshakes = 512
+	// defaultCarrierPendingHandshakes bounds the streams one carrier may keep
+	// waiting for their request, so that it cannot take the shared pool
+	// alone.
+	defaultCarrierPendingHandshakes = 128
+	// defaultCarrierReservedHandshakes is the number of pending handshakes
+	// every carrier holds outside the shared pool, so that a carrier makes
+	// progress while others hold the whole pool.
+	defaultCarrierReservedHandshakes = 8
+)
 
 type negotiatedStreamWriter struct {
 	buf.Writer
@@ -31,14 +44,16 @@ type negotiatedStreamWriter struct {
 func (w *negotiatedStreamWriter) Close() error { return w.stream.CloseWrite() }
 
 type Service struct {
-	dispatcher              routing.Dispatcher
-	presenceProvider        session.PresenceProvider
-	carrierHandshakeTimeout time.Duration
-	streamHandshakeTimeout  time.Duration
-	maxPendingHandshakes    int
-	handshakeSlotsOnce      sync.Once
-	handshakeSlots          chan struct{}
-	setBrutalOptions        func(net.Conn, uint64) error
+	dispatcher                routing.Dispatcher
+	presenceProvider          session.PresenceProvider
+	carrierHandshakeTimeout   time.Duration
+	streamHandshakeTimeout    time.Duration
+	maxPendingHandshakes      int
+	carrierPendingHandshakes  int
+	carrierReservedHandshakes int
+	handshakeSlotsOnce        sync.Once
+	handshakeSlots            chan struct{}
+	setBrutalOptions          func(net.Conn, uint64) error
 
 	lifecycleOnce sync.Once
 	lifecycleMu   sync.Mutex
@@ -59,6 +74,10 @@ type serviceCarrier struct {
 	handlerCond *sync.Cond
 	stopping    bool
 	handlers    int
+
+	admissionMu        sync.Mutex
+	pendingHandshakes  int
+	reservedHandshakes int
 }
 
 func (c *serviceCarrier) Close() error {
@@ -221,13 +240,71 @@ func (s *Service) pendingHandshakeSlots() chan struct{} {
 	return s.handshakeSlots
 }
 
+// handshakeSlot is the admission a stream holds until its stream handshake
+// ends: one of its carrier's reserved slots, or a slot of the shared pool.
+type handshakeSlot struct {
+	carrier *serviceCarrier
+	shared  chan struct{}
+}
+
+// admitStream admits a new stream of the carrier without waiting. A carrier
+// below its reserved slots is always admitted; above them it takes a slot of
+// the shared pool. A carrier at its cap, or past its reserved slots while the
+// pool is full, is refused.
+func (s *Service) admitStream(carrier *serviceCarrier) (handshakeSlot, bool) {
+	shared := s.pendingHandshakeSlots()
+	limit, reserved := s.carrierHandshakeLimits()
+	carrier.admissionMu.Lock()
+	defer carrier.admissionMu.Unlock()
+	if carrier.pendingHandshakes >= limit {
+		return handshakeSlot{}, false
+	}
+	if carrier.reservedHandshakes < reserved {
+		carrier.reservedHandshakes++
+		carrier.pendingHandshakes++
+		return handshakeSlot{carrier: carrier}, true
+	}
+	select {
+	case shared <- struct{}{}:
+		carrier.pendingHandshakes++
+		return handshakeSlot{carrier: carrier, shared: shared}, true
+	default:
+		return handshakeSlot{}, false
+	}
+}
+
+// release returns the slot. Each admitted slot is released exactly once.
+func (slot handshakeSlot) release() {
+	slot.carrier.admissionMu.Lock()
+	defer slot.carrier.admissionMu.Unlock()
+	slot.carrier.pendingHandshakes--
+	if slot.shared == nil {
+		slot.carrier.reservedHandshakes--
+		return
+	}
+	<-slot.shared
+}
+
+func (s *Service) carrierHandshakeLimits() (limit, reserved int) {
+	limit, reserved = s.carrierPendingHandshakes, s.carrierReservedHandshakes
+	if limit <= 0 {
+		limit = defaultCarrierPendingHandshakes
+	}
+	if reserved < 0 {
+		reserved = 0
+	}
+	return limit, min(reserved, limit)
+}
+
 func NewService(dispatcher routing.Dispatcher) *Service {
 	service := &Service{
-		dispatcher:              dispatcher,
-		carrierHandshakeTimeout: handshakeTimeout,
-		streamHandshakeTimeout:  handshakeTimeout,
-		maxPendingHandshakes:    defaultMaxPendingHandshakes,
-		setBrutalOptions:        SetBrutalOptions,
+		dispatcher:                dispatcher,
+		carrierHandshakeTimeout:   handshakeTimeout,
+		streamHandshakeTimeout:    handshakeTimeout,
+		maxPendingHandshakes:      defaultMaxPendingHandshakes,
+		carrierPendingHandshakes:  defaultCarrierPendingHandshakes,
+		carrierReservedHandshakes: defaultCarrierReservedHandshakes,
+		setBrutalOptions:          SetBrutalOptions,
 	}
 	if source, ok := dispatcher.(session.PresenceProviderSource); ok {
 		service.presenceProvider = source.PresenceProvider()
@@ -320,7 +397,6 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 		return err
 	}
 
-	handshakeSlots := s.pendingHandshakeSlots()
 	defer func() { _ = session.Close() }()
 	for {
 		stream, acceptErr := session.AcceptStream()
@@ -331,16 +407,6 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 			return acceptErr
 		}
 		select {
-		case handshakeSlots <- struct{}{}:
-			if !carrier.beginHandler() {
-				<-handshakeSlots
-				_ = stream.Abort()
-				continue
-			}
-			go func() {
-				defer carrier.finishHandler()
-				s.handleStream(ctx, stream, handshakeSlots, brutal, presence)
-			}()
 		case <-ctx.Done():
 			_ = stream.Close()
 			return ctx.Err()
@@ -348,15 +414,28 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 			_ = stream.Close()
 			return net.ErrClosed
 		default:
-			_ = stream.Abort()
 		}
+		slot, admitted := s.admitStream(carrier)
+		if !admitted {
+			_ = stream.Abort()
+			continue
+		}
+		if !carrier.beginHandler() {
+			slot.release()
+			_ = stream.Abort()
+			continue
+		}
+		go func() {
+			defer carrier.finishHandler()
+			s.handleStream(ctx, stream, slot, brutal, presence)
+		}()
 	}
 }
 
-func (s *Service) handleStream(ctx context.Context, stream net.Conn, handshakeSlots chan struct{}, brutal *serverBrutalController, presence session.PresenceScope) {
+func (s *Service) handleStream(ctx context.Context, stream net.Conn, slot handshakeSlot, brutal *serverBrutalController, presence session.PresenceScope) {
 	defer stream.Close()
 	flags, destination, err := s.handshakeStream(ctx, stream)
-	<-handshakeSlots
+	slot.release()
 	if err != nil {
 		return
 	}
