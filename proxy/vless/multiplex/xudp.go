@@ -294,6 +294,21 @@ func (c *carrier) responseTurn(id uint16, s *Session) (buf.MultiBuffer, bool) {
 // to order a rejection before the binding's admission.
 var startFlowDispatch = func(dispatch func()) { go dispatch() }
 
+// refuse answers a session that the worker does not open with the END of a
+// failed one: its client would keep it open, waiting for a reply. The ID is
+// free, since handleStatusNew skips a session whose ID is in use.
+func (w *ServerWorker) refuse(id uint16) {
+	w.Lock()
+	defer w.Unlock()
+	if w.Closed() {
+		return
+	}
+	w.invalidateUnknownLocked(id)
+	s := &Session{parent: w.carrier, ID: id, phase: outputDone, endFailed: true}
+	w.sessions[id] = s
+	w.queueReadyLocked(s)
+}
+
 func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
 	data, err := readPacket(reader, meta.Target)
 	if err != nil {
@@ -321,6 +336,7 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 			x.access.Unlock()
 			XUDPManager.Unlock()
 			buf.ReleaseMulti(data)
+			w.refuse(meta.SessionID)
 			errors.LogWarning(ctx, "XUDP refused a rebind of ", meta.GlobalID, " to ", meta.Target, ", the flow's target is ", x.target)
 			return nil
 		}
@@ -335,6 +351,7 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 				x.access.Unlock()
 				XUDPManager.Unlock()
 				buf.ReleaseMulti(data)
+				w.refuse(meta.SessionID)
 				errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
 				return nil
 			}

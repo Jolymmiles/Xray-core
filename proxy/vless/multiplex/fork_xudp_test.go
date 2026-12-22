@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -233,8 +235,18 @@ func TestForkXUDPIsolatesTheFlowsOfConnectionsWithoutAUser(t *testing.T) {
 		sameFlow(openOn(first, 2), firstFlow), sameFlow(openOn(second, 1), secondFlow))
 }
 
+// expectRefusal reads the next frame on link and wants the END of session id
+// with the error option, which a refused session's client waits for.
+func expectRefusal(t *testing.T, frames chan serverFrame, id uint16, what string) {
+	t.Helper()
+	end := nextFrame(t, frames, "the END of "+what).meta
+	if end.SessionID != id || end.SessionStatus != SessionStatusEnd || !end.Option.Has(OptionError) {
+		t.Fatalf("%s got %+v, want an END of session %d with the error option", what, end, id)
+	}
+}
+
 // A rebind names the flow's target: a session that names another one is
-// refused and leaves the flow with its binding.
+// refused with an END and leaves the flow with its binding.
 func TestForkXUDPRefusesARebindToAnotherTarget(t *testing.T) {
 	const id = "44444444-4444-4444-4444-444444444444"
 	globalID := newGlobalID()
@@ -246,7 +258,9 @@ func TestForkXUDPRefusesARebindToAnotherTarget(t *testing.T) {
 	waitXUDPBindings(t, globalID, "alice's flow", openOn(first, 1))
 	flow := flowOf(t, globalID, first)
 	other := net.UDPDestination(net.DomainAddress("other.example"), 53)
+	frames := serveFrames(&testCarrier{up: secondLink.Reader.(*pipe.Reader)})
 	common.Must(secondLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, other, "b")))
+	expectRefusal(t, frames, 1, "a rebind to another target")
 	// The worker reads its frames in order: once a later flow of the second
 	// connection opens, the refused rebind has been handled.
 	probe := newGlobalID()
@@ -257,4 +271,51 @@ func TestForkXUDPRefusesARebindToAnotherTarget(t *testing.T) {
 	if first.ActiveConnections() != 1 || second.ActiveConnections() != 1 {
 		t.Fatalf("after a rebind to another target: first has %d sessions, second %d; want 1 and 1 (the later flow)", first.ActiveConnections(), second.ActiveConnections())
 	}
+}
+
+// A rebind that finds the flow's binding still starting is refused with an
+// END, and that binding opens as if nothing had happened.
+func TestXUDPRebindOfAStartingBindingIsRefusedWithAnEND(t *testing.T) {
+	const id = "45454545-4545-4545-4545-454545454545"
+	start := startFlowDispatch
+	startFlowDispatch = func(dispatch func()) { dispatch() }
+	t.Cleanup(func() { startFlowDispatch = start })
+	t.Cleanup(func() { sweepXUDP(time.Now().Add(2 * time.Minute)) })
+	// The first packet of the flow, two bytes, is held as it is counted.
+	counter := &heldCounter{make(chan struct{}), make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(counter.release) })
+	defer unblock()
+	open := func(dispatch func(context.Context, net.Destination, *buf.Link) error) (*ServerWorker, *buf.Link) {
+		server, client := forkLinkPair()
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{User: vlessUser("alice", id)})
+		w := NewServerWorker(ctx, dispatch, server)
+		t.Cleanup(func() { common.Close(client.Writer); w.Close() })
+		return w, client
+	}
+	first, firstLink := open(func(ctx context.Context, dest net.Destination, link *buf.Link) error {
+		link.Reader.(*inboundFlow).SetUplinkCounter(counter)
+		return noopDispatch(ctx, dest, link)
+	})
+	second, secondLink := open(noopDispatch)
+
+	globalID := newGlobalID()
+	common.Must(firstLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "aa")))
+	select {
+	case <-counter.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flow's first packet was not taken")
+	}
+	starting := xudpBinding{carrier: first.carrier, session: 1, phase: outputStarting}
+	waitXUDPBindings(t, globalID, "the flow while it starts", starting)
+	flow := flowOf(t, globalID, first)
+
+	frames := serveFrames(&testCarrier{up: secondLink.Reader.(*pipe.Reader)})
+	common.Must(secondLink.Writer.WriteMultiBuffer(xudpOpening(7, globalID, xudpTarget, "b")))
+	expectRefusal(t, frames, 7, "a rebind of a starting binding")
+	waitXUDPBindings(t, globalID, "the flow after the refusal", sameFlow(starting, flow))
+	if second.Closed() || second.ActiveConnections() != 0 {
+		t.Fatalf("the refused rebind left its connection closed %v with %d sessions, want it open with none", second.Closed(), second.ActiveConnections())
+	}
+	unblock()
+	waitXUDPBindings(t, globalID, "the flow once it has started", sameFlow(openOn(first, 1), flow))
 }

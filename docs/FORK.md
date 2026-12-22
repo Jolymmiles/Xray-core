@@ -1517,10 +1517,15 @@ guard it.
   that (XTLS/Xray-core#7642, the fork's port) was closed. A rebind that
   names another target than the flow's is refused and leaves the flow and
   its binding alone, where upstream rebinds the flow and keeps sending to
-  its first target. Covered by `TestForkXUDPIsolatesTheFlowsOfDifferentUsers`,
+  its first target. The refused session, and one that finds the flow's
+  binding still starting, gets an END with the error option, as a session
+  whose dispatch fails does; upstream drops the second kind in silence, and
+  its client waits for a reply until its own timeout. Covered by
+  `TestForkXUDPIsolatesTheFlowsOfDifferentUsers`,
   `TestForkXUDPRebindsTheFlowOfTheSameUserThroughAnotherInbound`,
-  `TestForkXUDPIsolatesTheFlowsOfConnectionsWithoutAUser` and
-  `TestForkXUDPRefusesARebindToAnotherTarget`
+  `TestForkXUDPIsolatesTheFlowsOfConnectionsWithoutAUser`,
+  `TestForkXUDPRefusesARebindToAnotherTarget` and
+  `TestXUDPRebindOfAStartingBindingIsRefusedWithAnEND`
   (`proxy/vless/multiplex/fork_xudp_test.go`).
 - Structural presence (`testing/presence`) on the multiplex engine: the
   VLESS and VMess inbounds give the server worker the connection user's scope
