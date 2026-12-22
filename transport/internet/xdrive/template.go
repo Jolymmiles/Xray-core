@@ -712,7 +712,7 @@ func (s *templateStorage) Close() error {
 	} else {
 		s.closeTokenWorkers()
 		s.conns.Close()
-		s.client.CloseIdleConnections() // The root also uses this client for tokens.
+		s.client.Transport.(*serviceTransport).Close() // The root also uses this client for tokens.
 	}
 	return nil
 }

@@ -177,7 +177,7 @@ func (s *s3Storage) Close() error {
 		s.release()
 	} else {
 		s.conns.Close()
-		s.client.CloseIdleConnections()
+		s.client.Transport.(*serviceTransport).Close()
 	}
 	return nil
 }

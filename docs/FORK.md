@@ -1796,6 +1796,11 @@ guard it.
   `TestDriveCooldownCapsRetryAfter` and
   `TestListenerReadsABadDriveAnnouncementOnce`
   (`transport/internet/xdrive/drive_test.go`).
+- Closing an XDRIVE S3 or template storage closes the connections of its root
+  client, which serves the listener and the token requests, as Drive's does.
+  Upstream closed only the idle ones, so a request in flight kept its
+  connection. Covered by `TestStorageCloseEndsTheRootConnections`
+  (`transport/internet/xdrive/root_client_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,
   and the fork checks the config it ends up with. A `settings.multiplex`
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool
