@@ -785,8 +785,7 @@ func (b Bandwidth) Bps() (uint64, error) {
 	numStr := s[:idx]
 	unit := strings.TrimSpace(s[idx:])
 
-	val, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
+	if _, err := strconv.ParseFloat(numStr, 64); err != nil {
 		return 0, err
 	}
 
@@ -806,7 +805,21 @@ func (b Bandwidth) Bps() (uint64, error) {
 		return 0, errors.New("unsupported unit: " + unit)
 	}
 
-	return uint64(val*float64(mul)) / 8, nil
+	// The bytes per second, rounded down, computed exactly: a float rounds
+	// a rate near 2^64 bytes per second across the limit either way. A rate
+	// that does not fit a uint64 is a config error, as in Hysteria 2.14.1;
+	// converting the float gave an arbitrary value (docs/FORK.md).
+	exact, ok := new(big.Rat).SetString(numStr)
+	if !ok {
+		return 0, errors.New("invalid bandwidth: " + string(b))
+	}
+	exact.Mul(exact, new(big.Rat).SetUint64(mul))
+	exact.Quo(exact, big.NewRat(8, 1))
+	bytesPerSecond := new(big.Int).Quo(exact.Num(), exact.Denom())
+	if !bytesPerSecond.IsUint64() {
+		return 0, errors.New("bandwidth out of range: " + string(b))
+	}
+	return bytesPerSecond.Uint64(), nil
 }
 
 type Masquerade struct {

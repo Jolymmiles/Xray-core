@@ -92,8 +92,15 @@ func (s *h2ClientSession) OpenStream(ctx context.Context, accounted func()) (net
 		cancel:     cancel,
 		localAddr:  s.connection.LocalAddr(),
 		remoteAddr: s.connection.RemoteAddr(),
+
+		uploadEnded: make(chan struct{}),
 	}, nil
 }
+
+// errRequestBodyClosed ends a write whose request body the transport closed:
+// the server refused the stream, or the stream or its carrier broke. A write
+// after the client ended the upload itself fails with io.ErrClosedPipe.
+var errRequestBodyClosed = errors.New("h2mux request body closed by the transport")
 
 type h2RequestBody struct {
 	reader  *io.PipeReader
@@ -108,7 +115,15 @@ func (b *h2RequestBody) Read(payload []byte) (int, error) {
 
 func (b *h2RequestBody) Close() error {
 	b.once.Do(func() { close(b.started) })
-	return b.reader.Close()
+	return b.reader.CloseWithError(errRequestBodyClosed)
+}
+
+// h2StatusError is an H2MUX CONNECT answered with a status other than 200: the
+// server refused the stream on a carrier that works.
+type h2StatusError struct{ code int }
+
+func (e *h2StatusError) Error() string {
+	return fmt.Sprintf("h2mux CONNECT returned HTTP status %d", e.code)
 }
 
 type h2Response struct {
@@ -131,7 +146,7 @@ func (r *h2Response) prepare() error {
 			return
 		}
 		if r.response.StatusCode != http.StatusOK {
-			r.readyErr = fmt.Errorf("h2mux CONNECT returned HTTP status %d", r.response.StatusCode)
+			r.readyErr = &h2StatusError{code: r.response.StatusCode}
 			_ = r.response.Body.Close()
 			return
 		}
@@ -177,6 +192,10 @@ type h2ClientStream struct {
 	closeOnce  sync.Once
 	closeErr   error
 
+	// uploadEnded is closed once Close or the write deadline ends the upload.
+	uploadEnded chan struct{}
+	uploadOnce  sync.Once
+
 	deadlineMu      sync.Mutex
 	readTimer       *time.Timer
 	writeTimer      *time.Timer
@@ -199,6 +218,12 @@ func (s *h2ClientStream) Read(payload []byte) (int, error) {
 
 func (s *h2ClientStream) Write(payload []byte) (int, error) {
 	count, err := s.writer.Write(payload)
+	if errors.Is(err, errRequestBodyClosed) {
+		err = io.ErrClosedPipe
+		if refused := s.refusal(); refused != nil {
+			err = refused
+		}
+	}
 	s.deadlineMu.Lock()
 	expired := s.writeExpired
 	s.deadlineMu.Unlock()
@@ -208,12 +233,40 @@ func (s *h2ClientStream) Write(payload []byte) (int, error) {
 	return count, err
 }
 
+// refusal returns the status error of a stream the server answered with a
+// status other than 200. The transport closes the request body of such a
+// stream once it has read the response, so its write would look like one on a
+// broken carrier; the write waits for the response that ended the stream
+// instead, at most until its deadline or Close. A stream the client ended, or
+// answered with 200, returns nil.
+func (s *h2ClientStream) refusal() error {
+	response, ok := s.reader.(*h2Response)
+	if !ok {
+		return nil
+	}
+	select {
+	case <-response.done:
+	case <-s.uploadEnded:
+		return nil
+	}
+	var status *h2StatusError
+	if errors.As(response.prepare(), &status) {
+		return status
+	}
+	return nil
+}
+
+func (s *h2ClientStream) endUpload() {
+	s.uploadOnce.Do(func() { close(s.uploadEnded) })
+}
+
 func (s *h2ClientStream) CloseWrite() error {
 	return s.writer.Close()
 }
 
 func (s *h2ClientStream) Close() error {
 	s.closeOnce.Do(func() {
+		s.endUpload()
 		s.stopDeadlines()
 		s.cancel()
 		s.closeErr = errors.Join(s.writer.Close(), s.reader.Close())
@@ -274,8 +327,7 @@ func (s *h2ClientStream) SetWriteDeadline(deadline time.Time) error {
 		s.deadlineMu.Unlock()
 		return nil
 	}
-	s.writeExpired = true
-	_ = s.writer.CloseWithError(os.ErrDeadlineExceeded)
+	s.expireWriteLocked()
 	s.deadlineMu.Unlock()
 	return nil
 }
@@ -299,9 +351,14 @@ func (s *h2ClientStream) expireWrite(generation uint64) {
 		return
 	}
 	s.writeTimer = nil
-	s.writeExpired = true
-	_ = s.writer.CloseWithError(os.ErrDeadlineExceeded)
+	s.expireWriteLocked()
 	s.deadlineMu.Unlock()
+}
+
+func (s *h2ClientStream) expireWriteLocked() {
+	s.writeExpired = true
+	s.endUpload()
+	_ = s.writer.CloseWithError(os.ErrDeadlineExceeded)
 }
 
 func (s *h2ClientStream) stopDeadlines() {

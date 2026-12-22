@@ -14,6 +14,9 @@ import (
 const (
 	acceptBacklog = 512
 	writeBacklog  = 256
+	// pendingCloseLimit bounds the close frames that wait for a full write
+	// queue (Stream.Abort); one stream adds at most one.
+	pendingCloseLimit = 4096
 )
 
 type outboundFrame struct {
@@ -33,12 +36,19 @@ type Session struct {
 	acceptSubmitMu sync.Mutex
 
 	writeQueue chan outboundFrame
-	submitMu   sync.Mutex
-	done       chan struct{}
-	closeOnce  sync.Once
-	loops      sync.WaitGroup
-	errorMu    sync.Mutex
-	lastError  error
+	// submitMu orders submitters against fail: each holds it for reading, also
+	// while it waits for a queue slot, and fail takes it once done is closed.
+	submitMu sync.RWMutex
+
+	pendingMu     sync.Mutex
+	pendingCloses []uint32
+	pendingSignal chan struct{}
+
+	done      chan struct{}
+	closeOnce sync.Once
+	loops     sync.WaitGroup
+	errorMu   sync.Mutex
+	lastError error
 
 	receiveMu      sync.Mutex
 	receiveUsed    int
@@ -69,6 +79,7 @@ func newSession(conn io.ReadWriteCloser, config *Config, client bool) (*Session,
 		streams:        make(map[uint32]*Stream),
 		accepts:        make(chan *Stream, acceptBacklog),
 		writeQueue:     make(chan outboundFrame, writeBacklog),
+		pendingSignal:  make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		receiveChanged: make(chan struct{}, 1),
 		acceptChanged:  make(chan struct{}),
@@ -168,6 +179,9 @@ func (s *Session) AcceptStream() (*Stream, error) {
 			return nil, s.terminalError()
 		}
 		deadline, changed := s.acceptState()
+		if deadlineExpired(deadline) {
+			return nil, ErrTimeout
+		}
 		deadlineChannel, stopTimer := deadlineSignal(deadline)
 		select {
 		case stream := <-s.accepts:
@@ -264,6 +278,12 @@ func (s *Session) writeLoop() {
 				s.failQueuedWrites(err)
 				return
 			}
+		case <-s.pendingSignal:
+			if err := s.writePendingCloses(); err != nil {
+				s.fail(err)
+				s.failQueuedWrites(err)
+				return
+			}
 		case <-s.done:
 			s.failQueuedWrites(s.terminalError())
 			return
@@ -298,8 +318,8 @@ func (s *Session) trySubmitControl(command frameCommand, streamID uint32) bool {
 	encodeFrameHeader((*[frameHeaderSize]byte)(encoded), command, streamID, 0)
 	request := outboundFrame{encoded: encoded, result: make(chan error, 1)}
 
-	s.submitMu.Lock()
-	defer s.submitMu.Unlock()
+	s.submitMu.RLock()
+	defer s.submitMu.RUnlock()
 	if s.IsClosed() {
 		releaseFrameBuffer(encoded)
 		return false
@@ -313,7 +333,75 @@ func (s *Session) trySubmitControl(command frameCommand, streamID uint32) bool {
 	}
 }
 
+// queueClose records a close frame that found the write queue full; the write
+// loop sends it after the frame it is writing. It reports false once
+// pendingCloseLimit frames wait.
+func (s *Session) queueClose(streamID uint32) bool {
+	s.pendingMu.Lock()
+	if len(s.pendingCloses) >= pendingCloseLimit {
+		s.pendingMu.Unlock()
+		return false
+	}
+	s.pendingCloses = append(s.pendingCloses, streamID)
+	s.pendingMu.Unlock()
+	notify(s.pendingSignal)
+	return true
+}
+
+// writePendingCloses writes the waiting close frames in one carrier write.
+func (s *Session) writePendingCloses() error {
+	s.pendingMu.Lock()
+	pending := s.pendingCloses
+	s.pendingCloses = nil
+	s.pendingMu.Unlock()
+	if len(pending) == 0 {
+		return nil
+	}
+	encoded := make([]byte, len(pending)*frameHeaderSize)
+	for index, streamID := range pending {
+		encodeFrameHeader((*[frameHeaderSize]byte)(encoded[index*frameHeaderSize:]), frameClose, streamID, 0)
+	}
+	return s.writeFrame(encoded)
+}
+
+// submitClose writes the close frame of a stream before the deadline. A frame
+// the full write queue did not take by then goes out with scheduleClose: the
+// peer has to learn that the stream ended, or it keeps the stream until the
+// carrier ends.
+func (s *Session) submitClose(streamID uint32, deadline time.Time, result chan error) error {
+	state := func() (time.Time, <-chan struct{}, error) { return deadline, nil, nil }
+	request, err := s.enqueue(frameClose, streamID, nil, state, result)
+	if err == ErrTimeout {
+		return s.scheduleClose(streamID)
+	}
+	if err != nil {
+		return err
+	}
+	return s.awaitWrite(request, state)
+}
+
+// scheduleClose hands a close frame to the writer without waiting: it takes a
+// free queue slot, or else joins the backlog. Only a full backlog fails the
+// session.
+func (s *Session) scheduleClose(streamID uint32) error {
+	if s.IsClosed() || s.trySubmitControl(frameClose, streamID) || s.queueClose(streamID) {
+		return nil
+	}
+	s.fail(ErrControlQueueFull)
+	return ErrControlQueueFull
+}
+
 func (s *Session) submitWithStateResult(command frameCommand, streamID uint32, payload []byte, state func() (time.Time, <-chan struct{}, error), result chan error) error {
+	request, err := s.enqueue(command, streamID, payload, state, result)
+	if err != nil {
+		return err
+	}
+	return s.awaitWrite(request, state)
+}
+
+// enqueue puts one frame into the write queue. After an error the frame is
+// not queued.
+func (s *Session) enqueue(command frameCommand, streamID uint32, payload []byte, state func() (time.Time, <-chan struct{}, error), result chan error) (outboundFrame, error) {
 	// A timed-out or failed submit may return while the writer is still finishing
 	// the queued frame. Give the writer private storage so callers may immediately
 	// reuse their buffer without racing the carrier write.
@@ -325,43 +413,54 @@ func (s *Session) submitWithStateResult(command frameCommand, streamID uint32, p
 		deadline, changed, err := state()
 		if err != nil {
 			releaseFrameBuffer(encoded)
-			return err
+			return outboundFrame{}, err
+		}
+		if deadlineExpired(deadline) {
+			releaseFrameBuffer(encoded)
+			return outboundFrame{}, ErrTimeout
 		}
 		deadlineChannel, stopTimer := deadlineSignal(deadline)
-		s.submitMu.Lock()
+		s.submitMu.RLock()
 		if s.IsClosed() {
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
-			return s.terminalError()
+			return outboundFrame{}, s.terminalError()
 		}
 		select {
 		case s.writeQueue <- request:
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
-			goto queued
+			return request, nil
 		case <-deadlineChannel:
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
-			return ErrTimeout
+			return outboundFrame{}, ErrTimeout
 		case <-changed:
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 		case <-s.done:
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
-			return s.terminalError()
+			return outboundFrame{}, s.terminalError()
 		}
 	}
+}
 
-queued:
+// awaitWrite waits for the carrier write of a queued frame. After ErrTimeout,
+// and after io.ErrClosedPipe for a stream closed here, the frame may still be
+// written, and the caller retires its result channel.
+func (s *Session) awaitWrite(request outboundFrame, state func() (time.Time, <-chan struct{}, error)) error {
 	for {
 		// Once a frame is queued, its carrier write decides whether those bytes
 		// were accepted. Prefer a concurrently completed write over the terminal
 		// session error, while still letting Close unblock a stuck carrier.
-		deadline, changed, _ := state()
+		deadline, changed, err := state()
+		if err == io.ErrClosedPipe && !s.IsClosed() {
+			return err
+		}
 		deadlineChannel, stopTimer := deadlineSignal(deadline)
 		select {
 		case err := <-request.result:
@@ -438,9 +537,10 @@ func (s *Session) readLoop() {
 				continue
 			}
 			if !stream.acceptsData() {
+				// Data after the peer's close is dropped; what came before
+				// stays readable before EOF.
 				releaseReceiveBuffer(payload)
 				s.releaseReceive(length)
-				_ = stream.Abort()
 				continue
 			}
 			enqueueResult := stream.enqueueWithTimeout(payload, s.config.StreamStallTimeout)
@@ -556,7 +656,7 @@ func (s *Session) fail(err error) {
 		close(s.done)
 		_ = s.conn.Close()
 
-		// Closing done wakes submitters parked on a full queue. The mutex is a
+		// Closing done wakes submitters parked on a full queue. The lock is a
 		// barrier: after it is acquired no submitter can still transfer a frame
 		// into writeQueue, so the final drain owns every frame left there.
 		s.submitMu.Lock()
@@ -643,6 +743,13 @@ func (s *Session) acceptState() (time.Time, <-chan struct{}) {
 	s.acceptMu.Lock()
 	defer s.acceptMu.Unlock()
 	return s.acceptDeadline, s.acceptChanged
+}
+
+// deadlineExpired reports a set deadline that has passed. An operation checks
+// it before it takes buffered data or a free queue slot, as a net.Conn fails
+// once its deadline passed even when it could proceed.
+func deadlineExpired(deadline time.Time) bool {
+	return !deadline.IsZero() && !time.Now().Before(deadline)
 }
 
 func deadlineSignal(deadline time.Time) (<-chan time.Time, func()) {

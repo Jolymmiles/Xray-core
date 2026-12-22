@@ -146,6 +146,18 @@ go test -tags 'integration http2legacy' ./common/singmux -run '^TestSMUXProcessI
 go test -tags 'integration http2legacy' ./common/singmux -run '^TestH2MUXProcessInteropMatrix$' -count=1 -v
 ```
 
+The silent-stream flood gate opens streams that never send their stream
+request on authenticated VLESS carriers, 600 and 2000 on one SMUX carrier, 600
+on each of four, and 200 on each of four H2MUX carriers. A sing-box client of
+the same Xray server must then get five of five connections, the flooding
+carriers must stay open, and the server must refuse exactly the streams past
+the bounds in `ENGINE_SPEC.md`. `XRAY_E2E_BIN` runs it against another server
+version for comparison.
+
+```sh
+go test -tags 'integration http2legacy' ./common/singmux -run '^TestSilentStreamFloodProcess$' -count=1 -v
+```
+
 The separate VLESS TCP server gate keeps SMUX out of the topology and covers
 the complete TLS/REALITY and no-flow/Vision matrix against all three clients
 (12 scenarios). Sing-box is built with uTLS for REALITY. Mihomo readiness is
@@ -376,6 +388,29 @@ quiescent file descriptors versus the previous release. Under load it also
 fails if either server holds more file descriptors than the 128 concurrent
 streams, which would mean the mux is no longer sharing carriers. Other hosts
 record diagnostics only and cannot satisfy the release gate.
+
+`TestHysteriaUDPPerformanceAgainstBaseline` compares Hysteria UDP between a
+baseline and a candidate Xray server; it is a diagnostic, not part of
+`structural_presence.sh`. An identical candidate Xray Hysteria client sends
+64-byte packets through one SOCKS UDP association, at most 32 in flight, to an
+IPv4 echo, one IPv6 echo, and four and sixteen IPv6 echoes in turn. It runs
+nine alternating rounds of 200,000 packets (`XRAY_HYSTERIA_UDP_PACKETS`) after
+a full-size settling load. It reports delivered packets per second and server
+CPU time per packet, using the Linux process CPU clock, including exited threads.
+Each sample must record a positive CPU delta. The receiver counts each
+sequence once after checking its contents, relay and echo address. Losses above 1% fail the run, and with
+`XRAY_NATIVE_LINUX_RELEASE=1` so does a regression above 10%.
+`proxy/hysteria/BASELINE.md` records its results.
+
+The baseline is `7795bd6c`, the Hysteria 2.14.0 quic-go bump of PR #85;
+`XRAY_HYSTERIA_UDP_BASELINE` overrides it. The test builds it with `git
+archive`, so the commit must stay reachable: PR #85 has to be merged with a
+merge commit, or the constant moved to a commit on `main`.
+
+```sh
+go test -tags 'integration stress performance http2legacy' ./common/singmux \
+  -run '^TestHysteriaUDPPerformanceAgainstBaseline$' -count=1 -timeout 40m -v
+```
 
 `XRAY_E2E_BIN`, `SING_BOX_E2E_BIN`, and `MIHOMO_E2E_BIN` may point to existing
 binaries. `XRAY_SMUX_STRESS_CYCLES` controls reconnect cycles.
