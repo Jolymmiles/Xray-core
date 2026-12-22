@@ -112,10 +112,6 @@ func (c *retryConn) replaceLocked(failed net.Conn, cause error) (net.Conn, []byt
 		}
 		return nil, nil, errors.New("stream replay is unavailable")
 	}
-	if c.replayErr != nil {
-		cause = c.replayErr
-		c.replayErr = nil
-	}
 	replay := append([]byte(nil), c.replay...)
 	c.spendRetryLocked()
 	c.stateMu.Unlock()
@@ -125,16 +121,22 @@ func (c *retryConn) replaceLocked(failed net.Conn, cause error) (net.Conn, []byt
 	for refusedWhileOpening(err) && c.spendRetry() {
 		replacement, err = c.opener(c.ctx, err)
 	}
+	c.stateMu.Lock()
 	if err != nil {
+		// The other direction meets the closed stream next and must not try
+		// again: a failed dial is not repeated.
+		c.replayAllowed = false
+		c.replay = nil
+		c.stateMu.Unlock()
 		return nil, nil, err
 	}
-	c.stateMu.Lock()
 	if c.closed {
 		c.stateMu.Unlock()
 		_ = replacement.Close()
 		return nil, nil, net.ErrClosed
 	}
 	c.conn = replacement
+	c.replayErr = nil
 	c.stateMu.Unlock()
 	select {
 	case c.replaced <- struct{}{}:
@@ -172,6 +174,18 @@ func (c *retryConn) failReplay(replacement net.Conn, err error) {
 	_ = replacement.Close()
 }
 
+// streamError returns why the current stream ended: the error of the replay it
+// did not take, or else err. The caller holds the write permit, so no replay
+// is under way.
+func (c *retryConn) streamError(err error) error {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.replayErr != nil {
+		return c.replayErr
+	}
+	return err
+}
+
 func (c *retryConn) Write(payload []byte) (int, error) {
 	if len(payload) == 0 {
 		return 0, nil
@@ -202,6 +216,7 @@ func (c *retryConn) Write(payload []byte) (int, error) {
 		if writeErr == nil {
 			continue
 		}
+		writeErr = c.streamError(writeErr)
 		replacement, replay, retryErr := c.replaceLocked(connection, writeErr)
 		if retryErr != nil {
 			return total, writeErr
@@ -302,6 +317,7 @@ func (c *retryConn) awaitResponse(connection net.Conn) error {
 		if !ownsWrite {
 			return err
 		}
+		err = c.streamError(err)
 		replacement, replay, retryErr := c.replaceLocked(connection, err)
 		if retryErr != nil {
 			c.releaseWrite()

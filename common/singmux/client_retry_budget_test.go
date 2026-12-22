@@ -270,3 +270,54 @@ func TestRetryConnKeepsTheCauseOfAFailedReplay(t *testing.T) {
 		})
 	}
 }
+
+// A replacement that cannot be opened for another reason than a refusal, as a
+// failed carrier dial, ends the stream. The read and the write of a dispatch
+// both meet the failed stream: the second one used to dial again, for the
+// error of the client's own close, and so retired a carrier that works.
+func TestRetryConnOpensNoReplacementAfterAFailedDial(t *testing.T) {
+	dialErr := errors.New("carrier dial failed")
+	var causes []error
+	connection := newBoundedRetryConn(t.Context(), newRefusingConn(len("hello"), true), func(_ context.Context, cause error) (net.Conn, error) {
+		causes = append(causes, cause)
+		return nil, dialErr
+	}, 4)
+	defer connection.Close()
+	if _, err := connection.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.Write([]byte("world")); !errors.Is(err, io.EOF) {
+		t.Fatalf("write on the refused stream = %v, want io.EOF", err)
+	}
+	if _, err := connection.Read(make([]byte, 1)); err == nil {
+		t.Fatal("read succeeded without a stream")
+	}
+	if len(causes) != 1 || !streamRefused(causes[0]) {
+		t.Fatalf("replacements opened for %v, want one for the refusal", causes)
+	}
+}
+
+// Once the budget is spent, a refusal during the last replay is the error of
+// the dispatch, not the close with which the client ended that stream.
+func TestRetryConnReportsTheRefusalOfTheLastReplay(t *testing.T) {
+	for _, trigger := range []string{"write", "read"} {
+		t.Run(trigger, func(t *testing.T) {
+			connection := newBoundedRetryConn(t.Context(), newRefusingConn(len("hello"), false), func(context.Context, error) (net.Conn, error) {
+				return newRefusingConn(0, true), nil
+			}, 1)
+			defer connection.Close()
+			if _, err := connection.Write([]byte("hello")); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if trigger == "write" {
+				_, err = connection.Write([]byte("world"))
+			} else {
+				_, err = connection.Read(make([]byte, 1))
+			}
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("%s after the refused replay = %v, want the refusal", trigger, err)
+			}
+		})
+	}
+}
