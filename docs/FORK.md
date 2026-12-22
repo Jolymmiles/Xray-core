@@ -396,11 +396,17 @@ guard it.
   `common/http2/transport.go` when syncing XHTTP. Reader cleanup stops the
   idle timer under the connection lock. The last writer cannot restart it
   after close or extend the separate eviction timer for an unused connection
-  (`TestLastStreamDoesNotRearmClosedConn`). A request rejected before
+  (`TestLastStreamDoesNotRearmClosedConn`,
+  `TestReaderCleanupStopsIdleTimerUnderLock`). A request rejected before
   stream creation releases its reservation exactly once. When the idle
   timeout passed during the reservation, releasing the last one schedules
   an immediate idle check so the expired socket closes without waiting
-  for client shutdown (`TestIdleExpiryDuringReservation`).
+  for client shutdown (`TestIdleExpiryDuringReservation`). When the
+  connection must take no new streams (`doNotReuse` after a peer's protocol
+  error, a GOAWAY, single use), releasing the last reservation of a
+  rejected request closes it once it has no stream, as `forgetStreamID`
+  does; x/net v0.65.0 leaves it open with no idle timer
+  (`TestRejectedReservationClosesConnThatMustNotBeReused`).
 - In packet-up and stream-up an XHTTP server can poke an
   idle downlink with a Mux.Cool KeepAlive (`xhttpSettings.muxKeepAliveSecs`
   and `muxKeepAliveBytes`, off by default); stream-one is never poked. Fields
@@ -1038,12 +1044,14 @@ guard it.
   queues proxy data for the next game tick (upstream's 919d0ae8), so the
   half-close first writes the queued data, under the tick stream's write
   lock, then shuts the write side; no tick, keep-alive or answer goes out
-  after the FIN, and reading goes on; a tick that failed to write the data
-  it took makes the half-close report that error. Forwarding the half-close
-  alone sent the FIN before the last record REALITY had written
+  after the FIN, and reading goes on; a failed write of the queued data is
+  the half-close's error. A tick that failed to write the data it took is
+  not reported, as upstream's mask reports none: REALITY, the only caller,
+  discards the half-close's error. Forwarding the half-close alone sent the
+  FIN before the last record REALITY had written
   (`TestServerConnKeepsCloseWrite`, `conn_closewrite_test.go`, and
   `TestCloseWriteSendsTheQueuedDataBeforeTheFIN` and
-  `TestCloseWriteReportsAFailedTick`, `closewrite_drain_test.go`, in
+  `TestCloseWriteReportsAFailedDrain`, `closewrite_drain_test.go`, in
   `transport/internet/finalmask/xmc`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
@@ -1157,11 +1165,15 @@ guard it.
   sets none). Shadowsocks, Shadowsocks 2022, Hysteria, WireGuard and MASQUE
   take upstream's: their connections end with the context. Hysteria
   authenticates once per QUIC connection, so the fork also closes that
-  connection when its user's context ends, and refuses new TCP streams and
-  UDP sessions on it from the moment `RemoveUser` returns
-  (`transport/internet/hysteria/hub.go`; a stream reads the connection's
-  authentication under the handler's lock, `TestStreamDispatcherReadsTheAuthUnderTheLock`); upstream's left it open and served
-  every new stream (`TestRemoveUserClosesTheUsersQUICConnection`,
+  connection when its user's context ends, with application error 0x107
+  (H3_EXCESSIVE_LOAD), the code apernet/hysteria closes a kicked client
+  with (`transport/internet/hysteria/hub.go`). The CONNECTION_CLOSE frame
+  travels in encrypted 1-RTT packets: a passive observer sees no code, only
+  the client that held the user's auth does. A stream or UDP session opened
+  between the removal and that close is dispatched as upstream's are, under
+  the user's context, which is already done. Upstream's left the connection
+  open and served every new stream
+  (`TestRemoveUserClosesTheUsersQUICConnection`,
   `proxy/hysteria/remove_user_quic_test.go`). A Shadowsocks UDP session
   checks its user's context at each packet and ends at the first one after
   the removal; upstream's session context ends with the user's since
@@ -1672,15 +1684,11 @@ guard it.
   every other dialer's (see the uTLS and certificate refresh entries above),
   and `TestServiceClientDialsStartNoCertificateRefreshWorkers` keeps the
   servers it dials from the removed tests. Upstream now reserves the XMUX
-  connection under the pool lock (`AddRunning` in `client.go`), preserving
-  the behavior of 8713d6a4. The fork still carries 62cbb7a6 in
-  `transport/internet/xdrive/template.go`. `newTemplateStorage` saves
-  `driveInitialBackoff` in `templateShared` at construction and `do` starts
-  each request with that delay. Upstream uses `driveInitialBackoff` directly
-  on each request. The original fix prevented a race with tests that changed
-  the delay while a reader was still retrying. The delay is now a constant
-  in both trees. `TestTemplateBackoffIsTakenAtBuild` was dropped with the old
-  template tests and has no replacement.
+  connection under the pool lock (`AddRunning` in `client.go`), as 8713d6a4
+  did; `TestSessionsReserveTheirConnection` (`session_reserve_test.go`) is
+  ported to the rewritten client and catches a reservation made after the
+  lock in about half its runs. `template.go` is upstream's: the delay
+  62cbb7a6 copied per storage is now a constant.
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,
   and the fork checks the config it ends up with. A `settings.multiplex`
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool
@@ -1731,22 +1739,43 @@ guard it.
   `Close` fails; upstream registers it once per post and leaves pooled
   sockets open (`TestHTTP11UploadSocketsLiveWithTheClient`,
   `TestHTTP11UploadSocketDroppedByThePoolCloses`,
-  `TestHTTP11UploadAfterCloseFails`, `TestHTTP11UploadSocketClosesOnce`,
-  `TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce`). HTTP/1.1
+  `TestHTTP11UploadSocketClosesOnce`,
+  `TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce`, under `-race`
+  for its callback; the post after `Close` in the "HTTP/1.1 after Close"
+  case of `TestPostPacketReleasesAPayloadItDoesNotSend`). HTTP/1.1
   posts, explicit or after ALPN picked http/1.1, stay pipelined as
   upstream's: a post returns once its request is written and never waits for
   an earlier answer (`TestHTTP11UploadsDoNotWaitForResponses`). Upstream
-  never reads the responses; here a reader per socket takes them. A refusal
-  or a broken response, or a socket that ends with requests unanswered,
-  closes the socket and fails the next post on it
-  (`TestHTTP11UploadRejectsPreviousRefusal`,
-  `TestHTTP11UploadDropsBrokenResponses`); a socket the server closed after
-  answering everything leaves the pool and the post takes another
-  (`TestHTTP11UploadMovesOnFromASocketTheServerClosed`). A post written
-  before the client sees the server's close is lost, as pipelining allows,
-  and the next post on that socket reports it. Reading the previous response
-  before each post would close that gap but pace uploads at one post per
-  round trip. A post that fails before it builds its request releases its
+  never reads the responses, and that stalls an upload: the server writes
+  each answer before it reads the next post, so once the unread answers fill
+  the client's receive window and the server's send buffer the server stops
+  reading and no later post on the socket arrives. Measured with the real
+  client and server on loopback (`GOMAXPROCS=1`, so the pool keeps one
+  socket; default `xPaddingBytes`, about 660 bytes an answer): an `xmux`
+  without `hMaxRequestTimes` stalled after 4216 posts with 373 KB unread at
+  the client and 2.4 MB queued at the server; infra/conf's default `xmux`
+  (600 to 900 requests a client) did not stall on loopback, but a WAN path
+  with smaller buffers fits fewer answers, and that was not measured. Here a
+  drain per socket (`H1Conn`) reads and discards the answers, parses none,
+  and closes the socket once the server ends it or the read fails
+  (`TestHTTP11UploadDrainsResponses`). As upstream's, a refused or lost post
+  goes unnoticed, and a refusal of one session's post fails no other
+  session's post on the shared socket
+  (`TestHTTP11UploadRefusalDoesNotFailAnotherSession`); a socket the server
+  closed leaves the pool and the next post takes another, for answers with
+  or without a body (`TestHTTP11UploadMovesOnFromASocketTheServerClosed`,
+  POST and HEAD). Camouflage: a passive observer of the TCP flow (or of the
+  CDN's view of it) sees the client ACK the answers and keep its window open,
+  as any client that reads its responses does, where upstream's window
+  closes and the server's segments end in zero-window probes; and the client
+  closes a socket right after the server's FIN (over TLS a close_notify
+  alert, then its own FIN), instead of leaving it half-closed until its next
+  post, which the server answers with a reset, or a GC. The requests and their
+  timing are unchanged. Active probing does not apply to a client. Limits:
+  measured on loopback only; no browser-side capture was compared, so a
+  browser's reading pattern (record sizes, delayed ACKs) and whether it
+  sends close_notify before its FIN may differ.
+  A post that fails before it builds its request releases its
   payload (`TestPostPacketReleasesAPayloadItDoesNotSend`). A client's `Close` closes
   every connection of its HTTP/1.1 or HTTP/2 transport, not only those idle
   at that moment. Cancellation is asynchronous. The idle sweep can see an

@@ -12,10 +12,11 @@ import (
 // stream-up response showed strictly periodic writes that started 20 to 80 s
 // after its headers.
 func TestStreamUpPaddingWritesAtOnceAndDrawsEachInterval(t *testing.T) {
-	writes := make(chan struct{}, 16)
+	// Each write reports the intervals drawn before it: none before the first.
+	writes := make(chan int32, 16)
 	var draws atomic.Int32
 	padding := startStreamUpPadding(func() error {
-		writes <- struct{}{}
+		writes <- draws.Load()
 		return nil
 	}, func() time.Duration {
 		draws.Add(1)
@@ -24,7 +25,10 @@ func TestStreamUpPaddingWritesAtOnceAndDrawsEachInterval(t *testing.T) {
 	defer padding.Stop()
 
 	select {
-	case <-writes:
+	case drawn := <-writes:
+		if drawn != 0 {
+			t.Fatalf("the first padding write came after %d drawn intervals, want at once", drawn)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("the first padding write did not come at once")
 	}

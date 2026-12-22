@@ -1,7 +1,7 @@
 package splithttp
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"io"
@@ -21,7 +21,7 @@ import (
 )
 
 // Keep one socket across sequential posts. A real sync.Pool may discard
-// it on any Put under -race, bypassing the response check entirely.
+// it on any Put, so posts would spread over sockets.
 type singleUploadSocket struct{ socket any }
 
 func (p *singleUploadSocket) Put(socket any) { p.socket = socket }
@@ -31,149 +31,25 @@ func (p *singleUploadSocket) Get() any {
 	return socket
 }
 
-func TestHTTP11UploadRejectsPreviousRefusal(t *testing.T) {
-	for _, mode := range []string{"explicit", "auto"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			written := make(chan struct{})
-			refused := make(chan struct{}, 2)
-			closed := make(chan struct{}, 2)
-			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.ProtoMajor != 1 || r.Method != http.MethodPost {
-					t.Errorf("unexpected %s over %s", r.Method, r.Proto)
-				}
-				if _, err := io.Copy(io.Discard, r.Body); err != nil {
-					t.Error(err)
-					return
-				}
-				select {
-				case <-written: // The first post must return before its response.
-				case <-ctx.Done():
-					t.Error("first post waited for a response")
-					return
-				}
-				w.Header().Set("Content-Length", "0")
-				w.WriteHeader(http.StatusForbidden)
-				// The client may close the socket as soon as it reads the refusal.
-				_ = http.NewResponseController(w).Flush()
-				refused <- struct{}{}
-			}))
-			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-				if state == http.StateClosed {
-					closed <- struct{}{}
-				}
-			}
-			settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{Mode: "packet-up"}}
-			if mode == "auto" {
-				server.StartTLS()
-				pin := sha256.Sum256(server.Certificate().Raw)
-				settings.SecuritySettings = &xtls.Config{Fingerprint: "chrome", PinnedPeerCertSha256: [][]byte{pin[:]}}
-			} else {
-				server.Start()
-			}
-			defer server.Close()
-			defer server.CloseClientConnections()
-			dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(server.Listener.Addr().(*net.TCPAddr).Port))
-			client := createHTTPClient(ctx, dest, settings, nil).(*DefaultDialerClient)
-			defer client.Close()
-			client.uploadRawPool = new(singleUploadSocket)
-			if (client.dialUploadConn == nil) != (mode == "auto") {
-				t.Fatal("wrong upload path")
-			}
-			post := func(seq string) error {
-				payload := buf.NewWithSize(32)
-				if _, err := payload.Write([]byte("body")); err != nil {
-					t.Fatal(err)
-				}
-				err := client.PostPacket(ctx, server.URL, "session", seq, buf.MultiBuffer{payload})
-				if payload.Cap() != 0 {
-					t.Error("upload retained its payload")
-				}
-				return err
-			}
-			if err := post("0"); err != nil {
-				t.Fatal(err)
-			}
-			close(written)
-			select {
-			case <-refused:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			// The socket's reader takes the refusal and closes the socket.
-			select {
-			case <-closed:
-			case <-ctx.Done():
-				t.Fatal("refused socket stayed open")
-			}
-			if err := post("1"); err == nil || !strings.Contains(err.Error(), "403") {
-				t.Fatalf("next upload returned %v after a 403", err)
-			}
-			if len(refused) != 0 {
-				t.Fatal("sent another request after refusal")
-			}
-		})
+// newH1UploadTestClient returns a packet-up client of server whose posts
+// share one socket. In "auto" mode the TLS server's ALPN picks HTTP/1.1.
+func newH1UploadTestClient(t *testing.T, ctx context.Context, server *httptest.Server, mode string, config *Config) *DefaultDialerClient {
+	t.Helper()
+	settings := &internet.MemoryStreamConfig{ProtocolSettings: config}
+	if mode == "auto" {
+		server.StartTLS()
+		pin := sha256.Sum256(server.Certificate().Raw)
+		settings.SecuritySettings = &xtls.Config{Fingerprint: "chrome", PinnedPeerCertSha256: [][]byte{pin[:]}}
+	} else {
+		server.Start()
 	}
-}
-
-func TestHTTP11UploadDropsBrokenResponses(t *testing.T) {
-	for name, response := range map[string]string{
-		"malformed": "invalid\r\n",
-		"truncated": "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab",
-	} {
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			local, peer := net.Pipe()
-			defer local.Close()
-			defer peer.Close()
-			if err := local.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			socket := &closeSignalingConn{Conn: local, closed: make(chan struct{})}
-			client := &DefaultDialerClient{
-				ctx: ctx, cancel: cancel, client: new(http.Client), transportConfig: &Config{},
-				uploadRawPool:  new(singleUploadSocket),
-				dialUploadConn: func(context.Context) (net.Conn, error) { return socket, nil },
-			}
-			defer client.Close()
-			sent := make(chan error, 1)
-			go func() {
-				defer peer.Close()
-				r, err := http.ReadRequest(bufio.NewReader(peer))
-				if err == nil {
-					err = r.Body.Close()
-				}
-				if err == nil {
-					_, err = io.WriteString(peer, response)
-				}
-				sent <- err
-			}()
-			post := func() error {
-				return client.PostPacket(ctx, "http://example.test/", "session", "1", buf.MultiBuffer{buf.FromBytes([]byte("x"))})
-			}
-			if err := post(); err != nil {
-				t.Fatal(err)
-			}
-			if err := post(); err == nil || !strings.Contains(err.Error(), "response") {
-				t.Fatalf("expected response error, got %v", err)
-			}
-			select {
-			case err := <-sent:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			select {
-			case <-socket.closed:
-			case <-ctx.Done():
-				t.Fatal("failed response retained its socket")
-			}
-		})
+	dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(server.Listener.Addr().(*net.TCPAddr).Port))
+	client := createHTTPClient(ctx, dest, settings, nil).(*DefaultDialerClient)
+	if (client.dialUploadConn == nil) != (mode == "auto") {
+		t.Fatal("wrong upload path")
 	}
+	client.uploadRawPool = new(singleUploadSocket)
+	return client
 }
 
 // HTTP/1.1 posts are pipelined, as upstream's: a post returns once its
@@ -239,56 +115,182 @@ func TestHTTP11UploadsDoNotWaitForResponses(t *testing.T) {
 	}
 }
 
-// A server may close an upload socket after answering every request on it
-// (Connection: close): the next post moves on to a new socket.
-func TestHTTP11UploadMovesOnFromASocketTheServerClosed(t *testing.T) {
+// The client reads and discards its upload responses. A server writes each
+// answer before it reads the next post on the socket, so responses the
+// client leaves unread fill its receive window and the server's send buffer,
+// the server blocks writing one, and every later post on the socket stalls.
+func TestHTTP11UploadDrainsResponses(t *testing.T) {
+	const posts = 32
+	// 32 MiB of answers, several times what the two socket buffers hold.
+	answer := bytes.Repeat([]byte("x"), 1<<20)
+	for _, mode := range []string{"explicit", "auto"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			var handled atomic.Int32
+			all := make(chan struct{})
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					return
+				}
+				if handled.Add(1) == posts {
+					close(all)
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(answer)))
+				_, _ = w.Write(answer)
+			}))
+			defer server.Close()
+			defer server.CloseClientConnections()
+			client := newH1UploadTestClient(t, ctx, server, mode, &Config{Mode: "packet-up"})
+			defer client.Close()
+			for seq := range posts {
+				if err := client.PostPacket(ctx, server.URL, "session", strconv.Itoa(seq), buf.MultiBuffer{buf.FromBytes([]byte("x"))}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-all:
+			case <-ctx.Done():
+				t.Fatalf("the server stopped reading posts after %d of %d: the client left its responses unread", handled.Load(), posts)
+			}
+		})
+	}
+}
+
+// The client parses no upload response, so a refusal of one session's post
+// cannot fail a post of another session that shares the socket, as XMUX
+// sessions of one client do. A refused post goes unnoticed, as upstream's.
+func TestHTTP11UploadRefusalDoesNotFailAnotherSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	closed := make(chan struct{}, 2)
-	var requests atomic.Int32
+	refused := make(chan struct{}, 1)
+	accepted := make(chan string, 4)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Length", "0")
+		if strings.Contains(r.URL.Path, "sessionA") {
+			// As hub.go answers a post that races the end of its session.
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = http.NewResponseController(w).Flush()
+			refused <- struct{}{}
 			return
 		}
-		requests.Add(1)
-		w.Header().Set("Connection", "close")
-		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusOK)
+		accepted <- r.URL.Path
 	}))
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateClosed {
-			closed <- struct{}{}
+	defer server.Close()
+	client := newH1UploadTestClient(t, ctx, server, "explicit", &Config{Mode: "packet-up"})
+	defer client.Close()
+	post := func(session, seq string) error {
+		return client.PostPacket(ctx, server.URL+"/", session, seq, buf.MultiBuffer{buf.FromBytes([]byte("x"))})
+	}
+	wait := func(c <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-ctx.Done():
+			t.Fatal(what)
 		}
 	}
-	server.Start()
-	defer server.Close()
-	dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(server.Listener.Addr().(*net.TCPAddr).Port))
-	settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{Mode: "packet-up"}}
-	client := createHTTPClient(ctx, dest, settings, nil).(*DefaultDialerClient)
-	defer client.Close()
-	client.uploadRawPool = new(singleUploadSocket)
-	post := func(seq string) error {
-		return client.PostPacket(ctx, server.URL, "session", seq, buf.MultiBuffer{buf.FromBytes([]byte("x"))})
-	}
-	if err := post("0"); err != nil {
+	if err := post("sessionB", "0"); err != nil {
 		t.Fatal(err)
 	}
-	// Once the socket's reader has seen the close; a post written before
-	// that is lost, and a later post on the socket reports it.
-	socket := client.uploadRawPool.(*singleUploadSocket).socket.(*H1Conn)
-	select {
-	case <-socket.responses.done:
-	case <-ctx.Done():
-		t.Fatal("the server kept the socket")
+	if err := post("sessionA", "5"); err != nil {
+		t.Fatal(err)
 	}
-	if err := post("1"); err != nil {
-		t.Fatalf("a post after the server closed an answered socket: %v", err)
+	wait(refused, "the server did not get session A's post")
+	if err := post("sessionB", "1"); err != nil {
+		t.Fatalf("session B failed after session A's refusal: %v", err)
 	}
-	for requests.Load() < 2 {
+	for _, want := range []string{"/sessionB/0", "/sessionB/1"} {
 		select {
-		case <-closed:
+		case got := <-accepted:
+			if got != want {
+				t.Fatalf("server accepted %s, want %s", got, want)
+			}
 		case <-ctx.Done():
-			t.Fatalf("the server got %d of 2 posts", requests.Load())
+			t.Fatalf("the server did not get %s", want)
 		}
+	}
+	if client.IsClosed() {
+		t.Fatal("a refusal retired the client")
+	}
+}
+
+// A server may close an upload socket after answering every request on it
+// (an idle timeout, Connection: close). The client closes the socket when
+// its drain sees the end, and the next post moves on to a new socket. With
+// uplinkHTTPMethod HEAD the answers carry no body; nothing parses them.
+func TestHTTP11UploadMovesOnFromASocketTheServerClosed(t *testing.T) {
+	for _, method := range []string{"POST", "HEAD"} {
+		t.Run(method, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var answered atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != method {
+					t.Errorf("got %s, want %s", r.Method, method)
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				answered.Add(1)
+				w.WriteHeader(http.StatusOK) // as hub.go: no body, no explicit length
+			}))
+			defer server.Close()
+			config := &Config{Mode: "packet-up", UplinkHTTPMethod: method}
+			if method == "HEAD" {
+				config.UplinkDataPlacement = PlacementHeader
+			}
+			client := newH1UploadTestClient(t, ctx, server, "explicit", config)
+			defer client.Close()
+			sockets := make(chan *closeSignalingConn, 4)
+			dial := client.dialUploadConn
+			client.dialUploadConn = func(ctx context.Context) (net.Conn, error) {
+				conn, err := dial(ctx)
+				if err != nil {
+					return nil, err
+				}
+				socket := &closeSignalingConn{Conn: conn, closed: make(chan struct{})}
+				sockets <- socket
+				return socket, nil
+			}
+			post := func(seq int) error {
+				return client.PostPacket(ctx, server.URL+"/", "session", strconv.Itoa(seq), buf.MultiBuffer{buf.FromBytes([]byte("x"))})
+			}
+			for seq := range 3 {
+				if err := post(seq); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for answered.Load() < 3 {
+				select {
+				case <-ctx.Done():
+					t.Fatalf("the server answered %d of 3 posts", answered.Load())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			first := <-sockets
+			server.CloseClientConnections()
+			select {
+			case <-first.closed:
+			case <-ctx.Done():
+				t.Fatal("the client kept a socket the server closed")
+			}
+			if err := post(3); err != nil {
+				t.Fatalf("a post after the server closed an answered socket: %v", err)
+			}
+			for answered.Load() < 4 {
+				select {
+				case <-ctx.Done():
+					t.Fatal("the post after the close did not reach the server")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if len(sockets) != 1 {
+				t.Fatalf("%d sockets dialed after the close, want 1", len(sockets))
+			}
+			if client.IsClosed() {
+				t.Fatal("a clean close retired the client")
+			}
+		})
 	}
 }

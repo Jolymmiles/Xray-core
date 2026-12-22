@@ -179,38 +179,22 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 				runtime.AddCleanup(h1UploadConn, func(conn net.Conn) { _ = conn.Close() }, newConn)
 				uploadConn = h1UploadConn
 			} else {
+				// Fork: the socket's drain takes the responses
+				// (NewH1Conn); none is parsed here.
 				h1UploadConn = uploadConn.(*H1Conn)
-			}
-
-			// The socket's reader stops at a refused or broken response or
-			// when the socket ends; a socket that ended with every request
-			// answered leaves the pool for another.
-			if h1UploadConn.ended() {
-				h1UploadConn.stop()
-				if err := c.h1UploadFailed(h1UploadConn); err != nil {
-					return err
-				}
-				if newConnection {
-					return errors.New("XHTTP: HTTP/1.1 upload socket ended before its first post")
-				}
-				continue
 			}
 
 			_, err := h1UploadConn.Write(requestBuff.Bytes())
 			// if the write failed, we try another connection from
 			// the pool, until the write on a new connection fails.
 			// failed writes to a pooled connection are normal when
-			// the connection has been closed in the meantime.
+			// the connection has been closed in the meantime, by the
+			// server or by the socket's drain once the server ended it.
 			if err == nil {
-				h1UploadConn.written++
 				break
 			}
 			// The socket leaves the pool: release it and its registration.
-			// A refusal or broken response that ended it is the post's error.
-			h1UploadConn.stop()
-			if err := c.h1UploadFailed(h1UploadConn); err != nil {
-				return err
-			}
+			_ = h1UploadConn.Close()
 			if newConnection {
 				return err
 			}
@@ -372,18 +356,4 @@ func (c clientOwnedTLSConn) ConnectionState() gotls.ConnectionState {
 
 func (c clientOwnedTLSConn) HandshakeContext(ctx context.Context) error {
 	return c.tls.HandshakeContext(ctx)
-}
-
-// h1UploadFailed reports what ended a stopped HTTP/1.1 upload socket, if it
-// ends the upload. A broken socket also retires the client, as a failed
-// HTTP/2 round trip does.
-func (c *DefaultDialerClient) h1UploadFailed(conn *H1Conn) error {
-	failure := conn.endedError()
-	if failure == nil {
-		return nil
-	}
-	if failure.broken {
-		c.closed.Store(true)
-	}
-	return failure
 }

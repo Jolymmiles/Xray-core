@@ -959,17 +959,30 @@ func actualContentLength(req *http.Request) int64 {
 }
 
 // Fork: the idle callback can miss a reserved connection. A rejected
-// request has no stream for forgetStreamID to restart the timer on.
+// request has no stream for forgetStreamID to restart the timer on, or to
+// close a connection that must take no new streams once it is idle.
 func (cs *clientStream) releaseFailedReservation() {
 	cc := cs.cc
 	cc.mu.Lock()
-	defer cc.mu.Unlock()
 	if !cs.reservationConsumed {
 		cc.decrStreamReservationsLocked()
 	}
-	if !cc.closed && cc.streamsReserved == 0 && len(cc.streams) == 0 && cc.tooIdleLocked() {
+	if cc.closed || cc.streamsReserved != 0 || len(cc.streams) != 0 {
+		cc.mu.Unlock()
+		return
+	}
+	// As forgetStreamID closes it.
+	closeOnIdle := cc.singleUse || cc.doNotReuse || cc.t.disableKeepAlives() || cc.goAway != nil
+	if closeOnIdle {
+		cc.closed = true
+		cc.mu.Unlock()
+		cc.closeConn()
+		return
+	}
+	if cc.tooIdleLocked() {
 		cc.idleTimer.Reset(0)
 	}
+	cc.mu.Unlock()
 }
 
 func (cc *ClientConn) decrStreamReservationsLocked() {

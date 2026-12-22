@@ -12,7 +12,6 @@ import (
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -194,10 +193,8 @@ type udpSessionManager struct {
 
 	addConn        internet.ConnHandler
 	udpIdleTimeout time.Duration
-	// user is the QUIC connection's user: a removed one opens no new session.
-	user         *protocol.MemoryUser
-	physicalPeer net.Addr
-	send         func([]byte) error
+	physicalPeer   net.Addr
+	send           func([]byte) error
 }
 
 const initialUDPSessionCapacity = 16
@@ -313,7 +310,7 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
 	}
 	m.RUnlock()
 
-	if m.addConn == nil || userRemoved(m.user) {
+	if m.addConn == nil {
 		return
 	}
 

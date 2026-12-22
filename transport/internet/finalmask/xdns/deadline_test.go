@@ -65,11 +65,19 @@ func TestReadDeadlineWakesBlockedPacketRead(t *testing.T) {
 				set(time.Now().Add(time.Second))
 				expect(os.ErrDeadlineExceeded)
 				// An expired deadline takes precedence without consuming the packet.
+				// With both ready a select picks either, so only repeated reads
+				// catch a reader that lets the packet win: each would take it with
+				// even odds, and all 64 miss it 1 time in 2^64.
 				p := make([]byte, 4096)
 				copy(p, "abc")
 				ch <- packet{p: p[:3]}
-				if err := read(); err != os.ErrDeadlineExceeded {
-					t.Fatalf("expired read %v", err)
+				for i := range 64 {
+					if err := read(); err != os.ErrDeadlineExceeded {
+						t.Fatalf("expired read %d returned %v", i+1, err)
+					}
+				}
+				if len(ch) != 1 {
+					t.Fatal("an expired read consumed the queued packet")
 				}
 				set(time.Time{})
 				go func() { result <- read() }()

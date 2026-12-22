@@ -272,6 +272,12 @@ func TestXMUXDialerCloseEndsUploadsOfARetiredClient(t *testing.T) {
 // A dial that the client's close overtakes registers its socket on a
 // context already done, whose callback closes the socket at once: the
 // callback must not reach the part of the wrapper set up after it.
+//
+// Only the race detector sees a callback that reads release: the read
+// almost always comes after the assignment. Under -race such a callback
+// fails every test process, the first run of a -count included, since a
+// racing pair is reported once per process. Without -race the test pins
+// only that the socket closes once.
 func TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

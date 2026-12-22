@@ -27,6 +27,11 @@ const (
 	idleCleanupInterval       = 1 * time.Second
 )
 
+// Fork: apernet/hysteria closes a kicked client with this code
+// (closeErrCodeTrafficLimitReached in core/server/server.go); the fork
+// closes a removed user's connection with it.
+const closeErrCodeUserRemoved = 0x107 // HTTP3 ErrCodeExcessiveLoad
+
 const (
 	paddingChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	paddingLookup      = paddingChars + "ab"

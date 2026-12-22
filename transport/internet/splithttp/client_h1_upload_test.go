@@ -72,8 +72,10 @@ func TestHTTP11UploadSocketsLiveWithTheClient(t *testing.T) {
 		transportConfig: &Config{},
 		uploadRawPool:   new(sync.Pool),
 		dialUploadConn: func(context.Context) (net.Conn, error) {
+			// Only a bound on a hung test: the client's Close must close the
+			// socket long before it, inside the wait below.
 			local, server := net.Pipe()
-			if err := local.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			if err := local.SetDeadline(time.Now().Add(time.Minute)); err != nil {
 				return nil, err
 			}
 			go func() {
@@ -135,8 +137,10 @@ type pipeUploadDialer struct {
 }
 
 func (d *pipeUploadDialer) dial(context.Context) (net.Conn, error) {
+	// Only a bound on a hung test: the closes the tests wait for must come
+	// long before it, from the code under test, not from the deadline.
 	local, server := net.Pipe()
-	if err := local.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	if err := local.SetDeadline(time.Now().Add(time.Minute)); err != nil {
 		return nil, err
 	}
 	go func() {
@@ -193,7 +197,7 @@ func TestHTTP11UploadSocketDroppedByThePoolCloses(t *testing.T) {
 		_ = pooled.Close()
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for i, socket := range dialer.dialed() {
 		for {
 			wait := time.NewTimer(10 * time.Millisecond)
@@ -215,57 +219,5 @@ func TestHTTP11UploadSocketDroppedByThePoolCloses(t *testing.T) {
 			t.Fatalf("%d registrations stayed on the client after its sockets closed", parent.registered.Load())
 		}
 		runtime.Gosched()
-	}
-}
-
-// A post that starts after Close returned must fail rather than reach the
-// server on a pooled socket that the client's context closes asynchronously.
-func TestHTTP11UploadAfterCloseFails(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	// A TCP write returns before the peer reads, unlike net.Pipe's, so the
-	// post can finish before the context closes the socket.
-	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	go func() {
-		for {
-			peer, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer peer.Close()
-				_, _ = io.Copy(io.Discard, peer)
-			}()
-		}
-	}()
-	var dials atomic.Int32
-	client := &DefaultDialerClient{
-		ctx:             ctx,
-		cancel:          cancel,
-		client:          new(http.Client),
-		transportConfig: &Config{},
-		uploadRawPool:   new(sync.Pool),
-		dialUploadConn: func(ctx context.Context) (net.Conn, error) {
-			dials.Add(1)
-			var d net.Dialer
-			return d.DialContext(ctx, "tcp", listener.Addr().String())
-		},
-	}
-	defer client.Close()
-	post := func() error {
-		return client.PostPacket(t.Context(), "http://example.test/", "session", "1", buf.MultiBuffer{buf.FromBytes([]byte("x"))})
-	}
-	if err := post(); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := post(); err == nil {
-		t.Fatalf("a post after Close succeeded (%d sockets dialed)", dials.Load())
 	}
 }

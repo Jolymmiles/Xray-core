@@ -48,12 +48,6 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	if err != nil {
 		return nil, errors.New("failed to listen ", addr.Network(), " on ", address, ":", port).Base(err)
 	}
-	closeListener := true
-	defer func() {
-		if closeListener {
-			_ = listener.Close()
-		}
-	}()
 	errors.LogInfo(ctx, "listening ", addr.Network(), " on ", address, ":", port)
 
 	if streamSettings.SocketSettings != nil && streamSettings.SocketSettings.AcceptProxyProtocol {
@@ -73,6 +67,7 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	if tcpSettings.HeaderSettings != nil {
 		auth, err := internet.CreateHeader(tcpSettings.HeaderSettings)
 		if err != nil {
+			_ = listener.Close()
 			return nil, errors.New("invalid header settings.").Base(err)
 		}
 		l.authConfig = auth
@@ -83,7 +78,6 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 	}
 	l.ctx, l.cancel = context.WithCancel(ctx)
 	go l.keepAccepting()
-	closeListener = false
 	return l, nil
 }
 

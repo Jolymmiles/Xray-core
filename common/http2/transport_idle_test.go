@@ -4,6 +4,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -56,6 +58,63 @@ func TestLastStreamDoesNotRearmClosedConn(t *testing.T) {
 	}
 }
 
+// Reader cleanup stops the idle timer only once it holds cc.mu, as it sets
+// closed. A stop before the lock would let a writer's forgetStreamID that
+// takes cc.mu in between, while closed is still false, restart the timer
+// after the stop, and the closed connection would keep it.
+func TestReaderCleanupStopsIdleTimerUnderLock(t *testing.T) {
+	cs, peer := activeClientStream(t)
+	cc := cs.cc
+	cc.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			cc.mu.Unlock()
+		}
+	}()
+	// The writer's forgetStreamID, holding cc.mu before cleanup does.
+	delete(cc.streams, cs.ID)
+	cc.idleTimer.Reset(cc.idleTimeout)
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForGoroutineBlockedOnMutex(t, "(*clientConnReadLoop).cleanup")
+	if !cc.idleTimer.Stop() {
+		t.Fatal("reader cleanup stopped the idle timer before it held cc.mu")
+	}
+	cc.idleTimer.Reset(cc.idleTimeout)
+	cc.mu.Unlock()
+	locked = false
+	select {
+	case <-cc.readerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader did not finish after peer close")
+	}
+	if cc.idleTimer.Stop() {
+		t.Fatalf("reader cleanup left the %v idle timer running", cc.idleTimeout)
+	}
+}
+
+// waitForGoroutineBlockedOnMutex waits until a goroutine running fn waits
+// for a mutex.
+func waitForGoroutineBlockedOnMutex(t *testing.T, fn string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	stacks := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(stacks, true)
+		for _, g := range strings.Split(string(stacks[:n]), "\n\n") {
+			if strings.Contains(g, fn) && strings.Contains(g, "Mutex).lockSlow") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no goroutine in %s waited for a mutex", fn)
+		}
+		runtime.Gosched()
+	}
+}
+
 // The idle callback runs between the pool reserving a connection and
 // RoundTrip attempting to open a stream. Neither attempt gets a stream ID.
 func TestIdleExpiryDuringReservation(t *testing.T) {
@@ -87,4 +146,49 @@ func TestIdleExpiryDuringReservation(t *testing.T) {
 			t.Fatal("expired socket still open after the last reservation failed")
 		}
 	})
+}
+
+// A reserved request rejected because the connection may take no new
+// streams (doNotReuse after a peer's protocol error, or a GOAWAY) gets no
+// stream ID, so forgetStreamID never runs for it. Releasing the last
+// reservation closes the connection once it is idle, as forgetStreamID
+// does, instead of leaving it open with no timer.
+func TestRejectedReservationClosesConnThatMustNotBeReused(t *testing.T) {
+	for name, refuse := range map[string]func(*ClientConn){
+		"doNotReuse": (*ClientConn).SetDoNotReuse,
+		"GOAWAY": func(cc *ClientConn) {
+			cc.mu.Lock()
+			cc.goAway = &GoAwayFrame{}
+			cc.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cs, peer := activeClientStream(t)
+				defer peer.Close()
+				cc := cs.cc
+				if !cc.ReserveNewRequest() {
+					t.Fatal("could not reserve the connection")
+				}
+				refuse(cc)
+				// The connection still holds the reservation, so the last
+				// stream's end does not close it.
+				cc.forgetStreamID(cs.ID)
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.test/", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := cc.RoundTrip(req); err != errClientConnUnusable {
+					t.Fatalf("refused connection returned %v, want unusable", err)
+				}
+				<-time.After(3 * cc.idleTimeout)
+				synctest.Wait()
+				select {
+				case <-cc.readerDone:
+				default:
+					t.Fatalf("socket still open %v after the rejection: %+v", 3*cc.idleTimeout, cc.State())
+				}
+			})
+		})
+	}
 }

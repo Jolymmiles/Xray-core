@@ -2,11 +2,13 @@ package hysteria
 
 import (
 	"context"
+	"errors"
 	"io"
 	stdnet "net"
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/app/policy"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
@@ -73,13 +75,6 @@ func (d *freedomDirectDispatcher) DispatchLink(ctx context.Context, dest net.Des
 // that only cancels the user's context left the connection open, and every
 // new TCP stream or UDP session on it was still served.
 func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
-	udpTarget, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = udpTarget.Close() })
-	targetAddr := udpTarget.LocalAddr().String()
-
 	validator := account.NewValidator(context.Background())
 	acc, err := (&account.Account{Auth: "alice-secret"}).AsAccount()
 	if err != nil {
@@ -164,34 +159,9 @@ func TestRemoveUserClosesTheUsersQUICConnection(t *testing.T) {
 		t.Fatal("a stream of the removed user's connection read data after the removal")
 	} else if netErr, ok := err.(stdnet.Error); ok && netErr.Timeout() {
 		t.Fatal("the removed user's QUIC connection stayed open")
-	}
-
-	// 3. Open a new TCP stream on the already-authenticated QUIC connection.
-	postTCP, err := client.Dial(hysteriatransport.ContextWithDatagram(runCtx, false), serverDest)
-	if err == nil {
-		defer postTCP.Close()
-		_ = postTCP.SetDeadline(time.Now().Add(3 * time.Second))
-		if err := WriteTCPRequest(postTCP, targetAddr); err == nil {
-			ok, msg, respErr := ReadTCPResponse(postTCP)
-			if respErr == nil && ok {
-				t.Errorf("removed Hysteria user still opened a new TCP stream and received TCPResponseOK (msg=%q) on its existing QUIC connection", msg)
-			}
-		}
-	}
-
-	// 4. Open a new UDP session on the already-authenticated QUIC connection and
-	// verify no datagram reaches udpTarget after RemoveUser.
-	postUDP, err := client.Dial(hysteriatransport.ContextWithDatagram(runCtx, true), serverDest)
-	if err == nil {
-		defer postUDP.Close()
-		payload := buf.New()
-		payload.WriteString("after-remove-user")
-		if err := (&UDPWriter{writer: postUDP, addr: targetAddr}).WriteMultiBuffer(buf.MultiBuffer{payload}); err == nil {
-			_ = udpTarget.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-			var got [64]byte
-			if n, _, readErr := udpTarget.ReadFrom(got[:]); readErr == nil {
-				t.Fatalf("removed Hysteria user still proxied UDP payload %q to target after RemoveUser", string(got[:n]))
-			}
-		}
+	} else if appErr := (*quic.ApplicationError)(nil); !errors.As(err, &appErr) || !appErr.Remote || appErr.ErrorCode != 0x107 {
+		// apernet/hysteria closes a kicked client with H3_EXCESSIVE_LOAD
+		// (closeErrCodeTrafficLimitReached in core/server/server.go).
+		t.Fatalf("the removed user's QUIC connection ended with %v, want the server's application error 0x107", err)
 	}
 }

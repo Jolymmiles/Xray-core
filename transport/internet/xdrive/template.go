@@ -82,7 +82,6 @@ type templateShared struct {
 	tokenClient *http.Client
 	folder      string
 	secrets     []string
-	backoff     time.Duration
 
 	tokenMu     sync.Mutex
 	tokenWG     sync.WaitGroup
@@ -153,7 +152,6 @@ func newTemplateStorage(streamSettings *internet.MemoryStreamConfig, config *Con
 			tokenClient: client,
 			folder:      config.RemoteFolder,
 			secrets:     config.Secrets,
-			backoff:     driveInitialBackoff,
 		},
 		client:   client,
 		inflight: make(chan struct{}, conc),
@@ -396,7 +394,7 @@ func (s *templateStorage) invalidateToken() {
 }
 
 func (s *templateStorage) do(ctx context.Context, op *opTemplate, vars map[string]string, body []byte) (int, []byte, error) {
-	backoff := s.backoff
+	backoff := driveInitialBackoff
 	var lastErr error
 
 	url := op.URL

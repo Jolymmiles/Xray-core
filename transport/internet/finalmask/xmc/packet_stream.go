@@ -59,9 +59,6 @@ type tickStream struct {
 	// writeClosed is set under writeMu once CloseWrite shut the write side:
 	// nothing is written after the half-close.
 	writeClosed bool
-	// tickErr is the first error of a tick write, under writeMu: the data
-	// that tick took from the queue is lost, and CloseWrite reports it.
-	tickErr error
 
 	queueMu   sync.Mutex
 	queueCond *sync.Cond
@@ -130,11 +127,7 @@ func (s *tickStream) flushTick() error {
 	}
 
 	if _, err := s.writer.Write(batch.Bytes()); err != nil {
-		err = fmt.Errorf("write minecraft tick: %w", err)
-		if s.tickErr == nil {
-			s.tickErr = err
-		}
-		return err
+		return fmt.Errorf("write minecraft tick: %w", err)
 	}
 	return nil
 }
@@ -301,10 +294,8 @@ func (s *tickStream) CloseWrite(shutdown func() error) error {
 	s.closed = true
 	s.queueCond.Broadcast()
 	s.queueMu.Unlock()
-	// A tick that failed lost the data it took: the half-close reports that
-	// failure instead of success, and sends nothing of the lost data again.
-	err := s.tickErr
-	if err == nil && !s.writeClosed && len(data) > 0 {
+	var err error
+	if !s.writeClosed && len(data) > 0 {
 		var batch bytes.Buffer
 		if err = s.writeDataPackets(&batch, data); err == nil {
 			_, err = s.writer.Write(batch.Bytes())

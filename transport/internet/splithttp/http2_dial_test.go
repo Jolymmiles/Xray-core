@@ -89,6 +89,6 @@ func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 	waiting.Wait()
 
 	if dials := accepted.Load(); dials != 1 {
-		t.Fatalf("%d requests waiting on a hung TLS handshake opened %d TCP connections, want 1 (XTLS/Xray-core#6797, fixed in x/net v0.60.0)", requests, dials)
+		t.Fatalf("%d requests waiting on a hung TLS handshake opened %d TCP connections, want 1 (XTLS/Xray-core#6797: common/http2, like x/net since v0.60.0, shares one dial)", requests, dials)
 	}
 }
