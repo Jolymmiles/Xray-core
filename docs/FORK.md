@@ -410,31 +410,45 @@ guard it.
   credit loses the limit for good, even under it.
   `transport/internet/splithttp/BASELINE.md` has all three under "Limits".
   On a connection whose client returns credit in small steps the limit
-  stays when downloads get stuck: the guard fires per stream, a download
-  that returned no credit over a whole guard round is parked out of the
-  budget until its own credit comes back, and what the client holds stays
-  within the budget plus three of its stream windows however many readers
-  stop. Parked downloads are raised in turn towards where their reader
-  returns credit, downloads that ended unread keep their body in that bound
-  until the client returns its connection credit, and guard rounds that give
-  nothing back off to 5s. Covered by `h2flow_quiet_downloads_test.go`,
+  stays when downloads get stuck: the guard looks at each stream, and a
+  download that returned no credit over a whole guard round is parked out of
+  the budget until its own credit comes back. What the client holds stays
+  within the budget plus three times the larger of the budget and its stream
+  window (16 MiB for Go's 4 MiB window) however many readers stop, but for
+  what every stream may hold whatever the limit: one frame, 16 KiB, or 65535
+  bytes for a client that announces no more. Responses that end unread keep
+  theirs, so 1025 of 16 KiB nobody reads pass that bound. Parked downloads
+  are raised in turn towards where their reader returns credit, and
+  downloads that ended unread count until the client returns their
+  connection credit. Covered by `h2flow_quiet_downloads_test.go`,
   `h2flow_matrix_model_test.go` (Chromium with and without its 5s credit
-  timer, Firefox and Go readers over 21 scenarios),
+  timer, Firefox and Go readers over 21 scenarios, on a synctest clock),
   `h2flow_mixed_credit_test.go` and `h2flow_ended_bodies_test.go`.
+  The guard sends a PING only when its ACK has credit to carry. Rounds that
+  count silence and park send nothing and back off to 5s, and a download the
+  server has window left on does not bring the guard back: a reader that
+  paces its download, or an idle stream, draws no PING, and one that stopped
+  for good draws 8 at most. Keep it so: a PING per round beats beside every
+  slow download, for an observer of a REALITY connection to see. Covered by
+  `h2flow_guard_pings_test.go`.
   A client that credits as it reads (four stream credits in a row under
-  64 KiB, each within 1s of the last, and none of 256 KiB or more, as
-  Go's x/net) holds what it holds unread: it gets no reserve, raises or
-  trickles for stopped downloads, and holds three budgets at most a
+  64 KiB, each within 4s of the last, and none of 256 KiB or more, as
+  Go's x/net) holds what it holds unread: its downloads get no raise from
+  the guard, before they stop or after, and it holds three budgets at most a
   connection (or the budget and one of its stream windows up to 6 MiB,
-  Chromium's, where that is more). Readers keep the whole budget while stopped downloads hold up to
-  two, less from two to three, a frame at three. Only a download that
-  made such a run itself is stopped without raises, and it still gets a
-  frame in its trickle rounds: credits are told by when they arrive, and
-  Chromium's 5s timer credits delivered together after a stall look like
-  a run, while its timer credits again only at a read. A credit of
-  256 KiB or more brings the stopped downloads back to the guard. Covered
-  by `h2flow_small_step_test.go` and the batched-timer cases in
+  Chromium's, where that is more). Readers keep the whole budget while
+  stopped downloads hold up to two, less from two to three, a frame at
+  three. Only a download that made such a run itself is taken for one, and
+  once stopped it still gets a frame now and then from 5s on, with a limit
+  or without: credits are told by when they arrive, and Chromium's 5s timer
+  credits delivered together after a stall look like a run, while its timer
+  credits again only at a read. A credit of 256 KiB or more brings the
+  stopped downloads back to the guard. Covered by
+  `h2flow_small_step_test.go` and the batched-timer cases in
   `h2flow_matrix_model_test.go`.
+  A stream's WINDOW_UPDATE past what the stream was sent raises its window
+  and is no credit: Firefox gives each stream 12 MiB that way as it opens
+  it. Its downloads are governed as Chromium's are (`splitCredit`).
   `transport/internet/splithttp/BASELINE.md` holds its benchmarks and gates.
   Covered by the `h2flow*_test.go` tests and
   `common/singmux/xhttp_flow_verify_integration_test.go`.
