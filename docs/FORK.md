@@ -1786,6 +1786,16 @@ guard it.
   `TestTemplateKeepsTheTargetsOfItsOwnNames` and
   `TestSubstExpandsTheTemplateOnce`
   (`transport/internet/xdrive/template_test.go`).
+- XDRIVE follows a `Retry-After` of Google Drive for at most 8 s
+  (`driveMaxBackoff`), as it does for S3. Every session of a storage profile
+  shares that cooldown, and upstream took any value, so one answer could stop
+  them all until the restart; the cooldown that XDRIVE doubles by itself still
+  goes up to 30 s. A Drive announcement that is not Base64, describes no slot
+  ring or exceeds 1 MiB is reported once and then left alone, where upstream
+  downloaded it again at every poll until the session TTL. Covered by
+  `TestDriveCooldownCapsRetryAfter` and
+  `TestListenerReadsABadDriveAnnouncementOnce`
+  (`transport/internet/xdrive/drive_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,
   and the fork checks the config it ends up with. A `settings.multiplex`
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool

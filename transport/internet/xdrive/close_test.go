@@ -4,124 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"io"
-	"net/http"
-	"path"
-	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/xtls/xray-core/common/log"
 )
-
-// logs keeps the log of a test: the default logger starts a goroutine that a
-// synctest bubble would wait for.
-type logs struct {
-	mu       sync.Mutex
-	messages []string
-}
-
-func (l *logs) Handle(m log.Message) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.messages = append(l.messages, m.String())
-}
-
-func (l *logs) containing(text string) (found []string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, m := range l.messages {
-		if strings.Contains(m, text) {
-			found = append(found, m)
-		}
-	}
-	return found
-}
-
-func captureLogs(t *testing.T) *logs {
-	l := new(logs)
-	log.RegisterHandler(l)
-	t.Cleanup(func() { log.RegisterHandler(log.NewLogger(log.CreateStdoutLogWriter())) })
-	return l
-}
-
-// fakeDrive keeps the descriptions of Drive files in memory and counts the
-// media downloads.
-type fakeDrive struct {
-	mu        sync.Mutex
-	files     map[string]string // file ID -> description
-	media     map[string]string // file ID -> body
-	downloads int
-}
-
-func (d *fakeDrive) set(id, description string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.files[id] = description
-}
-
-func (d *fakeDrive) get(id string) string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.files[id]
-}
-
-func (d *fakeDrive) RoundTrip(r *http.Request) (*http.Response, error) {
-	status, reply := http.StatusOK, driveFile{ID: path.Base(r.URL.Path)}
-	answer := func(status int, body string) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: status, Request: r, Header: http.Header{"Date": {time.Now().UTC().Format(http.TimeFormat)}},
-			Body: io.NopCloser(strings.NewReader(body)),
-		}, nil
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	switch {
-	case r.Method == http.MethodPost || r.Method == http.MethodPatch:
-		var file driveFile
-		if err := json.NewDecoder(r.Body).Decode(&file); err != nil {
-			return nil, err
-		}
-		if r.Method == http.MethodPost {
-			reply.ID = file.ID
-		}
-		d.files[reply.ID] = file.Description
-	case r.URL.Query().Get("alt") == "media":
-		d.downloads++
-		return answer(http.StatusOK, d.media[reply.ID])
-	default:
-		var ok bool
-		if reply.Description, ok = d.files[reply.ID]; !ok {
-			status = http.StatusNotFound
-		}
-	}
-	body, err := json.Marshal(reply)
-	if err != nil {
-		return nil, err
-	}
-	return answer(status, string(body))
-}
-
-func (d *fakeDrive) storage(t *testing.T) *driveStorage {
-	s, err := newDriveStorage(nil, &Config{RemoteFolder: "folder", Secrets: []string{"id", "secret", "refresh"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.oauth.Store(&driveToken{AccessToken: "token", expires: time.Now().Add(24 * time.Hour)})
-	for i := range s.clients {
-		s.clients[i] = &http.Client{Transport: d}
-	}
-	return s
-}
 
 // slotPair opens a connection whose peer the test plays through the files.
 func (d *fakeDrive) slotPair(t *testing.T) *Conn {
-	s := &driveStorage{driveShared: d.storage(t).driveShared, child: true}
-	for i := range s.clients {
-		s.clients[i] = &http.Client{Transport: d}
-	}
+	s := d.storage(t).session().(*driveStorage)
 	p := paramsForStorage(&Config{}, s)
 	write := slotTable{Slots: []string{"w0", "w1"}, Watermark: "w", name: "streams/s/s2c"}
 	read := slotTable{Slots: []string{"r0", "r1"}, Watermark: "r", name: "streams/s/c2s"}

@@ -285,7 +285,7 @@ func (s *driveStorage) delayRequests(h http.Header) {
 		s.coolDelay = min(30*time.Second, max(2*time.Second, 2*s.coolDelay))
 		delay = jitter(s.coolDelay)
 	}
-	s.coolUntil = now.Add(max(delay, retry))
+	s.coolUntil = now.Add(max(delay, min(retry, driveMaxBackoff))) // Every session of the profile waits for it.
 	if s.nextRequest.Before(s.coolUntil) {
 		s.nextRequest = s.coolUntil
 	}
@@ -902,19 +902,26 @@ func (s *driveStorage) List(ctx context.Context, dir string) ([]Entry, error) {
 	return slices.Collect(maps.Values(entries)), err
 }
 
+// A refusedPayload tells the listener not to read this announcement again.
 func (s *driveStorage) readRing(ctx context.Context, session string, e Entry) (*ring, error) {
 	data, err := base64.StdEncoding.DecodeString(e.driveDescription)
 	if e.driveDescription == "" {
 		data, err = s.getMedia(ctx, e.driveID, driveMaxAnnounce)
 	} else if err != nil {
-		return nil, nil
+		return nil, refusedPayload{errors.New("the announcement is not Base64").Base(err)}
+	}
+	if err == errDriveSize {
+		return nil, refusedPayload{err}
 	}
 	if err != nil {
 		return nil, err
 	}
 	r := decodeRing(data, session, &s.unchecked)
+	if r == nil {
+		return nil, refusedPayload{errors.New("the announcement describes no slot ring")}
+	}
 	s.boundFolder = s.folder
-	if r != nil && (s.folder == "root" || s.folder == "appDataFolder") { // First-use scope checks need the canonical ID.
+	if s.folder == "root" || s.folder == "appDataFolder" { // First-use scope checks need the canonical ID.
 		if s.space == "appDataFolder" && e.driveParentID != "" {
 			s.boundFolder = e.driveParentID
 		} else {
