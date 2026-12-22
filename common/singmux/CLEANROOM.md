@@ -28,14 +28,29 @@ Each carrier hosts either the in-tree MPL SMUX engine or an independently
 implemented HTTP/2 session adapter. Logical connections are adapted directly
 between Xray multi-buffer links and mux streams. UDP uses explicit
 packet reader and writer adapters that preserve a destination on every
-datagram. Server admission is controlled before a stream handler starts, so
-pending handshakes are bounded by the configured handler limit.
+datagram. Server admission is controlled before a stream handler starts:
+each carrier has a cap on its pending handshakes and slots of its own, and
+the rest share one pool per inbound (`ENGINE_SPEC.md`).
 
 The first-response retry path is a connection decorator with independent read,
 write, and state locks. It retains at most 2 MiB of bytes accepted before the
 response, permits one replacement stream, and serializes replacement with
 writers so replay has a stable prefix. Padding has separate read and write
 state and switches each direction to the raw carrier after sixteen frames.
+
+## Behaviour comparison (2026-12-22)
+
+With the maintainer's authorization, a separate agent read the server side
+of `sagernet/sing-mux` (the version sing-box v1.14.10 uses) and
+`metacubex/sing-mux` v0.3.12 and reported its stream admission in prose:
+no limit on SMUX streams waiting for their request, no deadline for that
+request, and on H2MUX only the HTTP/2 limit of concurrent streams per
+carrier, with no admission state shared between carriers. The implementer
+did not read that source, the report held no code, and its clones were
+deleted. The admission design above, slots of its own per carrier under a
+shared pool, was proposed before the report, from black-box runs against a
+sing-box server and an Xray server; no code, structure or identifier was
+taken from sing-mux.
 
 ## Verification
 
