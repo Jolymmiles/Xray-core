@@ -191,6 +191,11 @@ func (c *Client) openStream(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) openStreamWithOwner(ctx context.Context) (net.Conn, clientSession, error) {
+	// failures counts the carriers on which this open failed. Each new one
+	// is a handshake a censor sees, so the open tries its first carrier and
+	// then at most the recovery budget of others, as Dispatch reopens a
+	// refused stream, instead of dialing until its context ends.
+	failures := 0
 	for {
 		c.mu.Lock()
 		if c.closed {
@@ -337,6 +342,9 @@ func (c *Client) openStreamWithOwner(ctx context.Context) (net.Conn, clientSessi
 		c.mu.Unlock()
 		if shouldClose {
 			_ = selected.Close()
+		}
+		if failures++; failures > c.recoveryAttempts() {
+			return nil, nil, err
 		}
 	}
 }
