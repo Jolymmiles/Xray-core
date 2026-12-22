@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -16,11 +15,7 @@ import (
 // parentheses, so '^(TestA|TestB/)' asks for a top-level test named "TestB/"
 // and runs none.
 func TestStructuralPresenceRunPatternsSelectTheirTests(t *testing.T) {
-	_, sourceFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("source path unavailable")
-	}
-	root := filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
+	root := repositoryRoot(t)
 	gate, err := os.ReadFile(filepath.Join(root, "testing", "release", "structural_presence.sh"))
 	if err != nil {
 		t.Fatal(err)

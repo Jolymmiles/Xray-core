@@ -3,17 +3,12 @@ package release
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestStructuralPresenceReleaseGateContract(t *testing.T) {
-	_, sourceFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("source path unavailable")
-	}
-	root := filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
+	root := repositoryRoot(t)
 	structuralGate := filepath.Join(root, "testing", "release", "structural_presence.sh")
 	assertFileContains(t, structuralGate, []string{
 		"GOFUMPT_VERSION=v0.11.0",
