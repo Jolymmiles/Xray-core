@@ -142,7 +142,7 @@ func (c *Config) clientHTTP2Config(h2Params *http.HTTP2Config) *http.HTTP2Config
 }
 
 // newH2Transport returns the XHTTP client's HTTP/2 transport granting the
-// given receive windows.
+// given receive windows, with Chromium's settings as dialer.go builds it.
 func newH2Transport(conf *http.HTTP2Config) *http2.Transport {
-	return &http2.Transport{HTTP2: conf}
+	return &http2.Transport{HTTP2: conf, Browser: http2.Chromium}
 }
