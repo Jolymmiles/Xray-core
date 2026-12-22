@@ -186,7 +186,7 @@ Limits:
 The guard (`armGuard`, `fireGuard`) looks after downloads that used their
 window and get no credit. #97 made it look at each stream, for every client,
 and parks quiet downloads out of the budget; the change that landed it
-(`47cf9cf0`) decides when the guard may be seen on the wire. The numbers are
+(`bbff63cb`) decides when the guard may be seen on the wire. The numbers are
 from real Go HTTP/2 stacks over a connection in memory in a synctest bubble,
 so they repeat to the byte:
 
@@ -201,7 +201,7 @@ One download from a Go client, the PINGs that sample the round trip kept
 off, as where the kernel vouches for it. `a53a2adc` is main before #97, the
 #97 column is its head `8dd4ad50`:
 
-| Reader | | `a53a2adc` | #97 | `47cf9cf0` |
+| Reader | | `a53a2adc` | #97 | `bbff63cb` |
 | --- | --- | --- | --- | --- |
 | 1 MiB/s, RTT 20 ms | guard PINGs in 30 s | 0 | 132 | 0 |
 | 100 KiB/s, RTT 20 ms | guard PINGs in 30 s | 0 | 78 | 0 |
@@ -212,7 +212,7 @@ off, as where the kernel vouches for it. `a53a2adc` is main before #97, the
 The matrix model, rounds of 200 ms until every download that can finish has,
 with the default limit; "never" is not within 3000:
 
-| Scenario | Reader | #97 | `47cf9cf0` |
+| Scenario | Reader | #97 | `bbff63cb` |
 | --- | --- | --- | --- |
 | One of four readers stops for good | Firefox | never | 37 |
 | One of three stops early | Firefox | never | 23 |
@@ -238,20 +238,21 @@ that arrives between the PING and its ACK can leave the ACK nothing to
 carry.
 
 Cost, linux/amd64, AMD Ryzen 9 9950X, Go 1.27.5, `bench-run`, medians of six
-interleaved runs (`BenchmarkFlowRead`, `BenchmarkFlowWrite`,
-`BenchmarkFlowClientFrame/windowupdate`), `47cf9cf0`:
+runs (`BenchmarkFlowRead`, `BenchmarkFlowWrite`,
+`BenchmarkFlowClientFrame/windowupdate`), `bbff63cb`:
 
-| | `a53a2adc` | #97 | `47cf9cf0` |
+| | `a53a2adc` | #97 | `bbff63cb` |
 | --- | --- | --- | --- |
-| Read 1 MiB of client frames | 20.7 µs | 20.8 µs | 20.8 µs |
-| Write 1 MiB of server frames | 13.6 µs | 13.5 µs | 14.1 µs |
-| One stream credit, 1000 streams, one parked | - | 5.76 µs | 0.19 µs |
-| The same with 100 streams | - | 0.59 µs | 0.19 µs |
+| Read 1 MiB of client frames | 20.7 µs | 20.8 µs | 20.6 µs |
+| Write 1 MiB of server frames | 13.6 µs | 13.5 µs | 13.6 µs |
+| One stream credit, 1000 streams, one parked | - | 5.76 µs | 0.18 µs |
+| The same with 100 streams | - | 0.59 µs | 0.18 µs |
 
-Reads and writes differ by less than their spread of 3 to 6 %. #97 summed
-what parked downloads hold over all streams for each credit. The benchmark's
+`a53a2adc` and #97 ran interleaved, `bbff63cb` later on the same host. Reads
+and writes differ by less than their spread of 3 to 8 %. #97 summed what
+parked downloads hold over all streams for each credit. The benchmark's
 download is out of window after every credit, which arms the guard: that is
-0.05 µs of the 0.19. Allocations are unchanged.
+0.04 µs of the 0.18. Allocations are unchanged.
 
 Camouflage, for an observer who sees record sizes and times on a REALITY
 connection and cannot read frames:
