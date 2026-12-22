@@ -28,6 +28,9 @@ dropped; it does not discard the data that came before. A carrier write already 
 reports its actual write result, not a synthetic EOF. A local close discards
 unread data, sends one close frame, and removes the stream from its session.
 Carrier failure wakes all pending stream and accept operations.
+Stream deadlines follow `net.Conn`: once a read or write deadline has passed,
+the operation fails with a timeout even if buffered data or a free carrier
+queue slot would let it proceed.
 
 When `Config.LogicalHalfClose` is negotiated, command 4 is a directional
 write-close with zero payload. Local `CloseWrite` is ordered after accepted data,
