@@ -130,18 +130,26 @@ func TestServiceAdmitsAnotherCarrierWhileOneHoldsTheSharedPool(t *testing.T) {
 	requireAdmitted(t, victim.openSilent(t), "another carrier's stream while the shared pool is full")
 }
 
-// A carrier holds at most defaultCarrierPendingHandshakes pending handshakes,
-// so that it cannot take the whole shared pool; the next one is refused at
-// once.
-func TestServiceRefusesAStreamOverItsCarrierCapAtOnce(t *testing.T) {
+// One carrier may keep as many streams waiting for their request as the
+// inbound-wide pool holds, as before carriers had slots of their own: a
+// client that opens many streams at once sends their open frames ahead of
+// their requests. A stress burst of 512 streams on one carrier failed with a
+// cap of 128. The stream past the cap is refused at once, and another
+// carrier is still admitted through its own slots.
+func TestServiceLetsOneCarrierWaitForAsManyRequestsAsThePoolHolds(t *testing.T) {
 	service := NewService(&echoDispatcher{target: make(chan X.Destination, 16)})
 	service.streamHandshakeTimeout = 5 * time.Second
 
 	carrier := startAdmissionCarrier(t, service)
-	for range 128 {
+	for range defaultMaxPendingHandshakes {
 		carrier.openSilent(t)
 	}
 	requireRefusedAtOnce(t, carrier.openSilent(t), "the stream past the carrier cap")
+	// The server takes a carrier's open frames in order, so every earlier
+	// stream was admitted or refused before this refusal.
+	if pending, _, _, _ := carrierAdmission(service); pending != defaultMaxPendingHandshakes {
+		t.Fatalf("pending handshakes of one carrier = %d, want %d", pending, defaultMaxPendingHandshakes)
+	}
 
 	other := startAdmissionCarrier(t, service)
 	requireAdmitted(t, other.openSilent(t), "another carrier's stream while one carrier is at its cap")
