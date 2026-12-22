@@ -65,7 +65,9 @@ waits with its own deadline.
 carrier write, at most until the stream's write deadline or 30 seconds. A close
 frame that is not queued by then, or whose deadline passed before `Close`, goes
 out as an aborted stream's does. The peer therefore learns of every close on a
-carrier that works.
+carrier that works. `Close` also ends a write of its stream that still waits
+for the queue or the carrier; its own close frame then goes out the same way,
+without waiting. The bytes of that write may reach the peer or not.
 
 The Xray server bounds the streams that wait for their stream request, not
 the active ones. Each carrier holds at most 512 such pending handshakes, as

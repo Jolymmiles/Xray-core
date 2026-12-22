@@ -4,6 +4,7 @@ package mplsmux
 
 import (
 	"errors"
+	"io"
 	"runtime"
 	"testing"
 	"time"
@@ -93,6 +94,86 @@ func TestParkedWriteHoldsUpNoOtherOperation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Close ends a write of its stream that waits for the carrier, as net.Conn
+// requires, and does not wait for the carrier itself then. It used to wait
+// for that write, so a server stream whose dispatch had ended lived until the
+// peer read the carrier again.
+func TestCloseEndsAParkedWrite(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		name := "waiting for a queue slot"
+		if queued {
+			name = "waiting for the carrier write"
+		}
+		t.Run(name, func(t *testing.T) {
+			var server *Session
+			var peer *rawPeer
+			var gated *gatedWriteConn
+			var sibling, victim *Stream
+			var written <-chan error
+			if queued {
+				server, peer, gated, sibling, victim = serverWithTwoStreams(t)
+				gated.hold.Store(true)
+				ended := make(chan error, 1)
+				go func() {
+					_, err := victim.Write([]byte("reply"))
+					ended <- err
+				}()
+				select {
+				case <-gated.entered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("the reply did not reach the carrier")
+				}
+				written = ended
+			} else {
+				server, peer, gated, sibling, victim = blockedServer(t)
+				written = parkWrite(t, server, victim, "reply")
+			}
+			if err := result(t, "Close", victim.Close); err != nil {
+				t.Fatalf("Close = %v, want nil", err)
+			}
+			if err := result(t, "the parked write", func() error { return <-written }); !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("the write Close ended = %v, want io.ErrClosedPipe", err)
+			}
+			if server.IsClosed() {
+				t.Fatalf("Close ended the session: %v", server.terminalError())
+			}
+			close(gated.release)
+			peer.waitFrame(frameClose, victim.ID())
+			// The writer still serves the other stream.
+			if err := result(t, "a sibling's write", func() error {
+				_, err := sibling.Write([]byte("sibling"))
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			peer.waitFrame(frameData, sibling.ID())
+		})
+	}
+}
+
+// Close also ends a directional close that waits for the carrier.
+func TestCloseEndsAParkedCloseWrite(t *testing.T) {
+	server, peer, gated, _, victim := blockedServer(t)
+	server.config.LogicalHalfClose = true
+	halfClosed := make(chan error, 1)
+	go func() { halfClosed <- victim.CloseWrite() }()
+	for deadline := time.Now().Add(2 * time.Second); server.submitMu.TryLock(); {
+		server.submitMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("CloseWrite did not wait for a queue slot")
+		}
+		runtime.Gosched()
+	}
+	if err := result(t, "Close", victim.Close); err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
+	if err := result(t, "CloseWrite", func() error { return <-halfClosed }); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("the CloseWrite that Close ended = %v, want io.ErrClosedPipe", err)
+	}
+	close(gated.release)
+	peer.waitFrame(frameClose, victim.ID())
 }
 
 // An expired accept deadline fails an accept also while a stream waits, as

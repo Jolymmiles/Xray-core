@@ -96,10 +96,9 @@ func (p *rawPeer) waitFrame(command frameCommand, streamID uint32) {
 	}
 }
 
-// blockedServer returns a server session whose carrier writer is parked in a
-// write and whose write queue is full, with the peer's streams 3 and 5
-// accepted.
-func blockedServer(t *testing.T) (*Session, *rawPeer, *gatedWriteConn, *Stream, *Stream) {
+// serverWithTwoStreams returns a server session with the peer's streams 3 and
+// 5 accepted.
+func serverWithTwoStreams(t *testing.T) (*Session, *rawPeer, *gatedWriteConn, *Stream, *Stream) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	gated := newGatedWriteConn(serverConn)
@@ -129,6 +128,14 @@ func blockedServer(t *testing.T) (*Session, *rawPeer, *gatedWriteConn, *Stream, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return server, peer, gated, sibling, victim
+}
+
+// blockedServer is serverWithTwoStreams with its carrier writer parked in a
+// write and its write queue full.
+func blockedServer(t *testing.T) (*Session, *rawPeer, *gatedWriteConn, *Stream, *Stream) {
+	t.Helper()
+	server, peer, gated, sibling, victim := serverWithTwoStreams(t)
 	gated.hold.Store(true)
 	if !server.trySubmitControl(frameKeepalive, 0) {
 		t.Fatal("the first control frame did not fit in an empty write queue")

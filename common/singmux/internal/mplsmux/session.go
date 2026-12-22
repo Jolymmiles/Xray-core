@@ -449,13 +449,18 @@ func (s *Session) enqueue(command frameCommand, streamID uint32, payload []byte,
 	}
 }
 
-// awaitWrite waits for the carrier write of a queued frame.
+// awaitWrite waits for the carrier write of a queued frame. After ErrTimeout,
+// and after io.ErrClosedPipe for a stream closed here, the frame may still be
+// written, and the caller retires its result channel.
 func (s *Session) awaitWrite(request outboundFrame, state func() (time.Time, <-chan struct{}, error)) error {
 	for {
 		// Once a frame is queued, its carrier write decides whether those bytes
 		// were accepted. Prefer a concurrently completed write over the terminal
 		// session error, while still letting Close unblock a stuck carrier.
-		deadline, changed, _ := state()
+		deadline, changed, err := state()
+		if err == io.ErrClosedPipe && !s.IsClosed() {
+			return err
+		}
 		deadlineChannel, stopTimer := deadlineSignal(deadline)
 		select {
 		case err := <-request.result:
