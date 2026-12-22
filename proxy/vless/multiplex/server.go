@@ -79,9 +79,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.Source.IsValid() {
 		msg.From = inbound.Source
-		if inbound.User != nil {
-			msg.Email = inbound.User.Email
-		}
+		msg.Email = inbound.User.Email
 	}
 	ctx = log.ContextWithAccessMessage(ctx, msg)
 

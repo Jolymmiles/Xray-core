@@ -134,15 +134,19 @@ func TestXUDPThousandRebindsEndAtZero(t *testing.T) {
 	modes := make(chan presenceDispatch, 1002)
 	globalID := newGlobalID()
 	ips := [2]string{"192.0.2.10", "198.51.100.20"}
+	var workers [2]*ServerWorker
 	var links [2]*buf.Link
-	_, links[0] = presenceServer(t, fixture.Scope(t, email, ips[0]), id, modes)
-	_, links[1] = presenceServer(t, fixture.Scope(t, email, ips[1]), id, modes)
+	workers[0], links[0] = presenceServer(t, fixture.Scope(t, email, ips[0]), id, modes)
+	workers[1], links[1] = presenceServer(t, fixture.Scope(t, email, ips[1]), id, modes)
 
 	for index := range 1001 {
 		side := index % 2
 		sessionID := uint16(index/2 + 1)
 		common.Must(links[side].Writer.WriteMultiBuffer(xudpOpening(sessionID, globalID, xudpTarget, "p")))
-		fixture.WaitIPs(t, email, ips[side])
+		// A client rebinds once the flow has opened on this connection: a
+		// rebind that finds the binding still starting is refused.
+		waitXUDPBindings(t, globalID, fmt.Sprintf("rebind %d", index), openOn(workers[side], sessionID))
+		fixture.AssertIPs(t, email, ips[side])
 	}
 	if len(modes) != 1 {
 		t.Fatalf("the flow was dispatched %d times over 1000 rebinds, want once", len(modes))

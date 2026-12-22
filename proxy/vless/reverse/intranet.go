@@ -14,31 +14,15 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// StartIntranet maintains Reverse carriers until the returned stop function is called.
+// StartIntranet maintains Reverse carriers until the returned cancellation function is called.
 // The opener derives each physical connection's context from the supplied context.
-// Stop returns once the loop has ended, with an open in progress, and every
-// worker it started has finished, its link interrupted; upstream returns a
-// bare cancellation (docs/FORK.md).
 func StartIntranet(ctx context.Context, dispatch func(context.Context, net.Destination, *buf.Link) error, open func(context.Context) (context.Context, *buf.Link, error)) func() {
 	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
 	go func() {
-		defer close(done)
 		const interval = 2 * time.Second
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
 		var workers []*intranetWorker
-		// owned holds every worker not yet finished, also those no longer
-		// counted as active, so that stop can wait for them.
-		var owned []*multiplex.ServerWorker
-		defer func() {
-			for _, w := range owned {
-				w.Close()
-			}
-			for _, w := range owned {
-				<-w.WaitClosed()
-			}
-		}()
 		for ; ; timer.Reset(interval) {
 			select {
 			case <-ctx.Done():
@@ -69,22 +53,9 @@ func StartIntranet(ctx context.Context, dispatch func(context.Context, net.Desti
 			w := &intranetWorker{dispatch: dispatch}
 			w.worker = multiplex.NewServerWorker(session.ContextWithIsReverseMux(physical, true), w.handle, link)
 			workers = append(workers, w)
-			running := owned[:0]
-			for _, o := range owned {
-				select {
-				case <-o.WaitClosed():
-				default:
-					running = append(running, o)
-				}
-			}
-			clear(owned[len(running):])
-			owned = append(running, w.worker)
 		}
 	}()
-	return func() {
-		cancel()
-		<-done
-	}
+	return cancel
 }
 
 type intranetWorker struct {

@@ -14,6 +14,7 @@ import (
 	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 )
 
@@ -141,26 +142,35 @@ func buildEvent(ctx routing.Context, outboundTag string) *event {
 		ev.InboundLocal = ptr(net.JoinHostPort(localIPs[0].String(), localPort.String()))
 	}
 
-	if sctx, ok := ctx.(*routing_session.Context); ok {
-		enrichFromSession(ev, sctx)
+	switch view := ctx.(type) {
+	case *routing_session.Context:
+		enrichFromSession(ev, view.Inbound, view.Outbound)
+	case context.Context:
+		// The fork's per-connection routing view is also the connection's
+		// context and carries its inbound and outbound there.
+		var outbound *session.Outbound
+		if outbounds := session.OutboundsFromContext(view); len(outbounds) > 0 {
+			outbound = outbounds[len(outbounds)-1]
+		}
+		enrichFromSession(ev, session.InboundFromContext(view), outbound)
 	}
 
 	return ev
 }
 
-func enrichFromSession(ev *event, sctx *routing_session.Context) {
-	if sctx.Inbound != nil {
-		ev.InboundName = ptr(sctx.Inbound.Name)
-		if sctx.Inbound.User != nil {
-			ev.Level = ptr(sctx.Inbound.User.Level)
+func enrichFromSession(ev *event, inbound *session.Inbound, outbound *session.Outbound) {
+	if inbound != nil {
+		ev.InboundName = ptr(inbound.Name)
+		if inbound.User != nil {
+			ev.Level = ptr(inbound.User.Level)
 		}
 	}
-	if sctx.Outbound != nil {
-		if sctx.Outbound.OriginalTarget.Address != nil {
-			ev.OriginalTarget = ptr(sctx.Outbound.OriginalTarget.String())
+	if outbound != nil {
+		if outbound.OriginalTarget.Address != nil {
+			ev.OriginalTarget = ptr(outbound.OriginalTarget.String())
 		}
-		if sctx.Outbound.RouteTarget.Address != nil {
-			ev.RouteTarget = ptr(sctx.Outbound.RouteTarget.String())
+		if outbound.RouteTarget.Address != nil {
+			ev.RouteTarget = ptr(outbound.RouteTarget.String())
 		}
 	}
 }

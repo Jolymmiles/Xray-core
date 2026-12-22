@@ -336,21 +336,30 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 		if !stop() {
 			return
 		}
-		if err != nil {
-			errC := errors.Cause(err)
-			if !(goerrors.Is(errC, io.EOF) || goerrors.Is(errC, io.ErrClosedPipe) || goerrors.Is(errC, context.Canceled)) {
-				err = errors.New("failed to process SMUX outbound traffic").Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				errors.LogInfo(ctx, err.Error())
-			}
-		}
 		// The saved reader and writer, not the endpoint override wrappers:
 		// a wrapper passes neither Interrupt nor Close on, so a failed open
 		// left the sniff cache's batch out of the pool and the writer open
-		// (docs/FORK.md). Closing the writer, not interrupting it, keeps the
-		// replies a clean end still has queued.
+		// (docs/FORK.md). The writer ends as after Process: an error
+		// interrupts it, and a clean end closes it, which keeps the replies
+		// still queued.
+		var errC error
+		if err != nil {
+			errC = errors.Cause(err)
+			if goerrors.Is(errC, io.EOF) || goerrors.Is(errC, io.ErrClosedPipe) || goerrors.Is(errC, context.Canceled) {
+				err = nil
+			}
+		}
+		if err != nil {
+			err = errors.New("failed to process SMUX outbound traffic").Base(err)
+			session.SubmitOutboundErrorToOriginator(ctx, err)
+			errors.LogInfo(ctx, err.Error())
+			common.Interrupt(writer)
+		} else if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
+			common.Interrupt(writer)
+		} else {
+			common.Close(writer)
+		}
 		common.Interrupt(reader)
-		common.Close(writer)
 		return
 	}
 

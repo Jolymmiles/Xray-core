@@ -896,6 +896,12 @@ guard it.
   (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView` and
   `TestProcessRuleSeesTheOriginalTargetOfEveryRoutingView`,
   `app/router/process_original_target_test.go`).
+  The rule webhook reads the inbound name, user level and original and
+  route targets from either view too: the connection view is also the
+  connection's context, so the event takes them from its inbound and
+  outbound, where upstream's assertion left them out
+  (`TestWebhookEventCarriesSessionFieldsOnEveryRoutingView`,
+  `app/router/webhook_routing_view_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
   XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
@@ -1094,16 +1100,10 @@ guard it.
   manager lock: a port of upstream XTLS/Xray-core#7112 at `29885292ca`, open
   when ported. Removal closes the handler's SMUX sessions. For VLESS reverse,
   the fork now uses upstream's `reverse.StartIntranet` in
-  `proxy/vless/reverse/intranet.go`. The outbound's `Close` calls the returned
-  stop function (`h.closeReverse`), which in the fork cancels and then waits
-  for the dial loop to end, with a dial in progress, and for every worker it
-  started to finish, its link interrupted; upstream's returns a bare
-  cancellation, so `Close` returned while an admitted dial or a carrier's
-  shutdown still ran (covered by
-  `TestStartIntranetStopWaitsForAnOpenInProgress`,
-  `TestStartIntranetStopWaitsForItsWorkers` and
-  `TestStartIntranetStopWaitsForAReplacedWorker`,
-  `proxy/vless/reverse/intranet_stop_test.go`).
+  `proxy/vless/reverse/intranet.go`. The outbound's `Close` calls the
+  cancellation it returns (`h.closeReverse`) and does not wait: a dial in
+  progress and each carrier's worker end on the cancelled context after
+  `Close` returns.
   Cancellation stops the dial loop, cancels pending dials and interrupts
   established connections through `context.AfterFunc` in
   `proxy/vless/outbound/outbound.go`. The old `TestReverseStartRejectsAfterClose`
@@ -1178,10 +1178,12 @@ guard it.
   displaced entry's connections kept running after a later removal. Both
   also accept one email under several auths or keys, as upstream's do, and
   `RemoveUser` removes and cancels every one of them, where upstream's
-  removed the one its email index held, or the first it found, and left
-  the others authenticating; when one auth moves to another email, Hysteria's
-  email lookup stays on an auth that keeps the old one, which replaces the
-  index entry in one store, so a concurrent lookup never misses it
+  removed the first it found and left the others authenticating. The
+  fork's Hysteria validator also keeps an email index, which upstream's
+  does not have (its `GetByEmail` ranges over the users): when one auth
+  moves to another email, the index stays on an auth that keeps the old
+  one, and replaces its entry in one store, so a concurrent lookup never
+  misses it
   (`TestValidatorKeepsTheEmailOfARemainingAuth`,
   `TestValidatorRemovesEveryAuthOfAnEmail`,
   `TestRemoveUserRemovesEveryPeerOfAnEmail`).
@@ -1280,33 +1282,37 @@ guard it.
   release. The VLESS inbound leaves that reader to the worker. A NEW frame
   for a session ID in use neither dispatches nor replaces the session that
   has it, and its payload is skipped; upstream's closes the owner and opens
-  the newcomer. A NEW that the dispatcher rejects ends only its own session,
+  the newcomer. A NEW whose dispatch fails ends only its own session,
   with an END that carries the error option (a clean one when the
   dispatch closed the session's writer before it failed, as an embedded
-  SMUX service does); upstream's also cancels the
-  connection and every other session on it, so one rejected route (or an
-  embedded SMUX service error, which the always-on dispatcher forwards) cut
-  the user's unrelated streams. The same holds for a fresh XUDP flow, whose
-  rejection may remove the flow before `bindXUDP` admits its binding: the
-  binding then ends its own session instead of returning an error to the
-  reader, and so does a rebind whose flow failed while it started when
-  another flow holds the key by then: it is not retried, and it sends its
-  END (`TestXUDPRebindReplacedDuringItsRestartSendsItsEND`). A connection without a user whose inbound has a source opens
-  sessions too; upstream reads the missing user's email for the access log
-  and panics. Covered by
+  SMUX service does); upstream's also cancels the connection and every
+  other session on it. The reachable trigger is an embedded SMUX carrier's
+  error, which the always-on dispatcher forwards (TCP only); a routing
+  reject is not one, since `DispatchLink` returns nil once it has routed,
+  and a NEW frame's target always has a network. The same branch ends an
+  XUDP binding that `bindXUDP` does not admit with its own session instead
+  of returning an error to the reader: a fresh flow whose dispatch failed
+  and was removed before the binding was admitted (the test's trigger, a
+  UDP dispatch error, has no production source today), and a rebind whose
+  flow failed while it started when another flow holds the key by then:
+  it is not retried, and it sends its END
+  (`TestXUDPRebindReplacedDuringItsRestartSendsItsEND`). Covered by
   `TestRejectedChildEndsOnlyItsOwnSession`
-  (`proxy/vless/multiplex/fork_rejected_child_test.go`),
+  (`proxy/vless/multiplex/fork_rejected_child_test.go`) and
   `TestRejectedXUDPChildEndsOnlyItsOwnSession`
-  (`fork_rejected_xudp_child_test.go`) and
-  `TestServerWorkerServesAConnectionWithoutAUser`
-  (`fork_userless_source_test.go`). A worker ends its
-  sessions before it logs what ended it, also while the interrupt of its
-  link takes its time (`carrier.endSessions`, which `run` calls before the
-  report), so a slow log handler does not hold them open. `endSessions`
-  runs once; `run` or `shutdown`, whichever calls it second, waits until
-  every session has ended and closed its lease
-  (`TestForkCarrierEndsItsSessionsOnceForBothEnds`). `Close` does not wait for a
-  response write stuck on a link it cannot interrupt. Covered by
+  (`fork_rejected_xudp_child_test.go`). A client
+  worker cancels its connection, which starts ending its sessions, before
+  it logs what ended its reader, so a slow log handler does not hold them
+  open; a server worker logs first and then ends its sessions in
+  `carrier.shutdown`, as upstream does. With a fork log output in
+  `backpressure` `"block"` mode and its queue full (up to its block timeout,
+  1 s by default) or in `"sync"` mode (one inline write), that report holds
+  a failed server carrier's sessions open for as long; the server accepts
+  that bounded delay to keep upstream's order. The client keeps its own
+  order because its `Dispatch` waits for its sessions to end
+  (`TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader`).
+  `Close` does not wait for a response write stuck on a link it cannot
+  interrupt. Covered by
   `TestForkWorkerIsClosedOnlyAfterItInterruptedItsLink`,
   `TestForkServerWorkerDoneMeansLinkIsFullyReleased`,
   `TestForkWorkerEndInterruptsItsWriter`,
@@ -1315,8 +1321,6 @@ guard it.
   `TestForkClientSkipsKeepAlivePadding`
   (`proxy/vless/multiplex/fork_server_test.go`,
   `proxy/vless/multiplex/fork_link_interrupt_test.go`),
-  `TestForkServerEndsItsSessionsBeforeItReportsWhatEndedItsReader`
-  (`proxy/vless/multiplex/fork_server_log_order_test.go`),
   `TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader` and
   `TestForkClientClosesASessionBeforeItReportsItsFailedUpload`
   (`proxy/vless/multiplex/fork_client_lifecycle_test.go`), and
@@ -1341,12 +1345,12 @@ guard it.
   (`NewServerWorkerWithPresence`, `session.SnapshotPresenceOf`). A plain
   session counts its user online while it lasts and an XUDP flow while a
   session is bound to it, at the IP of that session's connection: a rebind
-  hands the lease over without a gap once its binding opens (the previous
-  binding's lease stays on the flow while the new one starts, since a
-  rebind that finds a binding still starting is refused), and a flow kept
-  for its client's return counts no one. A plain session counts from its
-  admission, not from an accepted dispatch: `DispatchLink` returns only when
-  the session's outbound ends, so no earlier acceptance exists to wait for.
+  hands the lease over without a gap as it installs its binding (a binding
+  counts from its admission, like a plain session), and a flow kept for
+  its client's return counts no one. A plain session counts from its
+  admission, not from an accepted dispatch: `DispatchLink` returns only
+  when the session's outbound ends, so no earlier acceptance exists to
+  wait for.
   A session that the dispatcher rejects at once (an invalid destination, an
   embedded SMUX service error) counts its already authenticated user until
   its END, which follows at once; the old engine, whose dispatch returned
@@ -1363,8 +1367,6 @@ guard it.
   `TestForkXUDPConcurrentRebindsLeaveOneBinding` and
   `TestXUDPThousandRebindsEndAtZero`
   (`proxy/vless/multiplex/fork_presence_test.go`),
-  `TestXUDPRebindPublishesPresenceOnlyOnceOpen`
-  (`proxy/vless/multiplex/fork_xudp_starting_presence_test.go`),
   `TestVLESSMuxXUDPFlowTakesPresenceFromTheDispatcher`
   (`proxy/vless/inbound/mux_presence_test.go`),
   `TestVMessMuxXUDPFlowTakesPresenceFromTheDispatcher`
@@ -1461,9 +1463,15 @@ guard it.
   SMUX, the outbound handler ends the reader and writer it was given, not
   the UDP endpoint override wrappers it put on them, which pass neither
   `Interrupt` nor `Close` on: a failed open left the sniff cache's batch
-  out of the pool and the writer open. It closes the writer, so a clean end
-  keeps the replies still queued; forwarding the singmux client's
-  `Interrupt` through the wrapper dropped them
+  out of the pool and the writer open. The writer ends as after `Process`:
+  an error, a failed open included, interrupts it, so the inbound sees its
+  downlink aborted rather than a clean end, and a clean end closes it, so
+  the replies still queued are kept; forwarding the singmux client's
+  `Interrupt` through the wrapper dropped them. Toward the SMUX carrier
+  nothing changes. Toward the inbound's peer, which a passive observer
+  sees when the inbound is a remote proxy connection, a failed SMUX open
+  now ends the connection as any failed outbound does in upstream's
+  handler, instead of as a clean end with no reply
   (`TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride` and
   `TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride`,
   `app/proxyman/outbound/smux_endpoint_override_test.go`). The singmux
@@ -1616,12 +1624,12 @@ guard it.
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool
   of 128 to it, so `"allow"` stays allowed and `"skip"` fails as it does
   with a pool size; upstream drops a block without a pool size before
-  XDRIVE adds its pool, losing the policy. `smux` fails next to the pool
-  XDRIVE adds, from JSON and in `NewHandler`, where upstream checks before
-  the pool exists. A protobuf config or a HandlerService call without a
-  multiplex gets the pool too (`proxy/vless/outbound/outbound.go`), where
-  upstream's dials without multiplexing; that path also needs the
-  handler's dialer and refuses `"skip"`. Covered by
+  XDRIVE adds its pool, losing the policy. `smux`, which only the fork
+  has, fails next to the pool XDRIVE adds, from JSON and in `NewHandler`;
+  the fork's own check used to run before that pool existed. A protobuf
+  config or a HandlerService call without a multiplex gets the pool too
+  (`proxy/vless/outbound/outbound.go`), where upstream's dials without
+  multiplexing; that path refuses `"skip"` too. Covered by
   `TestXDriveChecksItsEffectiveMultiplex` (`infra/conf/xdrive_multiplex_test.go`)
   and `TestNewGivesXDriveAPoolWithoutAMultiplexConfig`
   (`proxy/vless/outbound/multiplex_config_test.go`).

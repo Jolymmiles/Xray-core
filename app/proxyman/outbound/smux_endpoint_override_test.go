@@ -89,7 +89,8 @@ func rewrittenUDPContext(t *testing.T) (context.Context, net.Destination, net.De
 }
 
 // A failed open interrupts the reader, which returns what it holds, and
-// closes the writer. Through the wrappers neither happened.
+// interrupts the writer, as a failed Process does: the inbound sees the
+// downlink aborted, not a clean end. Through the wrappers neither happened.
 func TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride(t *testing.T) {
 	client, err := singmux.NewClient(singmux.Options{Protocol: "smux", Dialer: refusingSMUXDialer{}})
 	if err != nil {
@@ -102,8 +103,8 @@ func TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride(t *testing.T) {
 	uplink := &endRecorder{Reader: reader, Writer: writer, written: make(chan struct{})}
 	reply := &endRecorder{Writer: downlink, written: make(chan struct{})}
 	(&Handler{Ctx: context.Background(), smux: client}).Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
-	if uplink.interrupted != 1 || reply.closed != 1 || reply.interrupted != 0 {
-		t.Fatalf("reader interrupted %d times, writer closed %d and interrupted %d times; want 1, 1, 0", uplink.interrupted, reply.closed, reply.interrupted)
+	if uplink.interrupted != 1 || reply.closed != 0 || reply.interrupted != 1 {
+		t.Fatalf("reader interrupted %d times, writer closed %d and interrupted %d times; want 1, 0, 1", uplink.interrupted, reply.closed, reply.interrupted)
 	}
 }
 

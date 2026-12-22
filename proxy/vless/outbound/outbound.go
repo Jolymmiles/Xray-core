@@ -516,10 +516,6 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 			return errors.New("failed to transfer request payload").Base(err)
 		}
 
-		// Indicates the end of request payload.
-		switch requestAddons.Flow {
-		default:
-		}
 		return nil
 	}
 
