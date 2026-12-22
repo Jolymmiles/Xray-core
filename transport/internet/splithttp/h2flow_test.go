@@ -449,78 +449,6 @@ func shapedProxy(t *testing.T, backend string, delay time.Duration, mbit float64
 	return ln.Addr().String()
 }
 
-// measure returns the steady-state rate over the second half of a long
-// transfer and the time the first 4 MiB took, both through a lagged path.
-func measure(t *testing.T, up, down flowLimit, rtt time.Duration, upload bool) (float64, time.Duration) {
-	const size = 64 << 20
-	var got atomic.Int64
-	var first4, half time.Time
-	var mark sync.Once
-	var markHalf sync.Once
-	note := func(start time.Time) {
-		if got.Load() >= 4<<20 {
-			mark.Do(func() { first4 = time.Now() })
-		}
-		if got.Load() >= size/2 {
-			markHalf.Do(func() { half = time.Now() })
-		}
-	}
-	var start time.Time
-	_, addr := startFlowServer(t, up, down, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" {
-			buf := make([]byte, 32<<10)
-			for {
-				n, err := r.Body.Read(buf)
-				got.Add(int64(n))
-				note(start)
-				if err != nil {
-					return
-				}
-			}
-		}
-		buf := make([]byte, 32<<10)
-		for sent := 0; sent < size; sent += len(buf) {
-			if _, err := w.Write(buf); err != nil {
-				return
-			}
-		}
-	}))
-	client := h2Client(lagProxy(t, addr, rtt/2))
-	if resp, err := client.Get("http://x/warm"); err == nil {
-		resp.Body.Read(make([]byte, 1))
-		resp.Body.Close()
-	}
-	start = time.Now()
-	if upload {
-		req, _ := http.NewRequest("POST", "http://x/up", io.LimitReader(zeroReader{}, size))
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-	} else {
-		resp, err := client.Get("http://x/down")
-		if err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]byte, 32<<10)
-		for {
-			n, err := resp.Body.Read(buf)
-			got.Add(int64(n))
-			note(start)
-			if err != nil {
-				break
-			}
-		}
-		resp.Body.Close()
-		if got.Load() != size {
-			t.Fatalf("downloaded %d of %d", got.Load(), size)
-		}
-	}
-	end := time.Now()
-	return float64(size/2) / end.Sub(half).Seconds() / (1 << 20), first4.Sub(start)
-}
-
 type zeroReader struct{}
 
 func (zeroReader) Read(b []byte) (int, error) {
@@ -528,28 +456,34 @@ func (zeroReader) Read(b []byte) (int, error) {
 	return len(b), nil
 }
 
+// A reader as fast as the path keeps the rate a stock server gives it, up and
+// down, with the limit on what the client holds and without. The rate is what
+// the windows allow in a round trip, measured on a bubble's clock: one run
+// says it exactly, on a loaded machine too.
 func TestFlowFastReaderKeepsThroughput(t *testing.T) {
-	if testing.Short() || raceEnabled {
-		t.Skip("timing-sensitive")
-	}
-	rtt := 40 * time.Millisecond
-	for _, upload := range []bool{false, true} {
-		// A loaded machine slows one run of a pair and not the other: the
-		// governor falls short only if it does so every time.
-		var base, gov float64
-		for attempt := range 3 {
-			var baseRamp, govRamp time.Duration
-			base, baseRamp = measure(t, flowLimit{}, flowLimit{}, rtt, upload)
-			gov, govRamp = measure(t, testUp, testDown, rtt, upload)
-			t.Logf("upload=%v rtt=%v, run %d: steady stock %.1f MiB/s, governed %.1f MiB/s; first 4 MiB stock %v, governed %v",
-				upload, rtt, attempt+1, base, gov, baseRamp.Round(time.Millisecond), govRamp.Round(time.Millisecond))
-			if gov >= base*0.85 {
-				break
+	for _, rtt := range []time.Duration{40 * time.Millisecond, 150 * time.Millisecond} {
+		for _, upload := range []bool{false, true} {
+			base, baseRamp := steadyRate(t, lagSetup{rtt: rtt}, upload)
+			for _, sendWindow := range []int64{0, flowServerSendWindow} {
+				gov, govRamp := steadyRate(t, lagSetup{rtt: rtt, up: testUp, down: testDown, sendWindow: sendWindow}, upload)
+				t.Logf("upload=%v rtt=%v send window %d: steady stock %.1f MiB/s, governed %.1f MiB/s; first 4 MiB stock %v, governed %v",
+					upload, rtt, sendWindow, base, gov, baseRamp, govRamp)
+				if !keepsRate(gov, base) {
+					t.Errorf("upload=%v rtt=%v send window %d: governed steady throughput %.1f MiB/s of stock's %.1f", upload, rtt, sendWindow, gov, base)
+				}
 			}
 		}
-		if gov < base*0.85 {
-			t.Fatalf("upload=%v: governed steady throughput %.1f is below 85%% of stock %.1f, three runs running", upload, gov, base)
-		}
+	}
+}
+
+// The comparison has to tell a governor that holds a download a tenth under
+// the window it needs.
+func TestFlowThroughputTellsANarrowWindow(t *testing.T) {
+	const rtt = 40 * time.Millisecond
+	base, _ := steadyRate(t, lagSetup{rtt: rtt}, false)
+	narrow := flowLimit{init: testDown.init, max: 4 << 20 / 10 * 9}
+	if gov, _ := steadyRate(t, lagSetup{rtt: rtt, up: testUp, down: narrow}, false); keepsRate(gov, base) {
+		t.Fatalf("a window of %d passes: %.1f MiB/s of stock's %.1f", narrow.max, gov, base)
 	}
 }
 
