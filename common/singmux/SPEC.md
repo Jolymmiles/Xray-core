@@ -84,16 +84,31 @@ The server response is one status byte. Status 0 is success. Status 1 is
 followed by an unsigned-varint message length and UTF-8 diagnostic text. A
 receiver must bound the diagnostic length before allocating memory.
 
+Without logical half-close, an SMUX close frame closes the whole stream, so a
+client that half-closes ends it. The server still dispatches the request and
+the bytes sent before the close, also when the close arrives before the server
+writes the status; replies after the close are lost. A stream whose carrier
+ended before the status is not dispatched. An Xray client then ends the local
+connection cleanly, as the sing-box and Mihomo clients do (checked against
+sing-box v1.14.10 and v1.15.0-beta.4 and Mihomo v1.19.35). H2MUX streams and
+negotiated logical half-close carry the replies that follow a half-close.
+
 Compatible servers may emit the response lazily with the first bytes written
 by the destination. The client therefore consumes the status on its first read,
 not before forwarding the request. Until that status arrives, it retains at
 most 2 MiB of outbound stream bytes. A pre-response carrier failure closes the
 failed session, removes that session from the selectable pool, opens one
-replacement stream, and replays those bytes. Recovery may reuse a different
-healthy pooled session and dials a new carrier only when the remaining pool
-cannot serve the stream. A protocol status error is never retried, and payload
-beyond the bounded replay
-window disables replay rather than allocating without limit.
+replacement stream, and replays those bytes. A stream the server refused on a
+carrier that is still open, with an SMUX close frame before the status or an
+H2MUX status other than 200, is replayed the same way but leaves its carrier
+in the pool. A stream refused while it opens, before the client holds it, is
+opened again; a failed carrier dial is not retried. One dispatch reopens its
+stream at most `maxConnections` times, 4 times when that is unlimited, and
+every reopen counts, whichever way the stream before it ended. Recovery may
+reuse a different healthy pooled session and dials a new carrier only when the
+remaining pool cannot serve the stream. A protocol status error is never
+retried, and payload beyond the bounded replay window disables replay rather
+than allocating without limit.
 
 ## Brutal bandwidth exchange
 

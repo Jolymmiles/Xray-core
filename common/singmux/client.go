@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -52,6 +53,9 @@ type Client struct {
 	logicalHalfClose string
 	negotiationState byte
 	brutal           BrutalOptions
+	// carrierHandshakeTimeout bounds a new carrier's request, negotiation
+	// and first ping.
+	carrierHandshakeTimeout time.Duration
 
 	mu       sync.Mutex
 	sessions []clientSession
@@ -143,6 +147,8 @@ func NewClient(options Options) (*Client, error) {
 		onlyTCP:          options.OnlyTCP,
 		logicalHalfClose: policy,
 		brutal:           options.Brutal,
+
+		carrierHandshakeTimeout: handshakeTimeout,
 	}, nil
 }
 
@@ -277,6 +283,13 @@ func (c *Client) openStreamWithOwner(ctx context.Context) (net.Conn, clientSessi
 			c.mu.Unlock()
 			return nil, nil, ctx.Err()
 		}
+		if streamRefused(err) && !selected.IsClosed() {
+			// The server refused this stream on a carrier that works, for
+			// example by a full admission: keep the carrier and leave the
+			// reopen to the caller, which bounds it.
+			c.mu.Unlock()
+			return nil, nil, &refusedStreamError{cause: err}
+		}
 		removed := false
 		for index, session := range c.sessions {
 			if session == selected {
@@ -383,28 +396,44 @@ func (c *Client) createSession(ctx context.Context) (clientSession, error) {
 	return legacy, nil
 }
 
-func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (clientSession, error) {
+func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (session clientSession, attemptErr error) {
 	connection, err := c.dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress(magicDomain), magicPort))
 	if err != nil {
 		return nil, err
 	}
+	deadline := c.carrierHandshakeDeadline(ctx)
 	rawConnection := connection
 	completed := make(chan struct{})
 	watcherDone := make(chan struct{})
+	var timedOut atomic.Bool
+	// A carrier built around a link (cnc.Connection) ignores SetDeadline, so
+	// the watcher also closes it at the handshake deadline.
 	go func() {
 		defer close(watcherDone)
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
 		select {
 		case <-ctx.Done():
+			_ = rawConnection.Close()
+		case <-timer.C:
+			timedOut.Store(true)
 			_ = rawConnection.Close()
 		case <-completed:
 		}
 	}()
-	stopWatcher := func() {
+	defer func() {
 		close(completed)
 		<-watcherDone
-	}
-	defer stopWatcher()
-	deadline := handshakeDeadline(ctx)
+		if !timedOut.Load() {
+			return
+		}
+		// The deadline can close the carrier while the last step succeeds.
+		if session != nil {
+			_ = session.Close()
+			session = nil
+		}
+		attemptErr = carrierHandshakeTimeout(attemptErr)
+	}()
 	_ = connection.SetDeadline(deadline)
 	var carrierPadding []byte
 	if c.padding {
@@ -451,12 +480,11 @@ func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (cli
 		connection = newPaddingConn(connection)
 	}
 	_ = connection.SetDeadline(time.Time{})
-	var session clientSession
 	if c.protocol == "h2mux" {
 		var h2Session *h2ClientSession
 		h2Session, err = newH2ClientSession(connection)
 		if err == nil {
-			pingContext, cancelPing := context.WithDeadline(ctx, handshakeDeadline(ctx))
+			pingContext, cancelPing := context.WithDeadline(ctx, deadline)
 			err = h2Session.client.Ping(pingContext)
 			cancelPing()
 			if err == nil {
@@ -520,6 +548,18 @@ func (c *Client) exchangeBrutal(ctx context.Context, carrier net.Conn, session c
 	return configurer.SetBrutal(sendBPS)
 }
 
+func (c *Client) carrierHandshakeDeadline(ctx context.Context) time.Time {
+	timeout := c.carrierHandshakeTimeout
+	if timeout <= 0 {
+		timeout = handshakeTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
+		return contextDeadline
+	}
+	return deadline
+}
+
 func handshakeDeadline(ctx context.Context) time.Time {
 	deadline := time.Now().Add(handshakeTimeout)
 	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
@@ -552,6 +592,9 @@ func (c *Client) openTargetStreamWithOwner(ctx context.Context, destination X.De
 	}
 	stream, err = prepareTargetStream(ctx, stream, destination)
 	if err != nil {
+		if streamRefused(err) && !owner.IsClosed() {
+			return nil, nil, &refusedStreamError{cause: err}
+		}
 		return nil, nil, err
 	}
 	return stream, owner, nil
@@ -560,6 +603,26 @@ func (c *Client) openTargetStreamWithOwner(ctx context.Context, destination X.De
 func (c *Client) openTargetStream(ctx context.Context, destination X.Destination) (net.Conn, error) {
 	stream, _, err := c.openTargetStreamWithOwner(ctx, destination)
 	return stream, err
+}
+
+// streamRefused reports a stream the server ended before its status on a
+// carrier that works: an SMUX close frame, which ends the read or write with
+// EOF, or an H2MUX CONNECT answered with a status other than 200.
+func streamRefused(cause error) bool {
+	var status *h2StatusError
+	return errors.Is(cause, io.EOF) || errors.As(cause, &status)
+}
+
+// refusedStreamError is a stream the server refused while it opened, on a
+// carrier that stays open.
+type refusedStreamError struct{ cause error }
+
+func (e *refusedStreamError) Error() string { return "stream refused: " + e.cause.Error() }
+func (e *refusedStreamError) Unwrap() error { return e.cause }
+
+func refusedWhileOpening(err error) bool {
+	var refused *refusedStreamError
+	return errors.As(err, &refused)
 }
 
 func closeClientLinkWriter(writer buf.Writer) error {
@@ -574,15 +637,29 @@ func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination
 		return errors.New("SMUX client does not handle this network")
 	}
 	initial, owner, err := c.openTargetStreamWithOwner(ctx, destination)
+	// A stream refused while it opens, as an H2MUX 503 that arrives before the
+	// CONNECT returns, is opened again. The retry decorator gets what is left
+	// of the budget for a stream refused after it opened. A failed dial is not
+	// retried.
+	budget := c.recoveryAttempts()
+	for ; budget > 0 && refusedWhileOpening(err); budget-- {
+		initial, owner, err = c.openTargetStreamWithOwner(ctx, destination)
+	}
 	if err != nil {
 		return err
 	}
 	var ownerMu sync.Mutex
-	connection := newBoundedRetryConn(ctx, initial, func(openCtx context.Context) (net.Conn, error) {
+	connection := newBoundedRetryConn(ctx, initial, func(openCtx context.Context, cause error) (net.Conn, error) {
 		ownerMu.Lock()
 		failed := owner
 		ownerMu.Unlock()
-		c.retireSession(failed)
+		// A stream the server refused on a carrier that is still open, for
+		// example by a full admission, is replayed on the pool. Retiring that
+		// healthy carrier would cost a new TLS or REALITY handshake per
+		// refused stream. Any other failure retires the carrier.
+		if failed != nil && (failed.IsClosed() || !streamRefused(cause)) {
+			c.retireSession(failed)
+		}
 		stream, next, openErr := c.openTargetStreamWithOwner(openCtx, destination)
 		if openErr != nil {
 			return nil, openErr
@@ -591,7 +668,7 @@ func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination
 		owner = next
 		ownerMu.Unlock()
 		return stream, nil
-	}, c.recoveryAttempts())
+	}, budget)
 	defer connection.Close()
 
 	var remoteReader buf.Reader = buf.NewReader(connection)

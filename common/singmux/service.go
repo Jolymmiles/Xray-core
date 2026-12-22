@@ -5,9 +5,11 @@ package singmux
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -19,7 +21,23 @@ import (
 	"github.com/xtls/xray-core/transport"
 )
 
-const defaultMaxPendingHandshakes = 512
+const (
+	// defaultMaxPendingHandshakes bounds the shared pool of an inbound: the
+	// streams that wait for their stream request beyond their carrier's
+	// reserved slots.
+	defaultMaxPendingHandshakes = 512
+	// defaultCarrierPendingHandshakes bounds the streams one carrier may keep
+	// waiting for their request. It is as large as the shared pool, as the
+	// one inbound-wide limit was before carriers had slots of their own: a
+	// client that opens many streams at once sends their open frames ahead of
+	// their requests, and a lower cap refused such a burst. The reserved
+	// slots, not this cap, keep other carriers admitted.
+	defaultCarrierPendingHandshakes = defaultMaxPendingHandshakes
+	// defaultCarrierReservedHandshakes is the number of pending handshakes
+	// every carrier holds outside the shared pool, so that a carrier makes
+	// progress while others hold the whole pool.
+	defaultCarrierReservedHandshakes = 8
+)
 
 type negotiatedStreamWriter struct {
 	buf.Writer
@@ -29,14 +47,16 @@ type negotiatedStreamWriter struct {
 func (w *negotiatedStreamWriter) Close() error { return w.stream.CloseWrite() }
 
 type Service struct {
-	dispatcher              routing.Dispatcher
-	presenceProvider        session.PresenceProvider
-	carrierHandshakeTimeout time.Duration
-	streamHandshakeTimeout  time.Duration
-	maxPendingHandshakes    int
-	handshakeSlotsOnce      sync.Once
-	handshakeSlots          chan struct{}
-	setBrutalOptions        func(net.Conn, uint64) error
+	dispatcher                routing.Dispatcher
+	presenceProvider          session.PresenceProvider
+	carrierHandshakeTimeout   time.Duration
+	streamHandshakeTimeout    time.Duration
+	maxPendingHandshakes      int
+	carrierPendingHandshakes  int
+	carrierReservedHandshakes int
+	handshakeSlotsOnce        sync.Once
+	handshakeSlots            chan struct{}
+	setBrutalOptions          func(net.Conn, uint64) error
 
 	lifecycleOnce sync.Once
 	lifecycleMu   sync.Mutex
@@ -57,6 +77,10 @@ type serviceCarrier struct {
 	handlerCond *sync.Cond
 	stopping    bool
 	handlers    int
+
+	admissionMu        sync.Mutex
+	pendingHandshakes  int
+	reservedHandshakes int
 }
 
 func (c *serviceCarrier) Close() error {
@@ -128,6 +152,12 @@ func (s *Service) releaseCarrier(carrier *serviceCarrier) {
 	delete(s.carriers, carrier)
 	s.lifecycleCond.Broadcast()
 	s.lifecycleMu.Unlock()
+}
+
+// carrierHandshakeTimeout reports a carrier closed at its handshake deadline,
+// with the error the handshake met.
+func carrierHandshakeTimeout(cause error) error {
+	return errors.Join(fmt.Errorf("SMUX carrier handshake: %w", os.ErrDeadlineExceeded), cause)
 }
 
 func abnormalCloseError(err error) error {
@@ -213,13 +243,71 @@ func (s *Service) pendingHandshakeSlots() chan struct{} {
 	return s.handshakeSlots
 }
 
+// handshakeSlot is the admission a stream holds until its stream handshake
+// ends: one of its carrier's reserved slots, or a slot of the shared pool.
+type handshakeSlot struct {
+	carrier *serviceCarrier
+	shared  chan struct{}
+}
+
+// admitStream admits a new stream of the carrier without waiting. A carrier
+// below its reserved slots is always admitted; above them it takes a slot of
+// the shared pool. A carrier at its cap, or past its reserved slots while the
+// pool is full, is refused.
+func (s *Service) admitStream(carrier *serviceCarrier) (handshakeSlot, bool) {
+	shared := s.pendingHandshakeSlots()
+	limit, reserved := s.carrierHandshakeLimits()
+	carrier.admissionMu.Lock()
+	defer carrier.admissionMu.Unlock()
+	if carrier.pendingHandshakes >= limit {
+		return handshakeSlot{}, false
+	}
+	if carrier.reservedHandshakes < reserved {
+		carrier.reservedHandshakes++
+		carrier.pendingHandshakes++
+		return handshakeSlot{carrier: carrier}, true
+	}
+	select {
+	case shared <- struct{}{}:
+		carrier.pendingHandshakes++
+		return handshakeSlot{carrier: carrier, shared: shared}, true
+	default:
+		return handshakeSlot{}, false
+	}
+}
+
+// release returns the slot. Each admitted slot is released exactly once.
+func (slot handshakeSlot) release() {
+	slot.carrier.admissionMu.Lock()
+	defer slot.carrier.admissionMu.Unlock()
+	slot.carrier.pendingHandshakes--
+	if slot.shared == nil {
+		slot.carrier.reservedHandshakes--
+		return
+	}
+	<-slot.shared
+}
+
+func (s *Service) carrierHandshakeLimits() (limit, reserved int) {
+	limit, reserved = s.carrierPendingHandshakes, s.carrierReservedHandshakes
+	if limit <= 0 {
+		limit = defaultCarrierPendingHandshakes
+	}
+	if reserved < 0 {
+		reserved = 0
+	}
+	return limit, min(reserved, limit)
+}
+
 func NewService(dispatcher routing.Dispatcher) *Service {
 	service := &Service{
-		dispatcher:              dispatcher,
-		carrierHandshakeTimeout: handshakeTimeout,
-		streamHandshakeTimeout:  handshakeTimeout,
-		maxPendingHandshakes:    defaultMaxPendingHandshakes,
-		setBrutalOptions:        SetBrutalOptions,
+		dispatcher:                dispatcher,
+		carrierHandshakeTimeout:   handshakeTimeout,
+		streamHandshakeTimeout:    handshakeTimeout,
+		maxPendingHandshakes:      defaultMaxPendingHandshakes,
+		carrierPendingHandshakes:  defaultCarrierPendingHandshakes,
+		carrierReservedHandshakes: defaultCarrierReservedHandshakes,
+		setBrutalOptions:          SetBrutalOptions,
 	}
 	if source, ok := dispatcher.(session.PresenceProviderSource); ok {
 		service.presenceProvider = source.PresenceProvider()
@@ -255,8 +343,15 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 		deadline = contextDeadline
 	}
 	_ = connection.SetDeadline(deadline)
+	// A carrier built around a link (cnc.Connection) ignores SetDeadline, so a
+	// timer also closes it at the deadline.
+	handshakeTimer := time.AfterFunc(time.Until(deadline), func() { _ = carrier.Close() })
+	defer handshakeTimer.Stop()
 	request, err := readCarrierRequest(connection)
 	if err != nil {
+		if !handshakeTimer.Stop() {
+			return carrierHandshakeTimeout(err)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -270,12 +365,18 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 			status = carrierNegotiationNoFeatures
 		}
 		if err := writeCarrierNegotiationResponse(connection, status, selected, request.Nonce); err != nil {
+			if !handshakeTimer.Stop() {
+				return carrierHandshakeTimeout(err)
+			}
 			return err
 		}
 		if status != carrierNegotiationAccepted {
 			return errors.New("no common SMUX carrier features")
 		}
 		logicalHalfClose = selected&carrierFeatureLogicalHalfClose != 0
+	}
+	if !handshakeTimer.Stop() {
+		return carrierHandshakeTimeout(nil)
 	}
 	_ = connection.SetDeadline(time.Time{})
 	// Version 1 option 0 explicitly keeps the carrier raw.
@@ -299,7 +400,6 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 		return err
 	}
 
-	handshakeSlots := s.pendingHandshakeSlots()
 	defer func() { _ = session.Close() }()
 	for {
 		stream, acceptErr := session.AcceptStream()
@@ -310,16 +410,6 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 			return acceptErr
 		}
 		select {
-		case handshakeSlots <- struct{}{}:
-			if !carrier.beginHandler() {
-				<-handshakeSlots
-				_ = stream.Abort()
-				continue
-			}
-			go func() {
-				defer carrier.finishHandler()
-				s.handleStream(ctx, stream, handshakeSlots, brutal, presence)
-			}()
 		case <-ctx.Done():
 			_ = stream.Close()
 			return ctx.Err()
@@ -327,18 +417,35 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 			_ = stream.Close()
 			return net.ErrClosed
 		default:
-			_ = stream.Abort()
 		}
+		slot, admitted := s.admitStream(carrier)
+		if !admitted {
+			_ = stream.Abort()
+			continue
+		}
+		if !carrier.beginHandler() {
+			slot.release()
+			_ = stream.Abort()
+			continue
+		}
+		go func() {
+			defer carrier.finishHandler()
+			s.handleStream(ctx, stream, slot, brutal, presence)
+		}()
 	}
 }
 
-func (s *Service) handleStream(ctx context.Context, stream net.Conn, handshakeSlots chan struct{}, brutal *serverBrutalController, presence session.PresenceScope) {
+func (s *Service) handleStream(ctx context.Context, stream net.Conn, slot handshakeSlot, brutal *serverBrutalController, presence session.PresenceScope) {
 	defer stream.Close()
 	flags, destination, err := s.handshakeStream(ctx, stream)
-	<-handshakeSlots
 	if err != nil {
+		// Close may wait for the carrier, and once the slot is free nothing
+		// bounds the handlers that do.
+		abortStream(stream)
+		slot.release()
 		return
 	}
+	slot.release()
 	if isBrutalDestination(destination) {
 		if flags&streamFlagUDP != 0 || destination.Network != X.Network_TCP || destination.Port != 0 {
 			_ = writeBrutalResponse(stream, 0, false, "invalid Brutal control destination")
@@ -364,6 +471,14 @@ func (s *Service) handleStream(ctx context.Context, stream net.Conn, handshakeSl
 	defer lease.Close()
 	streamCtx := session.ContextWithPresenceMode(streamContext(ctx), session.PresenceModeExternal)
 	_ = s.dispatcher.DispatchLink(streamCtx, destination, &transport.Link{Reader: reader, Writer: writer})
+}
+
+// abortStream ends an SMUX stream without waiting for the carrier. An H2MUX
+// stream has no Abort; its Close does not wait for the carrier.
+func abortStream(stream net.Conn) {
+	if aborter, ok := stream.(interface{ Abort() error }); ok {
+		_ = aborter.Abort()
+	}
 }
 
 func (s *Service) streamDeadline(ctx context.Context) time.Time {
@@ -403,8 +518,19 @@ func (s *Service) handshakeStream(ctx context.Context, stream net.Conn) (uint16,
 	if err != nil {
 		return 0, X.Destination{}, err
 	}
-	if err := writeStreamResponse(stream, nil); err != nil {
+	// A peer that closed the stream right after its request no longer reads
+	// the status, so the write fails with io.EOF. The request and the data
+	// sent before the close are buffered: dispatch them, as a connection
+	// without mux delivers them. Replies then fail on the closed stream. A
+	// carrier that ended fails the write with io.EOF too, and has nothing
+	// left to dispatch for.
+	if err := writeStreamResponse(stream, nil); err != nil && !(errors.Is(err, io.EOF) && closedByPeer(stream)) {
 		return 0, X.Destination{}, err
 	}
 	return flags, destination, nil
+}
+
+func closedByPeer(stream net.Conn) bool {
+	closed, ok := stream.(interface{ ClosedByPeer() bool })
+	return ok && closed.ClosedByPeer()
 }

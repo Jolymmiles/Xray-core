@@ -77,6 +77,10 @@ func (s *Stream) Read(destination []byte) (int, error) {
 
 	for {
 		s.stateMu.Lock()
+		if deadlineExpired(s.readDeadline) {
+			s.stateMu.Unlock()
+			return 0, ErrTimeout
+		}
 		if len(s.chunks) > 0 {
 			chunk := &s.chunks[0]
 			count := copy(destination, chunk.buffer.data(chunk.offset))
@@ -141,6 +145,10 @@ func (s *Stream) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	for {
 		s.stateMu.Lock()
+		if deadlineExpired(s.readDeadline) {
+			s.stateMu.Unlock()
+			return nil, ErrTimeout
+		}
 		if len(s.chunks) > 0 {
 			chunk := s.chunks[0]
 			count := chunk.buffer.Len() - chunk.offset
@@ -202,18 +210,22 @@ func (s *Stream) Write(source []byte) (int, error) {
 			frameSize = s.session.config.MaxFrameSize
 		}
 		if err := s.session.submitWithStateResult(frameData, s.id, source[:frameSize], s.writeState, s.writeResult); err != nil {
-			if err == ErrTimeout {
-				// The timed-out carrier write may still complete asynchronously.
-				// Retire its completion channel instead of consuming that stale result
-				// in a later Write.
-				s.writeResult = make(chan error, 1)
-			}
+			s.retireWriteResult(err)
 			return written, err
 		}
 		written += frameSize
 		source = source[frameSize:]
 	}
 	return written, nil
+}
+
+// retireWriteResult replaces the completion channel of a frame that was given
+// up. Its carrier write may still complete, and a later submit must not take
+// that result for its own.
+func (s *Stream) retireWriteResult(err error) {
+	if err == ErrTimeout || err == io.ErrClosedPipe {
+		s.writeResult = make(chan error, 1)
+	}
 }
 
 func (s *Stream) writeState() (time.Time, <-chan struct{}, error) {
@@ -252,10 +264,12 @@ func (s *Stream) CloseWrite() error {
 		deadline = signalDeadline
 	}
 	s.stateMu.Unlock()
-	if err := s.session.submitResult(frameHalfClose, s.id, nil, deadline, s.writeResult); err != nil {
-		if err == ErrTimeout {
-			s.writeResult = make(chan error, 1)
-		}
+	state := func() (time.Time, <-chan struct{}, error) {
+		_, changed, err := s.writeState()
+		return deadline, changed, err
+	}
+	if err := s.session.submitWithStateResult(frameHalfClose, s.id, nil, state, s.writeResult); err != nil {
+		s.retireWriteResult(err)
 		return err
 	}
 	s.stateMu.Lock()
@@ -265,10 +279,10 @@ func (s *Stream) CloseWrite() error {
 	return nil
 }
 
+// Close ends the stream and tells the peer. It ends a Write or CloseWrite in
+// progress, which then waits for a carrier that may be stuck, and does not
+// wait for that carrier itself.
 func (s *Stream) Close() error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
 	s.stateMu.Lock()
 	if s.localClosed {
 		s.stateMu.Unlock()
@@ -282,6 +296,9 @@ func (s *Stream) Close() error {
 	if deadline.IsZero() || signalDeadline.Before(deadline) {
 		deadline = signalDeadline
 	}
+	// Asked before the notification: the write it ends may release the lock
+	// at once.
+	writing := !s.writeMu.TryLock()
 	s.notifyAllLocked()
 	s.stateMu.Unlock()
 
@@ -290,7 +307,14 @@ func (s *Stream) Close() error {
 	}
 	s.session.releaseReceive(queuedBytes)
 
-	err := s.session.submitResult(frameClose, s.id, nil, deadline, s.writeResult)
+	var err error
+	if writing {
+		s.writeMu.Lock()
+		err = s.session.scheduleClose(s.id)
+	} else {
+		err = s.session.submitClose(s.id, deadline, s.writeResult)
+	}
+	s.writeMu.Unlock()
 	s.session.removeStream(s.id)
 	if s.session.IsClosed() {
 		return nil
@@ -392,7 +416,9 @@ func (s *Stream) closeOnReceiveOverflow() ([]receiveChunk, int, bool) {
 
 // Abort discards unread data and schedules a close frame without waiting for
 // the carrier writer. It is used by bounded server admission and receive-stall
-// cleanup paths where blocking the carrier would retain unrelated streams.
+// cleanup paths where blocking the carrier would retain unrelated streams. A
+// close frame that finds the write queue full waits in a bounded backlog that
+// the writer sends next; only a full backlog fails the session.
 func (s *Stream) Abort() error {
 	queued, queuedBytes, closed := s.closeOnReceiveOverflow()
 	for _, chunk := range queued {
@@ -403,14 +429,15 @@ func (s *Stream) Abort() error {
 		return nil
 	}
 	s.session.removeStream(s.id)
-	if s.session.IsClosed() {
-		return nil
-	}
-	if s.session.trySubmitControl(frameClose, s.id) {
-		return nil
-	}
-	s.session.fail(ErrControlQueueFull)
-	return ErrControlQueueFull
+	return s.session.scheduleClose(s.id)
+}
+
+// ClosedByPeer reports a stream the peer closed on a carrier that is open.
+// The end of the carrier can end a write with io.EOF too.
+func (s *Stream) ClosedByPeer() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.remoteClosed && !s.session.IsClosed()
 }
 
 func (s *Stream) remoteWriteStopped() {

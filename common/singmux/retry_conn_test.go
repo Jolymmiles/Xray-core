@@ -89,7 +89,7 @@ func (*halfClosedReadFailConn) SetWriteDeadline(time.Time) error  { return nil }
 func TestRetryConnDoesNotReplayAfterCloseWrite(t *testing.T) {
 	initial := &halfClosedReadFailConn{}
 	var opens atomic.Int32
-	connection := newRetryConn(context.Background(), initial, func(context.Context) (net.Conn, error) { opens.Add(1); return nil, io.ErrClosedPipe })
+	connection := newRetryConn(context.Background(), initial, func(context.Context, error) (net.Conn, error) { opens.Add(1); return nil, io.ErrClosedPipe })
 	defer connection.Close()
 	if _, err := connection.Write([]byte("request")); err != nil {
 		t.Fatal(err)
@@ -123,7 +123,7 @@ func TestRetryConnReplacesStaleStreamAfterConcurrentSuccessfulWrite(t *testing.T
 	var opens atomic.Int32
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	connection := newRetryConn(ctx, initial, func(context.Context) (net.Conn, error) {
+	connection := newRetryConn(ctx, initial, func(context.Context, error) (net.Conn, error) {
 		opens.Add(1)
 		return replacement, nil
 	})

@@ -19,6 +19,15 @@ The upstream copyright and permission notice is preserved in
 implementation and its modifications are distributed under the repository's
 MPL-2.0 license.
 
+A 2026-12-22 review compared the engine with later MIT-licensed SMUX code:
+[`xtaci/smux` up to v1.5.63](https://github.com/xtaci/smux/tree/6cbdc3c2cbdde3132b2bda42d5e5efa0b0ccb3b5),
+[`SagerNet/smux`](https://github.com/SagerNet/smux/tree/f373f1e706bf7400e9ce3d2e3b80363b75937872)
+and [`MetaCubeX/smux`](https://github.com/MetaCubeX/smux/tree/d0c8756d3141ce2c9aa1046df6a93985441c6033),
+whose licenses are MIT at those revisions. Those are behaviour references:
+the engine now drops data after a peer's close without discarding earlier
+data (xtaci/smux 52097c9) and fails reads and writes past their deadline
+(xtaci/smux 1f71149). No code was copied from them.
+
 The outer carrier, H2MUX adapter, padding, stream request, UDP framing, retry,
 client-pool, Brutal bandwidth exchange, socket-control, and server-dispatch
 layers were independently implemented from the in-tree wire specifications,
