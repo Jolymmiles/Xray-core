@@ -282,7 +282,7 @@ guard it.
   a redirect to another host no longer starts a second HTTP/2 session on it,
   which the site rejected. Covered by
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
-- Every shipped and release-tested build uses Go 1.27.3 (`go.mod`) and
+- Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and
   `-tags http2legacy`, which keeps x/net's own `http2.Transport` and
   `http2.Server` (the XHTTP client, H2MUX and DoH among them; MASQUE uses only
   x/net's framer). Without the tag, Go 1.27's x/net wraps net/http. Before
@@ -301,6 +301,32 @@ guard it.
   client's SETTINGS with and without the tag) and
   `testing/release/build_contract_test.go` (release builds pass the tag). No
   test pins the redial pacing.
+  Go's TLS defaults are kept as they are. Since 1.27.5 they rank P-384 and
+  P-521 above X25519 and P-256, and `tlsdemote256ecc=0` would restore the old
+  order. A client with a browser fingerprint sees no difference, because the
+  server prefers a group the client sent a key share for. An active probe
+  does: offered X25519 and P-384 with both key shares or with none, a TLS or
+  QUIC inbound without `curvePreferences` now takes P-384, like other servers
+  built with a current Go, where nginx and OpenSSL take X25519. A client on
+  Go's own TLS (`"fingerprint": "unsafe"`, MASQUE, DNS over QUIC, and the
+  other QUIC transports with `disableChromeParrot`) sends a P-384 key share
+  instead of X25519, as every Go 1.27.5 client does, and needs one more round
+  trip to a server that allows only X25519. The old order would give such a
+  client the ClientHello of Go 1.27.4, which was current for a few weeks.
+  REALITY uses its own TLS code and does not change. Covered by
+  `TestDefaultServerTakesTheKeyShareOfAFingerprint`
+  (`transport/internet/tls/server_group_test.go`).
+- Two modules stay behind their latest version. `lukechampine.com/blake3` is
+  held at v1.4.1: v1.5 buffers 16 KiB in every `Hasher`, which grows from about
+  3 KiB to 18 KiB, and `New` and `DeriveKey` do not pool it. Deriving a key for
+  Shadowsocks 2022 (on UDP before the packet is authenticated), VLESS
+  encryption or an XUDP Global ID then allocates 5 to 6 times the bytes and
+  takes two to three times as long; the longer inputs v1.5 speeds up are not
+  hashed here. Covered by `TestKeyDerivationHasherStaysSmall`
+  (`proxy/shadowsocks_2022/kdf_test.go`). `github.com/huin/goupnp` is held at
+  v1.2.0: v1.3 rounds the search time down to whole seconds, so the realm
+  mask's UPnP discovery fails at once with `portMapping.timeout` 1 and asks
+  routers to answer within 1 s instead of 2 otherwise. No test covers it.
 - The XHTTP client bounds its TLS and REALITY handshake to 10 s
   (`handshakeTimeout` in `transport/internet/splithttp/dialer.go`), over
   HTTP/1.1 and HTTP/2; HTTP/3 keeps quic-go's own timeouts. Upstream closed
