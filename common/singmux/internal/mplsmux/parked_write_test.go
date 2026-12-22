@@ -114,6 +114,14 @@ func TestCloseEndsAParkedWrite(t *testing.T) {
 			var written <-chan error
 			if queued {
 				server, peer, gated, sibling, victim = serverWithTwoStreams(t)
+			} else {
+				server, peer, gated, sibling, victim = blockedServer(t)
+			}
+			peer.write(frameData, victim.ID(), []byte("unread"))
+			// On net.Pipe this write returns only after the read loop queued
+			// the data.
+			peer.write(frameKeepalive, 0, nil)
+			if queued {
 				gated.hold.Store(true)
 				ended := make(chan error, 1)
 				go func() {
@@ -127,14 +135,23 @@ func TestCloseEndsAParkedWrite(t *testing.T) {
 				}
 				written = ended
 			} else {
-				server, peer, gated, sibling, victim = blockedServer(t)
 				written = parkWrite(t, server, victim, "reply")
 			}
-			if err := result(t, "Close", victim.Close); err != nil {
-				t.Fatalf("Close = %v, want nil", err)
-			}
-			if err := result(t, "the parked write", func() error { return <-written }); !errors.Is(err, io.ErrClosedPipe) {
+			// Close stops at the unread data it returns to the session, after
+			// it woke the write: the write is gone when Close goes on, and
+			// Close must still know that the carrier held it.
+			closed := make(chan error, 1)
+			err := func() error {
+				server.receiveMu.Lock()
+				defer server.receiveMu.Unlock()
+				go func() { closed <- victim.Close() }()
+				return result(t, "the parked write", func() error { return <-written })
+			}()
+			if !errors.Is(err, io.ErrClosedPipe) {
 				t.Fatalf("the write Close ended = %v, want io.ErrClosedPipe", err)
+			}
+			if err := result(t, "Close", func() error { return <-closed }); err != nil {
+				t.Fatalf("Close = %v, want nil", err)
 			}
 			if server.IsClosed() {
 				t.Fatalf("Close ended the session: %v", server.terminalError())

@@ -296,6 +296,9 @@ func (s *Stream) Close() error {
 	if deadline.IsZero() || signalDeadline.Before(deadline) {
 		deadline = signalDeadline
 	}
+	// Asked before the notification: the write it ends may release the lock
+	// at once.
+	writing := !s.writeMu.TryLock()
 	s.notifyAllLocked()
 	s.stateMu.Unlock()
 
@@ -305,11 +308,11 @@ func (s *Stream) Close() error {
 	s.session.releaseReceive(queuedBytes)
 
 	var err error
-	if s.writeMu.TryLock() {
-		err = s.session.submitClose(s.id, deadline, s.writeResult)
-	} else {
+	if writing {
 		s.writeMu.Lock()
 		err = s.session.scheduleClose(s.id)
+	} else {
+		err = s.session.submitClose(s.id, deadline, s.writeResult)
 	}
 	s.writeMu.Unlock()
 	s.session.removeStream(s.id)
