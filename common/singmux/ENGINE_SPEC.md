@@ -58,6 +58,9 @@ sends, in one carrier write, after the frame it is writing. Only a full backlog,
 which a peer reaches by opening streams while it stops reading the carrier,
 fails the session.
 
+A write that waits for a queue slot holds up no other operation: every submit
+waits with its own deadline.
+
 `Close` queues its close frame behind the accepted data and waits for the
 carrier write, at most until the stream's write deadline or 30 seconds. A close
 frame that is not queued by then, or whose deadline passed before `Close`, goes

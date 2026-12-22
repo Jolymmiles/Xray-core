@@ -36,7 +36,9 @@ type Session struct {
 	acceptSubmitMu sync.Mutex
 
 	writeQueue chan outboundFrame
-	submitMu   sync.Mutex
+	// submitMu orders submitters against fail: each holds it for reading, also
+	// while it waits for a queue slot, and fail takes it once done is closed.
+	submitMu sync.RWMutex
 
 	pendingMu     sync.Mutex
 	pendingCloses []uint32
@@ -177,6 +179,9 @@ func (s *Session) AcceptStream() (*Stream, error) {
 			return nil, s.terminalError()
 		}
 		deadline, changed := s.acceptState()
+		if deadlineExpired(deadline) {
+			return nil, ErrTimeout
+		}
 		deadlineChannel, stopTimer := deadlineSignal(deadline)
 		select {
 		case stream := <-s.accepts:
@@ -313,8 +318,8 @@ func (s *Session) trySubmitControl(command frameCommand, streamID uint32) bool {
 	encodeFrameHeader((*[frameHeaderSize]byte)(encoded), command, streamID, 0)
 	request := outboundFrame{encoded: encoded, result: make(chan error, 1)}
 
-	s.submitMu.Lock()
-	defer s.submitMu.Unlock()
+	s.submitMu.RLock()
+	defer s.submitMu.RUnlock()
 	if s.IsClosed() {
 		releaseFrameBuffer(encoded)
 		return false
@@ -415,28 +420,28 @@ func (s *Session) enqueue(command frameCommand, streamID uint32, payload []byte,
 			return outboundFrame{}, ErrTimeout
 		}
 		deadlineChannel, stopTimer := deadlineSignal(deadline)
-		s.submitMu.Lock()
+		s.submitMu.RLock()
 		if s.IsClosed() {
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
 			return outboundFrame{}, s.terminalError()
 		}
 		select {
 		case s.writeQueue <- request:
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 			return request, nil
 		case <-deadlineChannel:
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
 			return outboundFrame{}, ErrTimeout
 		case <-changed:
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 		case <-s.done:
-			s.submitMu.Unlock()
+			s.submitMu.RUnlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
 			return outboundFrame{}, s.terminalError()
@@ -646,7 +651,7 @@ func (s *Session) fail(err error) {
 		close(s.done)
 		_ = s.conn.Close()
 
-		// Closing done wakes submitters parked on a full queue. The mutex is a
+		// Closing done wakes submitters parked on a full queue. The lock is a
 		// barrier: after it is acquired no submitter can still transfer a frame
 		// into writeQueue, so the final drain owns every frame left there.
 		s.submitMu.Lock()
