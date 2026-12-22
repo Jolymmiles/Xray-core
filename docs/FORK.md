@@ -665,8 +665,10 @@ guard it.
   the hub still takes the source of a read as the physical peer and each
   keeps its own logged drop. Covered on Linux by
   `TestDropCutDatagramsReadsTheSocketUnderTheWindowsWrapper`,
-  `TestListenRawPacketKeepsTheSocketUnderTheWindowsWrapper` and
-  `TestSystemUDPConn`; upstream's Windows loop runs in no test here. On
+  `TestListenRawPacketKeepsTheSocketUnderTheWindowsWrapper`,
+  `TestSystemUDPConn` and `TestOnlyListedCodeAssertsUDPConn`, which fails
+  when code other than the listed sites asserts `*net.UDPConn`, as the hub
+  and `TempUDPConn` did; upstream's Windows loop runs in no test here. On
   Windows the xdns server ignores a query longer than 512 bytes, which Linux
   cuts to 512 bytes and parses: a prober can tell the two systems apart, as
   with upstream's builds.
