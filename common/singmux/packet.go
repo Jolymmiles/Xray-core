@@ -28,6 +28,10 @@ type packetWriter struct {
 	stream      io.Writer
 	destination X.Destination
 	mu          sync.Mutex
+	// encoded holds the datagram being written, under mu. It keeps its
+	// capacity for the next datagram up to buf.Size, so that a stream that
+	// once carried a large datagram does not hold 64 KiB for its life.
+	encoded []byte
 }
 
 func (w *packetWriter) WriteMultiBuffer(buffers buf.MultiBuffer) error {
@@ -40,7 +44,17 @@ func (w *packetWriter) WriteMultiBuffer(buffers buf.MultiBuffer) error {
 			destination = *buffer.UDP
 		}
 		destination.Network = X.Network_UDP
-		if err := writePacket(w.stream, destination, buffer.Bytes()); err != nil {
+		encoded, err := appendPacket(w.encoded[:0], destination, buffer.Bytes())
+		if err != nil {
+			return err
+		}
+		err = writeFull(w.stream, encoded)
+		if cap(encoded) <= buf.Size {
+			w.encoded = encoded
+		} else {
+			w.encoded = nil
+		}
+		if err != nil {
 			return err
 		}
 	}

@@ -160,5 +160,8 @@ the negotiated rate. An unlocked rule still permits application settings.
 
 This implementation always requests per-packet addressing. A datagram is
 `destination payload_length(2) payload`. The payload is limited to 65535 bytes.
+The writer sends a datagram, like a stream request, a carrier request with
+its padding and a Brutal response, in one write: on SMUX one frame, where a
+field written on its own would be a small frame of constant size.
 Malformed carrier framing closes the carrier. Malformed stream or packet
 framing closes only that logical stream.
