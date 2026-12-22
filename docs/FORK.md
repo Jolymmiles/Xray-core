@@ -1758,6 +1758,16 @@ guard it.
   Mux.Cool over Hysteria, Trojan or Shadowsocks no longer exists. Covered by
   `app/proxyman/inbound/smux_dispatcher_test.go` and the SMUX process
   matrices in `common/singmux`.
+- A Brutal SMUX carrier of an outbound sets its rate on the socket dialed
+  for it. Every outbound hands the connection it dialed to the carrier whose
+  context asks for one (`physicalConnPublisher` in
+  `app/proxyman/outbound/handler.go`), except one with
+  `sockopt.dialerProxy`: there the last outbound of the chain dials the
+  socket and hands it over, though it has no SMUX itself. An outbound that
+  dials for no carrier does one context lookup per dial for this. Covered by
+  `TestHandlerTransportPublishesOnlyLatestSuccessfulPhysicalConnection` and
+  `TestBrutalSMUXGetsTheSocketBehindDialerProxy`
+  (`app/proxyman/outbound/singmux_dialer_test.go`).
 - An outbound with the legacy `mux` block enabled fails the config and names
   `settings.multiplex` of the VLESS or VMess outbound, its upstream
   replacement; a disabled block only logs a warning, and an unparsable one

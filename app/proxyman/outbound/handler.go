@@ -181,13 +181,9 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm 
 		cancel()
 		return nil, err
 	}
-	smuxConfig := h.senderSettings.GetSmuxSettings()
-	smuxBrutal := smuxConfig.GetEnabled() && smuxConfig.GetBrutal().GetEnabled()
-	if smuxBrutal {
-		// A Brutal SMUX carrier sets its rate on the socket the outbound
-		// dials for it (docs/FORK.md).
-		transportDialer = &physicalConnPublisher{Dialer: transportDialer, settings: mss}
-	}
+	// Every outbound publishes, not only one with Brutal SMUX: it may be the
+	// dialerProxy that dials the socket for one (docs/FORK.md).
+	transportDialer = &physicalConnPublisher{Dialer: transportDialer, settings: mss}
 	h.Transport = transportDialer
 	proxyHandler, proxyConfig, err := create(h.Ctx, config.ProxySettings)
 	if err != nil {
@@ -202,7 +198,7 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm 
 		return errors.New(err).Base(errors.Combine(common.Close(proxyHandler), common.Close(transportDialer)))
 	}
 
-	if smuxConfig.GetEnabled() {
+	if smuxConfig := h.senderSettings.GetSmuxSettings(); smuxConfig.GetEnabled() {
 		m, ok := proxyConfig.(interface{ GetMultiplex() *vless.Multiplex })
 		if ok && (m.GetMultiplex().HasPool() || mss.ProtocolName == "xdrive") {
 			return nil, rejected(errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`))
@@ -216,7 +212,7 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm 
 			}
 		}
 		h.smux, err = singmux.NewClient(singmux.Options{
-			Dialer:           newSMUXOutboundDialer(proxyHandler, smuxBrutal),
+			Dialer:           newSMUXOutboundDialer(proxyHandler, brutal.Enabled),
 			Protocol:         smuxConfig.Protocol,
 			MaxConnections:   int(smuxConfig.MaxConnections),
 			MinStreams:       int(smuxConfig.MinStreams),
@@ -247,7 +243,8 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm 
 }
 
 // physicalConnPublisher hands each connection it dials to the Brutal SMUX
-// carrier whose context asks for it, unless a dialerProxy dials it.
+// carrier whose context asks for it, unless a dialerProxy dials it: then the
+// outbound of the dialerProxy publishes its own.
 type physicalConnPublisher struct {
 	internet.Dialer
 	settings *internet.MemoryStreamConfig

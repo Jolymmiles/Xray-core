@@ -10,11 +10,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core/configpb"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"google.golang.org/protobuf/proto"
 )
 
 type returningOutbound struct {
@@ -231,24 +237,32 @@ func TestSingMuxDialerSetBrutalUnblocksWhenCarrierCloses(t *testing.T) {
 	}
 }
 
-func TestPhysicalConnPublisherPublishesOnlyLatestSuccessfulPhysicalConnection(t *testing.T) {
+func TestHandlerTransportPublishesOnlyLatestSuccessfulPhysicalConnection(t *testing.T) {
 	physicalOne, peerOne := net.Pipe()
 	defer peerOne.Close()
 	physicalTwo, peerTwo := net.Pipe()
 	defer peerTwo.Close()
 	transientErr := errors.New("transient dial failure")
 	attempt := 0
-	h := &physicalConnPublisher{settings: &internet.MemoryStreamConfig{}, Dialer: dialerFunc(func(context.Context, X.Destination) (stat.Connection, error) {
-		attempt++
-		switch attempt {
-		case 1:
-			return nil, transientErr
-		case 2:
-			return physicalOne, nil
-		default:
-			return physicalTwo, nil
-		}
-	})}
+	const protocol = "smux-hook-test"
+	internet.Transports[protocol] = internet.Transport{
+		NewConfig: func() any { return new(proxyman.SenderConfig) },
+		NewDialer: internet.DialerFromFunc(func(context.Context, X.Destination, *internet.MemoryStreamConfig) (stat.Connection, error) {
+			attempt++
+			switch attempt {
+			case 1:
+				return nil, transientErr
+			case 2:
+				return physicalOne, nil
+			default:
+				return physicalTwo, nil
+			}
+		}),
+	}
+	t.Cleanup(func() { delete(internet.Transports, protocol) })
+
+	// An outbound without SMUX: it may be the dialerProxy of one with it.
+	h := newDialingHandler(t, "plain", &proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{ProtocolName: protocol}})
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
 	defer cancelWait()
 	carrierCtx, cancelCarrier := context.WithCancel(context.Background())
@@ -257,7 +271,7 @@ func TestPhysicalConnPublisherPublishesOnlyLatestSuccessfulPhysicalConnection(t 
 	ctx := context.WithValue(waitCtx, smuxCarrierControllerContextKey{}, controller)
 	destination := X.TCPDestination(X.DomainAddress("example.com"), 443)
 
-	if _, err := h.Dial(ctx, destination); !errors.Is(err, transientErr) {
+	if _, err := h.Transport.Dial(ctx, destination); !errors.Is(err, transientErr) {
 		t.Fatalf("first dial error = %v, want %v", err, transientErr)
 	}
 	select {
@@ -265,10 +279,10 @@ func TestPhysicalConnPublisherPublishesOnlyLatestSuccessfulPhysicalConnection(t 
 		t.Fatal("transient dial error published a terminal result")
 	default:
 	}
-	if conn, err := h.Dial(ctx, destination); err != nil || conn != physicalOne {
+	if conn, err := h.Transport.Dial(ctx, destination); err != nil || conn != physicalOne {
 		t.Fatalf("second dial = (%v, %v), want physicalOne", conn, err)
 	}
-	if conn, err := h.Dial(ctx, destination); err != nil || conn != physicalTwo {
+	if conn, err := h.Transport.Dial(ctx, destination); err != nil || conn != physicalTwo {
 		t.Fatalf("third dial = (%v, %v), want physicalTwo", conn, err)
 	}
 	conn, err := controller.waitPhysicalConnection()
@@ -278,6 +292,103 @@ func TestPhysicalConnPublisherPublishesOnlyLatestSuccessfulPhysicalConnection(t 
 	if conn != physicalTwo {
 		t.Fatalf("selected physical connection = %p, want latest %p", conn, physicalTwo)
 	}
+}
+
+func TestBrutalSMUXGetsTheSocketBehindDialerProxy(t *testing.T) {
+	for hops := range 3 {
+		t.Run(fmt.Sprintf("hops=%d", hops), func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			accepted := make(chan net.Conn, 1)
+			go func() {
+				if conn, err := listener.Accept(); err == nil {
+					accepted <- conn
+				}
+			}()
+
+			manager, err := New(context.Background(), &proxyman.OutboundConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			internet.InitSystemDialer(nil, manager)
+			t.Cleanup(func() { internet.InitSystemDialer(nil, nil) })
+			dialerProxy := ""
+			for hop := range hops {
+				tag := fmt.Sprintf("hop%d", hop)
+				handler := newDialingHandler(t, tag, &proxyman.SenderConfig{
+					StreamSettings: &internet.StreamConfig{SocketSettings: &internet.SocketConfig{DialerProxy: dialerProxy}},
+				})
+				if err := manager.AddHandler(context.Background(), handler); err != nil {
+					t.Fatal(err)
+				}
+				dialerProxy = tag
+			}
+			handler := newDialingHandler(t, "brutal", &proxyman.SenderConfig{
+				StreamSettings: &internet.StreamConfig{SocketSettings: &internet.SocketConfig{DialerProxy: dialerProxy}},
+				SmuxSettings: &proxyman.SmuxConfig{
+					Enabled:  true,
+					Protocol: "smux",
+					Brutal:   &proxyman.BrutalConfig{Enabled: true, UpBps: 1_000_000, DownBps: 1_000_000},
+				},
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			carrier, err := newSMUXOutboundDialer(handler.Proxy, true).DialContext(ctx, X.DestinationFromAddr(listener.Addr()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer carrier.Close()
+			var physical net.Conn
+			carrier.(*smuxCarrierConnection).controller.setBrutal = func(conn net.Conn, _ uint64) error {
+				physical = conn
+				return nil
+			}
+			if err := carrier.(*smuxCarrierConnection).SetBrutal(1_000_000); err != nil {
+				t.Fatalf("the carrier got no socket to set its rate on: %v", err)
+			}
+			peer := <-accepted
+			defer peer.Close()
+			if got, want := physical.LocalAddr().String(), peer.RemoteAddr().String(); got != want {
+				t.Fatalf("the carrier got the connection from %s, want the socket from %s", got, want)
+			}
+		})
+	}
+}
+
+// dialingOutbound holds one connection to the target through the transport of
+// its handler.
+type dialingOutbound struct {
+	parent *Handler
+}
+
+func (o *dialingOutbound) Process(ctx context.Context, _ *buf.Link) error {
+	outbounds := session.OutboundsFromContext(ctx)
+	conn, err := o.parent.Transport.Dial(ctx, outbounds[len(outbounds)-1].Target)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func newDialingHandler(t *testing.T, tag string, sender *proxyman.SenderConfig) *Handler {
+	t.Helper()
+	handler, err := NewHandler(context.Background(), &configpb.OutboundHandlerConfig{
+		Tag:            tag,
+		SenderSettings: serial.ToTypedMessage(sender),
+	}, &policy.Instance{}, nil, func(ctx context.Context, _ *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
+		return &dialingOutbound{parent: FromContext(ctx)}, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handler.Close() })
+	return handler.(*Handler)
 }
 
 func TestSMUXBrutalCarrierMarkerIsOptIn(t *testing.T) {
@@ -316,10 +427,4 @@ func TestShouldPublishSMUXPhysicalConnectionSkipsDialerProxy(t *testing.T) {
 	if shouldPublishSMUXPhysicalConnection(settings, physical, nil) {
 		t.Fatal("DialerProxy redirect result must not overwrite physical publication")
 	}
-}
-
-type dialerFunc func(context.Context, X.Destination) (stat.Connection, error)
-
-func (f dialerFunc) Dial(ctx context.Context, dest X.Destination) (stat.Connection, error) {
-	return f(ctx, dest)
 }
