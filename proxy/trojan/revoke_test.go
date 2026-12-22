@@ -11,13 +11,12 @@ import (
 	"time"
 
 	policyapp "github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const revokeWait = 5 * time.Second
@@ -37,7 +36,7 @@ func newRevokeServer(t *testing.T, users ...*protocol.MemoryUser) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &Server{policyManager: policyManager, validator: new(Validator)}
+	server := &Server{policyManager: policyManager, validator: NewValidator(t.Context())}
 	for _, user := range users {
 		if err := server.AddUser(context.Background(), user); err != nil {
 			t.Fatal(err)
@@ -57,7 +56,7 @@ func newRevokeDispatcher() *revokeDispatcher {
 	return &revokeDispatcher{dispatched: make(chan string, 16), payloads: make(chan string, 16)}
 }
 
-func (d *revokeDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*transport.Link, error) {
+func (d *revokeDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*buf.Link, error) {
 	d.dispatched <- session.InboundFromContext(ctx).User.Email
 	uplinkReader, uplinkWriter := pipe.New()
 	downlinkReader, downlinkWriter := pipe.New()
@@ -76,16 +75,15 @@ func (d *revokeDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*tr
 			}
 		}
 	}()
-	return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+	return &buf.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
 }
 
-func (*revokeDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+func (*revokeDispatcher) DispatchLink(context.Context, net.Destination, *buf.Link) error {
 	return errors.New("unexpected DispatchLink call")
 }
 
-func (*revokeDispatcher) Start() error      { return nil }
-func (*revokeDispatcher) Close() error      { return nil }
-func (*revokeDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*revokeDispatcher) Start() error { return nil }
+func (*revokeDispatcher) Close() error { return nil }
 
 // readCountingConn reports each Read call before it blocks.
 type readCountingConn struct {

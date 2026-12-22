@@ -11,10 +11,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 func ptr[T any](v T) *T { return &v }
@@ -36,6 +37,8 @@ type event struct {
 }
 
 type WebhookNotifier struct {
+	ctx           context.Context
+	cancel        context.CancelFunc
 	url           string
 	headers       map[string]string
 	deduplication uint32
@@ -47,13 +50,16 @@ type WebhookNotifier struct {
 	closeOnce     sync.Once
 }
 
-func NewWebhookNotifier(cfg *WebhookConfig) (*WebhookNotifier, error) {
+func NewWebhookNotifier(ctx context.Context, cfg *WebhookConfig) (*WebhookNotifier, error) {
 	if cfg == nil || cfg.Url == "" {
 		return nil, nil
 	}
 
 	httpURL, socketPath := utils.SplitHTTPUnixURL(cfg.Url)
+	wctx, cancel := context.WithCancel(ctx)
 	h := &WebhookNotifier{
+		ctx:           wctx,
+		cancel:        cancel,
 		url:           httpURL,
 		deduplication: cfg.Deduplication,
 		client: &http.Client{
@@ -136,26 +142,35 @@ func buildEvent(ctx routing.Context, outboundTag string) *event {
 		ev.InboundLocal = ptr(net.JoinHostPort(localIPs[0].String(), localPort.String()))
 	}
 
-	if sctx, ok := ctx.(*routing_session.Context); ok {
-		enrichFromSession(ev, sctx)
+	switch view := ctx.(type) {
+	case *routing_session.Context:
+		enrichFromSession(ev, view.Inbound, view.Outbound)
+	case context.Context:
+		// The fork's per-connection routing view is also the connection's
+		// context and carries its inbound and outbound there.
+		var outbound *session.Outbound
+		if outbounds := session.OutboundsFromContext(view); len(outbounds) > 0 {
+			outbound = outbounds[len(outbounds)-1]
+		}
+		enrichFromSession(ev, session.InboundFromContext(view), outbound)
 	}
 
 	return ev
 }
 
-func enrichFromSession(ev *event, sctx *routing_session.Context) {
-	if sctx.Inbound != nil {
-		ev.InboundName = ptr(sctx.Inbound.Name)
-		if sctx.Inbound.User != nil {
-			ev.Level = ptr(sctx.Inbound.User.Level)
+func enrichFromSession(ev *event, inbound *session.Inbound, outbound *session.Outbound) {
+	if inbound != nil {
+		ev.InboundName = ptr(inbound.Name)
+		if inbound.User != nil {
+			ev.Level = ptr(inbound.User.Level)
 		}
 	}
-	if sctx.Outbound != nil {
-		if sctx.Outbound.OriginalTarget.Address != nil {
-			ev.OriginalTarget = ptr(sctx.Outbound.OriginalTarget.String())
+	if outbound != nil {
+		if outbound.OriginalTarget.Address != nil {
+			ev.OriginalTarget = ptr(outbound.OriginalTarget.String())
 		}
-		if sctx.Outbound.RouteTarget.Address != nil {
-			ev.RouteTarget = ptr(sctx.Outbound.RouteTarget.String())
+		if outbound.RouteTarget.Address != nil {
+			ev.RouteTarget = ptr(outbound.RouteTarget.String())
 		}
 	}
 }
@@ -163,13 +178,13 @@ func enrichFromSession(ev *event, sctx *routing_session.Context) {
 func (h *WebhookNotifier) post(ev *event) {
 	body, err := json.Marshal(ev)
 	if err != nil {
-		errors.LogWarning(context.Background(), "webhook: marshal failed: ", err)
+		errors.LogWarning(h.ctx, "webhook: marshal failed: ", err)
 		return
 	}
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, h.url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.url, bytes.NewReader(body))
 	if err != nil {
-		errors.LogWarning(context.Background(), "webhook: request build failed: ", err)
+		errors.LogWarning(h.ctx, "webhook: request build failed: ", err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -180,7 +195,7 @@ func (h *WebhookNotifier) post(ev *event) {
 
 	resp, err := h.client.Do(req)
 	if err != nil {
-		errors.LogInfo(context.Background(), "webhook: POST failed: ", err)
+		errors.LogInfo(h.ctx, "webhook: POST failed: ", err)
 		return
 	}
 	defer func() {
@@ -227,6 +242,7 @@ func (h *WebhookNotifier) maybeSweep(now time.Time, ttl time.Duration) {
 // Only need to call if the Notifier is really used, otherwise GC can clean it
 func (h *WebhookNotifier) Close() error {
 	h.closeOnce.Do(func() {
+		h.cancel()
 		close(h.done)
 	})
 	h.wg.Wait()

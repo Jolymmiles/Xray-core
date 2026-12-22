@@ -47,11 +47,17 @@ type Address struct {
 
 // MarshalJSON implements encoding/json.Marshaler.MarshalJSON
 func (v *Address) MarshalJSON() ([]byte, error) {
+	if v.Address == nil {
+		return json.Marshal(net.AnyIP.String())
+	}
 	return json.Marshal(v.Address.String())
 }
 
 // UnmarshalJSON implements encoding/json.Unmarshaler.UnmarshalJSON
 func (v *Address) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" { // not set, rather than the empty domain
+		return nil
+	}
 	var rawStr string
 	if err := json.Unmarshal(data, &rawStr); err != nil {
 		return errors.New("invalid address: ", string(data)).Base(err)
@@ -68,7 +74,20 @@ func (v *Address) Build() *net.IPOrDomain {
 	if v == nil {
 		return nil
 	}
+	if v.Address == nil {
+		return net.NewIPOrDomain(net.AnyIP)
+	}
 	return net.NewIPOrDomain(v.Address)
+}
+
+// buildServer builds the address of an outbound's server. Build alone turns
+// one that the config does not set into 0.0.0.0, which Linux dials as
+// loopback.
+func (v *Address) buildServer(protocol string) (*net.IPOrDomain, error) {
+	if v.Address == nil {
+		return nil, errors.New(protocol, ` outbound: "address" is not set in "settings"`)
+	}
+	return v.Build(), nil
 }
 
 type Network string

@@ -311,7 +311,7 @@ type pendingDial struct {
 
 // dialAsync dials through m on another goroutine. unblock must let a stalled
 // dial return; it runs before the dial is joined on a failure path.
-func (m *testClientManager) dialAsync(t *testing.T, ctx context.Context, network string, dest xnet.Destination, unblock func()) *pendingDial {
+func (m *testDialer) dialAsync(t *testing.T, ctx context.Context, network string, dest xnet.Destination, unblock func()) *pendingDial {
 	t.Helper()
 	d := &pendingDial{result: make(chan dialResult, 1), unblock: unblock}
 	go func() {
@@ -418,7 +418,7 @@ func TestCanceledDialStopsWaitingForBusyClient(t *testing.T) {
 			t.Run(network+"/"+cancellation, func(t *testing.T) {
 				settings := hysteriaTestSettings(t)
 				server := startAuthServer(t, settings, 0)
-				m := newTestClientManager(t, settings)
+				m := newTestDialer(t, settings)
 
 				holder := m.dialAsync(t, context.Background(), "udp", server.dest, server.releaseAuth)
 				server.awaitAuth(t)
@@ -464,7 +464,7 @@ func TestCanceledDialGetsNoConnection(t *testing.T) {
 		t.Run("ready client/"+network, func(t *testing.T) {
 			settings := hysteriaTestSettings(t)
 			dest := startEchoListener(t, settings)
-			m := newTestClientManager(t, settings)
+			m := newTestDialer(t, settings)
 			m.echo(t, context.Background(), dest, "connect")
 			c := m.pooled(dest)
 			connected := c.resources().conn
@@ -483,7 +483,7 @@ func TestCanceledDialGetsNoConnection(t *testing.T) {
 		t.Run("new client/"+network, func(t *testing.T) {
 			settings := hysteriaTestSettings(t)
 			relay := startUDPRelay(t, startEchoListener(t, settings), false)
-			m := newTestClientManager(t, settings)
+			m := newTestDialer(t, settings)
 
 			r := m.dialAsync(t, canceled, network, relay.dest, noUnblock).await(t, "a canceled dial")
 			if !errors.Is(r.err, context.Canceled) {
@@ -514,7 +514,7 @@ func TestCanceledDialGetsNoConnection(t *testing.T) {
 func TestCanceledDialAbortsItsHandshake(t *testing.T) {
 	settings := hysteriaTestSettings(t)
 	relay := startUDPRelay(t, startEchoListener(t, settings), true)
-	m := newTestClientManager(t, settings)
+	m := newTestDialer(t, settings)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -566,7 +566,7 @@ func TestCanceledDialAbortsItsHandshake(t *testing.T) {
 func TestCanceledDialAbortsItsAuthentication(t *testing.T) {
 	settings := hysteriaTestSettings(t)
 	server := startAuthServer(t, settings, 0)
-	m := newTestClientManager(t, settings)
+	m := newTestDialer(t, settings)
 	before := clientHTTP3Goroutines()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -605,7 +605,7 @@ func TestRejectedAuthenticationLeaksNoGoroutine(t *testing.T) {
 	dest := startEchoListener(t, settings)
 	wrong := *settings
 	wrong.ProtocolSettings = &Config{Auth: "wrong"}
-	m := newTestClientManager(t, &wrong)
+	m := newTestDialer(t, &wrong)
 	before := clientHTTP3Goroutines()
 
 	// Keep the dials' contexts alive: a client stays up while its user waits.
@@ -630,7 +630,7 @@ func TestRejectedAuthenticationLeaksNoGoroutine(t *testing.T) {
 func TestRejectedAuthenticationClosesWithProtocolError(t *testing.T) {
 	settings := hysteriaTestSettings(t)
 	server := startAuthServer(t, settings, http.StatusForbidden)
-	m := newTestClientManager(t, settings)
+	m := newTestDialer(t, settings)
 
 	r := m.dialAsync(t, context.Background(), "tcp", server.dest, noUnblock).await(t, "a rejected dial")
 	if r.err == nil || !strings.HasSuffix(r.err.Error(), "auth failed code 403") {
@@ -649,20 +649,15 @@ func TestRejectedAuthenticationClosesWithProtocolError(t *testing.T) {
 func TestCleanerWaitingForCanceledDialFinishes(t *testing.T) {
 	settings := hysteriaTestSettings(t)
 	server := startAuthServer(t, settings, 0)
-	m := newTestClientManager(t, settings)
-	instance := startCleanupTestInstance(t)
+	m := newTestDialer(t, settings)
 
-	ctx, cancel := context.WithCancel(instanceContext(instance))
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	holder := m.dialAsync(t, ctx, "tcp", server.dest, server.releaseAuth)
 	server.awaitAuth(t)
 	c := m.pooled(server.dest)
 	if c == nil {
 		t.Fatal("the pool holds no client after a dial")
-	}
-	closeOutsidePool(t, c)
-	if err := instance.Close(); err != nil {
-		t.Fatal(err)
 	}
 
 	reached := make(chan struct{})
@@ -686,7 +681,7 @@ func TestCleanerWaitingForCanceledDialFinishes(t *testing.T) {
 		t.Fatal("the cleaner did not reach the busy client")
 	}
 
-	queuedCtx, cancelQueued := context.WithCancel(instanceContext(instance))
+	queuedCtx, cancelQueued := context.WithCancel(context.Background())
 	defer cancelQueued()
 	queued := m.dialAsync(t, queuedCtx, "udp", server.dest, server.releaseAuth)
 	cancelQueued()
@@ -704,18 +699,53 @@ func TestCleanerWaitingForCanceledDialFinishes(t *testing.T) {
 		server.releaseAuth()
 		t.Fatal("the cleaner pass did not finish after the dial it waited for was canceled")
 	}
-	if m.pooled(server.dest) != nil {
-		t.Fatal("the pass kept the client of the stopped instance")
-	}
 	if remaining := c.resources(); remaining.conn != nil || remaining.pktConn != nil {
-		t.Fatal("the client of the stopped instance holds a connection")
+		t.Fatal("the client of a canceled dial holds a connection")
 	}
 	assertHysteriaUDPPortAvailable(t, server.firstSource().Port)
-	if conn, err := c.tcp(context.Background()); err == nil {
-		_ = conn.Close()
-		t.Fatal("the removed client accepted a dial")
-	}
 	if n := server.connections.Load(); n != 1 {
 		t.Fatalf("the server saw %d connections, want only the canceled holder's", n)
+	}
+}
+
+// Closing the dialer ends a dial that waits for authentication, also when the
+// caller's context never ends, as VLESS's pre-connect with a background one.
+func TestDialerCloseEndsADialItsCallerNeverCancels(t *testing.T) {
+	settings := hysteriaTestSettings(t)
+	server := startAuthServer(t, settings, 0)
+	d, err := NewDialer(t.Context(), settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialed := make(chan error, 1)
+	go func() {
+		conn, err := d.Dial(context.Background(), server.dest)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		dialed <- err
+	}()
+	server.awaitAuth(t)
+
+	closed := make(chan error, 1)
+	go func() { closed <- d.(*dialer).Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(cleanupTestDeadline):
+		// Let the dial finish so the test ends.
+		server.releaseAuth()
+		<-closed
+		t.Fatal("Close waited for an authentication the dialer had given up")
+	}
+	select {
+	case err := <-dialed:
+		if err == nil {
+			t.Fatal("the dial succeeded after the dialer closed")
+		}
+	case <-time.After(cleanupTestDeadline):
+		t.Fatal("the dial outlived the dialer's Close")
 	}
 }

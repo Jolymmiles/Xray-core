@@ -270,11 +270,7 @@ func mkcpClientConfig(serverPort, socksPort int, settings map[string]any) map[st
 		"outbounds": []any{map[string]any{
 			"protocol": "vless",
 			"settings": map[string]any{
-				"vnext": []any{map[string]any{
-					"address": "127.0.0.1",
-					"port":    serverPort,
-					"users":   []any{map[string]any{"id": mkcpE2EUUID, "encryption": "none"}},
-				}},
+				"address": "127.0.0.1", "port": serverPort, "id": mkcpE2EUUID, "encryption": "none",
 			},
 			"streamSettings": mkcpStreamSettings(settings),
 		}},

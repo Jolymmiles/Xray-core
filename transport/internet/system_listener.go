@@ -7,13 +7,38 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
+
+// ConnHandler receives a connection and its context, derived from the listener context.
+type ConnHandler func(ctx context.Context, conn stat.Connection)
+
+type ListenFunc func(ctx context.Context, address net.Address, port net.Port, settings *MemoryStreamConfig, handler ConnHandler) (Listener, error)
+
+type Listener interface {
+	Close() error
+	Addr() net.Addr
+}
+
+type onceCloseListener struct {
+	net.Listener
+	close func() error
+}
+
+func (l *onceCloseListener) Close() error { return l.close() }
+
+// NewOnceCloseListener lets the transport and its server close the same
+// listener without running the underlying Close more than once.
+func NewOnceCloseListener(listener net.Listener) net.Listener {
+	return &onceCloseListener{Listener: listener, close: sync.OnceValue(listener.Close)}
+}
 
 var effectiveListener = DefaultListener{}
 
@@ -50,12 +75,29 @@ func newAcceptedProxyProtocolConn(conn net.Conn) *acceptedProxyProtocolConn {
 	return accepted
 }
 
+// AcceptProxyProtocol wraps an accepted connection that must start with a
+// PROXY header, as sockopt acceptProxyProtocol and the "proxy-protocol" TCP
+// mask do. The connection reports the header's source as its accepted peer
+// and keeps CloseWrite and SyscallConn of the connection it wraps.
+func AcceptProxyProtocol(conn net.Conn) net.Conn {
+	return newAcceptedProxyProtocolConn(conn)
+}
+
 func (c *acceptedProxyProtocolConn) AcceptedProxyPeer() netip.Addr {
 	if c == nil || c.Conn == nil {
 		return netip.Addr{}
 	}
-	_ = c.ProxyHeader()
+	if header := c.ProxyHeader(); header != nil && (header.Command.IsLocal() || header.SourceAddr == nil) {
+		// RemoteAddr is that of the wrapped connection then.
+		peer, _ := net.AcceptedProxyPeer(c.Raw())
+		return peer
+	}
 	return c.acceptedPeer
+}
+
+// HasProxyHeader waits for the header and reports whether it is valid.
+func (c *acceptedProxyProtocolConn) HasProxyHeader() bool {
+	return c != nil && c.Conn != nil && c.ProxyHeader() != nil
 }
 
 // CloseWrite forwards half-close to the physical connection. proxyproto.Conn
@@ -103,14 +145,34 @@ func CapturePhysicalPeerListener(listener net.Listener) net.Listener {
 	return &physicalPeerListener{Listener: listener}
 }
 
-// ListenSystemCapturingPhysicalPeer listens like ListenSystem and freezes
+// ListenSystemCapturingPhysicalPeer listens like ListenSystemTCP and freezes
 // accepted peers before any finalmask or transport wrapper sees them.
 func ListenSystemCapturingPhysicalPeer(ctx context.Context, addr net.Addr, sockopt *SocketConfig) (net.Listener, error) {
-	listener, err := ListenSystem(ctx, addr, sockopt)
+	listener, err := ListenSystemTCP(ctx, addr, sockopt)
 	if err != nil {
 		return nil, err
 	}
 	return CapturePhysicalPeerListener(listener), nil
+}
+
+// FileLocker is UDS access lock
+type FileLocker struct {
+	path string
+	file *os.File
+}
+
+// ListenSystemTCP listens on a local address for incoming TCP connections.
+//
+// xray:api:beta
+func ListenSystemTCP(ctx context.Context, addr net.Addr, sockopt *SocketConfig) (net.Listener, error) {
+	return effectiveListener.Listen(ctx, addr, sockopt)
+}
+
+// ListenSystemUDP listens on a local address for incoming UDP connections.
+//
+// xray:api:beta
+func ListenSystemUDP(ctx context.Context, addr net.Addr, sockopt *SocketConfig) (net.PacketConn, error) {
+	return effectiveListener.ListenPacket(ctx, addr, sockopt)
 }
 
 func getControlFunc(ctx context.Context, sockopt *SocketConfig, controllers []func(network, address string, c syscall.RawConn) error) func(network, address string, c syscall.RawConn) error {

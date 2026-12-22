@@ -207,7 +207,7 @@ func TestOnlineMapUnregisterKeepsLeaseGenerationsIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldMap := registered.(*OnlineMap)
+	oldMap := registered.(*ExactOnlineMap)
 	oldToken := oldMap.AcquireOnlineLease("192.0.2.1")
 	if err := manager.UnregisterOnlineMap(name); err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestOnlineMapUnregisterKeepsLeaseGenerationsIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newMap := registered.(*OnlineMap)
+	newMap := registered.(*ExactOnlineMap)
 	newToken := newMap.AcquireOnlineLease("198.51.100.2")
 
 	if oldMap.OnlineMapGeneration() == newMap.OnlineMapGeneration() {
@@ -229,7 +229,7 @@ func TestOnlineMapUnregisterKeepsLeaseGenerationsIsolated(t *testing.T) {
 	newMap.ReleaseOnlineLease(newToken)
 }
 
-func onlineMapIPs(om *OnlineMap) map[string]bool {
+func onlineMapIPs(om *ExactOnlineMap) map[string]bool {
 	ips := make(map[string]bool)
 	om.ForEach(func(ip string, _ int64) bool {
 		ips[ip] = true

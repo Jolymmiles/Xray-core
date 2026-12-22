@@ -3,6 +3,7 @@ package buf_test
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"io"
 	"net"
@@ -16,8 +17,8 @@ import (
 	"github.com/xtls/xray-core/common"
 	. "github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	transportstat "github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type benchmarkStreamConn struct{}
@@ -234,7 +235,14 @@ func TestWriterInterface(t *testing.T) {
 }
 
 func TestNewWriterPreservesStreamCounter(t *testing.T) {
-	counter := new(statsapp.Counter)
+	manager, err := statsapp.NewManager(context.Background(), &statsapp.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter, err := manager.RegisterCounter("stream")
+	if err != nil {
+		t.Fatal(err)
+	}
 	connection := &transportstat.CounterConnection{
 		Connection:   new(benchmarkStreamConn),
 		WriteCounter: counter,

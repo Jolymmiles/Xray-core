@@ -13,15 +13,14 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // linkCarrier builds a carrier the way Xray builds one around a link
 // (common/mux/server.go, app/proxyman/outbound/singmux_dialer.go): a
 // cnc.Connection, whose SetDeadline does nothing. peer reads what the carrier
 // writes and writes what it reads.
-func linkCarrier(t *testing.T) (net.Conn, *transport.Link) {
+func linkCarrier(t *testing.T) (net.Conn, *buf.Link) {
 	t.Helper()
 	inboundReader, inboundWriter := pipe.New(pipe.WithoutSizeLimit())
 	outboundReader, outboundWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -34,7 +33,7 @@ func linkCarrier(t *testing.T) (net.Conn, *transport.Link) {
 		common.Interrupt(outboundReader)
 		_ = carrier.Close()
 	})
-	return carrier, &transport.Link{Reader: outboundReader, Writer: inboundWriter}
+	return carrier, &buf.Link{Reader: outboundReader, Writer: inboundWriter}
 }
 
 func isHandshakeTimeout(err error) bool {

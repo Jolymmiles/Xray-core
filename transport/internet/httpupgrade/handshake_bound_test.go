@@ -186,7 +186,7 @@ func TestDialClosesTheConnectionAfterAnHTTPAnswer(t *testing.T) {
 func TestDialUnsafeFingerprintUpgrades(t *testing.T) {
 	streamSettings := tlsSettings("unsafe")
 	listenPort := tcp.PickPort()
-	listen, err := ListenHTTPUpgrade(context.Background(), net.LocalHostIP, listenPort, streamSettings, func(conn stat.Connection) {
+	listen, err := ListenHTTPUpgrade(context.Background(), net.LocalHostIP, listenPort, streamSettings, func(_ context.Context, conn stat.Connection) {
 		go func() {
 			defer conn.Close()
 			b := make([]byte, 4)

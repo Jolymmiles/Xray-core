@@ -62,7 +62,7 @@ func startEchoREALITYServer(t *testing.T, mldsa65Seed []byte) (address string, p
 			return
 		}
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		realityConn, err := Server(conn, serverConfig)
+		realityConn, err := Server(context.Background(), conn, serverConfig)
 		if err != nil {
 			_ = conn.Close()
 			return

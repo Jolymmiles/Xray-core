@@ -14,7 +14,6 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
 )
 
 // stuckResponseDispatcher answers a stream with more than the client's
@@ -25,13 +24,13 @@ type stuckResponseDispatcher struct {
 	release chan struct{}
 }
 
-func (*stuckResponseDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*stuckResponseDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, errors.New("not used")
 }
 func (*stuckResponseDispatcher) Start() error { return nil }
 func (*stuckResponseDispatcher) Close() error { return nil }
 
-func (d *stuckResponseDispatcher) DispatchLink(ctx context.Context, _ X.Destination, link *transport.Link) error {
+func (d *stuckResponseDispatcher) DispatchLink(ctx context.Context, _ X.Destination, link *buf.Link) error {
 	go func() {
 		reply := buf.New()
 		reply.Extend(100)

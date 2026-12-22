@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
@@ -19,9 +20,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -82,23 +81,18 @@ func (discardLogHandler) Handle(log.Message) {}
 // newTestpreInstance also replaces the stdout logger for the test: its writer
 // goroutine, started by the first message logged in a bubble, would join the
 // bubble and never block durably.
-func newTestpreInstance(t *testing.T) *core.Instance {
+func newTestpreInstance(t *testing.T) *testInstance {
 	t.Helper()
 	log.RegisterHandler(discardLogHandler{})
 	t.Cleanup(func() { log.RegisterHandler(log.NewLogger(log.CreateStdoutLogWriter())) })
-	v, err := core.New(&core.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = v.Close() })
-	return v
+	return newTestInstance(t, nil, nil, nil)
 }
 
 // newTestpreHandler builds the handler inside the bubble, so that the
 // channels and contexts it creates belong to it.
-func newTestpreHandler(t *testing.T, v *core.Instance) *Handler {
+func newTestpreHandler(t *testing.T, v *testInstance) *Handler {
 	t.Helper()
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), v)
+	ctx := v.handlerContext(nil)
 	ctx = context.WithValue(ctx, "cone", true)
 	id := uuid.New()
 	h, err := New(ctx, &Config{Vnext: &protocol.ServerEndpoint{
@@ -121,9 +115,10 @@ func testpreRequest(ctx context.Context, h *Handler, dialer *preconnectDialer) c
 	}})
 	// A client that sends nothing: Process reads the link before it writes
 	// the header, so the link needs a reader.
-	link := &transport.Link{Reader: buf.NewReader(strings.NewReader("")), Writer: buf.Discard}
+	link := &buf.Link{Reader: buf.NewReader(strings.NewReader("")), Writer: buf.Discard}
 	processed := make(chan error, 1)
-	go func() { processed <- h.Process(ctx, link, dialer) }()
+	h.parent = &proxyman.Handler{Transport: dialer}
+	go func() { processed <- h.Process(ctx, link) }()
 	return processed
 }
 

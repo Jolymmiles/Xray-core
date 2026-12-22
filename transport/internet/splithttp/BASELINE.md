@@ -21,7 +21,8 @@ on; with it off, the code below is never in the data path.
   again, see "Slow readers and the shared connection room". Unit, race and
   process gates were re-run on `7d61adc0`.
 - Host: linux/amd64 container, AMD Ryzen 5 5600 (12 threads), Go 1.27.1,
-  build tag `http2legacy` as CI and releases build.
+  build tag `http2legacy` as CI and releases built until the tag was
+  dropped (docs/FORK.md).
 - Benchmark command:
 
   ```sh
@@ -51,7 +52,7 @@ governs well over the line rate of any link the governor is meant for.
 
 ```sh
 MIHOMO_E2E_BIN=/path/to/mihomo SING_BOX_E2E_BIN=/bin/true \
-  go test -tags 'integration http2legacy' ./common/singmux \
+  go test -tags integration ./common/singmux \
     -run 'TestXHTTPFlowProcess|TestXHTTPMuxCoolProcess' -timeout 30m
 ```
 

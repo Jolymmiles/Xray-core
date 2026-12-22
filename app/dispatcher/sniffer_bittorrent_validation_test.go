@@ -71,7 +71,7 @@ func vUDPTrackerConnect() []byte {
 // therefore the router's protocol matcher.
 func TestSniffTorrentTrafficThroughFullChain(t *testing.T) {
 	t.Run("tcp handshake of a real client is routed as bittorrent", func(t *testing.T) {
-		result, err := NewSniffer(snifferContext()).Sniff(snifferContext(), vPeerHandshake(), net.Network_TCP)
+		result, err := NewSniffer(nil).Sniff(snifferContext(), vPeerHandshake(), net.Network_TCP)
 		if err != nil {
 			t.Fatalf("Sniff returned %v, want bittorrent", err)
 		}
@@ -85,7 +85,7 @@ func TestSniffTorrentTrafficThroughFullChain(t *testing.T) {
 	// it rides on. A tracker over HTTPS stays TLS.
 	t.Run("http tracker announce is routed as bittorrent", func(t *testing.T) {
 		request := "GET /announce?info_hash=x&peer_id=-qB4530-xk2f9amqbtt3&port=6881 HTTP/1.1\r\nHost: tracker.example.com\r\n\r\n"
-		result, err := NewSniffer(snifferContext()).Sniff(snifferContext(), []byte(request), net.Network_TCP)
+		result, err := NewSniffer(nil).Sniff(snifferContext(), []byte(request), net.Network_TCP)
 		if err != nil {
 			t.Fatalf("Sniff returned %v, want bittorrent", err)
 		}
@@ -96,14 +96,14 @@ func TestSniffTorrentTrafficThroughFullChain(t *testing.T) {
 
 	t.Run("a page asking about announce is http", func(t *testing.T) {
 		request := "GET /search?q=info_hash%3D+peer_id%3D HTTP/1.1\r\nHost: example.com\r\nReferer: https://example.com/?info_hash=1&peer_id=2\r\n\r\n"
-		result, err := NewSniffer(snifferContext()).Sniff(snifferContext(), []byte(request), net.Network_TCP)
+		result, err := NewSniffer(nil).Sniff(snifferContext(), []byte(request), net.Network_TCP)
 		if err != nil || result.Protocol() == "bittorrent" {
 			t.Fatalf("Sniff = %v, %v; want http", result, err)
 		}
 	})
 
 	t.Run("utp syn is routed as bittorrent", func(t *testing.T) {
-		result, err := NewSniffer(snifferContext()).Sniff(snifferContext(), vUTPSYN(), net.Network_UDP)
+		result, err := NewSniffer(nil).Sniff(snifferContext(), vUTPSYN(), net.Network_UDP)
 		if err != nil {
 			t.Fatalf("Sniff returned %v, want bittorrent", err)
 		}
@@ -113,7 +113,7 @@ func TestSniffTorrentTrafficThroughFullChain(t *testing.T) {
 	})
 
 	t.Run("dht query is routed as bittorrent", func(t *testing.T) {
-		result, err := NewSniffer(snifferContext()).Sniff(snifferContext(), vDHTGetPeers(), net.Network_UDP)
+		result, err := NewSniffer(nil).Sniff(snifferContext(), vDHTGetPeers(), net.Network_UDP)
 		if err != nil {
 			t.Fatalf("Sniff returned %v, want bittorrent", err)
 		}
@@ -123,7 +123,7 @@ func TestSniffTorrentTrafficThroughFullChain(t *testing.T) {
 	})
 
 	t.Run("udp tracker connect is routed as bittorrent", func(t *testing.T) {
-		result, err := NewSniffer(snifferContext()).Sniff(snifferContext(), vUDPTrackerConnect(), net.Network_UDP)
+		result, err := NewSniffer(nil).Sniff(snifferContext(), vUDPTrackerConnect(), net.Network_UDP)
 		if err != nil {
 			t.Fatalf("Sniff returned %v, want bittorrent", err)
 		}

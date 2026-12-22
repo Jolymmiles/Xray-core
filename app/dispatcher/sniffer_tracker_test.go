@@ -5,9 +5,9 @@ import (
 	"context"
 	"testing"
 
+	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // An HTTP tracker request is routed as bittorrent and keeps the HTTP Host as
@@ -16,7 +16,7 @@ import (
 func TestSniffHTTPTrackerKeepsItsDomain(t *testing.T) {
 	ctx := snifferContext()
 	payload := []byte("GET /announce?info_hash=x&peer_id=y HTTP/1.1\r\nHost: tracker.example.com\r\n\r\n")
-	result, err := NewSniffer(ctx).Sniff(ctx, payload, net.Network_TCP)
+	result, err := NewSniffer(nil).Sniff(ctx, payload, net.Network_TCP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestSniffOrdinaryHTTPPathsStayHTTP(t *testing.T) {
 		"/search?info_hash=abc&q=/scrape?",
 	} {
 		ctx := snifferContext()
-		result, err := NewSniffer(ctx).Sniff(ctx, []byte("GET "+path+" HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
+		result, err := NewSniffer(nil).Sniff(ctx, []byte("GET "+path+" HTTP/1.1\r\nHost: example.com\r\n\r\n"), net.Network_TCP)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,7 +61,7 @@ func TestSniffShortUDPReadsOnce(t *testing.T) {
 		ctx := snifferContext()
 		link := &countingReader{datagramReader: datagramReader{datagrams: [][]byte{make([]byte, size)}}}
 		reader := newTestCachedReader(t, link)
-		_, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+		_, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(nil))
 		if link.reads != 1 {
 			t.Errorf("%d-byte datagram: %d reads (%v), want 1", size, link.reads, err)
 		}
@@ -74,7 +74,7 @@ func TestSniffShortUDPReadsOnce(t *testing.T) {
 func TestSniffUTPKeepsDatagramBoundaries(t *testing.T) {
 	ctx := snifferContext()
 	syns := [][]byte{vUTPSYN(), vUTPSYN()}
-	result, err := NewSniffer(ctx).SniffDatagrams(ctx, bytes.Join(syns, nil), syns, net.Network_UDP)
+	result, err := NewSniffer(nil).SniffDatagrams(ctx, bytes.Join(syns, nil), syns, net.Network_UDP)
 	if err != nil || result.Protocol() != "bittorrent" {
 		t.Errorf("two SYN datagrams: %v, %v; want bittorrent", result, err)
 	}
@@ -82,7 +82,7 @@ func TestSniffUTPKeepsDatagramBoundaries(t *testing.T) {
 	header := make([]byte, 20)
 	header[0] = 0x01 // ST_DATA, version 1
 	split := [][]byte{header, vPeerHandshake()}
-	result, err = NewSniffer(ctx).SniffDatagrams(ctx, bytes.Join(split, nil), split, net.Network_UDP)
+	result, err = NewSniffer(nil).SniffDatagrams(ctx, bytes.Join(split, nil), split, net.Network_UDP)
 	if err == nil && result.Protocol() == "bittorrent" {
 		t.Error("uTP handshake assembled from two datagrams")
 	}
@@ -94,20 +94,20 @@ func TestSniffUTPKeepsDatagramBoundaries(t *testing.T) {
 func TestSniffLSDKeepsDatagramBoundaries(t *testing.T) {
 	ctx := snifferContext()
 	split := [][]byte{[]byte("BT-SEARCH * HTTP/1.1"), []byte("\r\n")}
-	result, err := NewSniffer(ctx).SniffDatagrams(ctx, bytes.Join(split, nil), split, net.Network_UDP)
+	result, err := NewSniffer(nil).SniffDatagrams(ctx, bytes.Join(split, nil), split, net.Network_UDP)
 	if err == nil && result.Protocol() == "bittorrent" {
 		t.Error("LSD request line assembled from two datagrams")
 	}
 	lsd := []byte("BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:6771\r\nPort: 6881\r\nInfohash: 9a813bef8f10a1c9e61ac4e9b70742cf338c2be2\r\n\r\n\r\n")
 	whole := [][]byte{lsd, []byte("second datagram")}
-	if result, err := NewSniffer(ctx).SniffDatagrams(ctx, bytes.Join(whole, nil), whole, net.Network_UDP); err != nil || result.Protocol() != "bittorrent" {
+	if result, err := NewSniffer(nil).SniffDatagrams(ctx, bytes.Join(whole, nil), whole, net.Network_UDP); err != nil || result.Protocol() != "bittorrent" {
 		t.Errorf("LSD announce, then a second datagram: %v, %v; want bittorrent", result, err)
 	}
 	for _, d := range [][]byte{[]byte("B"), []byte("BT-SEARCH * HTTP/1.1")} {
 		ctx := snifferContext()
 		link := &countingReader{datagramReader: datagramReader{datagrams: [][]byte{d}}}
 		reader := newTestCachedReader(t, link)
-		_, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(ctx))
+		_, err := sniff(ctx, reader, false, net.Network_UDP, newSniffer(nil))
 		if link.reads != 1 {
 			t.Errorf("%q: %d reads (%v), want 1", d, link.reads, err)
 		}
@@ -124,7 +124,7 @@ func TestSniffHTTPTrackerWaitsForItsHost(t *testing.T) {
 		[]byte("Host: tracker.example.com\r\n\r\n"),
 	}}}
 	reader := newTestCachedReader(t, link)
-	result, err := sniff(ctx, reader, false, net.Network_TCP, newSniffer(ctx))
+	result, err := sniff(ctx, reader, false, net.Network_TCP, newSniffer(nil))
 	if err != nil || result.Protocol() != "bittorrent" || result.Domain() != "tracker.example.com" {
 		t.Fatalf("reads=%d result=%v err=%v; want bittorrent for tracker.example.com", link.reads, result, err)
 	}

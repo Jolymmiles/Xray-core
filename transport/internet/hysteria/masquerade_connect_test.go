@@ -4,6 +4,7 @@ import (
 	"context"
 	gotls "crypto/tls"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,7 +32,7 @@ func TestMasqueradeRefusesConnect(t *testing.T) {
 			settings := hysteriaTestSettings(t)
 			settings.ProtocolSettings = config
 			port := reserveHysteriaUDPPort(t)
-			listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(stat.Connection) {})
+			listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(context.Context, stat.Connection) {})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -56,15 +57,51 @@ func TestMasqueradeRefusesConnect(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: %v", method, err)
 				}
+				body, err := io.ReadAll(response.Body)
 				response.Body.Close()
-				want := http.StatusOK
-				if method == http.MethodConnect {
-					want = http.StatusMethodNotAllowed
+				if err != nil {
+					t.Fatalf("%s body: %v", method, err)
 				}
-				if response.StatusCode != want {
-					t.Errorf("%s got %d, want %d", method, response.StatusCode, want)
+				if method == http.MethodConnect {
+					assertStockMethodNotAllowed(t, response, body)
+					continue
+				}
+				if response.StatusCode != http.StatusOK {
+					t.Errorf("%s got %d, want %d", method, response.StatusCode, http.StatusOK)
 				}
 			}
 		})
+	}
+}
+
+// assertStockMethodNotAllowed pins the whole 405 a prober sees, which is
+// official Hysteria's (http.Error in rejectConnect): its status, its headers
+// (the HTTP/3 server adds Content-Length; no Allow), and its body. Only Date
+// varies.
+func assertStockMethodNotAllowed(t *testing.T, response *http.Response, body []byte) {
+	t.Helper()
+	if response.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("CONNECT got %d, want %d", response.StatusCode, http.StatusMethodNotAllowed)
+	}
+	want := http.Header{
+		"Content-Length":         {"19"},
+		"Content-Type":           {"text/plain; charset=utf-8"},
+		"X-Content-Type-Options": {"nosniff"},
+	}
+	got := response.Header.Clone()
+	got.Del("Date")
+	if len(got) != len(want) {
+		t.Errorf("CONNECT headers = %v, want %v and Date", got, want)
+	}
+	for name, values := range want {
+		if fmt.Sprint(got.Values(name)) != fmt.Sprint(values) {
+			t.Errorf("CONNECT %s = %q, want %q", name, got.Values(name), values)
+		}
+	}
+	if allow := got.Values("Allow"); len(allow) != 0 {
+		t.Errorf("CONNECT Allow = %q, want none, as official Hysteria", allow)
+	}
+	if string(body) != "Method Not Allowed\n" {
+		t.Errorf("CONNECT body = %q, want %q", body, "Method Not Allowed\n")
 	}
 }

@@ -2,11 +2,17 @@ package dokodemo
 
 import (
 	"context"
+	goerrors "errors"
+	"io"
 	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
+	sync "sync"
 
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -14,35 +20,29 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DokodemoDoor)
-		err := core.RequireFeatures(ctx, func(pm policy.Manager) error {
-			return d.Init(config.(*Config), pm, session.SockoptFromContext(ctx))
-		})
-		return d, err
-	}))
+func New(ctx context.Context, config *Config) (*DokodemoDoor, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	d := new(DokodemoDoor)
+	return d, d.Init(config, instance.Policy, parent.StreamSettings.SocketSettings.GetMark())
 }
 
 type DokodemoDoor struct {
-	policyManager  policy.Manager
+	policyManager  *policy.Instance
 	config         *Config
 	rewriteAddress net.Address
 	rewritePort    net.Port
 	portMap        map[string]string
-	sockopt        *session.Sockopt
+	mark           int32
 }
 
 // Init initializes the DokodemoDoor instance with necessary parameters.
-func (d *DokodemoDoor) Init(config *Config, pm policy.Manager, sockopt *session.Sockopt) error {
+func (d *DokodemoDoor) Init(config *Config, pm *policy.Instance, mark int32) error {
 	if len(config.AllowedNetworks) == 0 {
 		return errors.New("no network specified")
 	}
@@ -51,7 +51,7 @@ func (d *DokodemoDoor) Init(config *Config, pm policy.Manager, sockopt *session.
 	d.rewritePort = net.Port(config.RewritePort)
 	d.portMap = config.PortMap
 	d.policyManager = pm
-	d.sockopt = sockopt
+	d.mark = mark
 
 	return nil
 }
@@ -73,6 +73,7 @@ func (d *DokodemoDoor) policy() policy.Session {
 // Process implements proxy.Inbound.
 func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
 	errors.LogDebug(ctx, "processing connection from: ", conn.RemoteAddr())
+	inbound := session.InboundFromContext(ctx)
 	// forward to TCP if from UNIX
 	if network == net.Network_UNIX {
 		network = net.Network_TCP
@@ -85,15 +86,29 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 
 	if !d.config.FollowRedirect {
 		host, port, err := net.SplitHostPort(conn.LocalAddr().String())
-		if dest.Address == nil {
-			if err != nil {
-				dest.Address = net.DomainAddress("localhost")
-			} else {
-				if strings.Contains(host, ".") {
+		// UDP transports can report a synthetic local address. Prefer the
+		// configured IP family and port, keeping the bound port for port 0.
+		if network == net.Network_UDP {
+			if addr := inbound.Gateway.Address; dest.Address == nil && addr != nil {
+				switch addr.Family() {
+				case net.AddressFamilyIPv4:
 					dest.Address = net.LocalHostIP
-				} else {
+				case net.AddressFamilyIPv6:
 					dest.Address = net.LocalHostIPv6
 				}
+			}
+			if inbound.Gateway.Port != 0 {
+				port = inbound.Gateway.Port.String()
+			}
+		}
+		if dest.Address == nil {
+			switch {
+			case err != nil:
+				dest.Address = net.LocalHostDomain
+			case strings.Contains(host, "."):
+				dest.Address = net.LocalHostIP
+			default:
+				dest.Address = net.LocalHostIPv6
 			}
 		}
 		if dest.Port == 0 && port != "" {
@@ -136,7 +151,6 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 		return errors.New("unable to get destination")
 	}
 
-	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "dokodemo-door"
 	inbound.CanSpliceCopy = 1
 	inbound.User = &protocol.MemoryUser{
@@ -178,10 +192,7 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 				IP:   dest.Address.IP(),
 				Port: int(dest.Port),
 			}
-			var mark int
-			if d.sockopt != nil {
-				mark = int(d.sockopt.Mark)
-			}
+			mark := int(d.mark)
 			pConn, err := FakeUDP(addr, mark)
 			if err != nil {
 				return err
@@ -192,7 +203,7 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 	}
 
 	if err := dispatcher.DispatchLink(
-		ctx, dest, &transport.Link{
+		ctx, dest, &buf.Link{
 			Reader: reader,
 			Writer: writer,
 		},
@@ -222,11 +233,16 @@ func NewPacketWriter(conn net.PacketConn, d *net.Destination, mark int, back *ne
 // addresses in their own types, which a net.Destination key would compare by
 // pointer and retain past b.Release().
 type PacketWriter struct {
-	conn  net.PacketConn
-	conns map[netip.AddrPort]net.PacketConn
-	mark  int
-	back  *net.UDPAddr
-	drops net.DropLog
+	conn net.PacketConn
+	// connsMu guards conns and closed: the link's last copy may still
+	// write a reply when the outbound ends the link and Close runs
+	// (docs/FORK.md). It is not held across a socket write.
+	connsMu sync.Mutex
+	closed  bool
+	conns   map[netip.AddrPort]net.PacketConn
+	mark    int
+	back    *net.UDPAddr
+	drops   net.DropLog
 	// unkeyed is set when conn's destination is not an IP, so conns does not
 	// hold conn and Close has to close it itself.
 	unkeyed bool
@@ -258,21 +274,15 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			key, isIP = packetWriterKey(*b.UDP)
 		}
 		if isIP {
-			conn := w.conns[key]
-			if conn == nil {
-				conn, err = FakeUDP(
-					&net.UDPAddr{
-						IP:   b.UDP.Address.IP(),
-						Port: int(b.UDP.Port),
-					},
-					w.mark,
-				)
-				if err != nil {
-					errors.LogInfo(context.Background(), err.Error())
-					b.Release()
-					continue
+			conn, err := w.targetConn(key, b.UDP)
+			if err != nil {
+				b.Release()
+				if goerrors.Is(err, io.ErrClosedPipe) {
+					buf.ReleaseMulti(mb)
+					return err
 				}
-				w.conns[key] = conn
+				errors.LogInfo(context.Background(), err.Error())
+				continue
 			}
 			_, err = conn.WriteTo(b.Bytes(), w.back)
 			if net.IsMessageTooLong(err) {
@@ -280,8 +290,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				w.logDrop(b.Len())
 			} else if err != nil {
 				errors.LogInfo(context.Background(), err.Error())
-				w.conns[key] = nil
-				conn.Close()
+				w.dropConn(key, conn)
 			}
 			b.Release()
 		} else {
@@ -300,6 +309,39 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
+// targetConn returns the socket that sends replies from key, creating it on
+// the first one; after Close it returns io.ErrClosedPipe.
+func (w *PacketWriter) targetConn(key netip.AddrPort, source *net.Destination) (net.PacketConn, error) {
+	w.connsMu.Lock()
+	defer w.connsMu.Unlock()
+	if w.closed {
+		return nil, io.ErrClosedPipe
+	}
+	if conn := w.conns[key]; conn != nil {
+		return conn, nil
+	}
+	conn, err := FakeUDP(&net.UDPAddr{IP: source.Address.IP(), Port: int(source.Port)}, w.mark)
+	if err != nil {
+		return nil, err
+	}
+	w.conns[key] = conn
+	return conn, nil
+}
+
+// dropConn closes a socket that failed, unless Close or another failure
+// already took it out of the map: each socket is closed once.
+func (w *PacketWriter) dropConn(key netip.AddrPort, conn net.PacketConn) {
+	w.connsMu.Lock()
+	owned := w.conns[key] == conn
+	if owned {
+		delete(w.conns, key)
+	}
+	w.connsMu.Unlock()
+	if owned {
+		conn.Close()
+	}
+}
+
 // logDrop logs a reply of size bytes that the socket refused as too long.
 func (w *PacketWriter) logDrop(size int32) {
 	if w.drops.Due() {
@@ -308,10 +350,17 @@ func (w *PacketWriter) logDrop(size int32) {
 }
 
 func (w *PacketWriter) Close() error {
-	for _, conn := range w.conns {
-		if conn != nil {
-			conn.Close()
-		}
+	w.connsMu.Lock()
+	if w.closed {
+		w.connsMu.Unlock()
+		return nil
+	}
+	w.closed = true
+	conns := w.conns
+	w.conns = nil
+	w.connsMu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
 	}
 	if w.unkeyed && w.conn != nil {
 		w.conn.Close()

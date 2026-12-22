@@ -436,14 +436,9 @@ func removeInboundClientConfig(t *testing.T, binaries e2eBinaries, cell removeIn
 
 func removeInboundXrayClientConfig(t *testing.T, cell removeInboundCell, serverPort, socksPort int, certificate string) []byte {
 	t.Helper()
-	settings := map[string]any{"servers": []any{map[string]any{
-		"address": "127.0.0.1", "port": serverPort, "password": testPassword,
-	}}}
+	settings := map[string]any{"address": "127.0.0.1", "port": serverPort, "password": testPassword}
 	if cell.protocol == "vless" {
-		settings = map[string]any{"vnext": []any{map[string]any{
-			"address": "127.0.0.1", "port": serverPort,
-			"users": []any{map[string]any{"id": testUUID, "encryption": "none"}},
-		}}}
+		settings = map[string]any{"address": "127.0.0.1", "port": serverPort, "id": testUUID, "encryption": "none"}
 	}
 	outbound := map[string]any{
 		"protocol":       cell.protocol,
@@ -456,7 +451,7 @@ func removeInboundXrayClientConfig(t *testing.T, cell removeInboundCell, serverP
 		outbound["smux"] = map[string]any{"enabled": true, "protocol": "smux", "maxConnections": 1, "padding": false}
 	case "muxcool":
 		// Concurrency 8 lets the readiness check and every flow share one carrier.
-		outbound["mux"] = map[string]any{"enabled": true, "concurrency": 8}
+		settings["multiplex"] = map[string]any{"maxInnerConns": 8}
 	default:
 		t.Fatalf("%s: unknown carrier %q", cell.name(), cell.carrier)
 	}

@@ -17,7 +17,7 @@ func hysteriaTestSettings(t *testing.T) *internet.MemoryStreamConfig {
 	t.Helper()
 	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	return &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "hysteria",
 		ProtocolSettings: &Config{Auth: "test", MasqType: "404"},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{
@@ -59,7 +59,7 @@ func TestHysteriaListenerStatelessResetAndShutdown(t *testing.T) {
 	}
 	t.Cleanup(func() { readStatelessResetKey = originalRead })
 
-	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), hysteriaTestSettings(t), func(stat.Connection) {})
+	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), hysteriaTestSettings(t), func(context.Context, stat.Connection) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestHysteriaListenerCloseWaitsForAcceptedConnections(t *testing.T) {
 	secondReadReturned := make(chan struct{})
 	releaseHandler := make(chan struct{})
 	handlerReturned := make(chan struct{})
-	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(conn stat.Connection) {
+	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(_ context.Context, conn stat.Connection) {
 		defer close(handlerReturned)
 		var payload [1]byte
 		_, _ = conn.Read(payload[:])
@@ -95,7 +95,7 @@ func TestHysteriaListenerCloseWaitsForAcceptedConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientConn, err := Dial(context.Background(), xnet.TCPDestination(xnet.DomainAddress("localhost"), xnet.Port(port)), settings)
+	clientConn, err := newTestDialer(t, settings).dialTCP(context.Background(), xnet.TCPDestination(xnet.DomainAddress("localhost"), xnet.Port(port)))
 	if err != nil {
 		_ = listener.Close()
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func TestHysteriaResetKeyFailureReleasesUDPPort(t *testing.T) {
 	readStatelessResetKey = func([]byte) error { return errors.New("injected random failure") }
 	t.Cleanup(func() { readStatelessResetKey = originalRead })
 
-	if listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), hysteriaTestSettings(t), func(stat.Connection) {}); err == nil {
+	if listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), hysteriaTestSettings(t), func(context.Context, stat.Connection) {}); err == nil {
 		_ = listener.Close()
 		t.Fatal("Listen succeeded after reset-key generation failure")
 	}

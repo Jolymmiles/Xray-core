@@ -8,6 +8,9 @@ import (
 	"sync"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -17,28 +20,21 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		h := new(Handler)
-		if err := core.RequireFeatures(ctx, func(dnsClient dns.Client, policyManager policy.Manager) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				h.fdns = fdns
-			})
-			return h.Init(config.(*Config), dnsClient, policyManager)
-		}); err != nil {
-			return nil, err
-		}
-		return h, nil
-	}))
+func New(ctx context.Context, config *Config) (*Handler, error) {
+	instance := runtime.MustFromContext(ctx)
+	h := &Handler{
+		parent: proxyman.FromContext(ctx),
+		fdns:   instance.FakeDNS,
+	}
+	if err := h.Init(config, instance.DNS, instance.Policy); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 type DNSRule struct {
@@ -72,6 +68,7 @@ type ownLinkVerifier interface {
 }
 
 type Handler struct {
+	parent          *proxyman.Handler
 	client          dns.Client
 	fdns            dns.FakeDNSEngine
 	ownLinkVerifier ownLinkVerifier
@@ -80,7 +77,7 @@ type Handler struct {
 	rules           []*DNSRule
 }
 
-func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
+func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager *policy.Instance) error {
 	h.client = dnsClient
 	h.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle
 
@@ -152,7 +149,7 @@ func (h *Handler) applyRules(qType dnsmessage.Type, domain string) (RuleAction, 
 }
 
 // Process implements proxy.Outbound.
-func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -177,12 +174,25 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 	conn := &outboundConn{
 		dialer: func() (stat.Connection, error) {
-			return d.Dial(ctx, dest)
+			var rawConn stat.Connection
+			var err error
+			if dest.Network == net.Network_UDP {
+				rawConn, err = h.parent.StreamSettings.FinalMask.DialRawUDP(ctx, dest)
+			} else {
+				rawConn, err = h.parent.Transport.Dial(ctx, dest)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return h.parent.WrapStatConn(rawConn), nil
 		},
 		connReady: make(chan struct{}, 1),
 	}
 
-	var reader dns_proto.MessageReader
+	var reader interface {
+		dns_proto.MessageReader
+		ReleaseUnread()
+	}
 	var writer dns_proto.MessageWriter
 	if srcNetwork == net.Network_TCP {
 		reader = dns_proto.NewTCPReader(link.Reader)
@@ -198,7 +208,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	var connReader dns_proto.MessageReader
+	var connReader interface {
+		dns_proto.MessageReader
+		ReleaseUnread()
+	}
 	var connWriter dns_proto.MessageWriter
 	if dest.Network == net.Network_TCP {
 		connReader = dns_proto.NewTCPReader(buf.NewReader(conn))
@@ -218,10 +231,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		}
 	}
 
-	if session.TimeoutOnlyFromContext(ctx) {
-		ctx = context.WithoutCancel(ctx)
-	}
-
 	ctx, cancel := context.WithCancel(ctx)
 	terminate := func() {
 		cancel()
@@ -232,6 +241,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 	request := func() error {
 		defer timer.SetTimeout(0)
+		// A request that ends early, on a refused reply or a failed write,
+		// leaves messages read from the link: they go back to the pool.
+		defer reader.ReleaseUnread()
 		for {
 			b, err := reader.ReadMessage()
 			if err == io.EOF {
@@ -275,7 +287,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 						return err
 					}
 				} else {
-					go h.handleIPQuery(id, qType, domain, writer, timer)
+					go h.handleIPQuery(ctx, id, qType, domain, writer, timer)
 				}
 			case RuleAction_Direct:
 				if err := connWriter.WriteMessage(b); err != nil {
@@ -289,22 +301,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 	response := func() error {
 		defer timer.SetTimeout(0)
-		for {
-			b, err := connReader.ReadMessage()
-			if err == io.EOF {
-				return nil
-			}
-
-			if err != nil {
-				return err
-			}
-
-			timer.Update()
-
-			if err := writer.WriteMessage(b); err != nil {
-				return err
-			}
-		}
+		return relayReplies(connReader, writer, timer.Update)
 	}
 
 	if err := task.Run(ctx, request, response); err != nil {
@@ -314,20 +311,44 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	return nil
 }
 
-func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
+// relayReplies passes the upstream's replies on until the upstream ends or a
+// write fails. A response that ends early leaves replies read with the last
+// one: they go back to the pool (docs/FORK.md).
+func relayReplies(reader interface {
+	dns_proto.MessageReader
+	ReleaseUnread()
+}, writer dns_proto.MessageWriter, active func(),
+) error {
+	defer reader.ReleaseUnread()
+	for {
+		b, err := reader.ReadMessage()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		active()
+		if err := writer.WriteMessage(b); err != nil {
+			return err
+		}
+	}
+}
+
+func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
 	var ips []net.IP
 	var ttl uint32
 	var err error
 
 	switch qType {
 	case dnsmessage.TypeA:
-		ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
+		ips, ttl, err = h.client.LookupIP(ctx, domain, dns.IPOption{
 			IPv4Enable: true,
 			IPv6Enable: false,
 			FakeEnable: true,
 		})
 	case dnsmessage.TypeAAAA:
-		ips, ttl, err = h.client.LookupIP(domain, dns.IPOption{
+		ips, ttl, err = h.client.LookupIP(ctx, domain, dns.IPOption{
 			IPv4Enable: false,
 			IPv6Enable: true,
 			FakeEnable: true,
@@ -336,7 +357,7 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 
 	rCode := dns.RCodeFromError(err)
 	if rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse) {
-		errors.LogInfoInner(context.Background(), err, "ip query")
+		errors.LogInfoInner(ctx, err, "ip query")
 		return
 	}
 

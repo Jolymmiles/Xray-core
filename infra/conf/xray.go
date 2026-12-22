@@ -16,7 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/singmux"
-	core "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/masque"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -107,14 +107,6 @@ func (c *SniffingConfig) Build() (*proxyman.SniffingConfig, error) {
 		MetadataOnly:        c.MetadataOnly,
 		RouteOnly:           c.RouteOnly,
 	}, nil
-}
-
-type MuxConfig struct {
-	Enabled         bool   `json:"enabled"`
-	Concurrency     int16  `json:"concurrency"`
-	MaxReuseTimes   int32  `json:"maxReuseTimes"`
-	XudpConcurrency int16  `json:"xudpConcurrency"`
-	XudpProxyUDP443 string `json:"xudpProxyUDP443"`
 }
 
 type SMuxConfig struct {
@@ -296,28 +288,6 @@ func (c *InboundSMuxConfig) Build() (*proxyman.SmuxConfig, error) {
 	}, nil
 }
 
-// Build creates MultiplexingConfig, Concurrency < 0 completely disables mux.
-func (m *MuxConfig) Build() (*proxyman.MultiplexingConfig, error) {
-	switch m.XudpProxyUDP443 {
-	case "":
-		m.XudpProxyUDP443 = "reject"
-	case "reject", "allow", "skip":
-	default:
-		return nil, errors.New(`unknown "xudpProxyUDP443": `, m.XudpProxyUDP443)
-	}
-	config := &proxyman.MultiplexingConfig{
-		Enabled:         m.Enabled,
-		Concurrency:     int32(m.Concurrency),
-		MaxReuseTimes:   m.MaxReuseTimes,
-		XudpConcurrency: int32(m.XudpConcurrency),
-		XudpProxyUDP443: m.XudpProxyUDP443,
-	}
-	if _, err := config.ResolveMaxReuseTimes(); err != nil {
-		return nil, err
-	}
-	return config, nil
-}
-
 type InboundDetourConfig struct {
 	Protocol       string             `json:"protocol"`
 	PortList       *PortList          `json:"port"`
@@ -330,7 +300,7 @@ type InboundDetourConfig struct {
 }
 
 // Build implements Buildable.
-func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
+func (c *InboundDetourConfig) Build() (*configpb.InboundHandlerConfig, error) {
 	receiverSettings := &proxyman.ReceiverConfig{}
 
 	// TUN inbound doesn't need port configuration as it uses network interface instead
@@ -408,11 +378,11 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
 	if _, ok := ts.(*masque.ServerConfig); !ok && receiverSettings.StreamSettings != nil && receiverSettings.StreamSettings.ProtocolName == "masque" {
 		return nil, errors.New("the masque transport can only be used by the masque inbound")
 	}
-	if err := validateXDrive(ts, receiverSettings.StreamSettings, nil, receiverSettings.PortList); err != nil {
+	if err := validateXDrive(ts, receiverSettings.StreamSettings, receiverSettings.PortList); err != nil {
 		return nil, err
 	}
 
-	return &core.InboundHandlerConfig{
+	return &configpb.InboundHandlerConfig{
 		Tag:              c.Tag,
 		ReceiverSettings: serial.ToTypedMessage(receiverSettings),
 		ProxySettings:    serial.ToTypedMessage(ts),
@@ -426,7 +396,7 @@ type OutboundDetourConfig struct {
 	Settings       *json.RawMessage `json:"settings"`
 	StreamSetting  *StreamConfig    `json:"streamSettings"`
 	ProxySettings  *json.RawMessage `json:"proxySettings"`
-	MuxSettings    *MuxConfig       `json:"mux"`
+	LegacyMux      json.RawMessage  `json:"mux,omitempty"`
 	SMuxSettings   *SMuxConfig      `json:"smux"`
 	TargetStrategy string           `json:"targetStrategy"`
 }
@@ -452,13 +422,13 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
 		if vlessCfg.Encryption != "" && vlessCfg.Encryption != "none" {
 			return nil
 		}
-		if requiresTransportSecurity(vlessCfg.Address) {
+		if requiresTransportSecurity(&vlessCfg.Address) {
 			return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")
 		}
 	}
 
 	if tjCfg, ok := rawConfig.(*TrojanClientConfig); ok {
-		if requiresTransportSecurity(tjCfg.Servers[0].Address) {
+		if requiresTransportSecurity(&tjCfg.Address) {
 			return errors.New("trojan without TLS is prohibited unless the server address is a private IP or domain")
 		}
 	}
@@ -466,8 +436,28 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
 	return nil
 }
 
-// validateXDrive allows only VLESS with encryption on xdrive, and on the client Mux.Cool for every connection
-func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.MultiplexingConfig, pl *net.PortList) error {
+// checkLegacyMux refuses an enabled legacy "mux" block. Upstream ignores it
+// with a warning and runs the outbound without Multiplex, which silently
+// changes the outbound's connections; a disabled block is only reported.
+func checkLegacyMux(raw json.RawMessage) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var legacy struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return errors.New(`invalid legacy "mux" setting`).Base(err)
+	}
+	if legacy.Enabled {
+		return errors.New(`the legacy "mux" setting is no longer supported: move it to "settings.multiplex" of the VLESS or VMess outbound ("concurrency" is now "maxInnerConns", "xudpConcurrency" "xudpMaxInnerConns")`)
+	}
+	errors.LogWarning(context.Background(), `The legacy "mux" setting is ignored; Multiplex is configured in "settings.multiplex" of VLESS and VMess outbounds.`)
+	return nil
+}
+
+// validateXDrive allows only encrypted VLESS on xdrive, with native multiplex on every client connection.
+func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortList) error {
 	if ss == nil || ss.ProtocolName != "xdrive" {
 		return nil
 	}
@@ -484,9 +474,17 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.Mu
 		if account.Encryption == "none" {
 			return errors.New(`the xdrive transport needs VLESS "encryption", run "xray vlessenc" to get one`)
 		}
-		// reverse opens its own mux
-		if account.Reverse == nil && (ms == nil || !ms.Enabled || ms.Concurrency < 0 || ms.XudpConcurrency < 0 || ms.XudpProxyUDP443 == "skip") {
-			return errors.New(`the xdrive transport needs "mux" enabled, with no negative "concurrency" or "xudpConcurrency" and no "xudpProxyUDP443":"skip"`)
+		// Reverse opens its own multiplexed connection.
+		if account.Reverse == nil {
+			if c.Multiplex == nil {
+				c.Multiplex = &vless.Multiplex{}
+			}
+			if c.Multiplex.MaxInnerConns == 0 {
+				c.Multiplex.MaxInnerConns = 128
+			}
+			if c.Multiplex.XudpProxyUDP443 == "skip" {
+				return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
+			}
 		}
 		if account.Testpre != 0 {
 			return errors.New(`the xdrive transport doesn't support VLESS "testpre"`)
@@ -515,7 +513,7 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.Mu
 }
 
 // Build implements Buildable.
-func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
+func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) {
 	if c.ProxySettings != nil {
 		return nil, errors.PrintRemovedFeatureError(`outbound "proxySettings"`, `"streamSettings.sockopt.dialerProxy"`)
 	}
@@ -572,17 +570,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		senderSettings.StreamSettings = ss
 	}
 
-	if c.MuxSettings != nil {
-		ms, err := c.MuxSettings.Build()
-		if err != nil {
-			return nil, errors.New("failed to build Mux config").Base(err)
-		}
-		senderSettings.MultiplexSettings = ms
-	}
 	if c.SMuxSettings != nil {
-		if c.MuxSettings != nil && c.MuxSettings.Enabled && c.SMuxSettings.Enabled {
-			return nil, errors.New("mux and smux cannot be enabled on the same outbound")
-		}
 		ms, err := c.SMuxSettings.Build()
 		if err != nil {
 			return nil, errors.New("failed to build SMUX config").Base(err)
@@ -598,12 +586,25 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 	if err != nil {
 		return nil, errors.New("failed to load outbound detour config for protocol ", c.Protocol).Base(err)
 	}
+	if err := checkLegacyMux(c.LegacyMux); err != nil {
+		return nil, err
+	}
 	ts, err := rawConfig.(Buildable).Build()
 	if err != nil {
 		return nil, errors.New("failed to build outbound handler for protocol ", c.Protocol).Base(err)
 	}
-	if err := validateXDrive(ts, senderSettings.StreamSettings, senderSettings.MultiplexSettings, nil); err != nil {
+	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "xhttp" {
+		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.MaxInnerConns != 0 {
+			errors.LogWarning(context.Background(), `ATTENTION: Using VLESS Multiplex over XHTTP XMUX`)
+		}
+	}
+	if err := validateXDrive(ts, senderSettings.StreamSettings, nil); err != nil {
 		return nil, err
+	}
+	// After validateXDrive, which adds XDRIVE's pool.
+	if m, ok := ts.(interface{ GetMultiplex() *vless.Multiplex }); ok && m.GetMultiplex().HasPool() &&
+		c.SMuxSettings != nil && c.SMuxSettings.Enabled {
+		return nil, errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`)
 	}
 	if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {
 		return nil, err
@@ -613,7 +614,16 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		return nil, errors.New("the masque transport can only be used by the masque outbound")
 	}
 
-	if fc, ok := ts.(*freedom.Config); ok {
+	if _, ok := rawConfig.(*BlackholeConfig); ok {
+		// The legacy blackhole outbound never used its transport settings.
+		senderSettings.StreamSettings = nil
+	} else if fc, ok := ts.(*freedom.Config); ok {
+		if legacy := rawConfig.(*FreedomConfig); legacy.ProxyProtocol > 0 && legacy.ProxyProtocol <= 2 {
+			if senderSettings.StreamSettings == nil {
+				senderSettings.StreamSettings = &internet.StreamConfig{}
+			}
+			addProxyProtocolMask(senderSettings.StreamSettings, legacy.ProxyProtocol)
+		}
 		if senderSettings.StreamSettings != nil &&
 			senderSettings.StreamSettings.SocketSettings != nil &&
 			senderSettings.StreamSettings.SocketSettings.AddressPortStrategy != internet.AddressPortStrategy_None {
@@ -638,7 +648,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		}
 	}
 
-	return &core.OutboundHandlerConfig{
+	return &configpb.OutboundHandlerConfig{
 		SenderSettings: serial.ToTypedMessage(senderSettings),
 		Tag:            c.Tag,
 		ProxySettings:  serial.ToTypedMessage(ts),
@@ -675,7 +685,7 @@ type Config struct {
 	API              *APIConfig              `json:"api"`
 	Metrics          *MetricsConfig          `json:"metrics"`
 	Stats            *StatsConfig            `json:"stats"`
-	Reverse          *ReverseConfig          `json:"reverse"`
+	Reverse          *json.RawMessage        `json:"reverse"`
 	FakeDNS          *FakeDNSConfig          `json:"fakeDns"`
 	Observatory      *ObservatoryConfig      `json:"observatory"`
 	BurstObservatory *BurstObservatoryConfig `json:"burstObservatory"`
@@ -801,7 +811,7 @@ func (c *Config) Override(o *Config, fn string) {
 }
 
 // Build implements Buildable.
-func (c *Config) Build() (*core.Config, error) {
+func (c *Config) Build() (*configpb.Config, error) {
 	for key, value := range c.Env {
 		if err := os.Setenv(key, value); err != nil {
 			return nil, errors.New("failed to apply environment configuration").Base(err)
@@ -812,7 +822,7 @@ func (c *Config) Build() (*core.Config, error) {
 		return nil, errors.New("failed to post-process configuration file").Base(err)
 	}
 
-	config := &core.Config{
+	config := &configpb.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),

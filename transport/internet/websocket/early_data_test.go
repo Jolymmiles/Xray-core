@@ -118,7 +118,7 @@ func listenEcho(t *testing.T) net.Destination {
 	listener, err := ListenWS(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
 		ProtocolName:     "websocket",
 		ProtocolSettings: &Config{Path: "ws"},
-	}, func(conn stat.Connection) {
+	}, func(_ context.Context, conn stat.Connection) {
 		if !conns.own(conn) {
 			return
 		}

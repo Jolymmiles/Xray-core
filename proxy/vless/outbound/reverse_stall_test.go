@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -87,7 +87,7 @@ func newWebSocketCarrierServer(t *testing.T) (net.Destination, chan *carrier) {
 	listener, err := websocket.ListenWS(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
 		ProtocolName:     "websocket",
 		ProtocolSettings: &websocket.Config{Path: "rvs"},
-	}, func(conn stat.Connection) {
+	}, func(_ context.Context, conn stat.Connection) {
 		if !conns.own(conn) {
 			return
 		}

@@ -10,17 +10,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 const revokeWait = 5 * time.Second
@@ -41,8 +40,8 @@ func newRevokeUser(t *testing.T, email string) *protocol.MemoryUser {
 func newRevokeHandler(t *testing.T, users ...*protocol.MemoryUser) *Handler {
 	t.Helper()
 	handler := &Handler{
-		policyManager:  policy.DefaultManager{},
-		clients:        vmess.NewTimedUserValidator(),
+		policyManager:  &policy.Instance{},
+		clients:        vmess.NewTimedUserValidator(context.Background()),
 		usersByEmail:   newUserByEmail(&DefaultConfig{}),
 		sessionHistory: encoding.NewSessionHistory(),
 	}
@@ -66,35 +65,31 @@ func newRevokeDispatcher() *revokeDispatcher {
 	return &revokeDispatcher{dispatched: make(chan string, 16), payloads: make(chan string, 16)}
 }
 
-func (d *revokeDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*transport.Link, error) {
+func (*revokeDispatcher) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
+	return nil, errors.New("unexpected Dispatch call")
+}
+
+// DispatchLink records the user and the payloads of a connection until its
+// uplink ends, as an outbound would, and then ends the downlink.
+func (d *revokeDispatcher) DispatchLink(ctx context.Context, _ net.Destination, link *buf.Link) error {
 	d.dispatched <- session.InboundFromContext(ctx).User.Email
-	uplinkReader, uplinkWriter := pipe.New()
-	downlinkReader, downlinkWriter := pipe.New()
-	go func() {
-		defer downlinkWriter.Close()
-		for {
-			mb, err := uplinkReader.ReadMultiBuffer()
-			for _, b := range mb {
-				if b != nil {
-					d.payloads <- b.String()
-				}
-			}
-			buf.ReleaseMulti(mb)
-			if err != nil {
-				return
+	defer common.Close(link.Writer)
+	for {
+		mb, err := link.Reader.ReadMultiBuffer()
+		for _, b := range mb {
+			if b != nil {
+				d.payloads <- b.String()
 			}
 		}
-	}()
-	return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			return nil
+		}
+	}
 }
 
-func (*revokeDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return errors.New("unexpected DispatchLink call")
-}
-
-func (*revokeDispatcher) Start() error      { return nil }
-func (*revokeDispatcher) Close() error      { return nil }
-func (*revokeDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*revokeDispatcher) Start() error { return nil }
+func (*revokeDispatcher) Close() error { return nil }
 
 // authGateConn is the accepted end of a connection. Process clears its
 // handshake read deadline once DecodeRequestHeader has authenticated the

@@ -4,9 +4,9 @@ import (
 	"io"
 	"time"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/features/stats"
 )
 
 type dataHandler func(MultiBuffer)
@@ -99,6 +99,9 @@ func copyInternal(reader Reader, writer Writer, handler *copyHandler) error {
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return writeError{werr}
 			}
+		} else {
+			// A batch of empty buffers goes back to the pool (docs/FORK.md).
+			ReleaseMulti(buffer)
 		}
 
 		if err != nil {
@@ -121,6 +124,37 @@ func Copy(reader Reader, writer Writer, options ...CopyOption) error {
 }
 
 var ErrNotTimeoutReader = errors.New("not a TimeoutReader")
+
+// CopyFirstTimeout copies what reader has within timeout, as the first
+// payload of a request. An input that ends (io.EOF) with that read has its
+// batch written and returns nil, as Copy does; the next read meets the end
+// again. An empty batch is released, never written: a chunk writer would
+// encode it as the end of the request. It returns nil without a write then,
+// and the caller sends what opens its request on its own.
+// A write error is returned as is, also when it wraps io.EOF.
+// Another read error writes nothing: the batch read with it is released
+// and the error comes as a read error (IsReadError), so that the caller
+// sends nothing either, as upstream does (docs/FORK.md).
+func CopyFirstTimeout(reader Reader, writer Writer, timeout time.Duration) error {
+	timeoutReader, ok := reader.(TimeoutReader)
+	if !ok {
+		return ErrNotTimeoutReader
+	}
+	mb, readErr := timeoutReader.ReadMultiBufferTimeout(timeout)
+	if readErr != nil && readErr != ErrReadTimeout && errors.Cause(readErr) != io.EOF {
+		ReleaseMulti(mb)
+		return readError{readErr}
+	}
+	if mb.IsEmpty() {
+		ReleaseMulti(mb)
+	} else if err := writer.WriteMultiBuffer(mb); err != nil {
+		return err
+	}
+	if readErr == ErrReadTimeout {
+		return readErr
+	}
+	return nil
+}
 
 func CopyOnceTimeout(reader Reader, writer Writer, timeout time.Duration) error {
 	timeoutReader, ok := reader.(TimeoutReader)

@@ -7,9 +7,9 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type Server struct {
@@ -18,7 +18,10 @@ type Server struct {
 	ShouldClose  bool
 	SendFirst    []byte
 	Listen       net.Address
-	listener     net.Listener
+	// ConnClosed, when set, receives a value after each connection the server
+	// closes. Give it room for every connection: the send blocks.
+	ConnClosed chan<- struct{}
+	listener   net.Listener
 }
 
 func (server *Server) Start() (net.Destination, error) {
@@ -30,7 +33,7 @@ func (server *Server) StartContext(ctx context.Context, sockopt *internet.Socket
 	if listenerAddr == nil {
 		listenerAddr = net.LocalHostIP
 	}
-	listener, err := internet.ListenSystem(ctx, &net.TCPAddr{
+	listener, err := internet.ListenSystemTCP(ctx, &net.TCPAddr{
 		IP:   listenerAddr.IP(),
 		Port: int(server.Port),
 	}, sockopt)
@@ -102,6 +105,9 @@ func (server *Server) handleConnection(conn net.Conn) {
 	}
 
 	conn.Close()
+	if server.ConnClosed != nil {
+		server.ConnClosed <- struct{}{}
+	}
 }
 
 func (server *Server) Close() error {

@@ -11,7 +11,6 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
 )
 
 // requestThenCloseDispatcher reads a dispatched link to its end and reports
@@ -21,7 +20,7 @@ type requestThenCloseDispatcher struct {
 	received chan string
 }
 
-func (d *requestThenCloseDispatcher) DispatchLink(_ context.Context, destination X.Destination, link *transport.Link) error {
+func (d *requestThenCloseDispatcher) DispatchLink(_ context.Context, destination X.Destination, link *buf.Link) error {
 	d.target <- destination
 	var received bytes.Buffer
 	for {

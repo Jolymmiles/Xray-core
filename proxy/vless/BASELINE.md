@@ -413,3 +413,204 @@ holds.
 `BenchmarkVLESSTCPProcessUserEmail`, run as above (three rounds, 15 samples
 per cell, the candidate client against both servers), moved between -1.4%
 and +1.8% per cell with overlapping ranges: no change beyond noise.
+
+## Inbound connection closing through the worker context (2026-12-20)
+
+The sync with XTLS/Xray-core b813aa5f replaces the fork's tracker of live
+inbound connections (`liveConnections`, previous section) with upstream's:
+each connection's context derives from the worker's, and
+`inboundWorker.handle` closes the connection through `context.AfterFunc`.
+The worker still serves the connection inline. Host: Linux 6.18 (WSL2)
+x86_64, 16 CPUs, no frequency governor exposed, go1.27.5, idle apart from
+the benchmark. Baseline `a6a67647`, candidate `2bec34c1`.
+
+```sh
+go test ./app/proxyman/inbound -run '^$' \
+  -bench '^(BenchmarkTCPWorkerAcceptedConnection|BenchmarkTCPWorkerWithChildCancelContext)$' \
+  -benchmem -count=10
+```
+
+| Benchmark | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| Accepted connection | 498.7 ns, 568 B, 4 allocs | 1035 ns, 1081 B, 10 allocs |
+| With child cancel context | 972.9 ns, 1033 B, 9 allocs | 1070 ns, 1177 B, 12 allocs |
+
+A memory profile attributes the candidate's 10 allocations to
+`context.AfterFunc` and its registration with the parent (4), the
+connection's context (2), the parent's done channel (1), the closures of
+`handle` (2) and `session.ContextWithConnection` (1). The budget of 11
+(`TestTCPWorkerAcceptedConnectionAllocationBudget`) holds. For comparison,
+upstream's goroutine per connection on the candidate tree took 2125 ns,
+1129 B and 11 allocations.
+
+Process gate: `BenchmarkVLESSTCPProcessUserEmail` as in "Removed-user
+connection tracking" with `-tags integration` (the branch has no
+`http2legacy`), the candidate client (`027322a2`) against the `a6a67647`
+and `027322a2` servers, three rounds alternating, 15 samples per cell:
+
+| Server mode | Baseline median | Candidate median | Change |
+| --- | ---: | ---: | ---: |
+| TLS, no flow, email | 2.655 ms | 2.364 ms | -11.0% |
+| TLS, no flow, no email | 2.528 ms | 2.452 ms | -3.0% |
+| TLS, Vision, email | 2.484 ms | 2.383 ms | -4.1% |
+| TLS, Vision, no email | 2.668 ms | 2.385 ms | -10.6% |
+| REALITY, no flow, email | 2.855 ms | 2.781 ms | -2.6% |
+| REALITY, no flow, no email | 2.854 ms | 2.818 ms | -1.3% |
+| REALITY, Vision, email | 2.807 ms | 2.866 ms | +2.1% |
+| REALITY, Vision, no email | 2.878 ms | 2.769 ms | -3.8% |
+
+Every cell's baseline and candidate ranges overlap, and the spread within
+a cell is about 15%: no regression beyond noise, and no evidence of a gain
+either. The first round started under load left by the builds (load
+average 6.6). The 0.5 us per accepted connection the microbenchmark
+measures is about 0.02% of a connection here; the process benchmark cannot
+show it. Not measured: contention on the worker context at accept rates
+above what one client process generates.
+
+## UDP packet readers and writers: how to measure (2026-12-21)
+
+The fork keeps a UDP datagram whole up to the 65535 bytes the framings allow
+and drops, rather than cuts, one a writer or socket cannot take (docs/FORK.md,
+UDP datagrams above `buf.Size`). These isolated benchmarks cover the readers
+and writers that change made; each reads from or writes to an in-memory
+stand-in for the peer, so they measure framing and buffering, not a socket or
+a cipher. One op is one datagram. Sizes: 64 and 1200 bytes (a DNS and a QUIC
+datagram), 8192 (`buf.Size`) and 9000 (above it).
+
+| Benchmark | Package | Primitive |
+| --- | --- | --- |
+| `BenchmarkLengthPacketReader` | `proxy/vless/encoding` | VLESS length-prefixed UDP reader |
+| `BenchmarkAuthenticationReaderPacket`, `BenchmarkAuthenticationWriterPacket` | `common/crypto` | VMess packet-mode body reader and writer |
+| `BenchmarkPacketReader`, `BenchmarkPacketWriter` | `proxy/trojan` | Trojan UDP reader and writer |
+| `BenchmarkReadPacket`, `BenchmarkEncodeBatchPacket` | `proxy/vless/multiplex` | Mux.Cool/XUDP packet block reader, UDP session writer |
+| `BenchmarkPacketReader`, `BenchmarkPacketWriter` | `common/xudp` | XUDP client reader and writer |
+| `BenchmarkPacketWriterWrite` | `proxy/freedom` | connected and unconnected UDP writers |
+| `BenchmarkUDPConnClientRead` | `proxy/wireguard` | WireGuard and MASQUE `UDPConnClient` read path |
+
+Two more isolate fixes of the same branch on these paths:
+`BenchmarkTimeoutWrapperReaderReadMultiBuffer` (`common/buf`), the abandon
+lock a read without a deadline now takes (6401a4cc, 539bbe61),
+and `BenchmarkPacketWriterWriteMultiBuffer` (`proxy/dokodemo`), the lock
+around the TPROXY reply sockets (b7528f40).
+
+Run baseline and candidate on the same idle Linux host, one package at a
+time, and compare medians with `benchstat` (main builds with
+`GOFLAGS=-tags=http2legacy`, this branch without):
+
+```sh
+go test ./proxy/vless/encoding -run '^$' -bench '^BenchmarkLengthPacketReader$' \
+  -benchmem -count=10 -timeout 600s
+```
+
+What a baseline at main `e4b6136b`, before this change, can run:
+
+- The 9000-byte cases of the Trojan and XUDP readers, the 8192-byte case of
+  the Trojan writer and the `9000+1200` case of `UDPConnClient` fail there
+  (refused, or returned cut): they measure the candidate only.
+- There the Mux.Cool reader and writer are `common/mux`'s `PacketReader`
+  and `Writer` (upstream e17392a9 moved them into `proxy/vless/multiplex`):
+  a baseline needs a port of the two benchmarks to that API, and the result
+  mixes the datagram change with upstream's rewrite.
+- There freedom's `NewPacketWriter` takes no context and a `*FinalRule`: a
+  baseline drops the context argument.
+- Every other benchmark above runs there unchanged.
+
+### Results, main `e4b6136b` against `f829fc78` (2026-12-22)
+
+Linux 6.18 (WSL2) x86_64, AMD Ryzen 7 5700X, 16 threads, no frequency
+governor exposed, go1.27.5, idle host. Main built with
+`GOFLAGS=-tags=http2legacy`, the candidate without tags. Each benchmark ran
+`-count=5` twice, alternating main and candidate (10 samples each), and
+`benchstat` compared the medians. A change in time or memory is listed when
+p < 0.05; "~" means no significant difference.
+
+| Benchmark | Size | Main | Candidate |
+| --- | --- | ---: | ---: |
+| `LengthPacketReader` | 64, 1200 | 60.3, 69.6 ns | +2.5%, ~ |
+| | 8192 | 147.1 ns, 64 B | -15%, 56 B |
+| | 9000 | 188.9 ns, 3 allocs, 112 B | 389.4 ns, 4 allocs, 153 B |
+| `AuthenticationReaderPacket` | 64 | 187.3 ns | +10% |
+| | 1200, 8192 | | ~ |
+| | 9000 | 599.8 ns, 8 allocs, 362 B | 787.4 ns, 8 allocs, 386 B |
+| `AuthenticationWriterPacket` | 64 | 112.4 ns | +11% |
+| | 1200, max | | ~ |
+| Trojan `PacketReader` | 64 to 8192 | | ~ |
+| | 9000 | fails | 527.5 ns, 9 allocs |
+| Trojan `PacketWriter` | 64, 1200 | 122.2, 139.1 ns | +8.4%, +4.7% |
+| | 8192 | fails | 260.4 ns |
+| Mux.Cool `ReadPacket` | 64, 1200 | 162 B | ~; 138 B |
+| | 8192 | 352.6 ns, 218 B | +4.9%, 194 B |
+| | 9000 | fails | 733.2 ns, 10 allocs |
+| Mux.Cool `EncodeBatchPacket` | 64, 1200, 8192 | 209.5, 220.2, 276.8 ns; 8 allocs, 148 B | +2.5%, +3.7%, +13%; 10 allocs, 164 B |
+| XUDP `PacketReader` | 64 to 8192 | | ~ |
+| | 9000 | fails | 568.9 ns |
+| XUDP `PacketWriter` | 64, 1200, max | | +3.1%, +2.0%, ~ |
+| freedom `PacketWriterWrite` connected | 64, 1200, 8192 | 70.8, 73.9, 184.6 ns | -13%, ~, -34% |
+| | 9000 | 139.8 ns, 4 allocs, 104 B | ~, 3 allocs, 80 B |
+| freedom unconnected | 64, 1200, 8192 | 97.7, 106.0, 205.5 ns | +18%, +23%, ~ |
+| | 9000 | 176.7 ns, 6 allocs, 156 B | +13%, 5 allocs, 132 B |
+| `UDPConnClientRead` | 64, 1200, 8192 | 160.5, 169.0, 224.3 ns | -48%, -42%, -9% |
+| | 9000+1200 | returns the 9000 cut | 213.1 ns, 4 allocs, 84 B |
+| `TimeoutWrapperReaderReadMultiBuffer` | plain, counted | 5.3, 7.1 ns | 10.9, 12.2 ns; 0 allocs |
+| dokodemo `PacketWriterWriteMultiBuffer` | target, no source | 82.8, 46.4 ns; 2, 1 allocs; 72, 48 B | 93.4, 56.9 ns; 3, 2 allocs; 80, 56 B |
+
+Reading: datagrams above `buf.Size` cost about 200 ns more, because they
+are read whole instead of cut or refused; the VLESS reader takes one more
+allocation for them, VMess 24 more bytes. The timeout wrapper's abandon
+lock costs about 5 ns a read, and the TPROXY reply sockets' lock about
+10 ns and one 8-byte allocation a reply. The Mux.Cool writer's two extra
+allocations come with upstream's engine rewrite: this benchmark, run on
+upstream `f964526e`'s code, also makes 10; its time was not compared there.
+In `UDPConnClientRead` 9000+1200 the candidate drops the 9000-byte reply
+and returns the next; debug log lines split 8 of its 10 result lines, so
+benchstat missed them, and its median is taken from all 10 by hand.
+
+Freedom's unconnected writer, which a full-cone session uses, is slower in
+every sample at 64, 1200 and 9000 bytes, by 18 to 24 ns a datagram, while
+main's samples span 2 to 5%. Its new per-datagram size check is on that
+path; no profile has attributed the cost.
+
+The 64-byte VMess reader and writer are slower in both rounds of the run,
+by 2 to 17% from round to round, so the size of that cost is not settled.
+Both paths changed: the reader reads a chunk with `buf.ReadDatagram`, and
+the writer refuses a chunk that may not fit before it takes the padding.
+
+Within the run's spread, not changes: freedom's connected writer at 64 and
+8192 bytes and `LengthPacketReader` at 8192 (main's samples span 25 to 89%
+there), and Mux.Cool `EncodeBatchPacket` at 8192, whose +13% comes from the
+first round only.
+
+Limitations: one op is one datagram through an in-memory peer, with no
+socket, syscall or cipher, so these nanosecond costs say nothing by
+themselves about a server's throughput; the process gates are the
+regression check. The host is WSL2, not the pinned native release host.
+
+## Mux.Cool client downlink with a drainable reader (2026-12-22)
+
+A Mux.Cool client worker whose connection failed hands its sessions what the
+server had sent (docs/FORK.md, `carrier.drain`). For that its reader notes,
+under a lock of its own, which session it writes to: two uncontended lock
+pairs a frame, on the client role only (the VLESS and VMess outbounds, XDRIVE
+and a reverse's public endpoint); a server worker does not take them.
+
+`BenchmarkClientWorkerDownlink` (`proxy/vless/multiplex`, ported from
+`common/mux`) reads frames of 8192 bytes from an in-memory link for one or
+eight sessions whose outputs never wait. One op is one frame.
+
+| Sessions | Old engine `ad7d519b` | Before `6b169c45` | With the drain |
+| --- | ---: | ---: | ---: |
+| 1 | 439.1 ns, 11 allocs, 293 B | 374.4 ns, 8 allocs, 250 B | 407.2 ns, 8 allocs, 250 B |
+| 8 | 433.0 ns, 11 allocs, 293 B | 381.5 ns, 8 allocs, 250 B | 401.6 ns, 8 allocs, 250 B |
+
+Linux 7.2.12 (Debian 13) x86_64, AMD Ryzen 9 9950X, go1.27.5, the test
+binaries of the three revisions run in turn ten times on reserved cores
+(`bench-run`), medians:
+
+```sh
+go test ./proxy/vless/multiplex -run '^$' -bench '^BenchmarkClientWorkerDownlink$' \
+  -benchtime 400ms -count=1 -timeout 60s
+```
+
+Reading: the lock costs about 20 to 35 ns for 8 KB, with samples that span
+20 to 30%, and the reader stays faster than the old engine's. No socket or
+cipher is involved, so this says nothing by itself about throughput.

@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -20,10 +21,8 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	xraytls "github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -98,9 +97,9 @@ func (pipeDialer) DestIpAddress() net.IP { return nil }
 
 func (pipeDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
-func newFlowHandler(t *testing.T, v *core.Instance, id uuid.UUID, flow string) *Handler {
+func newFlowHandler(t *testing.T, v *testInstance, id uuid.UUID, flow string) *Handler {
 	t.Helper()
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), v)
+	ctx := v.handlerContext(nil)
 	ctx = context.WithValue(ctx, "cone", true)
 	h, err := New(ctx, &Config{Vnext: &protocol.ServerEndpoint{
 		Address: net.NewIPOrDomain(net.LocalHostIP),
@@ -127,12 +126,12 @@ type firstPayloadFixture struct {
 // over a pipe. With tlsCarrier the outbound dials TLS 1.3, which Vision
 // requires, and the peer reads the plaintext.
 // The instance comes from outside the bubble, as in the testpre tests.
-func startFirstPayloadRequest(t *testing.T, v *core.Instance, flow string, tlsCarrier bool, wrap func(buf.Reader) buf.Reader) (*firstPayloadFixture, uuid.UUID) {
+func startFirstPayloadRequest(t *testing.T, v *testInstance, flow string, tlsCarrier bool, wrap func(buf.Reader) buf.Reader) (*firstPayloadFixture, uuid.UUID) {
 	t.Helper()
 	return startFirstPayloadRequestTo(t, v, net.TCPDestination(net.DomainAddress("example.com"), 443), flow, tlsCarrier, wrap)
 }
 
-func startFirstPayloadRequestTo(t *testing.T, v *core.Instance, target net.Destination, flow string, tlsCarrier bool, wrap func(buf.Reader) buf.Reader) (*firstPayloadFixture, uuid.UUID) {
+func startFirstPayloadRequestTo(t *testing.T, v *testInstance, target net.Destination, flow string, tlsCarrier bool, wrap func(buf.Reader) buf.Reader) (*firstPayloadFixture, uuid.UUID) {
 	t.Helper()
 	id := uuid.New()
 	h := newFlowHandler(t, v, id, flow)
@@ -158,8 +157,9 @@ func startFirstPayloadRequestTo(t *testing.T, v *core.Instance, target net.Desti
 		closeConn: func() { _ = serverEnd.Close(); _ = clientEnd.Close() },
 	}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
-	link := &transport.Link{Reader: wrap(reader), Writer: buf.Discard}
-	go func() { f.processed <- h.Process(ctx, link, pipeDialer{conn: outboundConn}) }()
+	link := &buf.Link{Reader: wrap(reader), Writer: buf.Discard}
+	h.parent = &proxyman.Handler{Transport: pipeDialer{conn: outboundConn}}
+	go func() { f.processed <- h.Process(ctx, link) }()
 	return f, id
 }
 
@@ -421,8 +421,9 @@ func TestPendingReadReleasedAfterHeaderWriteFails(t *testing.T) {
 			Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
 		}})
 		processed := make(chan error, 1)
-		link := &transport.Link{Reader: reader, Writer: buf.Discard}
-		go func() { processed <- h.Process(ctx, link, pipeDialer{conn: failingWriteConn{clientEnd}}) }()
+		link := &buf.Link{Reader: reader, Writer: buf.Discard}
+		h.parent = &proxyman.Handler{Transport: pipeDialer{conn: failingWriteConn{clientEnd}}}
+		go func() { processed <- h.Process(ctx, link) }()
 
 		time.Sleep(time.Second)
 		synctest.Wait()
@@ -458,31 +459,45 @@ func (r *failingPayloadReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	return mb, io.ErrUnexpectedEOF
 }
 
-// A first payload that comes with a read error is still sent after the
-// header, as buf.Copy sends the data of a failed read, and the request then
-// ends with that error.
-func TestFirstPayloadWithReadErrorArrives(t *testing.T) {
+// A first read that fails with an error other than io.EOF writes nothing,
+// as sing-box's client and, behind a timeout reader, upstream's and the
+// Trojan, Shadowsocks and VMess clients here: the data that came with the
+// error is released, the header is not sent, and the request ends with that
+// error. Direct VLESS wraps a plain reader in a timeout wrapper, so this
+// holds behind either (docs/FORK.md).
+func TestFirstReadErrorWritesNothing(t *testing.T) {
 	payload := []byte("payload before a read error")
-	v := newTestpreInstance(t)
-	synctest.Test(t, func(t *testing.T) {
-		f, id := startFirstPayloadRequest(t, v, "", false, func(buf.Reader) buf.Reader {
+	for _, test := range []struct {
+		name string
+		wrap func(buf.Reader) buf.Reader
+	}{
+		{name: "plain reader", wrap: func(buf.Reader) buf.Reader {
 			return &failingPayloadReader{payload: append([]byte(nil), payload...)}
-		})
-		defer f.finish(t)
+		}},
+		{name: "timeout reader", wrap: func(buf.Reader) buf.Reader {
+			return wrappedReader(&failingPayloadReader{payload: append([]byte(nil), payload...)})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			v := newTestpreInstance(t)
+			synctest.Test(t, func(t *testing.T) {
+				f, _ := startFirstPayloadRequest(t, v, "", false, test.wrap)
+				defer f.finish(t)
 
-		synctest.Wait()
-		got := f.peer.bytes()
-		if len(got) < 17 || !bytes.Equal(got[1:17], id.Bytes()) || !bytes.HasSuffix(got, payload) {
-			t.Fatalf("the peer got %x, want the VLESS header followed by %x", got, payload)
-		}
-		select {
-		case err := <-f.processed:
-			f.processed <- err
-			if errors.Cause(err) != io.ErrUnexpectedEOF {
-				t.Fatalf("Process returned %v, want the read error", err)
-			}
-		default:
-			t.Fatal("Process did not end with the read error")
-		}
-	})
+				synctest.Wait()
+				select {
+				case err := <-f.processed:
+					f.processed <- err
+					if errors.Cause(err) != io.ErrUnexpectedEOF {
+						t.Fatalf("Process returned %v, want the read error", err)
+					}
+				default:
+					t.Fatal("Process did not end with the read error")
+				}
+				if got := f.peer.bytes(); len(got) != 0 {
+					t.Fatalf("the peer got %x, want nothing for a request whose first read failed", got)
+				}
+			})
+		})
+	}
 }

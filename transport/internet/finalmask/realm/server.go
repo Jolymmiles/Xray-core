@@ -58,8 +58,8 @@ type realmConnServer struct {
 	localsLast time.Time
 }
 
-func NewConnServer(config *Config, raw net.PacketConn) (net.PacketConn, error) {
-	ctx, cancel := context.WithCancel(context.Background())
+func NewConnServer(ctx context.Context, config *Config, raw net.PacketConn) (net.PacketConn, error) {
+	ctx, cancel := context.WithCancel(ctx)
 	var mapper *PortMapper
 	if config.PortMapping != nil && config.PortMapping.Enabled {
 		port := raw.LocalAddr().(*net.UDPAddr).Port
@@ -174,7 +174,7 @@ func (c *realmConnServer) getlocals(force bool) []netip.AddrPort {
 	c.localsMu.Lock()
 	if force || time.Since(c.localsLast) > defaultStunCacheTTL {
 		start := time.Now()
-		servers := resolveSTUNServers(c.PacketConn.LocalAddr().(*net.UDPAddr).IP, c.stunServers, c.family)
+		servers := resolveSTUNServers(c.ctx, c.PacketConn.LocalAddr().(*net.UDPAddr).IP, c.stunServers, c.family)
 		errors.LogDebug(context.Background(), "[realm] update stun servers ", servers, " with ", time.Since(start))
 		if len(servers) > 0 {
 			start = time.Now()
@@ -274,7 +274,7 @@ retry:
 
 	select {
 	case <-c.ctx.Done():
-		deregisterCtx, deregisterCancel := context.WithTimeout(context.Background(), defaultSTUNTimeout)
+		deregisterCtx, deregisterCancel := context.WithTimeout(context.WithoutCancel(c.ctx), defaultSTUNTimeout)
 		_ = c.realmClient.Deregister(deregisterCtx, c.realmID, resp.SessionID)
 		deregisterCancel()
 		errors.LogDebug(context.Background(), "[realm] ", c.realmID, " ", resp.SessionID, " deregistered")

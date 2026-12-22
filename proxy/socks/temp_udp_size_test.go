@@ -2,6 +2,7 @@ package socks_test
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"testing"
 	"time"
@@ -25,7 +26,7 @@ func TestTempUDPConnDropsDatagramsLongerThanTheRead(t *testing.T) {
 	defer client.Close()
 	tcpServer, tcpClient := net.Pipe()
 	defer tcpClient.Close()
-	conn := NewTempUDPConn(socket, tcpServer, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	conn := NewTempUDPConn(context.Background(), socket, tcpServer, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	conn.SetTimeout(time.Minute)
 	defer conn.Close()
 

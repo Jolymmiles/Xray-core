@@ -14,9 +14,9 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/google/go-cmp/cmp"
 	"github.com/miekg/dns"
+	dns_feature "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
-	dns_feature "github.com/xtls/xray-core/features/dns"
 )
 
 func TestQUICNameServer(t *testing.T) {

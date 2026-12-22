@@ -12,7 +12,6 @@ import (
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -23,17 +22,12 @@ type interConn struct {
 	physicalPeer net.Addr
 
 	client bool
-	user   *protocol.MemoryUser
 	lock   chan struct{}
 	mu     sync.Mutex
 }
 
 func (c *interConn) unlock() {
 	<-c.lock
-}
-
-func (c *interConn) User() *protocol.MemoryUser {
-	return c.user
 }
 
 func (c *interConn) PhysicalPeer() net.Addr {
@@ -105,12 +99,6 @@ type InterConn struct {
 	closed  atomic.Bool
 	clock   *atomic.Int64
 	manager *udpSessionManager
-
-	user *protocol.MemoryUser
-}
-
-func (i *InterConn) User() *protocol.MemoryUser {
-	return i.user
 }
 
 func (i *InterConn) PhysicalPeer() net.Addr {
@@ -196,6 +184,7 @@ func (c *InterConn) SetWriteDeadline(t time.Time) error {
 type udpSessionManager struct {
 	sync.RWMutex
 
+	ctx    context.Context
 	conn   *quic.Conn
 	m      map[uint32]*InterConn
 	next   uint32
@@ -204,7 +193,6 @@ type udpSessionManager struct {
 
 	addConn        internet.ConnHandler
 	udpIdleTimeout time.Duration
-	user           *protocol.MemoryUser
 	physicalPeer   net.Addr
 	send           func([]byte) error
 }
@@ -227,13 +215,17 @@ func (m *udpSessionManager) clean() {
 	defer ticker.Stop()
 	m.clock.Store(time.Now().UnixNano())
 
-	for range ticker.C {
-		if m.isClosed() {
+	for {
+		select {
+		case <-m.ctx.Done():
 			return
+		case now := <-ticker.C:
+			if m.isClosed() {
+				return
+			}
+			m.clock.Store(now.UnixNano())
+			m.cleanInactive(now)
 		}
-		now := time.Now()
-		m.clock.Store(now.UnixNano())
-		m.cleanInactive(now)
 	}
 }
 
@@ -254,7 +246,7 @@ func (m *udpSessionManager) isClosed() bool {
 
 func (m *udpSessionManager) run() {
 	for {
-		d, err := m.conn.ReceiveDatagram(context.Background())
+		d, err := m.conn.ReceiveDatagram(m.ctx)
 		if err != nil {
 			break
 		}
@@ -302,7 +294,7 @@ func (m *udpSessionManager) udp() (*InterConn, error) {
 
 func (m *udpSessionManager) dispatchConnection(udpConn *InterConn) {
 	// A handler owns the connection until processing ends, which for UDP may be the idle timeout.
-	go m.addConn(udpConn)
+	go m.addConn(m.ctx, udpConn)
 }
 
 func (m *udpSessionManager) feed(id uint32, d []byte) {
@@ -337,7 +329,6 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
 		}
 		udpConn.clock = &m.clock
 		udpConn.Update()
-		udpConn.user = m.user
 		m.m[id] = udpConn
 	}
 

@@ -30,8 +30,9 @@ func (c *Config) GetREALITYConfig() *reality.Config {
 		RequireMLKEM: c.RequireMlkem,
 		BrowserMode:  c.Browser == "auto",
 
-		NextProtos:             nil, // should be nil
-		SessionTicketsDisabled: true,
+		NextProtos:                  nil, // should be nil
+		SessionTicketsDisabled:      true,
+		DynamicRecordSizingDisabled: true,
 
 		KeyLogWriter: KeyLogWriterFromConfig(c),
 	}

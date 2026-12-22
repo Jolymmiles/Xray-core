@@ -13,18 +13,14 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 
-// swapDialerMap gives the dials of a test the XMUX managers it sets up
-func swapDialerMap(t *testing.T, managers map[dialerConf]*XmuxManager) {
+// newTestDialer returns a dialer of settings whose dials take the XMUX
+// managers the test sets up.
+func newTestDialer(t *testing.T, settings *internet.MemoryStreamConfig, managers map[dialerConf]*XmuxManager) *dialer {
 	t.Helper()
-	globalDialerAccess.Lock()
-	previous := globalDialerMap
-	globalDialerMap = managers
-	globalDialerAccess.Unlock()
-	t.Cleanup(func() {
-		globalDialerAccess.Lock()
-		globalDialerMap = previous
-		globalDialerAccess.Unlock()
-	})
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &dialer{ctx: ctx, cancel: cancel, settings: settings, xmux: managers}
+	t.Cleanup(func() { _ = d.Close() })
+	return d
 }
 
 // openDialer opens every stream with no network
@@ -48,12 +44,18 @@ func TestDialReservesItsXmuxClient(t *testing.T) {
 	settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{}}
 	dest := net.TCPDestination(net.DomainAddress("xhttp.invalid"), 443)
 
-	swapDialerMap(t, map[dialerConf]*XmuxManager{
-		{dest, settings}: NewXmuxManager(&XmuxConfig{MaxConcurrency: &RangeConfig{From: 1, To: 1}}, func() XmuxConn { return &DefaultDialerClient{} }),
+	d := newTestDialer(t, settings, map[dialerConf]*XmuxManager{
+		{dest, settings}: NewXmuxManager(&XmuxConfig{MaxConcurrency: &RangeConfig{From: 1, To: 1}}, func() XmuxConn { return &openDialer{} }),
 	})
 
-	_, first := getHTTPClient(context.Background(), dest, settings)
-	_, second := getHTTPClient(context.Background(), dest, settings)
+	_, first, err := d.getHTTPClient(context.Background(), dest, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, second, err := d.getHTTPClient(context.Background(), dest, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if first == second {
 		t.Fatalf("two dials took one client with maxConcurrency 1 (running %d)", first.Running.Load())
 	}
@@ -73,9 +75,9 @@ func TestDialCountsOnceInAClientItPicksTwice(t *testing.T) {
 	}
 	settings.DownloadSettings = settings
 	manager := NewXmuxManager(&XmuxConfig{}, func() XmuxConn { return &openDialer{} })
-	swapDialerMap(t, map[dialerConf]*XmuxManager{{dest, settings}: manager})
+	d := newTestDialer(t, settings, map[dialerConf]*XmuxManager{{dest, settings}: manager})
 
-	conn, err := Dial(context.Background(), dest, settings)
+	conn, err := d.Dial(context.Background(), dest)
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -96,10 +98,10 @@ func TestFailedDialReleasesItsXmuxClient(t *testing.T) {
 			dest := net.TCPDestination(net.DomainAddress("xhttp.invalid"), 443)
 			// a host that makes no URL fails the request before any dial
 			settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{Mode: mode, Host: "bad\nhost"}}
-			manager := NewXmuxManager(&XmuxConfig{}, func() XmuxConn { return createHTTPClient(dest, settings) })
-			swapDialerMap(t, map[dialerConf]*XmuxManager{{dest, settings}: manager})
+			manager := NewXmuxManager(&XmuxConfig{}, func() XmuxConn { return createHTTPClient(context.Background(), dest, settings, nil) })
+			d := newTestDialer(t, settings, map[dialerConf]*XmuxManager{{dest, settings}: manager})
 
-			if conn, err := Dial(context.Background(), dest, settings); err == nil {
+			if conn, err := d.Dial(context.Background(), dest); err == nil {
 				conn.Close()
 				t.Fatal("Dial to a host that makes no URL succeeded")
 			}
@@ -146,9 +148,9 @@ func TestFailedUploadClosesTheDownload(t *testing.T) {
 	dialer := &downloadDialer{}
 	up := NewXmuxManager(&XmuxConfig{}, func() XmuxConn { return dialer })
 	down := NewXmuxManager(&XmuxConfig{}, func() XmuxConn { return dialer })
-	swapDialerMap(t, map[dialerConf]*XmuxManager{{dest, settings}: up, {dest, settings.DownloadSettings}: down})
+	d := newTestDialer(t, settings, map[dialerConf]*XmuxManager{{dest, settings}: up, {dest, settings.DownloadSettings}: down})
 
-	if conn, err := Dial(context.Background(), dest, settings); err == nil {
+	if conn, err := d.Dial(context.Background(), dest); err == nil {
 		conn.Close()
 		t.Fatal("Dial with a refused upload succeeded")
 	}

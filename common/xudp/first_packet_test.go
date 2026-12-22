@@ -1,14 +1,27 @@
 package xudp_test
 
 import (
+	"encoding/binary"
+	"io"
 	"testing"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/xudp"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 )
+
+// readFramePacket reads the packet of a frame as the multiplex server does:
+// its length, then its bytes, addressed to the frame's target.
+func readFramePacket(t *testing.T, frames io.Reader) []byte {
+	t.Helper()
+	var size uint16
+	common.Must(binary.Read(frames, binary.BigEndian, &size))
+	packet := make([]byte, size)
+	common.Must2(io.ReadFull(frames, packet))
+	return packet
+}
 
 // The first frame opens the XUDP session on the server, which sends its packet
 // to the frame's target. When the writer skips the session's first datagram,
@@ -30,19 +43,17 @@ func TestPacketWriterSendsTheDatagramAfterASkippedFirstOneToItsDestination(t *te
 		second.UDP = &next
 		common.Must(writer.WriteMultiBuffer(buf.MultiBuffer{first, second}))
 
-		// The server reads the frame as mux.ServerWorker does.
-		var meta mux.FrameMetadata
+		// The server reads the frame as multiplex.ServerWorker does.
+		var meta multiplex.FrameMetadata
 		common.Must(meta.Unmarshal(&frames, false))
-		if meta.SessionStatus != mux.SessionStatusNew || meta.Target.Network != net.Network_UDP || meta.GlobalID != globalID {
+		if meta.SessionStatus != multiplex.SessionStatusNew || meta.Target.Network != net.Network_UDP || meta.GlobalID != globalID {
 			t.Fatalf("skipped %d bytes: the first frame has status %d, network %v and global ID %v, want a new UDP session with %v",
 				skipped, meta.SessionStatus, meta.Target.Network, meta.GlobalID, globalID)
 		}
-		mb, err := mux.NewPacketReader(&frames, &meta.Target).ReadMultiBuffer()
-		common.Must(err)
-		if mb.Len() != 100 || mb[0].UDP == nil || mb[0].UDP.NetAddr() != next.NetAddr() {
-			t.Fatalf("skipped %d bytes: the server got %d bytes for %v, want 100 for %v", skipped, mb.Len(), mb[0].UDP, next)
+		packet := readFramePacket(t, &frames)
+		if len(packet) != 100 || meta.Target.NetAddr() != next.NetAddr() {
+			t.Fatalf("skipped %d bytes: the server got %d bytes for %v, want 100 for %v", skipped, len(packet), meta.Target, next)
 		}
-		buf.ReleaseMulti(mb)
 		if frames.Len() != 0 {
 			t.Fatalf("skipped %d bytes: %d bytes follow the datagram, want none", skipped, frames.Len())
 		}
@@ -71,9 +82,9 @@ func TestPacketWriterKeepsTheSessionTargetForTheDatagramsOfItsAddress(t *testing
 		small.UDP = &sniffed
 		common.Must(writer.WriteMultiBuffer(append(mb, small)))
 
-		var meta mux.FrameMetadata
+		var meta multiplex.FrameMetadata
 		common.Must(meta.Unmarshal(&frames, false))
-		if meta.SessionStatus != mux.SessionStatusNew || meta.Target != target {
+		if meta.SessionStatus != multiplex.SessionStatusNew || meta.Target != target {
 			t.Fatalf("skip first %v: the first frame has status %d and target %v, want a new session to %v", skipFirst, meta.SessionStatus, meta.Target, target)
 		}
 	}
@@ -97,15 +108,13 @@ func TestPacketWriterTakesANilBufferForNoDatagram(t *testing.T) {
 	first.Extend(100)
 	first.UDP = &sniffed
 	common.Must(writer.WriteMultiBuffer(buf.MultiBuffer{nil, first}))
-	var meta mux.FrameMetadata
+	var meta multiplex.FrameMetadata
 	common.Must(meta.Unmarshal(&frames, false))
-	if meta.SessionStatus != mux.SessionStatusNew || meta.Target != target {
+	if meta.SessionStatus != multiplex.SessionStatusNew || meta.Target != target {
 		t.Fatalf("the first frame has status %d and target %v, want a new session to %v", meta.SessionStatus, meta.Target, target)
 	}
-	mb, err := mux.NewPacketReader(&frames, &meta.Target).ReadMultiBuffer()
-	common.Must(err)
-	if mb.Len() != 100 || frames.Len() != 0 {
-		t.Fatalf("the server got a datagram of %d bytes and %d bytes after it, want 100 and none", mb.Len(), frames.Len())
+	packet := readFramePacket(t, &frames)
+	if len(packet) != 100 || frames.Len() != 0 {
+		t.Fatalf("the server got a datagram of %d bytes and %d bytes after it, want 100 and none", len(packet), frames.Len())
 	}
-	buf.ReleaseMulti(mb)
 }

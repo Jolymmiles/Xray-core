@@ -1,0 +1,72 @@
+package outbound
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/core/configpb"
+	"github.com/xtls/xray-core/proxy"
+	"google.golang.org/protobuf/proto"
+)
+
+// A counter that two outbound handlers with one tag created is unregistered
+// once both are rejected, whichever of them fails last (docs/FORK.md).
+func TestNewHandlersRejectedTogetherRegisterNoCounters(t *testing.T) {
+	ctx := t.Context()
+	pm, err := policy.New(ctx, &policy.Config{System: &policy.SystemPolicy{Stats: &policy.SystemPolicy_Stats{OutboundUplink: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm, err := stats.NewManager(ctx, &stats.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &configpb.OutboundHandlerConfig{Tag: "same"}
+	const name = "outbound>>>same>>>traffic>>>uplink"
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	_, err = NewHandler(ctx, cfg, pm, sm, func(context.Context, *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
+		go func() {
+			_, e := NewHandler(ctx, cfg, pm, sm, func(context.Context, *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, nil, context.Canceled
+			})
+			done <- e
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second constructor stalled")
+		}
+		return nil, nil, context.Canceled
+	})
+	if err == nil {
+		t.Fatal("A unexpectedly succeeded")
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("B unexpectedly succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second rollback stalled")
+	}
+	if c := sm.GetCounter(name); c != nil {
+		t.Fatalf("counter survives two rejected handlers: %v", c)
+	}
+}

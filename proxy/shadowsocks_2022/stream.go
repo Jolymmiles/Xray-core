@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/antireplay"
 	"github.com/xtls/xray-core/common/buf"
@@ -19,8 +20,6 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
 )
 
 var addrParser = protocol.NewAddressParser(
@@ -335,9 +334,13 @@ func WriteTCPRequest(w io.Writer, method *CipherMethod, pskList [][]byte, dest n
 		paddingLen = mrand.IntN(MaxPaddingLength) + 1
 	}
 	addrPortLen := AddrPortLength(dest)
+	// Early data fills what the header's 16-bit length leaves; the rest
+	// follows as body data, as sing-shadowsocks sends it (docs/FORK.md).
+	payloadLen = min(payloadLen, MaxPacketSize-addrPortLen-2-paddingLen)
+	payload, rest := payload[:payloadLen], payload[payloadLen:]
 	varHeaderLen := addrPortLen + 2 + paddingLen + payloadLen
 
-	totalHandshakeLen := int32(method.KeySaltLength + len(pskList)*AESBlockSize + RequestHeaderFixedChunkLength + AEADTagSize + varHeaderLen + AEADTagSize)
+	totalHandshakeLen := int32(method.KeySaltLength + (len(pskList)-1)*AESBlockSize + RequestHeaderFixedChunkLength + AEADTagSize + varHeaderLen + AEADTagSize)
 	handshakeBuf := buf.NewWithSize(totalHandshakeLen)
 	defer handshakeBuf.Release()
 
@@ -390,6 +393,11 @@ func WriteTCPRequest(w io.Writer, method *CipherMethod, pskList [][]byte, dest n
 
 	if _, err := w.Write(handshakeBuf.Bytes()); err != nil {
 		return nil, err
+	}
+	if len(rest) > 0 {
+		if _, err := writer.Write(rest); err != nil {
+			return nil, err
+		}
 	}
 
 	return writer, nil
@@ -627,7 +635,7 @@ func InitServerStream(conn net.Conn, method *CipherMethod, psk, saltSlice []byte
 	return reader, reqHeader, nil
 }
 
-func TransportTCP(ctx context.Context, sessionPolicy policy.Session, reader buf.Reader, writer buf.Writer, link *transport.Link) error {
+func TransportTCP(ctx context.Context, sessionPolicy policy.Session, reader buf.Reader, writer buf.Writer, link *buf.Link) error {
 	ctx, cancel := context.WithCancel(ctx)
 	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
 	defer timer.SetTimeout(0)

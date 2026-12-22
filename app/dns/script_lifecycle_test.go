@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	featureDNS "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/net"
-	featureDNS "github.com/xtls/xray-core/features/dns"
 )
 
 // TestDNSQueriesServersBeforeScriptStarts looks a name up before Start, as a
@@ -21,7 +21,7 @@ func TestDNSQueriesServersBeforeScriptStarts(t *testing.T) {
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(context.Background(), &Config{Script: path})
+	s, err := New(context.Background(), &Config{Script: path}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestDNSQueriesServersBeforeScriptStarts(t *testing.T) {
 				t.Fatalf("lookup panicked: %v", p)
 			}
 		}()
-		ips, _, err = s.LookupIP("good.example", option)
+		ips, _, err = s.LookupIP(context.Background(), "good.example", option)
 		return ips, err
 	}
 	if ips, err := lookup(); err != nil || len(ips) != 1 || !ips[0].Equal(wantIP) {

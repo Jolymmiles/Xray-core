@@ -366,14 +366,9 @@ func xrayConfig(t *testing.T, server bool, carrier string, serverPort, socksPort
 				config["dns"] = map[string]any{"hosts": map[string]any{vlessAddress: serverAddress}}
 				sockopt = map[string]any{"domainStrategy": "UseIPv4"}
 			}
-			settings = map[string]any{"vnext": []any{map[string]any{
-				"address": vlessAddress, "port": serverPort,
-				"users": []any{map[string]any{"id": testUUID, "encryption": "none"}},
-			}}}
+			settings = map[string]any{"address": vlessAddress, "port": serverPort, "id": testUUID, "encryption": "none"}
 		} else {
-			settings = map[string]any{"servers": []any{map[string]any{
-				"address": serverAddress, "port": serverPort, "password": testPassword,
-			}}}
+			settings = map[string]any{"address": serverAddress, "port": serverPort, "password": testPassword}
 		}
 		outbound := map[string]any{
 			"protocol": carrier,
@@ -1120,5 +1115,18 @@ func generateCertificate(t testing.TB, directory string) (string, string) {
 func TestIntegrationPlatform(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Log("Linux is the release-gate platform; interface counter checks run in the stress suite")
+	}
+}
+
+func serverExited(server *e2eProcess) bool {
+	if server.stopped.Load() {
+		return true
+	}
+	select {
+	case <-server.done:
+		server.stopped.Store(true)
+		return true
+	default:
+		return false
 	}
 }

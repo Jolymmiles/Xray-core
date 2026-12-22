@@ -6,15 +6,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
 	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestDirectDispatchLinkActivatesTrustedPresenceUntilContextTerminal(t *testing.T) {
@@ -122,29 +121,27 @@ func (*claimingPresenceOutbound) ClaimsPresence(ctx context.Context) bool {
 	return len(outbounds) != 0 && outbounds[len(outbounds)-1].Target.Address.Domain() == "carrier.example"
 }
 
-func (o *claimingPresenceOutbound) Dispatch(ctx context.Context, _ *transport.Link) {
+func (o *claimingPresenceOutbound) Dispatch(ctx context.Context, _ *buf.Link) {
 	if o.ClaimsPresence(ctx) {
 		o.claimed <- session.PresenceScopeFromContext(ctx).Subject()
 	}
 }
 
-func directPresenceLink() *transport.Link {
+func directPresenceLink() *buf.Link {
 	reader, writer := pipe.New()
-	return &transport.Link{Reader: reader, Writer: writer}
+	return &buf.Link{Reader: reader, Writer: writer}
 }
 
 const directPresenceMetric = "user>>>alice@example.com>>>online"
 
-func newDirectPresenceDispatcher(t *testing.T, handler outbound.Handler) (*DefaultDispatcher, *appstats.Manager) {
+func newDirectPresenceDispatcher(t *testing.T, handler outbound.Handler) (*DefaultDispatcher, *appstats.Instance) {
 	t.Helper()
 	manager, err := appstats.NewManager(context.Background(), &appstats.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	dispatcher := new(DefaultDispatcher)
-	if err := dispatcher.Init(nil, &fixedOutboundManager{handler: handler}, routing.DefaultRouter{}, &presenceTestPolicy{online: true}, manager); err != nil {
-		t.Fatal(err)
-	}
+	dispatcher.init(&fixedOutboundManager{handler: handler}, nil, userOnlinePolicy(t), manager, nil)
 	return dispatcher, manager
 }
 
@@ -162,7 +159,7 @@ func directPresenceContextWithoutMode() context.Context {
 	}, session.Outbound{}, session.Content{})
 }
 
-func waitOnlineCount(t *testing.T, manager *appstats.Manager, metric string, want int) {
+func waitOnlineCount(t *testing.T, manager *appstats.Instance, metric string, want int) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {

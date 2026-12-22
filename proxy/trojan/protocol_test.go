@@ -12,14 +12,12 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/runtime"
 	. "github.com/xtls/xray-core/proxy/trojan"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func toAccount(a *Account) protocol.Account {
@@ -74,18 +72,17 @@ type trojanPresenceDispatcher struct {
 	subject  chan session.PresenceSubject
 }
 
-func (*trojanPresenceDispatcher) Type() interface{}                            { return routing.DispatcherType() }
 func (*trojanPresenceDispatcher) Start() error                                 { return nil }
 func (*trojanPresenceDispatcher) Close() error                                 { return nil }
 func (d *trojanPresenceDispatcher) PresenceProvider() session.PresenceProvider { return d.provider }
-func (d *trojanPresenceDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*transport.Link, error) {
+func (d *trojanPresenceDispatcher) Dispatch(ctx context.Context, _ net.Destination) (*buf.Link, error) {
 	d.subject <- d.provider.SnapshotPresence(ctx).Subject()
 	reader, writer := pipe.New()
 	_ = writer.Close()
-	return &transport.Link{Reader: reader, Writer: writer}, nil
+	return &buf.Link{Reader: reader, Writer: writer}, nil
 }
 
-func (*trojanPresenceDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+func (*trojanPresenceDispatcher) DispatchLink(context.Context, net.Destination, *buf.Link) error {
 	return nil
 }
 
@@ -107,11 +104,9 @@ func TestServerSnapshotsAuthenticatedUserAndPhysicalPeer(t *testing.T) {
 		Email: "alice@example.com", Level: 7,
 		Account: serial.ToTypedMessage(&Account{Password: "password"}),
 	}
-	instance, err := core.New(&core.Config{App: []*serial.TypedMessage{serial.ToTypedMessage(&policy.Config{})}})
-	common.Must(err)
-	t.Cleanup(func() { _ = instance.Close() })
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	ctx = context.WithValue(ctx, "cone", false)
+	instance := runtime.NewInstance(context.Background())
+	instance.Policy = &policy.Instance{}
+	ctx := instance.Ctx
 	server, err := NewServer(ctx, &ServerConfig{Users: []*protocol.User{configUser}})
 	common.Must(err)
 

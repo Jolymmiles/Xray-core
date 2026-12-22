@@ -52,15 +52,16 @@ func TestHysteriaUDPPerformanceAgainstBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Both servers carry the release tags whatever GOFLAGS says: the tags
-	// given to go test do not reach the go build commands the test runs.
-	releaseBuild := []string{"-trimpath", "-buildvcs=false", "-tags", "http2legacy"}
+	// Both servers are built with the same flags; a GOFLAGS in the
+	// environment reaches both builds, so leave it unset to build as the
+	// release does.
+	releaseBuild := []string{"-trimpath", "-buildvcs=false"}
 	candidateBinary := buildE2EBinary(t, "XRAY_E2E_BIN", filepath.Join(workDir, "xray-candidate"), xrayRoot, "./main", releaseBuild...)
 	revision := hysteriaUDPPerformanceRevision
 	if override := os.Getenv("XRAY_HYSTERIA_UDP_BASELINE"); override != "" {
 		revision = override
 	}
-	baselineBinary := buildXrayRevision(t, workDir, hysteriaUDPPerformanceLabel, revision, "-tags", "http2legacy")
+	baselineBinary := buildXrayRevision(t, workDir, hysteriaUDPPerformanceLabel, revision)
 	binaries := e2eBinaries{xray: candidateBinary}
 	certificate, privateKey := generateCertificate(t, workDir)
 	tcpEcho := startTCPEcho(t).(*net.TCPAddr)

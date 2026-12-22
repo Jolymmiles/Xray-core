@@ -53,7 +53,7 @@ func TestVLESSOverKCPOverXDNS(t *testing.T) {
 		}],
 		"outbounds": [{
 			"protocol": "vless",
-			"settings": {"vnext": [{"address": "127.0.0.1", "port": %d, "users": [{"id": %q, "encryption": "none"}]}]},
+			"settings": {"address": "127.0.0.1", "port": %d, "id": %q, "encryption": "none"},
 			"streamSettings": {"network": "kcp", %s,
 				"finalmask": {"udp": [{"type": "xdns", "settings": {
 					"domains": [%s],
