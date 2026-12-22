@@ -30,9 +30,9 @@ missing fixture. Its negative `require` control rejects a server that already
 supports half-close negotiation.
 
 ```sh
-GOTOOLCHAIN=auto go test ./common/singmux/internal/mplsmux \
+go test ./common/singmux/internal/mplsmux \
   -run 'Test(NegotiatedHalfClose|CloseFrameTerminatesLogicalStream)' -count=100
-GOTOOLCHAIN=auto go test -tags integration ./common/singmux \
+go test -tags integration ./common/singmux \
   -run 'TestSMUX(NegotiatedHalfCloseProcessMatrix|AutoFallbackLegacyXray)' -count=5 -v
 ```
 
@@ -44,7 +44,7 @@ rejects writes in the opposite direction, and leaves sibling streams on the
 carrier usable. Keep this compatibility gate when changing stream lifecycle:
 
 ```sh
-GOTOOLCHAIN=auto go test ./common/singmux/internal/mplsmux \
+go test ./common/singmux/internal/mplsmux \
   -run '^TestCloseFrameTerminatesLogicalStream$' -count=100 -v
 ```
 
@@ -409,7 +409,7 @@ the failure lists every path tried, why it was skipped, and the variables to
 set. Run `testing/setup-worktree.sh` in a fresh worktree to link the
 gitignored `resources/geo{ip,site}.dat` the `infra/conf` tests read, and
 `testing/gates.sh <tier>` to run the tiers in this document and in
-`AGENTS.md` with the release tags, explicit timeouts and one log per tier.
+`AGENTS.md` with explicit timeouts and one log per tier.
 
 On Linux, the mux interoperability client's shared TCP/UDP listener port is
 selected outside `/proc/sys/net/ipv4/ip_local_port_range`. The temporary port

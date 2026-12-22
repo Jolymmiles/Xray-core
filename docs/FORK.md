@@ -23,9 +23,9 @@ guard it.
   `reality-opts.support-x25519mlkem768: true` keeps it (not run); Xray
   `ios`, `qq` and the older `hello*` forms, `helloedge_85` and
   `helloedge_106` among them. Xray `chrome`, `firefox`, `safari`, `edge`,
-  their current `hello*` forms, `randomized` and `randomizednoalpn` pass. Xray `random` depends on the fingerprint drawn at
-  process start and passes on some starts only. `android` and `360` have no TLS 1.3
-  and work in neither mode. Field 100 (`require_mlkem`) of the REALITY
+  their current `hello*` forms, `random`, `randomized` and `randomizednoalpn`
+  pass; since b1dfdf25 `random` draws only from fingerprints with the hybrid
+  group. `android` and `360` have no TLS 1.3 and work in neither mode. Field 100 (`require_mlkem`) of the REALITY
   `Config` message is fork-owned and outside upstream's blocks (1-13 server,
   21-27 client, 31); if upstream claims it or ships the option under another
   number or type, migrate persisted protobuf configs and API clients rather
@@ -414,7 +414,9 @@ guard it.
   (`clientHTTP2Config`), as on the server. By default, the first connection
   WINDOW_UPDATE adds 1073676289 to 65535 for a total of 1 GiB. Previously
   net/http added 1 GiB. A configured connection window also specifies the
-  total. The default SETTINGS match the previous defaults. Explicit
+  total. The default SETTINGS are those of net/http's wrapped client; against
+  the `http2legacy` builds before this sync `MAX_FRAME_SIZE` grew from 16384 to
+  1048576 (above). Explicit
   `h2Params` can now change SETTINGS, including `MAX_FRAME_SIZE`. The
   HTTP/2 peer, such as a terminating CDN, sees these frames inside TLS.
   Covered by `TestHTTP2ClientPrefaceSettings`,
@@ -1863,7 +1865,8 @@ guard it.
   read with its error instead of another readiness wait, as upstream's
   88227214 made the POSIX reader do (`TestReadVReaderReturnsTheReadError`;
   the Windows reader stays upstream's). The raw `ListenTCP` closes its
-  listener in one deferred call (`TestListenTCPClosesTheListenerOnceOnABadHeader`).
+  listener once after a bad header, as upstream does
+  (`TestListenTCPClosesTheListenerOnceOnABadHeader`).
   Tests that upstream deleted with the old TCP and UDP transport packages
   stay next to the moved code:
   `TestGetOriginalDestination`

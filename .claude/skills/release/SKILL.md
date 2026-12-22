@@ -50,9 +50,9 @@ stop at the first failed completion criterion.
    `AGENTS.md` "Required test tiers" (unit, race, vet, checkptr, the interop process
    matrices) plus the Linux build gate ("Linux server and network gates") and the
    checks of `Tests and Checkings` (`.github/workflows/test.yml`), including
-   `check-proto`: protobuf headers must match `core/configpb/config.pb.go`
-   (`protoc-gen-go v1.36.11`, `protoc v6.33.5`); regenerate with that toolchain through
-   `go run ./infra/vprotogen`. `testing/release/structural_presence.sh standard` is the
+   `check-proto`: `go run ./infra/vprotogen/main.go -mode check -pwd ./` regenerates every
+   `.pb.go` file with the plugin versions of `go.mod` and must find no difference; drop
+   `-mode check` to rewrite them. `testing/release/structural_presence.sh standard` is the
    full local entrypoint. Completion: every applicable gate is green. Only a test that
    contacts an external service may instead have its failure recorded exactly
    (`AGENTS.md` "Repository-wide"); a failed process-matrix cell, race, vet or checkptr

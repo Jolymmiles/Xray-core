@@ -37,8 +37,7 @@ func (m *closeCountingMask) Close() error {
 	return m.Listener.Close()
 }
 
-// ListenTCP has one owner for the listener on its error paths: the deferred
-// close. Upstream's explicit close after a bad header doubled it.
+// A listener that ListenTCP gives up after a bad header is closed once.
 func TestListenTCPClosesTheListenerOnceOnABadHeader(t *testing.T) {
 	mask := new(closeCountingMask)
 	settings := &internet.MemoryStreamConfig{
