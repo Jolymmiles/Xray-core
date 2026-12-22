@@ -6,29 +6,17 @@ import (
 
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
-	"github.com/xtls/xray-core/app/stats"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	F "github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/proxy/freedom"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	"github.com/xtls/xray-core/core/configpb"
+	_ "github.com/xtls/xray-core/transport/internet/raw"
 )
 
 func TestNewHandlerCreatesSingMuxClient(t *testing.T) {
-	instance, err := core.New(&core.Config{App: []*serial.TypedMessage{
-		serial.ToTypedMessage(&stats.Config{}),
-		serial.ToTypedMessage(&policy.Config{}),
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	instance.AddFeature(F.Manager(new(Manager)))
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 
-	handler, err := NewHandler(ctx, &core.OutboundHandlerConfig{
+	handler, err := NewHandler(ctx, &configpb.OutboundHandlerConfig{
 		Tag: "smux-out",
 		SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
 			SmuxSettings: &proxyman.SmuxConfig{
@@ -38,10 +26,8 @@ func TestNewHandlerCreatesSingMuxClient(t *testing.T) {
 				OnlyTcp:        true,
 			},
 		}),
-		ProxySettings: serial.ToTypedMessage(&freedom.Config{
-			FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
-		}),
-	})
+		ProxySettings: serial.ToTypedMessage(&proxyman.SenderConfig{}),
+	}, &policy.Instance{}, nil, createStub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,18 +43,9 @@ func TestNewHandlerCreatesSingMuxClient(t *testing.T) {
 }
 
 func TestNewHandlerMapsSingMuxBrutalRates(t *testing.T) {
-	instance, err := core.New(&core.Config{App: []*serial.TypedMessage{
-		serial.ToTypedMessage(&stats.Config{}),
-		serial.ToTypedMessage(&policy.Config{}),
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	instance.AddFeature(F.Manager(new(Manager)))
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 
-	_, err = NewHandler(ctx, &core.OutboundHandlerConfig{
+	_, err := NewHandler(ctx, &configpb.OutboundHandlerConfig{
 		Tag: "smux-brutal-out",
 		SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
 			SmuxSettings: &proxyman.SmuxConfig{
@@ -81,10 +58,8 @@ func TestNewHandlerMapsSingMuxBrutalRates(t *testing.T) {
 				},
 			},
 		}),
-		ProxySettings: serial.ToTypedMessage(&freedom.Config{
-			FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}},
-		}),
-	})
+		ProxySettings: serial.ToTypedMessage(&proxyman.SenderConfig{}),
+	}, &policy.Instance{}, nil, createStub)
 	if err == nil {
 		t.Fatal("invalid Brutal rate reached NewClient without validation")
 	}

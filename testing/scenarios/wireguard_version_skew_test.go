@@ -21,7 +21,6 @@ import (
 	"github.com/xtls/xray-core/proxy/wireguard"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/testing/servers/udp"
-	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -30,57 +29,50 @@ func TestWireGuardVersionSkew(t *testing.T) {
 		t.Skip("process-level WireGuard version-skew matrix")
 	}
 	common.Must(BuildXray())
-	oldBinary := buildReverseCompatibilityBinary(t)
-	for _, test := range []struct{ name, serverBinary, clientBinary string }{
-		{"old-client-new-server", testBinaryPath, oldBinary},
-		{"new-client-old-server", oldBinary, testBinaryPath},
-		{"new-client-new-server", testBinaryPath, testBinaryPath},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			echo := tcp.Server{MsgProcessor: xor, Listen: net.AnyIP}
-			destination, err := echo.Start()
-			common.Must(err)
-			t.Cleanup(func() { _ = echo.Close() })
-			hostIP := wireGuardHostIP(t)
-			destination.Address = net.IPAddress(hostIP.AsSlice())
+	forEachVersionSkewCell(t, func(t *testing.T, test versionSkewCell) {
+		echo := tcp.Server{MsgProcessor: xor, Listen: net.AnyIP}
+		destination, err := echo.Start()
+		common.Must(err)
+		t.Cleanup(func() { _ = echo.Close() })
+		hostIP := wireGuardHostIP(t)
+		destination.Address = net.IPAddress(hostIP.AsSlice())
 
-			tcpPorts := pickVersionSkewTCPPorts(t, 2)
-			serverPort, clientPort := udp.PickPort(), tcpPorts[0]
-			commandPort := net.Port(0)
-			if test.serverBinary == testBinaryPath {
-				commandPort = tcpPorts[1]
-			}
-			serverConfig, clientConfig := wireGuardVersionSkewConfigs(destination, hostIP, serverPort, clientPort, commandPort)
-			processes := make([]*exec.Cmd, 0, 2)
-			t.Cleanup(func() { CloseAllServers(processes) })
-			processes = append(processes, startReverseVersionSkewProcess(t, test.serverBinary, serverConfig))
-			processes = append(processes, startReverseVersionSkewProcess(t, test.clientBinary, clientConfig))
+		tcpPorts := pickVersionSkewTCPPorts(t, 2)
+		serverPort, clientPort := udp.PickPort(), tcpPorts[0]
+		commandPort := net.Port(0)
+		if test.serverBinary == testBinaryPath {
+			commandPort = tcpPorts[1]
+		}
+		serverConfig, clientConfig := wireGuardVersionSkewConfigs(destination, hostIP, serverPort, clientPort, commandPort)
+		processes := make([]*exec.Cmd, 0, 2)
+		t.Cleanup(func() { CloseAllServers(processes) })
+		processes = append(processes, startReverseVersionSkewProcess(t, test.serverBinary, serverConfig))
+		processes = append(processes, startReverseVersionSkewProcess(t, test.clientBinary, clientConfig))
 
-			var lastErr error
-			deadline := time.Now().Add(15 * time.Second)
-			for {
-				lastErr = testTCPConn(clientPort, 64*1024, 3*time.Second)()
-				if lastErr == nil {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("WireGuard path did not become ready: %v", lastErr)
-				}
-				time.Sleep(100 * time.Millisecond)
+		var lastErr error
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			lastErr = testTCPConn(clientPort, 64*1024, 3*time.Second)()
+			if lastErr == nil {
+				break
 			}
-			if commandPort != 0 {
-				connection := openVerifiedTCPConnection(t, clientPort)
-				_, statsClient := dialStatsService(t, commandPort)
-				waitStatsOnlineIPs(t, statsClient, "user>>>wireguard@example.com>>>online", hostIP.String())
-				if err := connection.Close(); err != nil {
-					t.Fatal(err)
-				}
-				waitStatsOnlineIPs(t, statsClient, "user>>>wireguard@example.com>>>online")
-				CloseServer(processes[1])
-				processes = processes[:1]
+			if time.Now().After(deadline) {
+				t.Fatalf("WireGuard path did not become ready: %v", lastErr)
 			}
-		})
-	}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if commandPort != 0 {
+			connection := openVerifiedTCPConnection(t, clientPort)
+			_, statsClient := dialStatsService(t, commandPort)
+			waitStatsOnlineIPs(t, statsClient, "user>>>wireguard@example.com>>>online", hostIP.String())
+			if err := connection.Close(); err != nil {
+				t.Fatal(err)
+			}
+			waitStatsOnlineIPs(t, statsClient, "user>>>wireguard@example.com>>>online")
+			CloseServer(processes[1])
+			processes = processes[:1]
+		}
+	})
 }
 
 func wireGuardHostIP(t *testing.T) netip.Addr {
@@ -113,7 +105,7 @@ func wireGuardVersionSkewConfigs(destination net.Destination, hostIP netip.Addr,
 				Users: []*protocol.User{{Email: "wireguard@example.com", Account: serial.ToTypedMessage(&wireguard.PeerConfig{PublicKey: clientPublic, AllowedIps: []string{"10.0.0.2/32"}})}},
 			}),
 		}},
-		Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{FinalRules: []*freedom.FinalRuleConfig{{Action: freedom.RuleAction_Allow}}})}},
+		Outbound: []*core.OutboundHandlerConfig{{ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}})}},
 	}
 	if commandPort != 0 {
 		enableVersionSkewStats(server, commandPort)
@@ -124,7 +116,10 @@ func wireGuardVersionSkewConfigs(destination net.Destination, hostIP netip.Addr,
 			ProxySettings:    serial.ToTypedMessage(&dokodemo.Config{RewriteAddress: net.NewIPOrDomain(destination.Address), RewritePort: uint32(destination.Port), AllowedNetworks: []net.Network{net.Network_TCP}}),
 		}},
 		Outbound: []*core.OutboundHandlerConfig{{
-			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{ProtocolName: "udp"}}),
+			// The default sender, as TestWireguard: b813aa5f removed the internal "udp"
+			// transport, which no JSON config produced, and the outbound dials UDP
+			// through any sender.
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{}),
 			// The gVisor stack keeps replies from this host's own address out of
 			// kernel martian filtering; see TestWireguard. The client's stack does
 			// not change the WireGuard wire format, and TestWireguardKernelTun

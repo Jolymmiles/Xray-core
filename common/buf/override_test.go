@@ -3,6 +3,7 @@ package buf_test
 import (
 	"testing"
 
+	"github.com/xtls/xray-core/common"
 	. "github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 )
@@ -97,5 +98,41 @@ func TestEndpointOverrideKeepsOtherAddresses(t *testing.T) {
 				t.Fatalf("packet destination = %s, want %s", got, test.want)
 			}
 		})
+	}
+}
+
+// endRecorder counts how the link behind a wrapper is ended.
+type endRecorder struct {
+	oneShotReader
+	collectingWriter
+	closed, interrupted int
+}
+
+func (r *endRecorder) Close() error {
+	r.closed++
+	return nil
+}
+
+func (r *endRecorder) Interrupt() { r.interrupted++ }
+
+// The wrappers pass the end of the link on. An outbound's Close and Interrupt
+// ended in them, so a response to a replaced address ended only when the
+// outbound returned, and nothing could interrupt the reader.
+func TestEndpointOverridePassesTheEndOn(t *testing.T) {
+	link := &endRecorder{}
+	common.Interrupt(&EndpointOverrideReader{Reader: link})
+	if link.interrupted != 1 {
+		t.Fatalf("the reader was interrupted %d times, want once", link.interrupted)
+	}
+	writer := &EndpointOverrideWriter{Writer: link}
+	if err := common.Close(writer); err != nil {
+		t.Fatal(err)
+	}
+	if link.closed != 1 || link.interrupted != 1 {
+		t.Fatalf("Close closed the writer %d times and interrupted it %d times", link.closed, link.interrupted-1)
+	}
+	common.Interrupt(writer)
+	if link.closed != 1 || link.interrupted != 2 {
+		t.Fatalf("Interrupt closed the writer %d times and interrupted it %d times", link.closed-1, link.interrupted-1)
 	}
 }

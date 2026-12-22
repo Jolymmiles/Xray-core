@@ -13,10 +13,9 @@ import (
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type captureLog struct {
@@ -75,11 +74,11 @@ type ssReplyDispatcher struct {
 func (*ssReplyDispatcher) Type() interface{} { return nil }
 func (*ssReplyDispatcher) Start() error      { return nil }
 func (*ssReplyDispatcher) Close() error      { return nil }
-func (*ssReplyDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+func (*ssReplyDispatcher) DispatchLink(context.Context, net.Destination, *buf.Link) error {
 	return nil
 }
 
-func (d *ssReplyDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (d *ssReplyDispatcher) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	go func() {
@@ -92,7 +91,7 @@ func (d *ssReplyDispatcher) Dispatch(context.Context, net.Destination) (*transpo
 		b.Write(d.reply)
 		_ = downlinkWriter.WriteMultiBuffer(buf.MultiBuffer{b})
 	}()
-	return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+	return &buf.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
 }
 
 func TestHandleUDPPayloadLogsSocketTooLongDrop(t *testing.T) {

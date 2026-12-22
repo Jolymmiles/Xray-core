@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 type retainedDestinationDispatcher struct {
@@ -19,7 +19,7 @@ type retainedDestinationDispatcher struct {
 	destination net.Destination
 }
 
-func (d *retainedDestinationDispatcher) DispatchLink(_ context.Context, destination net.Destination, _ *transport.Link) error {
+func (d *retainedDestinationDispatcher) DispatchLink(_ context.Context, destination net.Destination, _ *buf.Link) error {
 	d.destination = destination
 	return nil
 }

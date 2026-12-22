@@ -2,9 +2,8 @@
 # Run the test tiers named in AGENTS.md "Required test tiers", in
 # common/singmux/TESTING.md and in transport/internet/splithttp/BASELINE.md.
 #
-# Every command runs with GOFLAGS=-tags=http2legacy (the tag every release is
-# built with) and an explicit -timeout; a command those documents list keeps
-# the timeout they give it. A tier's output goes to one log; the script prints
+# Every command runs with an explicit -timeout; a command those documents
+# list keeps the timeout they give it. A tier's output goes to one log; the script prints
 # one line per step and a pass/fail table at the end, and exits non-zero if any
 # tier failed. Failing steps do not stop the tier.
 #
@@ -20,11 +19,11 @@ usage() {
 usage: testing/gates.sh <tier>... | all
 
 tiers:
-  unit   format check, go vet ./..., go test -short ./...      (iteration)
+  unit   format check, go vet ./..., go test -short ./..., race ./core ./proxy/http
   vless  VLESS TCP and REALITY: tests, race, checkptr, vet, process matrix (36 cells)
   smux   SMUX: tests, race, checkptr, coverage, process matrix (24 cells)
   xhttp  XHTTP: splithttp and Mux.Cool tests, race, vet, process gates
-  race   only the race commands of vless, smux and xhttp
+  race   only the race commands of unit, vless, smux and xhttp
   all    unit vless smux xhttp (their race steps are included)
 
 GATES_LOG_DIR sets the log directory (default: a new directory under $TMPDIR).
@@ -69,9 +68,6 @@ done
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-# An explicit tags flag on a go command replaces the tags in GOFLAGS, so every
-# command below that names its own tags lists http2legacy as well.
-export GOFLAGS=-tags=http2legacy
 
 # The geodata the infra/conf tests read is gitignored; a fresh worktree lacks it.
 testing/setup-worktree.sh >/dev/null
@@ -97,14 +93,16 @@ step() {
 }
 
 # Steps shared by a tier and by the race tier.
+race_unit() { step "race core, http" go test -race ./core ./proxy/http -count=1 -timeout 300s; }
 race_vless() { step "race vless" go test -race ./transport/internet/reality ./proxy ./proxy/vless/... -count=1 -timeout 300s; }
-race_smux() { step "race smux" go test -race ./common/singmux/... ./common/mux -count=1 -timeout 300s; }
+race_smux() { step "race smux" go test -race ./common/singmux/... ./proxy/vless/multiplex -count=1 -timeout 300s; }
 race_xhttp() { step "race splithttp" go test -race ./transport/internet/splithttp -count=1 -timeout 30m; }
 
 tier_unit() {
 	step "format (vformat)" go run ./infra/vformat/main.go -mode check -pwd ./
 	step "vet ./..." go vet ./...
 	step "test -short ./..." go test -short -count=1 -timeout 30m ./...
+	race_unit
 }
 
 tier_vless() {
@@ -112,35 +110,36 @@ tier_vless() {
 	race_vless
 	step "checkptr" go test -gcflags=all=-d=checkptr=2 ./transport/internet/reality ./proxy ./proxy/vless/inbound ./proxy/vless/outbound -count=1 -timeout 300s
 	step "vet" go vet ./transport/internet/reality ./proxy ./proxy/vless/...
-	step "process matrix (36 cells)" go test -tags 'integration http2legacy' ./common/singmux -run '^TestVLESSTCPProcessMatrix/' -count=3 -timeout 20m -v
-	step "header TLS records" go test -tags 'integration http2legacy' ./common/singmux -run '^TestVLESSTCPHeaderSharesTLSRecordWithFirstPayload$' -count=1 -timeout 10m -v
+	step "process matrix (36 cells)" go test -tags 'integration' ./common/singmux -run '^TestVLESSTCPProcessMatrix/' -count=3 -timeout 20m -v
+	step "header TLS records" go test -tags 'integration' ./common/singmux -run '^TestVLESSTCPHeaderSharesTLSRecordWithFirstPayload$' -count=1 -timeout 10m -v
 }
 
 tier_smux() {
-	step "test" go test ./common/singmux/... ./common/mux ./app/proxyman/inbound ./app/proxyman/outbound ./infra/conf -count=1 -timeout 300s
+	step "test" go test ./common/singmux/... ./proxy/vless/multiplex ./app/proxyman/inbound ./app/proxyman/outbound ./infra/conf -count=1 -timeout 300s
 	race_smux
 	step "checkptr" go test -gcflags=all=-d=checkptr=2 ./common/singmux ./app/proxyman/inbound -count=1 -timeout 300s
 	step "coverage mplsmux" go test -cover ./common/singmux/internal/mplsmux -count=1 -timeout 300s
-	step "process matrix (24 cells)" go test -tags 'integration http2legacy' ./common/singmux -run '^TestSMUXProcessInteropMatrix$' -count=1 -timeout 20m -v
+	step "process matrix (24 cells)" go test -tags 'integration' ./common/singmux -run '^TestSMUXProcessInteropMatrix$' -count=1 -timeout 20m -v
 }
 
 tier_xhttp() {
-	step "test" go test ./transport/internet/splithttp ./common/mux -count=1 -timeout 30m
+	step "test" go test ./transport/internet/splithttp ./proxy/vless/multiplex -count=1 -timeout 30m
 	race_xhttp
 	step "vet" go vet ./transport/internet/splithttp
 	# sing-box has no XHTTP client; BASELINE.md stubs it out so it is not built.
 	step "process gates" env "SING_BOX_E2E_BIN=${SING_BOX_E2E_BIN:-$(type -P true)}" \
-		go test -tags 'integration http2legacy' ./common/singmux -run '^(TestXHTTPFlowProcess|TestXHTTPMuxCoolProcess)$' -count=1 -timeout 30m -v
+		go test -tags 'integration' ./common/singmux -run '^(TestXHTTPFlowProcess|TestXHTTPMuxCoolProcess)$' -count=1 -timeout 30m -v
 }
 
 tier_race() {
+	race_unit
 	race_vless
 	race_smux
 	race_xhttp
 }
 
 echo "logs: $log_dir"
-echo "GOFLAGS=$GOFLAGS"
+echo "GOFLAGS=${GOFLAGS-}"
 results=()
 overall=0
 for tier in "${tiers[@]}"; do

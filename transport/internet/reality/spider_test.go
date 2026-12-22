@@ -19,8 +19,8 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/raw"
 	"github.com/xtls/xray-core/transport/internet/reality"
-	"github.com/xtls/xray-core/transport/internet/tcp"
 )
 
 const (
@@ -138,7 +138,7 @@ func startREALITYServer(t *testing.T, cover string) string {
 				return
 			}
 			go func() {
-				if realityConn, err := reality.Server(conn, serverConfig); err == nil {
+				if realityConn, err := reality.Server(context.Background(), conn, serverConfig); err == nil {
 					_ = realityConn.Close()
 				}
 			}()
@@ -162,9 +162,9 @@ func dialSpider(t *testing.T, server, spiderX string, spiderY []int64) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := tcp.Dial(ctx, net.TCPDestination(net.LocalHostIP, net.Port(address.Port)), &internet.MemoryStreamConfig{
+	conn, err := raw.Dial(ctx, net.TCPDestination(net.LocalHostIP, net.Port(address.Port)), &internet.MemoryStreamConfig{
 		ProtocolName:     "tcp",
-		ProtocolSettings: &tcp.Config{},
+		ProtocolSettings: &raw.Config{},
 		SecuritySettings: &reality.Config{
 			Fingerprint: "chrome",
 			ServerName:  spiderServerName,

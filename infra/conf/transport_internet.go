@@ -9,7 +9,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
@@ -19,9 +18,9 @@ type TransportProtocol string
 func (p TransportProtocol) Build() (string, error) {
 	switch strings.ToLower(string(p)) {
 	case "raw", "tcp":
-		return "tcp", nil
+		return "raw", nil
 	case "xhttp", "splithttp":
-		return "splithttp", nil
+		return "xhttp", nil
 	case "kcp", "mkcp":
 		return "mkcp", nil
 	case "grpc":
@@ -75,7 +74,7 @@ type StreamConfig struct {
 func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 	config := &internet.StreamConfig{
 		Port:         uint32(c.Port),
-		ProtocolName: "tcp",
+		ProtocolName: "raw",
 	}
 	if c.Address != nil {
 		config.Address = c.Address.Build()
@@ -116,7 +115,7 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 			}
 		}
 	case "reality":
-		if config.ProtocolName != "tcp" && config.ProtocolName != "splithttp" && config.ProtocolName != "grpc" {
+		if config.ProtocolName != "raw" && config.ProtocolName != "xhttp" && config.ProtocolName != "grpc" {
 			return nil, errors.New("REALITY only supports RAW, XHTTP and gRPC for now.")
 		}
 		if c.REALITYSettings == nil {
@@ -144,7 +143,7 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 			return nil, errors.New("Failed to build RAW config.").Base(err)
 		}
 		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
-			ProtocolName: "tcp",
+			ProtocolName: "raw",
 			Settings:     serial.ToTypedMessage(ts),
 		})
 	}
@@ -157,7 +156,7 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 			return nil, errors.New("Failed to build XHTTP config.").Base(err)
 		}
 		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
-			ProtocolName: "splithttp",
+			ProtocolName: "xhttp",
 			Settings:     serial.ToTypedMessage(hs),
 		})
 	}
@@ -248,7 +247,7 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 			}
 			config.Tcpmasks = append(config.Tcpmasks, serial.ToTypedMessage(proto))
 		}
-		udpMasks := make([]finalmask.UDPMask, 0, len(c.FinalMask.Udp))
+		udpMasks := make([]internet.UDPMask, 0, len(c.FinalMask.Udp))
 		for i, mask := range c.FinalMask.Udp {
 			// xdns reads and writes plain DNS on the wire, so it has to be
 			// the innermost UDP mask, which is the last entry.
@@ -259,12 +258,12 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 			if err != nil {
 				return nil, errors.New("failed to build mask with type ", mask.Type).Base(err)
 			}
-			if mask, ok := proto.(finalmask.UDPMask); ok {
+			if mask, ok := proto.(internet.UDPMask); ok {
 				udpMasks = append(udpMasks, mask)
 			}
 			config.Udpmasks = append(config.Udpmasks, serial.ToTypedMessage(proto))
 		}
-		if err := finalmask.CheckDatagramIntegrity(config.ProtocolName, udpMasks); err != nil {
+		if err := internet.CheckDatagramIntegrity(config.ProtocolName, udpMasks); err != nil {
 			return nil, err
 		}
 		if c.FinalMask.QuicParams != nil {
@@ -289,6 +288,9 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 		if config.QuicParams != nil && (config.QuicParams.Congestion == "brutal" || config.QuicParams.Congestion == "force-brutal") {
 			return nil, errors.New(`XDRIVE: brutal is for Hysteria servers, over h3 "congestion" is "bbr" or "reno", not "`, config.QuicParams.Congestion, `"`)
 		}
+	}
+	if config.ProtocolName == "xhttp" && config.QuicParams != nil && config.QuicParams.Congestion == "brutal" {
+		return nil, errors.New(`XHTTP: "brutal" is for Hysteria, use "force-brutal", "bbr" or "reno"`)
 	}
 
 	return config, nil

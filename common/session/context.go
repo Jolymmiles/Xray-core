@@ -3,36 +3,26 @@ package session
 import (
 	"context"
 	"sync"
-	_ "unsafe"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 )
-
-//go:linkname IndependentCancelCtx context.newCancelCtx
-func IndependentCancelCtx(parent context.Context) context.Context
 
 const (
 	inboundSessionKey         ctx.SessionKey = 1
 	outboundSessionKey        ctx.SessionKey = 2
 	contentSessionKey         ctx.SessionKey = 3
 	isReverseMuxKey           ctx.SessionKey = 4  // is reverse mux
-	sockoptSessionKey         ctx.SessionKey = 5  // used by dokodemo to only receive sockopt.Mark
 	trackedConnectionErrorKey ctx.SessionKey = 6  // used by observer to get outbound error
-	dispatcherKey             ctx.SessionKey = 7  // used by ss2022 inbounds to get dispatcher
 	timeoutOnlyKey            ctx.SessionKey = 8  // mux context's child contexts to only cancel when its own traffic times out
 	allowedNetworkKey         ctx.SessionKey = 9  // muxcool server control incoming request tcp/udp
-	fullHandlerKey            ctx.SessionKey = 10 // outbound gets full handler
 	mitmAlpn11Key             ctx.SessionKey = 11 // used by TLS dialer
 	mitmServerNameKey         ctx.SessionKey = 12 // used by TLS dialer
+	routingContextKey         ctx.SessionKey = 14 // allocation-free routing view of a connection
 	presenceModeKey           ctx.SessionKey = 15 // online presence lifecycle owner
 	presenceScopeKey          ctx.SessionKey = 16 // immutable structural presence scope
-
-	streamSettingsKey ctx.SessionKey = 13
-	routingContextKey ctx.SessionKey = 14
 )
 
 type connectionContext struct {
@@ -195,7 +185,11 @@ func (c *connectionContext) GetTargetDomain() string {
 }
 
 func (c *connectionContext) GetNetwork() net.Network { return c.outbound.Target.Network }
-func (c *connectionContext) GetProtocol() string     { return c.content.Protocol }
+
+// GetOriginalTarget returns the target before sniffing or routing changed
+// it, which the process lookup matches against the system's sockets.
+func (c *connectionContext) GetOriginalTarget() net.Destination { return c.outbound.OriginalTarget }
+func (c *connectionContext) GetProtocol() string                { return c.content.Protocol }
 
 func (c *connectionContext) GetUser() string {
 	if c.inbound.User == nil {
@@ -313,6 +307,11 @@ func ContentFromContext(ctx context.Context) *Content {
 	return nil
 }
 
+func SkipDNSResolveFromContext(ctx context.Context) bool {
+	content := ContentFromContext(ctx)
+	return content != nil && content.SkipDNSResolve
+}
+
 func ContextWithIsReverseMux(ctx context.Context, isReverseMux bool) context.Context {
 	return context.WithValue(ctx, isReverseMuxKey, isReverseMux)
 }
@@ -322,17 +321,6 @@ func IsReverseMuxFromContext(ctx context.Context) bool {
 		return val
 	}
 	return false
-}
-
-func ContextWithSockopt(ctx context.Context, s *Sockopt) context.Context {
-	return context.WithValue(ctx, sockoptSessionKey, s)
-}
-
-func SockoptFromContext(ctx context.Context) *Sockopt {
-	if sockopt, ok := ctx.Value(sockoptSessionKey).(*Sockopt); ok {
-		return sockopt
-	}
-	return nil
 }
 
 const forcedOutboundTagAttribute = "forcedOutboundTag"
@@ -382,17 +370,6 @@ func TrackedConnectionError(ctx context.Context, tracker TrackedRequestErrorFeed
 	return context.WithValue(ctx, trackedConnectionErrorKey, tracker)
 }
 
-func ContextWithDispatcher(ctx context.Context, dispatcher routing.Dispatcher) context.Context {
-	return context.WithValue(ctx, dispatcherKey, dispatcher)
-}
-
-func DispatcherFromContext(ctx context.Context) routing.Dispatcher {
-	if dispatcher, ok := ctx.Value(dispatcherKey).(routing.Dispatcher); ok {
-		return dispatcher
-	}
-	return nil
-}
-
 func ContextWithTimeoutOnly(ctx context.Context, only bool) context.Context {
 	return context.WithValue(ctx, timeoutOnlyKey, only)
 }
@@ -415,17 +392,6 @@ func AllowedNetworkFromContext(ctx context.Context) net.Network {
 	return net.Network_Unknown
 }
 
-func ContextWithFullHandler(ctx context.Context, handler outbound.Handler) context.Context {
-	return context.WithValue(ctx, fullHandlerKey, handler)
-}
-
-func FullHandlerFromContext(ctx context.Context) outbound.Handler {
-	if val, ok := ctx.Value(fullHandlerKey).(outbound.Handler); ok {
-		return val
-	}
-	return nil
-}
-
 func ContextWithMitmAlpn11(ctx context.Context, alpn11 bool) context.Context {
 	return context.WithValue(ctx, mitmAlpn11Key, alpn11)
 }
@@ -446,14 +412,6 @@ func MitmServerNameFromContext(ctx context.Context) string {
 		return val
 	}
 	return ""
-}
-
-func ContextWithStreamSettings(ctx context.Context, streamSettings any) context.Context {
-	return context.WithValue(ctx, streamSettingsKey, streamSettings)
-}
-
-func StreamSettingsFromContext(ctx context.Context) any {
-	return ctx.Value(streamSettingsKey)
 }
 
 // ContextWithPresenceMode selects the online-presence owner for a dispatch.

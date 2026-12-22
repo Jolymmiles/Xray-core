@@ -1,11 +1,12 @@
 package core_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	. "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns/localdns"
+	"github.com/xtls/xray-core/core/runtime"
 )
 
 // closeConcurrently starts a started instance's Close together with op and
@@ -42,10 +43,10 @@ func closeConcurrently(t *testing.T, instance *Instance, op func()) {
 	}
 }
 
-// Transports such as Hysteria poll IsRunning from their own goroutines to
-// release the connections of a stopped instance.
+// IsRunning is public API that a caller may poll from goroutines of its own
+// while the instance closes.
 func TestInstanceIsRunningSynchronizesWithClose(t *testing.T) {
-	instance := new(Instance)
+	instance := runtime.NewInstance(context.Background())
 	if instance.IsRunning() {
 		t.Fatal("a new instance reports running")
 	}
@@ -60,19 +61,5 @@ func TestInstanceIsRunningSynchronizesWithClose(t *testing.T) {
 
 	if instance.IsRunning() {
 		t.Fatal("instance reports running after Close")
-	}
-}
-
-func TestInstanceAddFeatureSynchronizesWithClose(t *testing.T) {
-	instance := new(Instance)
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	var added error
-	closeConcurrently(t, instance, func() { added = instance.AddFeature(localdns.New()) })
-
-	if added != nil {
-		t.Fatal(added)
 	}
 }

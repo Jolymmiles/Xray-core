@@ -6,76 +6,67 @@ import (
 	goerrors "errors"
 	"io"
 	"math/big"
+	"sync"
 
-	"github.com/xtls/xray-core/common/dice"
-
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/singmux"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"google.golang.org/protobuf/proto"
 )
 
-func getStatCounter(v *core.Instance, tag string) (stats.Counter, stats.Counter) {
-	var uplinkCounter stats.Counter
-	var downlinkCounter stats.Counter
+type handlerKey struct{}
 
-	policy := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	if len(tag) > 0 && policy.ForSystem().Stats.OutboundUplink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "outbound>>>" + tag + ">>>traffic>>>uplink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			uplinkCounter = c
-		}
-	}
-	if len(tag) > 0 && policy.ForSystem().Stats.OutboundDownlink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "outbound>>>" + tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			downlinkCounter = c
-		}
-	}
+// ContextWithHandler sets the handler a proxy reads during its construction,
+// as inbound.ContextWithHandler does for inbounds.
+func ContextWithHandler(ctx context.Context, h *Handler) context.Context {
+	return context.WithValue(ctx, handlerKey{}, h)
+}
 
-	return uplinkCounter, downlinkCounter
+// FromContext returns the parent handler during outbound construction.
+func FromContext(ctx context.Context) *Handler {
+	h, _ := ctx.Value(handlerKey{}).(*Handler)
+	return h
 }
 
 // Handler implements outbound.Handler.
 type Handler struct {
+	Ctx             context.Context
+	closeOnce       func() error
 	tag             string
 	senderSettings  *proxyman.SenderConfig
-	streamSettings  *internet.MemoryStreamConfig
+	StreamSettings  *internet.MemoryStreamConfig
+	Transport       internet.Dialer
 	proxyConfig     proto.Message
-	proxy           proxy.Outbound
-	mux             *mux.ClientManager
-	xudp            *mux.ClientManager
+	Proxy           proxy.Outbound
 	smux            *singmux.Client
-	udp443          string
-	uplinkCounter   stats.Counter
-	downlinkCounter stats.Counter
+	UplinkCounter   stats.Counter
+	DownlinkCounter stats.Counter
 }
 
+// CreateProxy builds an outbound proxy and returns the decoded proxy config.
+type CreateProxy func(context.Context, *serial.TypedMessage) (proxy.Outbound, proto.Message, error)
+
 // NewHandler creates a new Handler based on the given configuration.
-func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbound.Handler, error) {
-	v := core.MustFromContext(ctx)
+func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm *policy.Instance, sm *stats.Instance, create CreateProxy) (outbound.Handler, error) {
 	h := &Handler{
 		tag: config.Tag,
 	}
 
+	var streamSettings *internet.StreamConfig
 	if config.SenderSettings != nil {
 		senderSettings, err := config.SenderSettings.GetInstance()
 		if err != nil {
@@ -83,132 +74,122 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 		}
 		switch s := senderSettings.(type) {
 		case *proxyman.SenderConfig:
-			h.senderSettings = s
-			mss, err := internet.ToMemoryStreamConfig(s.StreamSettings)
-			if err != nil {
-				return nil, errors.New("failed to parse stream settings").Base(err)
+			if err := checkLegacyMultiplex(s); err != nil {
+				return nil, err
 			}
-			h.streamSettings = mss
+			h.senderSettings = s
+			streamSettings = s.StreamSettings
 		default:
 			return nil, errors.New("settings is not SenderConfig")
 		}
 	}
+	mss, err := internet.ToMemoryStreamConfig(streamSettings)
+	if err != nil {
+		return nil, errors.New("failed to parse stream settings").Base(err)
+	}
+	transport := internet.Transports[mss.ProtocolName]
+	if transport.NewDialer == nil {
+		return nil, errors.New(mss.ProtocolName, " dialer not registered")
+	}
+	h.StreamSettings = mss
 
-	// Checked before the counters and the proxy exist: protobuf configs skip
-	// the JSON check, and a rejected handler must not leave counters behind.
-	var muxMaxReuseTimes uint32
-	if h.senderSettings != nil && h.senderSettings.MultiplexSettings != nil {
-		var err error
-		if muxMaxReuseTimes, err = h.senderSettings.MultiplexSettings.ResolveMaxReuseTimes(); err != nil {
-			return nil, err
+	systemStats := pm.ForSystem().Stats
+	var settleCounters func(accepted bool)
+	h.UplinkCounter, h.DownlinkCounter, settleCounters = sm.ClaimTrafficCounters("outbound", config.Tag, systemStats.OutboundUplink, systemStats.OutboundDownlink)
+	accepted := false
+	defer func() { settleCounters(accepted) }()
+
+	handlerCtx, cancel := context.WithCancel(ContextWithHandler(ctx, h))
+	h.Ctx = handlerCtx
+	mss.FinalMask.OwnerCtx = h.Ctx
+	transportDialer, err := transport.NewDialer(h.Ctx, mss)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	// Every outbound publishes, not only one with Brutal SMUX: it may be the
+	// dialerProxy that dials the socket for one (docs/FORK.md).
+	transportDialer = &physicalConnPublisher{Dialer: transportDialer, settings: mss}
+	h.Transport = transportDialer
+	proxyHandler, proxyConfig, err := create(h.Ctx, config.ProxySettings)
+	if err != nil {
+		cancel()
+		_ = common.Close(transportDialer)
+		return nil, err
+	}
+	// rejected closes what this handler built when it is not handed over;
+	// a VLESS reverse has started dialing.
+	rejected := func(err error) error {
+		cancel()
+		return errors.New(err).Base(errors.Combine(common.Close(proxyHandler), common.Close(transportDialer)))
+	}
+
+	if smuxConfig := h.senderSettings.GetSmuxSettings(); smuxConfig.GetEnabled() {
+		m, ok := proxyConfig.(interface{ GetMultiplex() *vless.Multiplex })
+		if ok && (m.GetMultiplex().HasPool() || mss.ProtocolName == "xdrive") {
+			return nil, rejected(errors.New(`"settings.multiplex" and "smux" cannot be enabled on the same outbound`))
+		}
+		var brutal singmux.BrutalOptions
+		if smuxConfig.Brutal != nil {
+			brutal = singmux.BrutalOptions{
+				Enabled:    smuxConfig.Brutal.Enabled,
+				SendBPS:    smuxConfig.Brutal.UpBps,
+				ReceiveBPS: smuxConfig.Brutal.DownBps,
+			}
+		}
+		h.smux, err = singmux.NewClient(singmux.Options{
+			Dialer:           newSMUXOutboundDialer(proxyHandler, brutal.Enabled),
+			Protocol:         smuxConfig.Protocol,
+			MaxConnections:   int(smuxConfig.MaxConnections),
+			MinStreams:       int(smuxConfig.MinStreams),
+			MaxStreams:       int(smuxConfig.MaxStreams),
+			Padding:          smuxConfig.Padding,
+			OnlyTCP:          smuxConfig.OnlyTcp,
+			LogicalHalfClose: smuxConfig.LogicalHalfClose,
+			Brutal:           brutal,
+		})
+		if err != nil {
+			return nil, errors.New("failed to create SMUX client").Base(rejected(err))
 		}
 	}
 
-	h.uplinkCounter, h.downlinkCounter = getStatCounter(v, config.Tag)
-
-	proxyConfig, err := config.ProxySettings.GetInstance()
-	if err != nil {
-		return nil, err
-	}
+	h.Proxy = proxyHandler
 	h.proxyConfig = proxyConfig
-
-	ctx = session.ContextWithFullHandler(ctx, h)
-
-	if h.streamSettings != nil {
-		ctx = session.ContextWithStreamSettings(ctx, h.streamSettings)
-	}
-
-	rawProxyHandler, err := common.CreateObject(ctx, proxyConfig)
-	if err != nil {
-		return nil, err
-	}
-
-	proxyHandler, ok := rawProxyHandler.(proxy.Outbound)
-	if !ok {
-		return nil, errors.New("not an outbound handler")
-	}
-
-	if h.senderSettings != nil && h.senderSettings.SmuxSettings != nil {
-		config := h.senderSettings.SmuxSettings
-		if config.Enabled {
-			if h.senderSettings.MultiplexSettings != nil && h.senderSettings.MultiplexSettings.Enabled {
-				return nil, errors.New("mux and smux cannot be enabled on the same outbound")
-			}
-			var brutal singmux.BrutalOptions
-			if config.Brutal != nil {
-				brutal = singmux.BrutalOptions{
-					Enabled:    config.Brutal.Enabled,
-					SendBPS:    config.Brutal.UpBps,
-					ReceiveBPS: config.Brutal.DownBps,
-				}
-			}
-			h.smux, err = singmux.NewClient(singmux.Options{
-				Dialer:           newSMUXOutboundDialer(proxyHandler, h, brutal.Enabled),
-				Protocol:         config.Protocol,
-				MaxConnections:   int(config.MaxConnections),
-				MinStreams:       int(config.MinStreams),
-				MaxStreams:       int(config.MaxStreams),
-				Padding:          config.Padding,
-				OnlyTCP:          config.OnlyTcp,
-				LogicalHalfClose: config.LogicalHalfClose,
-				Brutal:           brutal,
-			})
-			if err != nil {
-				return nil, errors.New("failed to create SMUX client").Base(err)
-			}
+	h.closeOnce = sync.OnceValue(func() error {
+		cancel()
+		var smuxErr error
+		if h.smux != nil {
+			smuxErr = common.Close(h.smux)
 		}
-	}
-
-	if h.senderSettings != nil && h.senderSettings.MultiplexSettings != nil {
-		if config := h.senderSettings.MultiplexSettings; config.Enabled {
-			if config.Concurrency < 0 {
-				h.mux = &mux.ClientManager{Enabled: false}
-			}
-			if config.Concurrency >= 0 && config.Concurrency <= 128 {
-				config.Concurrency = 128
-			}
-			if config.Concurrency > 0 {
-				h.mux = &mux.ClientManager{
-					Enabled: true,
-					Picker: &mux.IncrementalWorkerPicker{
-						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
-							Strategy: mux.ClientStrategy{
-								MaxConcurrency: uint32(config.Concurrency),
-								MaxConnection:  muxMaxReuseTimes,
-							},
-						},
-					},
-				}
-			}
-			if config.XudpConcurrency < 0 {
-				h.xudp = &mux.ClientManager{Enabled: false}
-			}
-			if config.XudpConcurrency == 0 {
-				h.xudp = nil // same as before
-			}
-			if config.XudpConcurrency > 0 {
-				h.xudp = &mux.ClientManager{
-					Enabled: true,
-					Picker: &mux.IncrementalWorkerPicker{
-						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
-							Strategy: mux.ClientStrategy{
-								MaxConcurrency: uint32(config.XudpConcurrency),
-								MaxConnection:  1024,
-							},
-						},
-					},
-				}
-			}
-			h.udp443 = config.XudpProxyUDP443
-		}
-	}
-
-	h.proxy = proxyHandler
+		return errors.Combine(smuxErr, common.Close(h.Proxy), common.Close(h.Transport))
+	})
+	context.AfterFunc(h.Ctx, func() { _ = h.Close() })
+	accepted = true
 	return h, nil
+}
+
+// physicalConnPublisher hands each connection it dials to the Brutal SMUX
+// carrier whose context asks for it, unless a dialerProxy dials it: then the
+// outbound of the dialerProxy publishes its own.
+type physicalConnPublisher struct {
+	internet.Dialer
+	settings *internet.MemoryStreamConfig
+}
+
+func (d *physicalConnPublisher) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	conn, err := d.Dialer.Dial(ctx, dest)
+	if shouldPublishSMUXPhysicalConnection(d.settings, conn, err) {
+		publishSMUXPhysicalConnection(ctx, conn, nil)
+	}
+	return conn, err
+}
+
+func (d *physicalConnPublisher) Close() error {
+	return common.Close(d.Dialer)
+}
+
+func shouldPublishSMUXPhysicalConnection(settings *internet.MemoryStreamConfig, conn stat.Connection, err error) bool {
+	return err == nil && conn != nil && (settings == nil || settings.SocketSettings == nil || settings.SocketSettings.DialerProxy == "")
 }
 
 // Tag implements outbound.Handler.
@@ -216,87 +197,104 @@ func (h *Handler) Tag() string {
 	return h.tag
 }
 
-// Dispatch implements proxy.Outbound.Dispatch.
-func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
+// Dispatch implements outbound.Handler.
+func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
+	// Migrating flows can outlive their original stream, but never their outbound.
+	if session.TimeoutOnlyFromContext(ctx) {
+		ctx = session.ContextWithTimeoutOnly(context.WithoutCancel(ctx), false)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	reader, writer := link.Reader, link.Writer
+	abort := func() {
+		cancel()
+		common.Interrupt(reader)
+		common.Interrupt(writer)
+	}
+	if h.Ctx.Err() != nil || ctx.Err() != nil {
+		abort()
+		return
+	}
+	stop := context.AfterFunc(h.Ctx, abort)
+	defer stop()
+
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() {
-		content := session.ContentFromContext(ctx)
-		if content != nil && content.SkipDNSResolve {
-			goto targetResolved
-		}
-		strategy := h.senderSettings.TargetStrategy
-		if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
-			strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
-		}
-		ips, err := internet.LookupForIP(ob.Target.Address.Domain(), strategy, nil)
-		if err != nil {
-			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
-			if h.senderSettings.TargetStrategy.ForceIP() {
-				err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				common.Interrupt(link.Writer)
-				common.Interrupt(link.Reader)
-				return
-			}
+		if session.SkipDNSResolveFromContext(ctx) {
+			errors.LogInfo(ctx, "bypassing targetStrategy ", h.senderSettings.TargetStrategy, " for ", ob.Target, "; preserving target domain")
 		} else {
-			unchangedDomain := ob.Target.Address.Domain()
-			ob.Target.Address = net.IPAddress(ips[dice.Roll(len(ips))])
-			errors.LogInfo(ctx, "target: ", unchangedDomain, " resolved to: ", ob.Target.Address.String())
+			strategy := h.senderSettings.TargetStrategy
+			if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
+				strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
+			}
+			ips, err := internet.LookupForIP(ctx, ob.Target.Address.Domain(), strategy, nil)
+			if err != nil {
+				errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
+				if h.senderSettings.TargetStrategy.ForceIP() {
+					err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
+					session.SubmitOutboundErrorToOriginator(ctx, err)
+					if stop() {
+						abort()
+					}
+					return
+				}
+			} else {
+				unchangedDomain := ob.Target.Address.Domain()
+				ob.Target.Address = net.IPAddress(ips[dice.Roll(len(ips))])
+				errors.LogInfo(ctx, "target: ", unchangedDomain, " resolved to: ", ob.Target.Address.String())
+			}
 		}
 	}
-targetResolved:
+	if h.senderSettings != nil && h.senderSettings.Via != nil {
+		h.SetOutboundGateway(ctx, ob)
+	}
 	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
 		link.Reader = &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
 		link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
 	}
 	if h.smux != nil && h.smux.ShouldHandle(ob.Target.Network) {
 		err := h.smux.Dispatch(ctx, link, ob.Target)
+		if !stop() {
+			return
+		}
+		// The reader and writer end here also after a failed open, which left
+		// the sniff cache's batch out of the pool and the writer open
+		// (docs/FORK.md). The writer ends as after Process: an error
+		// interrupts it, and a clean end closes it, which keeps the replies
+		// still queued.
+		var errC error
 		if err != nil {
-			errC := errors.Cause(err)
-			if !(goerrors.Is(errC, io.EOF) || goerrors.Is(errC, io.ErrClosedPipe) || goerrors.Is(errC, context.Canceled)) {
-				err = errors.New("failed to process SMUX outbound traffic").Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				errors.LogInfo(ctx, err.Error())
+			errC = errors.Cause(err)
+			if goerrors.Is(errC, io.EOF) || goerrors.Is(errC, io.ErrClosedPipe) || goerrors.Is(errC, context.Canceled) {
+				err = nil
 			}
 		}
-		common.Interrupt(link.Reader)
-		common.Close(link.Writer)
+		if err != nil {
+			err = errors.New("failed to process SMUX outbound traffic").Base(err)
+			session.SubmitOutboundErrorToOriginator(ctx, err)
+			errors.LogInfo(ctx, err.Error())
+			common.Interrupt(writer)
+		} else if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
+			common.Interrupt(writer)
+		} else {
+			common.Close(writer)
+		}
+		common.Interrupt(reader)
 		return
 	}
-	if h.mux != nil {
-		test := func(err error) {
-			if err != nil {
-				err := errors.New("failed to process mux outbound traffic").Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				errors.LogInfo(ctx, err.Error())
-				common.Interrupt(link.Writer)
-				common.Interrupt(link.Reader)
-			}
-		}
-		if ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 {
-			switch h.udp443 {
-			case "reject":
-				test(errors.New("XUDP rejected UDP/443 traffic"))
-				return
-			case "skip":
-				goto out
-			}
-		}
-		if h.xudp != nil && ob.Target.Network == net.Network_UDP {
-			if !h.xudp.Enabled {
-				goto out
-			}
-			test(h.xudp.Dispatch(ctx, link))
-			return
-		}
-		if h.mux.Enabled {
-			test(h.mux.Dispatch(ctx, link))
-			return
-		}
+
+	err := h.Proxy.Process(ctx, link)
+	if !stop() {
+		return
 	}
-out:
-	err := h.proxy.Process(ctx, link, h)
+	var completion interface{ DeferWriterClose() bool }
+	if goerrors.As(err, &completion) && completion.DeferWriterClose() {
+		go common.Close(writer)
+		common.Interrupt(reader)
+		return
+	}
 	var errC error
 	if err != nil {
 		errC = errors.Cause(err)
@@ -309,44 +307,20 @@ out:
 		err := errors.New("failed to process outbound traffic").Base(err)
 		session.SubmitOutboundErrorToOriginator(ctx, err)
 		errors.LogInfo(ctx, err.Error())
-		common.Interrupt(link.Writer)
+		common.Interrupt(writer)
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
-			common.Interrupt(link.Writer)
+			common.Interrupt(writer)
 		} else {
-			common.Close(link.Writer)
+			common.Close(writer)
 		}
 	}
-	common.Interrupt(link.Reader)
-}
-
-func (h *Handler) DestIpAddress() net.IP {
-	return internet.DestIpAddress()
-}
-
-func shouldPublishSMUXPhysicalConnection(settings *internet.MemoryStreamConfig, conn stat.Connection, err error) bool {
-	return err == nil && conn != nil && (settings == nil || settings.SocketSettings == nil || settings.SocketSettings.DialerProxy == "")
-}
-
-// Dial implements internet.Dialer.
-func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
-	if h.senderSettings != nil && h.senderSettings.Via != nil {
-		outbounds := session.OutboundsFromContext(ctx)
-		ob := outbounds[len(outbounds)-1]
-		h.SetOutboundGateway(ctx, ob)
-	}
-
-	conn, err := internet.Dial(ctx, dest, h.streamSettings)
-	if shouldPublishSMUXPhysicalConnection(h.streamSettings, conn, err) {
-		publishSMUXPhysicalConnection(ctx, conn, nil)
-	}
-	conn = h.getStatCouterConnection(conn)
-	return conn, err
+	common.Interrupt(reader)
 }
 
 func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) {
 	if ob.Gateway == nil && h.senderSettings != nil && h.senderSettings.Via != nil &&
-		(h.streamSettings.SocketSettings == nil || len(h.streamSettings.SocketSettings.DialerProxy) == 0) {
+		(h.StreamSettings.SocketSettings == nil || len(h.StreamSettings.SocketSettings.DialerProxy) == 0) {
 		var domain string
 		addr := h.senderSettings.Via.AsAddress()
 		domain = h.senderSettings.Via.GetDomain()
@@ -373,20 +347,15 @@ func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) 
 	}
 }
 
-func (h *Handler) getStatCouterConnection(conn stat.Connection) stat.Connection {
-	if h.uplinkCounter != nil || h.downlinkCounter != nil {
+func (h *Handler) WrapStatConn(conn stat.Connection) stat.Connection {
+	if h.UplinkCounter != nil || h.DownlinkCounter != nil {
 		return &stat.CounterConnection{
 			Connection:   conn,
-			ReadCounter:  h.downlinkCounter,
-			WriteCounter: h.uplinkCounter,
+			ReadCounter:  h.DownlinkCounter,
+			WriteCounter: h.UplinkCounter,
 		}
 	}
 	return conn
-}
-
-// GetOutbound implements proxy.GetOutbound.
-func (h *Handler) GetOutbound() proxy.Outbound {
-	return h.proxy
 }
 
 // Start implements common.Runnable.
@@ -396,12 +365,7 @@ func (h *Handler) Start() error {
 
 // Close implements common.Closable.
 func (h *Handler) Close() error {
-	common.Close(h.mux)
-	if h.smux != nil {
-		common.Close(h.smux)
-	}
-	common.Close(h.proxy)
-	return nil
+	return h.closeOnce()
 }
 
 // SenderSettings implements outbound.Handler.

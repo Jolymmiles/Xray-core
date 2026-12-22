@@ -478,10 +478,8 @@ func largeDatagramXrayClientConfig(t *testing.T, carrier string, serverPort, soc
 			"settings": map[string]any{"udp": true, "ip": "127.0.0.1"},
 		}},
 		"outbounds": []any{map[string]any{
-			"protocol": "trojan",
-			"settings": map[string]any{"servers": []any{map[string]any{
-				"address": "127.0.0.1", "port": serverPort, "password": testPassword,
-			}}},
+			"protocol":       "trojan",
+			"settings":       map[string]any{"address": "127.0.0.1", "port": serverPort, "password": testPassword},
 			"streamSettings": xrayTLSSettings(false, certificate, ""),
 		}},
 	}, "", "  ")

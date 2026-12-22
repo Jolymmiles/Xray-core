@@ -17,7 +17,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/transport"
 )
 
 const (
@@ -632,7 +631,7 @@ func closeClientLinkWriter(writer buf.Writer) error {
 	return common.Close(writer)
 }
 
-func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination X.Destination) error {
+func (c *Client) Dispatch(ctx context.Context, link *buf.Link, destination X.Destination) error {
 	if !c.ShouldHandle(destination.Network) {
 		return errors.New("SMUX client does not handle this network")
 	}
@@ -690,18 +689,30 @@ func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination
 		case copyErr := <-results:
 			_ = connection.Close()
 			common.Interrupt(link.Reader)
-			common.Interrupt(link.Writer)
-			if ctx.Err() != nil {
-				return ctx.Err()
+			clean := ctx.Err() == nil && (copyErr == nil || errors.Is(copyErr, io.EOF))
+			if !clean {
+				common.Interrupt(link.Writer)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return copyErr
 			}
-			if errors.Is(copyErr, io.EOF) {
-				return nil
-			}
-			return copyErr
+			// A clean end closes the writer: the replies the link still
+			// holds reach its reader. Interrupting it dropped them
+			// (docs/FORK.md).
+			_ = closeClientLinkWriter(link.Writer)
+			return nil
 		}
 	}
-	defer common.Interrupt(link.Reader)
-	defer common.Interrupt(link.Writer)
+	clean := false
+	defer func() {
+		common.Interrupt(link.Reader)
+		if !clean {
+			// An error or a cancellation aborts the link; a clean end has
+			// already closed its writer, which keeps the queued replies.
+			common.Interrupt(link.Writer)
+		}
+	}()
 	type copyResult struct {
 		upload bool
 		err    error
@@ -726,5 +737,6 @@ func (c *Client) Dispatch(ctx context.Context, link *transport.Link, destination
 			}
 		}
 	}
+	clean = true
 	return nil
 }

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// Xray servers that predate mux.maxReuseTimes. They allocate nothing for it:
+// Xray servers that predate settings.multiplex.maxReuseTimes. They allocate nothing for it:
 // the budget is the client's policy and never reaches the wire.
 var muxCoolOldServers = []struct{ label, revision string }{
 	{"upstream-v26.10.10", "701af60772cda123492f86e383e1fdba066614a9"},
@@ -160,9 +160,9 @@ func TestMuxCoolMaxReuseTimesOldServerProcess(t *testing.T) {
 
 func xrayMuxCoolTCPClientConfig(t *testing.T, serverPort, socksPort int, security, certificate string, maxReuseTimes int) []byte {
 	t.Helper()
-	mux := map[string]any{"enabled": true, "concurrency": 8}
+	multiplex := map[string]any{"maxInnerConns": 8}
 	if maxReuseTimes != 0 {
-		mux["maxReuseTimes"] = maxReuseTimes
+		multiplex["maxReuseTimes"] = maxReuseTimes
 	}
 	config := map[string]any{
 		"log": map[string]any{"loglevel": "warning"},
@@ -172,12 +172,12 @@ func xrayMuxCoolTCPClientConfig(t *testing.T, serverPort, socksPort int, securit
 		}},
 		"outbounds": []any{map[string]any{
 			"protocol": "vless",
-			"settings": map[string]any{"vnext": []any{map[string]any{
+			"settings": map[string]any{
 				"address": "127.0.0.1", "port": serverPort,
-				"users": []any{map[string]any{"id": testUUID, "encryption": "none"}},
-			}}},
+				"id": testUUID, "encryption": "none",
+				"multiplex": multiplex,
+			},
 			"streamSettings": xrayVLESSTCPStreamSettings(false, security, certificate, "", ""),
-			"mux":            mux,
 		}},
 	}
 	encoded, err := json.MarshalIndent(config, "", "  ")

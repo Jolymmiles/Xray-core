@@ -10,6 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
@@ -18,12 +22,9 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/common/utils"
+	"github.com/xtls/xray-core/core/runtime"
 	xtun "github.com/xtls/xray-core/proxy/tun"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/crypto/curve25519"
@@ -34,7 +35,7 @@ import (
 type Server struct {
 	conf          *DeviceConfig
 	ctx           context.Context
-	policyManager policy.Manager
+	policyManager *policy.Instance
 	dispatcher    routing.Dispatcher
 
 	tag             string
@@ -50,39 +51,19 @@ type Server struct {
 	closed bool
 
 	pub              [32]byte
-	users            *sync.Map
+	users            *utils.TypedSyncMap[[32]byte, *protocol.MemoryUser]
 	presence         *wireGuardPresence
 	presenceProvider session.PresenceProvider
 	observation      atomic.Uint64
 }
 
 func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	d := v.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
-
-	inbound := session.InboundFromContext(ctx)
-	content := session.ContentFromContext(ctx)
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
-	tag := inbound.Tag
-	var uplinkCounter stats.Counter
-	var downlinkCounter stats.Counter
-	if len(tag) > 0 && p.ForSystem().Stats.InboundUplink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "inbound>>>" + tag + ">>>traffic>>>uplink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			uplinkCounter = c
-		}
-	}
-	if len(tag) > 0 && p.ForSystem().Stats.InboundDownlink {
-		statsManager := v.GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "inbound>>>" + tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			downlinkCounter = c
-		}
-	}
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	streamSettings := parent.StreamSettings
+	tag := parent.Tag
+	uplinkCounter := parent.UplinkCounter
+	downlinkCounter := parent.DownlinkCounter
 
 	localAddresses := make([]netip.Addr, 0, len(conf.Endpoint))
 	for _, localaddress := range conf.Endpoint {
@@ -103,28 +84,30 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 	var pub [32]byte
 	curve25519.ScalarBaseMult(&pub, pri)
 
-	users := &sync.Map{}
+	users := &utils.TypedSyncMap[[32]byte, *protocol.MemoryUser]{}
 	for _, u := range conf.Users {
 		user, err := u.ToMemoryUser()
 		if err != nil {
 			return nil, err
 		}
-		users.Store(user.Account.(*MemoryAccount).Pub, user)
+		peer := user.Account.(*MemoryAccount)
+		peer.Ctx, peer.Cancel = context.WithCancel(ctx)
+		users.Store(peer.Pub, user)
 	}
 
 	var presenceProvider session.PresenceProvider
-	if source, ok := d.(session.PresenceProviderSource); ok {
+	if source, ok := instance.Dispatcher.(session.PresenceProviderSource); ok {
 		presenceProvider = source.PresenceProvider()
 	}
 	s := &Server{
 		conf:          conf,
-		ctx:           core.ToBackgroundDetachedContext(ctx),
-		policyManager: p,
-		dispatcher:    d,
+		ctx:           ctx,
+		policyManager: instance.Policy,
+		dispatcher:    instance.Dispatcher,
 
-		tag:             inbound.Tag,
-		src:             inbound.Source,
-		sniffingRequest: content.SniffingRequest,
+		tag:             tag,
+		src:             parent.Source,
+		sniffingRequest: parent.SniffingRequest,
 		streamSettings:  streamSettings,
 		uplinkCounter:   uplinkCounter,
 		downlinkCounter: downlinkCounter,
@@ -135,7 +118,7 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 		presenceProvider: presenceProvider,
 	}
 	// The stack hands its connections to s from the first packet on, which the device delivers after Start -> dev.Up.
-	tun, _, err := CreateNetTUN(localAddresses, nil, int(conf.Mtu), s)
+	tun, _, err := CreateNetTUN(ctx, localAddresses, nil, int(conf.Mtu), s)
 	if err != nil {
 		return nil, err
 	}
@@ -169,33 +152,53 @@ func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
 	if err != nil {
 		return err
 	}
+	if previous, ok := s.users.Load(peer.Pub); ok {
+		// An update keeps the displaced entry's lifetime: its accepted
+		// connections keep running, and a removal ends them too.
+		displaced := previous.Account.(*MemoryAccount)
+		peer.Ctx, peer.Cancel = displaced.Ctx, displaced.Cancel
+	} else {
+		peer.Ctx, peer.Cancel = context.WithCancel(s.ctx)
+	}
 	s.users.Store(peer.Pub, user)
 	s.presence.Allow(peer.Pub)
 	return nil
 }
 
 func (s *Server) RemoveUser(ctx context.Context, email string) error {
+	if email == "" {
+		return errors.New("Email must not be empty.") // it would take every peer without one
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dev == nil {
 		return errors.New("too early")
 	}
-	if user := s.GetUser(ctx, email); user != nil {
-		peer := user.Account.(*MemoryAccount)
+	// AddUser accepts one email under several keys: every peer of the email
+	// goes, where upstream removes the first one it finds (docs/FORK.md).
+	var peers []*MemoryAccount
+	s.users.Range(func(_ [32]byte, user *protocol.MemoryUser) bool {
+		if user.Email == email {
+			peers = append(peers, user.Account.(*MemoryAccount))
+		}
+		return true
+	})
+	for _, peer := range peers {
 		err := s.dev.IpcSet("public_key=" + hex.EncodeToString(peer.Pub[:]) + "\nremove=true\n")
 		if err != nil {
 			return err
 		}
 		s.presence.Remove(peer.Pub)
 		s.users.Delete(peer.Pub)
+		peer.Cancel()
 	}
 	return nil
 }
 
 func (s *Server) GetUser(ctx context.Context, email string) (user *protocol.MemoryUser) {
-	s.users.Range(func(key, value any) bool {
-		if value.(*protocol.MemoryUser).Email == email {
-			user = value.(*protocol.MemoryUser)
+	s.users.Range(func(key [32]byte, value *protocol.MemoryUser) bool {
+		if value.Email == email {
+			user = value
 			return false
 		}
 		return true
@@ -204,11 +207,11 @@ func (s *Server) GetUser(ctx context.Context, email string) (user *protocol.Memo
 }
 
 func (s *Server) GetUserByAddr(ctx context.Context, addr netip.Addr) (user *protocol.MemoryUser) {
-	s.users.Range(func(key, value any) bool {
-		peer := value.(*protocol.MemoryUser).Account.(*MemoryAccount)
+	s.users.Range(func(key [32]byte, value *protocol.MemoryUser) bool {
+		peer := value.Account.(*MemoryAccount)
 		for i := range peer.AllowedIPs {
 			if peer.AllowedIPs[i].Contains(addr) {
-				user = value.(*protocol.MemoryUser)
+				user = value
 				return false
 			}
 		}
@@ -218,15 +221,15 @@ func (s *Server) GetUserByAddr(ctx context.Context, addr netip.Addr) (user *prot
 }
 
 func (s *Server) GetUsers(ctx context.Context) (users []*protocol.MemoryUser) {
-	s.users.Range(func(key, value interface{}) bool {
-		users = append(users, value.(*protocol.MemoryUser))
+	s.users.Range(func(key [32]byte, value *protocol.MemoryUser) bool {
+		users = append(users, value)
 		return true
 	})
 	return
 }
 
 func (s *Server) GetUsersCount(context.Context) (count int64) {
-	s.users.Range(func(key, value interface{}) bool {
+	s.users.Range(func(key [32]byte, value *protocol.MemoryUser) bool {
 		count++
 		return true
 	})
@@ -276,17 +279,12 @@ func (s *Server) Start() error {
 	if s.src.Address.Family().IsDomain() {
 		return errors.New("address is domain")
 	}
-	listenFunc := func(context.Context) (net.PacketConn, error) {
-		var pktConn net.PacketConn
-		var err error
-		if s.streamSettings.FinalMask != nil {
-			if err := s.streamSettings.FinalMask.CheckRawUDP(); err != nil {
-				return nil, err
-			}
-			pktConn, err = s.streamSettings.FinalMask.ListenPacket(context.Background(), &net.UDPAddr{IP: s.src.Address.IP(), Port: int(s.src.Port)})
-		} else {
-			pktConn, err = internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: s.src.Address.IP(), Port: int(s.src.Port)}, s.streamSettings.SocketSettings)
+	listenFunc := func(ctx context.Context) (net.PacketConn, error) {
+		// As the client: no QUIC above the masks.
+		if err := s.streamSettings.FinalMask.CheckRawUDP(); err != nil {
+			return nil, err
 		}
+		pktConn, err := s.streamSettings.FinalMask.ListenUDP(ctx, &net.UDPAddr{IP: s.src.Address.IP(), Port: int(s.src.Port)})
 		if err != nil {
 			return nil, err
 		}
@@ -300,6 +298,7 @@ func (s *Server) Start() error {
 		return pktConn, nil
 	}
 	bind := &bind{
+		ctx:        s.ctx,
 		listenFunc: listenFunc,
 	}
 	logger := &device.Logger{
@@ -323,8 +322,8 @@ func (s *Server) Start() error {
 	}
 	var cfg strings.Builder
 	cfg.WriteString("private_key=" + s.conf.SecretKey + "\n")
-	s.users.Range(func(key, value any) bool {
-		peer := value.(*protocol.MemoryUser).Account.(*MemoryAccount)
+	s.users.Range(func(key [32]byte, value *protocol.MemoryUser) bool {
+		peer := value.Account.(*MemoryAccount)
 		cfg.WriteString("public_key=" + hex.EncodeToString(peer.Pub[:]) + "\n")
 		for i := range peer.AllowedIPs {
 			cfg.WriteString("allowed_ip=" + peer.AllowedIPs[i].String() + "\n")
@@ -351,13 +350,10 @@ func (s *Server) Start() error {
 
 func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
 	defer conn.Close()
-	ctx, cancel := context.WithCancel(s.ctx)
-	defer cancel()
-	ctx = c.ContextWithID(ctx, session.NewID())
 
 	remote := conn.RemoteAddr()
 	if remote == nil {
-		errors.LogError(context.Background(), "nil remote")
+		errors.LogError(s.ctx, "nil remote")
 		return
 	}
 
@@ -368,21 +364,25 @@ func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
 	case *net.UDPAddr:
 		addr, _ = netip.AddrFromSlice(v.IP)
 	default:
-		errors.LogError(context.Background(), "invalid addr type ", reflect.TypeOf(v))
+		errors.LogError(s.ctx, "invalid addr type ", reflect.TypeOf(v))
 		return
 	}
 
 	pub, endpoint, user, ok := s.authenticatedPeer(addr)
 	if !ok {
-		errors.LogError(context.Background(), "nil user form ", remote, " to ", dest)
+		errors.LogError(s.ctx, "nil user form ", remote, " to ", dest)
 		return
 	}
 	flow := s.presence.Open(pub)
 	if flow == nil {
-		errors.LogError(context.Background(), "missing authenticated endpoint binding")
+		errors.LogError(s.ctx, "missing authenticated endpoint binding")
 		return
 	}
 	defer flow.Close()
+
+	ctx, cancel := context.WithCancel(user.Account.(*MemoryAccount).Ctx)
+	defer cancel()
+	ctx = c.ContextWithID(ctx, session.NewID())
 
 	source := net.DestinationFromAddr(remote)
 	inbound := session.Inbound{
@@ -413,7 +413,7 @@ func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
 	if dest.Network == net.Network_TCP {
 		writer = &xtun.TCPWriter{Writer: writer}
 	}
-	link := &transport.Link{
+	link := &buf.Link{
 		Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn)},
 		Writer: writer,
 	}
@@ -448,7 +448,7 @@ func (s *Server) observeAuthenticatedData(dev *device.Device, bufs [][]byte, off
 		if !ok {
 			continue
 		}
-		user := value.(*protocol.MemoryUser)
+		user := value
 		inbound := &session.Inbound{
 			Name:         "wireguard",
 			Tag:          s.tag,
@@ -483,7 +483,7 @@ func (s *Server) authenticatedPeer(inner netip.Addr) ([32]byte, netip.AddrPort, 
 	if !ok {
 		return [32]byte{}, netip.AddrPort{}, nil, false
 	}
-	return pub, endpoint, value.(*protocol.MemoryUser), true
+	return pub, endpoint, value, true
 }
 
 func wireGuardPacketSource(packet []byte) (netip.Addr, bool) {

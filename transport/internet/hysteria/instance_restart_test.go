@@ -56,8 +56,8 @@ func startJSONInstance(t *testing.T, config string) (stop func()) {
 // process, such as a mobile client on every configuration change, kept one
 // Hysteria connection per stopped instance open until the process exited.
 // Each cycle starts a client instance, carries a payload from its inbound
-// through a real Xray Hysteria server to an echo server, and stops it; one
-// cleaner pass must then leave the process-wide pool as it found it.
+// through a real Xray Hysteria server to an echo server, and stops it: its
+// connection must then close, on the client and on the server.
 func TestInstanceRestartsReleasePooledClients(t *testing.T) {
 	echo := &tcp.Server{MsgProcessor: func(b []byte) []byte { return b }}
 	echoDest, err := echo.Start()
@@ -89,7 +89,7 @@ func TestInstanceRestartsReleasePooledClients(t *testing.T) {
 		"outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]
 	}`, serverPort, auth, pemLines(certificatePEM), pemLines(keyPEM)))
 
-	pooled := hysteria.CleanPooledClients()
+	before := hysteria.OpenQUICConnections()
 	for cycle := 1; cycle <= 3; cycle++ {
 		clientPort := tcp.PickPort()
 		stopClient := startJSONInstance(t, fmt.Sprintf(`{
@@ -131,8 +131,25 @@ func TestInstanceRestartsReleasePooledClients(t *testing.T) {
 		}
 
 		stopClient()
-		if remaining := hysteria.CleanPooledClients(); remaining != pooled {
-			t.Fatalf("cycle %d: the pool holds %d clients after the instance stopped, want %d", cycle, remaining, pooled)
+		awaitQUICConnections(t, cycle, before)
+	}
+}
+
+// awaitQUICConnections waits until the QUIC connections in the process are
+// back to want. A connection ends on its own goroutine, and the server's end
+// only once the client's close reaches it, so the count is polled until the
+// deadline.
+func awaitQUICConnections(t *testing.T, cycle, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		open := hysteria.OpenQUICConnections()
+		if open == want {
+			return
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cycle %d: %d QUIC connections run after the instance stopped, want %d", cycle, open, want)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

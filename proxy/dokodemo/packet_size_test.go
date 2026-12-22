@@ -8,11 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
 )
 
 // replyDispatcher answers each dispatched UDP session with replies, written to
@@ -25,11 +24,11 @@ func (*replyDispatcher) Type() interface{} { return nil }
 func (*replyDispatcher) Start() error      { return nil }
 func (*replyDispatcher) Close() error      { return nil }
 
-func (*replyDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+func (*replyDispatcher) Dispatch(context.Context, net.Destination) (*buf.Link, error) {
 	return nil, errors.New("not implemented")
 }
 
-func (d *replyDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+func (d *replyDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	return link.Writer.WriteMultiBuffer(d.replies())
 }
 
@@ -85,7 +84,7 @@ func TestProcessDropsRepliesTheSocketRefusesAsTooLong(t *testing.T) {
 	sink, conn := loopbackPair(t)
 	door := new(DokodemoDoor)
 	config := &Config{RewriteAddress: net.NewIPOrDomain(net.LocalHostIP), RewritePort: 53, AllowedNetworks: []net.Network{net.Network_UDP}}
-	if err := door.Init(config, policy.DefaultManager{}, nil); err != nil {
+	if err := door.Init(config, &policy.Instance{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{})

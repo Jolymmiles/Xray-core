@@ -51,8 +51,6 @@ func (c *tcpCustomClientConn) CloseWrite() error {
 	return nil
 }
 
-func (c *tcpCustomClientConn) TcpMaskConn() {}
-
 func (c *tcpCustomClientConn) RawConn() net.Conn {
 	// c.wg.Wait()
 
@@ -157,8 +155,6 @@ func (c *tcpCustomServerConn) CloseWrite() error {
 	}
 	return nil
 }
-
-func (c *tcpCustomServerConn) TcpMaskConn() {}
 
 func (c *tcpCustomServerConn) RawConn() net.Conn {
 	// c.wg.Wait()

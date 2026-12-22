@@ -3,6 +3,7 @@ package net
 import (
 	"net/netip"
 	"slices"
+	"sync"
 	"syscall"
 )
 
@@ -109,12 +110,37 @@ func AcceptedProxyPeer(conn Conn) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// CapturePhysicalPeer freezes the current RemoteAddr on a connection.
+// ReadsProxyHeader reports whether conn starts with a PROXY header, without
+// waiting for it.
+func ReadsProxyHeader(conn Conn) bool { return acceptedProxyPeerSourceFromConn(conn) != nil }
+
+// HasProxyHeader waits for the PROXY header that conn starts with and reports
+// whether it is valid. RemoteAddr and AcceptedProxyPeer do not tell: after a
+// bad header, as after one without a source, they fall back to the connection
+// that carried it. A connection that reads no PROXY header has none.
+func HasProxyHeader(conn Conn) bool {
+	source := acceptedProxyPeerSourceFromConn(conn)
+	for {
+		switch s := source.(type) {
+		case interface{ HasProxyHeader() bool }:
+			return s.HasProxyHeader()
+		case *physicalPeerConn:
+			source = s.acceptedProxyPeerSource
+		default:
+			return false
+		}
+	}
+}
+
+// CapturePhysicalPeer freezes the current RemoteAddr on a connection. That of
+// a connection with a PROXY header is the header's source, not a physical
+// peer, and asking for it waits for the header: such a connection, for example
+// from an abstract Unix socket, whose peer has no address, stays without one.
 func CapturePhysicalPeer(conn Conn) Conn {
 	if conn == nil {
 		return nil
 	}
-	if _, ok := PhysicalPeer(conn); ok {
+	if _, ok := PhysicalPeer(conn); ok || acceptedProxyPeerSourceFromConn(conn) != nil {
 		return conn
 	}
 	peer := clonePhysicalPeer(conn.RemoteAddr())
@@ -246,10 +272,10 @@ func WithPeerProvenanceAddress(effective, peer Addr, acceptedProxyPeer netip.Add
 }
 
 func withPeerProvenanceAddress(effective, peer Addr, acceptedProxyPeer netip.Addr, acceptedProxyPeerSource acceptedProxyPeerSource) Addr {
-	effective = clonePhysicalPeer(effective)
+	effective = ownedAddress(effective)
 	peer = clonePhysicalPeer(peer)
 	if effective == nil {
-		return effective
+		return nil
 	}
 	acceptedProxyPeer = canonicalAcceptedProxyPeer(acceptedProxyPeer)
 	if peer == nil && !acceptedProxyPeer.IsValid() && acceptedProxyPeerSource == nil {
@@ -296,8 +322,16 @@ func EffectiveAddress(addr Addr) Addr {
 	if !ok {
 		return addr
 	}
-	effective, _ := CopyPhysicalPeer(carrier.effective)
-	return effective
+	return ownedAddress(carrier.effective)
+}
+
+// ownedAddress copies an address of a network host. Another one, such as that
+// of a Unix socket, has no part that its connection changes.
+func ownedAddress(addr Addr) Addr {
+	if owned := clonePhysicalPeer(addr); owned != nil {
+		return owned
+	}
+	return addr
 }
 
 // CarryPhysicalPeerInRemoteAddr preserves a captured peer in RemoteAddr for
@@ -310,17 +344,21 @@ func CarryPhysicalPeerInRemoteAddr(conn Conn) Conn {
 		return conn
 	}
 	return &physicalPeerRemoteAddrConn{
-		Conn:   conn,
-		remote: withPeerProvenanceAddress(conn.RemoteAddr(), peer, netip.Addr{}, acceptedProxyPeerSource),
+		Conn: conn,
+		// RemoteAddr waits for a PROXY header, and the caller may be the
+		// accept loop that all connections of a listener share.
+		remote: sync.OnceValue(func() Addr {
+			return withPeerProvenanceAddress(conn.RemoteAddr(), peer, netip.Addr{}, acceptedProxyPeerSource)
+		}),
 	}
 }
 
 type physicalPeerRemoteAddrConn struct {
 	Conn
-	remote Addr
+	remote func() Addr
 }
 
-func (c *physicalPeerRemoteAddrConn) RemoteAddr() Addr { return c.remote }
+func (c *physicalPeerRemoteAddrConn) RemoteAddr() Addr { return c.remote() }
 
 // CanonicalPhysicalPeer removes transport details and rejects peers that
 // cannot identify a remote network host.

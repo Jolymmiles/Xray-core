@@ -10,12 +10,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/configpb"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"google.golang.org/protobuf/proto"
 )
 
 type returningOutbound struct {
@@ -23,11 +28,11 @@ type returningOutbound struct {
 }
 
 type controlledOutbound struct {
-	link     chan *transport.Link
+	link     chan *buf.Link
 	contexts chan context.Context
 }
 
-func (o *controlledOutbound) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+func (o *controlledOutbound) Process(ctx context.Context, link *buf.Link) error {
 	o.link <- link
 	if o.contexts != nil {
 		o.contexts <- ctx
@@ -36,14 +41,14 @@ func (o *controlledOutbound) Process(ctx context.Context, link *transport.Link, 
 	return ctx.Err()
 }
 
-func (o *returningOutbound) Process(context.Context, *transport.Link, internet.Dialer) error {
+func (o *returningOutbound) Process(context.Context, *buf.Link) error {
 	close(o.returned)
 	return errors.New("carrier stopped")
 }
 
 func TestSingMuxDialerIsolatesCarrierPreface(t *testing.T) {
-	outbound := &controlledOutbound{link: make(chan *transport.Link, 1)}
-	dialer := newSMUXOutboundDialer(outbound, nil, false)
+	outbound := &controlledOutbound{link: make(chan *buf.Link, 1)}
+	dialer := newSMUXOutboundDialer(outbound, false)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
@@ -86,7 +91,7 @@ func TestSingMuxDialerIsolatesCarrierPreface(t *testing.T) {
 
 func TestSingMuxDialerClosesConnectionWhenOutboundReturns(t *testing.T) {
 	outbound := &returningOutbound{returned: make(chan struct{})}
-	dialer := newSMUXOutboundDialer(outbound, nil, false)
+	dialer := newSMUXOutboundDialer(outbound, false)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
@@ -111,8 +116,8 @@ func TestSingMuxDialerClosesConnectionWhenOutboundReturns(t *testing.T) {
 }
 
 func TestSingMuxDialerDoesNotMutateParentOutbound(t *testing.T) {
-	outbound := &controlledOutbound{link: make(chan *transport.Link, 1)}
-	dialer := newSMUXOutboundDialer(outbound, nil, false)
+	outbound := &controlledOutbound{link: make(chan *buf.Link, 1)}
+	dialer := newSMUXOutboundDialer(outbound, false)
 	original := X.TCPDestination(X.DomainAddress("example.com"), 443)
 	metadata := &session.Outbound{Target: original}
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{metadata})
@@ -129,10 +134,10 @@ func TestSingMuxDialerDoesNotMutateParentOutbound(t *testing.T) {
 
 func TestSingMuxDialerPublishesPhysicalConnectionForBrutal(t *testing.T) {
 	outbound := &controlledOutbound{
-		link:     make(chan *transport.Link, 1),
+		link:     make(chan *buf.Link, 1),
 		contexts: make(chan context.Context, 1),
 	}
-	dialer := newSMUXOutboundDialer(outbound, nil, true)
+	dialer := newSMUXOutboundDialer(outbound, true)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
@@ -185,7 +190,7 @@ func TestSingMuxDialerPublishesPhysicalConnectionForBrutal(t *testing.T) {
 
 func TestSingMuxDialerSetBrutalUnblocksOnDialError(t *testing.T) {
 	outbound := &returningOutbound{returned: make(chan struct{})}
-	dialer := newSMUXOutboundDialer(outbound, nil, true)
+	dialer := newSMUXOutboundDialer(outbound, true)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
@@ -208,8 +213,8 @@ func TestSingMuxDialerSetBrutalUnblocksOnDialError(t *testing.T) {
 }
 
 func TestSingMuxDialerSetBrutalUnblocksWhenCarrierCloses(t *testing.T) {
-	outbound := &controlledOutbound{link: make(chan *transport.Link, 1)}
-	dialer := newSMUXOutboundDialer(outbound, nil, true)
+	outbound := &controlledOutbound{link: make(chan *buf.Link, 1)}
+	dialer := newSMUXOutboundDialer(outbound, true)
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
@@ -232,29 +237,32 @@ func TestSingMuxDialerSetBrutalUnblocksWhenCarrierCloses(t *testing.T) {
 	}
 }
 
-func TestHandlerDialPublishesOnlyLatestSuccessfulPhysicalConnection(t *testing.T) {
+func TestHandlerTransportPublishesOnlyLatestSuccessfulPhysicalConnection(t *testing.T) {
 	physicalOne, peerOne := net.Pipe()
 	defer peerOne.Close()
 	physicalTwo, peerTwo := net.Pipe()
 	defer peerTwo.Close()
 	transientErr := errors.New("transient dial failure")
 	attempt := 0
-	protocol := fmt.Sprintf("smux-hook-test-%d", time.Now().UnixNano())
-	if err := internet.RegisterTransportDialer(protocol, func(context.Context, X.Destination, *internet.MemoryStreamConfig) (stat.Connection, error) {
-		attempt++
-		switch attempt {
-		case 1:
-			return nil, transientErr
-		case 2:
-			return physicalOne, nil
-		default:
-			return physicalTwo, nil
-		}
-	}); err != nil {
-		t.Fatal(err)
+	const protocol = "smux-hook-test"
+	internet.Transports[protocol] = internet.Transport{
+		NewConfig: func() any { return new(proxyman.SenderConfig) },
+		NewDialer: internet.DialerFromFunc(func(context.Context, X.Destination, *internet.MemoryStreamConfig) (stat.Connection, error) {
+			attempt++
+			switch attempt {
+			case 1:
+				return nil, transientErr
+			case 2:
+				return physicalOne, nil
+			default:
+				return physicalTwo, nil
+			}
+		}),
 	}
+	t.Cleanup(func() { delete(internet.Transports, protocol) })
 
-	h := &Handler{streamSettings: &internet.MemoryStreamConfig{ProtocolName: protocol}}
+	// An outbound without SMUX: it may be the dialerProxy of one with it.
+	h := newDialingHandler(t, "plain", &proxyman.SenderConfig{StreamSettings: &internet.StreamConfig{ProtocolName: protocol}})
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
 	defer cancelWait()
 	carrierCtx, cancelCarrier := context.WithCancel(context.Background())
@@ -263,19 +271,19 @@ func TestHandlerDialPublishesOnlyLatestSuccessfulPhysicalConnection(t *testing.T
 	ctx := context.WithValue(waitCtx, smuxCarrierControllerContextKey{}, controller)
 	destination := X.TCPDestination(X.DomainAddress("example.com"), 443)
 
-	if _, err := h.Dial(ctx, destination); !errors.Is(err, transientErr) {
-		t.Fatalf("first Handler.Dial error = %v, want %v", err, transientErr)
+	if _, err := h.Transport.Dial(ctx, destination); !errors.Is(err, transientErr) {
+		t.Fatalf("first dial error = %v, want %v", err, transientErr)
 	}
 	select {
 	case <-controller.ready:
-		t.Fatal("transient Handler.Dial error published a terminal result")
+		t.Fatal("transient dial error published a terminal result")
 	default:
 	}
-	if conn, err := h.Dial(ctx, destination); err != nil || conn != physicalOne {
-		t.Fatalf("second Handler.Dial = (%v, %v), want physicalOne", conn, err)
+	if conn, err := h.Transport.Dial(ctx, destination); err != nil || conn != physicalOne {
+		t.Fatalf("second dial = (%v, %v), want physicalOne", conn, err)
 	}
-	if conn, err := h.Dial(ctx, destination); err != nil || conn != physicalTwo {
-		t.Fatalf("third Handler.Dial = (%v, %v), want physicalTwo", conn, err)
+	if conn, err := h.Transport.Dial(ctx, destination); err != nil || conn != physicalTwo {
+		t.Fatalf("third dial = (%v, %v), want physicalTwo", conn, err)
 	}
 	conn, err := controller.waitPhysicalConnection()
 	if err != nil {
@@ -286,14 +294,111 @@ func TestHandlerDialPublishesOnlyLatestSuccessfulPhysicalConnection(t *testing.T
 	}
 }
 
+func TestBrutalSMUXGetsTheSocketBehindDialerProxy(t *testing.T) {
+	for hops := range 3 {
+		t.Run(fmt.Sprintf("hops=%d", hops), func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			accepted := make(chan net.Conn, 1)
+			go func() {
+				if conn, err := listener.Accept(); err == nil {
+					accepted <- conn
+				}
+			}()
+
+			manager, err := New(context.Background(), &proxyman.OutboundConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			internet.InitSystemDialer(nil, manager)
+			t.Cleanup(func() { internet.InitSystemDialer(nil, nil) })
+			dialerProxy := ""
+			for hop := range hops {
+				tag := fmt.Sprintf("hop%d", hop)
+				handler := newDialingHandler(t, tag, &proxyman.SenderConfig{
+					StreamSettings: &internet.StreamConfig{SocketSettings: &internet.SocketConfig{DialerProxy: dialerProxy}},
+				})
+				if err := manager.AddHandler(context.Background(), handler); err != nil {
+					t.Fatal(err)
+				}
+				dialerProxy = tag
+			}
+			handler := newDialingHandler(t, "brutal", &proxyman.SenderConfig{
+				StreamSettings: &internet.StreamConfig{SocketSettings: &internet.SocketConfig{DialerProxy: dialerProxy}},
+				SmuxSettings: &proxyman.SmuxConfig{
+					Enabled:  true,
+					Protocol: "smux",
+					Brutal:   &proxyman.BrutalConfig{Enabled: true, UpBps: 1_000_000, DownBps: 1_000_000},
+				},
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			carrier, err := newSMUXOutboundDialer(handler.Proxy, true).DialContext(ctx, X.DestinationFromAddr(listener.Addr()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer carrier.Close()
+			var physical net.Conn
+			carrier.(*smuxCarrierConnection).controller.setBrutal = func(conn net.Conn, _ uint64) error {
+				physical = conn
+				return nil
+			}
+			if err := carrier.(*smuxCarrierConnection).SetBrutal(1_000_000); err != nil {
+				t.Fatalf("the carrier got no socket to set its rate on: %v", err)
+			}
+			peer := <-accepted
+			defer peer.Close()
+			if got, want := physical.LocalAddr().String(), peer.RemoteAddr().String(); got != want {
+				t.Fatalf("the carrier got the connection from %s, want the socket from %s", got, want)
+			}
+		})
+	}
+}
+
+// dialingOutbound holds one connection to the target through the transport of
+// its handler.
+type dialingOutbound struct {
+	parent *Handler
+}
+
+func (o *dialingOutbound) Process(ctx context.Context, _ *buf.Link) error {
+	outbounds := session.OutboundsFromContext(ctx)
+	conn, err := o.parent.Transport.Dial(ctx, outbounds[len(outbounds)-1].Target)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func newDialingHandler(t *testing.T, tag string, sender *proxyman.SenderConfig) *Handler {
+	t.Helper()
+	handler, err := NewHandler(context.Background(), &configpb.OutboundHandlerConfig{
+		Tag:            tag,
+		SenderSettings: serial.ToTypedMessage(sender),
+	}, &policy.Instance{}, nil, func(ctx context.Context, _ *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
+		return &dialingOutbound{parent: FromContext(ctx)}, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handler.Close() })
+	return handler.(*Handler)
+}
+
 func TestSMUXBrutalCarrierMarkerIsOptIn(t *testing.T) {
 	for _, brutal := range []bool{false, true} {
 		t.Run(fmt.Sprintf("brutal=%t", brutal), func(t *testing.T) {
 			outbound := &controlledOutbound{
-				link:     make(chan *transport.Link, 1),
+				link:     make(chan *buf.Link, 1),
 				contexts: make(chan context.Context, 1),
 			}
-			dialer := newSMUXOutboundDialer(outbound, nil, brutal)
+			dialer := newSMUXOutboundDialer(outbound, brutal)
 			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 			connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 			if err != nil {

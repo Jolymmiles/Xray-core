@@ -13,12 +13,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 const (
@@ -470,7 +469,7 @@ func (s *Service) handleStream(ctx context.Context, stream net.Conn, slot handsh
 	lease := presence.Prepare().Activate()
 	defer lease.Close()
 	streamCtx := session.ContextWithPresenceMode(streamContext(ctx), session.PresenceModeExternal)
-	_ = s.dispatcher.DispatchLink(streamCtx, destination, &transport.Link{Reader: reader, Writer: writer})
+	_ = s.dispatcher.DispatchLink(streamCtx, destination, &buf.Link{Reader: reader, Writer: writer})
 }
 
 // abortStream ends an SMUX stream without waiting for the carrier. An H2MUX

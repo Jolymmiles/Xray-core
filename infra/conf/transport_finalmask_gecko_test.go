@@ -16,7 +16,6 @@ import (
 	_ "github.com/xtls/xray-core/proxy/freedom"
 	_ "github.com/xtls/xray-core/proxy/wireguard"
 	_ "github.com/xtls/xray-core/transport/internet/hysteria"
-	_ "github.com/xtls/xray-core/transport/internet/udp"
 )
 
 // Gecko (salamander with packetSize) splits packets into chunks whose message

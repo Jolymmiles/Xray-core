@@ -342,7 +342,7 @@ func TestRealmClientConstructorFailureReportsMappingCleanupError(t *testing.T) {
 	}
 	defer func() { createPortMapper = original }()
 
-	_, err = NewConnClient(&Config{PortMapping: &PortMapping{Enabled: true}}, raw)
+	_, err = NewConnClient(context.Background(), context.Background(), &Config{PortMapping: &PortMapping{Enabled: true}}, raw)
 	if !errors.Is(err, deleteErr) {
 		t.Fatalf("constructor error = %v, want mapping cleanup error", err)
 	}
@@ -383,14 +383,18 @@ func TestRealmClientConstructorFailureCleansMappingAndContext(t *testing.T) {
 	}
 	defer func() { createPortMapper = original }()
 
-	_, err = NewConnClient(&Config{PortMapping: &PortMapping{Enabled: true}}, raw)
+	// Discovery runs under the dial: the mapper keeps no context of its own,
+	// and ending the dial ends what the mapping started.
+	dialCtx, cancelDial := context.WithCancel(context.Background())
+	_, err = NewConnClient(dialCtx, context.Background(), &Config{PortMapping: &PortMapping{Enabled: true}}, raw)
 	if err == nil {
 		t.Fatal("expected constructor error")
 	}
+	cancelDial()
 	select {
 	case <-ownedContext.Done():
 	default:
-		t.Fatal("constructor-owned context was not canceled")
+		t.Fatal("the port mapping outlived the dial that started it")
 	}
 	gateway.mu.Lock()
 	deletes := gateway.deleteCalls
@@ -428,7 +432,7 @@ func TestRealmServerShutdownCleansMappingAndPacketConn(t *testing.T) {
 	}
 	defer func() { createPortMapper = original }()
 
-	wrapped, err := NewConnServer(&Config{Scheme: "http", Host: host, Port: port, Token: "token", ID: "id", PortMapping: &PortMapping{Enabled: true}}, raw)
+	wrapped, err := NewConnServer(context.Background(), &Config{Scheme: "http", Host: host, Port: port, Token: "token", ID: "id", PortMapping: &PortMapping{Enabled: true}}, raw)
 	if err != nil {
 		t.Fatal(err)
 	}

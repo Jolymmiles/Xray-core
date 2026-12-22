@@ -6,7 +6,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // sniffWhileClientUploads sniffs a TCP link whose client keeps writing after
@@ -41,7 +41,7 @@ func sniffWhileClientUploads(t *testing.T, first []byte) (SniffResult, error, ti
 	cached := newCachedReader(reader)
 	ctx := snifferContext()
 	start := time.Now()
-	result, err := sniff(ctx, cached, false, net.Network_TCP, newSniffer(ctx))
+	result, err := sniff(ctx, cached, false, net.Network_TCP, newSniffer(nil))
 	took := time.Since(start)
 	size := cached.cache.Len()
 	close(stop)

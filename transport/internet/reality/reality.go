@@ -28,7 +28,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/common/version"
 	"github.com/xtls/xray-core/transport/internet/tls"
 	"golang.org/x/net/http2"
 )
@@ -60,19 +60,18 @@ func (c *Conn) HandshakeAddress() net.Address {
 	return net.ParseAddress(state.ServerName)
 }
 
-func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
-	realityConn, err := reality.Server(context.Background(), c, config)
+func Server(ctx context.Context, c net.Conn, config *reality.Config) (net.Conn, error) {
+	realityConn, err := reality.Server(ctx, c, config)
 	return &Conn{Conn: realityConn}, err
 }
 
 type UConn struct {
 	*utls.UConn
-	Config              *Config
-	ServerName          string
-	AuthKey             []byte
-	Verified            bool
-	browserTickets      *connTickets
-	suppressCloseNotify atomic.Bool
+	Config         *Config
+	ServerName     string
+	AuthKey        []byte
+	Verified       bool
+	browserTickets *connTickets
 
 	// firstData is when the first application data may go: Chromium
 	// sends it a little after its Finished, not with it.
@@ -92,15 +91,9 @@ func (c *UConn) waitFirstData() {
 	}
 }
 
-func (c *UConn) SuppressCloseNotify() {
-	c.suppressCloseNotify.Store(true)
-}
-
+// Close closes the connection without a close_notify, as Chrome does.
 func (c *UConn) Close() error {
-	if c.suppressCloseNotify.Load() {
-		return c.NetConn().Close()
-	}
-	return c.UConn.Close()
+	return c.NetConn().Close()
 }
 
 func (c *UConn) HandshakeAddress() net.Address {
@@ -171,11 +164,12 @@ func newUConn(c net.Conn, config *Config, dest net.Destination, fingerprint utls
 		Config: config,
 	}
 	utlsConfig := &utls.Config{
-		VerifyConnection:       uConn.VerifyConnection,
-		ServerName:             config.ServerName,
-		InsecureSkipVerify:     true,
-		SessionTicketsDisabled: true,
-		KeyLogWriter:           KeyLogWriterFromConfig(config),
+		DynamicRecordSizingDisabled: true,
+		VerifyConnection:            uConn.VerifyConnection,
+		ServerName:                  config.ServerName,
+		InsecureSkipVerify:          true,
+		SessionTicketsDisabled:      true,
+		KeyLogWriter:                KeyLogWriterFromConfig(config),
 	}
 	if utlsConfig.ServerName == "" {
 		utlsConfig.ServerName = dest.Address.String()
@@ -233,9 +227,9 @@ func (c *UConn) seal() error {
 	}
 	hello.SessionId = make([]byte, 32)
 	copy(hello.Raw[39:], hello.SessionId) // the fixed location of `Session ID`
-	hello.SessionId[0] = core.Version_x
-	hello.SessionId[1] = core.Version_y
-	hello.SessionId[2] = core.Version_z
+	hello.SessionId[0] = version.Major
+	hello.SessionId[1] = version.Minor
+	hello.SessionId[2] = version.Patch
 	hello.SessionId[3] = 0 // reserved
 	if c.browserTickets != nil {
 		hello.SessionId[3] = realityTicketsFlag
@@ -316,7 +310,9 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 			return nil, err
 		}
 		offered := uConn.browserTickets != nil && offeredPSK(uConn.UConn) != nil
-		if err := uConn.HandshakeContext(ctx); err != nil {
+		// Through tls.UConn for Chrome's handshake timeout.
+		handshake := tls.UConn{UConn: uConn.UConn}
+		if err := handshake.HandshakeContext(ctx); err != nil {
 			if offered {
 				tickets.fail(uConn.browserTickets.key)
 			}

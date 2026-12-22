@@ -39,7 +39,7 @@ for side in new old; do
   eval ref=\$$side
   tree=$(mktemp -d)
   git -C "$xray" worktree add -q --detach "$tree" "$ref"
-  (cd "$tree" && GOFLAGS=-tags=http2legacy go build -trimpath -o "$work/bin/xray-$side" ./main)
+  (cd "$tree" && go build -trimpath -o "$work/bin/xray-$side" ./main)
   git -C "$xray" worktree remove --force "$tree"
 done
 echo "stand ready in $work"

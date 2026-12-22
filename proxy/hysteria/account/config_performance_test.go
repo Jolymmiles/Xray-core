@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -48,7 +49,7 @@ func TestParseAuthUUIDPreservesAcceptedFormats(t *testing.T) {
 
 func benchmarkValidator(b *testing.B, count int) (*Validator, string) {
 	b.Helper()
-	validator := NewValidator()
+	validator := NewValidator(context.Background())
 	target := ""
 	for index := range count {
 		auth := fmt.Sprintf("00000000-0000-0000-0000-%012x", index+1)
@@ -73,7 +74,7 @@ func BenchmarkValidatorGetUUID(b *testing.B) {
 }
 
 func BenchmarkValidatorGetToken(b *testing.B) {
-	validator := NewValidator()
+	validator := NewValidator(context.Background())
 	user := &protocol.MemoryUser{Email: "token@example.com", Account: &MemoryAccount{Auth: "opaque-auth-token"}}
 	if err := validator.Add(user); err != nil {
 		b.Fatal(err)
@@ -117,7 +118,7 @@ func BenchmarkValidatorGetAll(b *testing.B) {
 }
 
 func TestValidatorCountTracksAddReplaceAndDelete(t *testing.T) {
-	validator := NewValidator()
+	validator := NewValidator(context.Background())
 	user := &protocol.MemoryUser{Email: "user@example.com", Account: &MemoryAccount{Auth: "token"}}
 	if err := validator.Add(user); err != nil {
 		t.Fatal(err)
@@ -137,7 +138,7 @@ func TestValidatorCountTracksAddReplaceAndDelete(t *testing.T) {
 }
 
 func TestValidatorEmailIndexTracksRenameAndDelete(t *testing.T) {
-	validator := NewValidator()
+	validator := NewValidator(context.Background())
 	first := &protocol.MemoryUser{Email: "first@example.com", Account: &MemoryAccount{Auth: "token"}}
 	if err := validator.Add(first); err != nil {
 		t.Fatal(err)
@@ -158,7 +159,7 @@ func TestValidatorEmailIndexTracksRenameAndDelete(t *testing.T) {
 }
 
 func TestValidatorSnapshotTracksDynamicUsers(t *testing.T) {
-	validator := NewValidator()
+	validator := NewValidator(context.Background())
 	first := &protocol.MemoryUser{Email: "first@example.com", Account: &MemoryAccount{Auth: "opaque-first"}}
 	if err := validator.Add(first); err != nil {
 		t.Fatal(err)
@@ -187,7 +188,7 @@ func TestValidatorExactUUIDAndRouteVariant(t *testing.T) {
 		Email:   "uuid@example.com",
 		Account: &MemoryAccount{Auth: auth, VR: net.PortFromBytes(parsed[6:8])},
 	}
-	validator := NewValidator()
+	validator := NewValidator(context.Background())
 	if err := validator.Add(user); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +209,7 @@ func TestValidatorExactUUIDAndRouteVariant(t *testing.T) {
 }
 
 func TestValidatorSnapshotConcurrentReaders(t *testing.T) {
-	validator := NewValidator()
+	validator := NewValidator(context.Background())
 	user := &protocol.MemoryUser{Email: "concurrent@example.com", Account: &MemoryAccount{Auth: "opaque-concurrent"}}
 	if err := validator.Add(user); err != nil {
 		t.Fatal(err)

@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/net/http2"
 
+	xhttp2 "github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
@@ -22,11 +23,13 @@ import (
 )
 
 // The XHTTP client's HTTP/2 preface is visible to whoever terminates its TLS,
-// such as a CDN. Release builds pass -tags http2legacy, which keeps x/net's
-// own HTTP/2 client; without the tag x/net wraps net/http and the first
-// SETTINGS frame advertises a larger MAX_FRAME_SIZE (wantClientMaxFrameSize in
-// http2_preface_{legacy,wrap}_test.go). A change here changes the client's
-// fingerprint and needs a camouflage assessment (docs/FORK.md).
+// such as a CDN. The client runs on common/http2 since 58d5fcd6, as in upstream
+// builds, and its first SETTINGS frame advertises a 1 MiB MAX_FRAME_SIZE, as
+// net/http's did; x/net's client, which builds kept with -tags http2legacy
+// until docs/FORK.md records its removal, advertised 16 KiB. A change here changes
+// the client's fingerprint and needs a camouflage assessment (docs/FORK.md).
+const wantClientMaxFrameSize = 1 << 20
+
 func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	key, err := x509.ParsePKCS8PrivateKey(certificate.PrivateKey)
@@ -60,7 +63,7 @@ func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 	})
 
 	streamSettings := &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "splithttp",
 		ProtocolSettings: &Config{H2Flow: &H2FlowConfig{Mode: 2}}, // stock HTTP/2 wiring, whatever XRAY_XHTTP_FLOW says
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{
@@ -70,9 +73,10 @@ func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 		},
 	}
 	port := listener.Addr().(*stdnet.TCPAddr).Port
-	client := createHTTPClient(net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings).(*DefaultDialerClient)
-	if client.httpVersion != "2" {
-		t.Fatalf("XHTTP client chose HTTP/%s, want HTTP/2", client.httpVersion)
+	client := createHTTPClient(context.Background(), net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings, nil).(*DefaultDialerClient)
+	// Several ALPN protocols: the client takes the one the server picks, h2.
+	if _, ok := client.client.Transport.(*xhttp2.ALPNTransport); !ok {
+		t.Fatalf("XHTTP client transport is %T, want ALPN negotiation", client.client.Transport)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -110,7 +114,9 @@ func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 	if !slices.Equal(preface.settings, wantSettings) {
 		t.Errorf("XHTTP client SETTINGS %v, want %v", preface.settings, wantSettings)
 	}
-	if want := uint32(1 << 30); preface.connectionWindowIncrement != want {
+	// A connection window of 1 GiB in all: common/http2 raises the initial 65535
+	// to it, as Chrome raises it to 15 MiB; net/http's client added 1 GiB.
+	if want := uint32(1<<30 - 65535); preface.connectionWindowIncrement != want {
 		t.Errorf("XHTTP client connection WINDOW_UPDATE increment %d, want %d", preface.connectionWindowIncrement, want)
 	}
 }

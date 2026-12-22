@@ -16,10 +16,8 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	localsmux "github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type echoDispatcher struct {
@@ -35,11 +33,11 @@ func (a *wrappedDomainAddress) Domain() string        { return a.domain }
 func (*wrappedDomainAddress) Family() X.AddressFamily { return X.AddressFamilyDomain }
 func (a *wrappedDomainAddress) String() string        { return a.domain }
 
-func (*echoDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*echoDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, io.ErrClosedPipe
 }
 
-func (d *echoDispatcher) DispatchLink(_ context.Context, destination X.Destination, link *transport.Link) error {
+func (d *echoDispatcher) DispatchLink(_ context.Context, destination X.Destination, link *buf.Link) error {
 	d.target <- destination
 	for {
 		buffers, err := link.Reader.ReadMultiBuffer()
@@ -52,9 +50,8 @@ func (d *echoDispatcher) DispatchLink(_ context.Context, destination X.Destinati
 	}
 }
 
-func (*echoDispatcher) Start() error      { return nil }
-func (*echoDispatcher) Close() error      { return nil }
-func (*echoDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*echoDispatcher) Start() error { return nil }
+func (*echoDispatcher) Close() error { return nil }
 
 type serviceDialer struct {
 	service *Service
@@ -376,11 +373,11 @@ func (d *countingServiceDialer) DialContext(ctx context.Context, destination X.D
 	return (&serviceDialer{service: d.service}).DialContext(ctx, destination)
 }
 
-func linkPair() (*transport.Link, *transport.Link) {
+func linkPair() (*buf.Link, *buf.Link) {
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
-	return &transport.Link{Reader: uplinkReader, Writer: downlinkWriter},
-		&transport.Link{Reader: downlinkReader, Writer: uplinkWriter}
+	return &buf.Link{Reader: uplinkReader, Writer: downlinkWriter},
+		&buf.Link{Reader: downlinkReader, Writer: uplinkWriter}
 }
 
 func TestClientDispatchTCP(t *testing.T) {

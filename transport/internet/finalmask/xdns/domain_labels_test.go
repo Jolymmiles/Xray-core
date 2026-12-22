@@ -10,7 +10,7 @@ import (
 // types.
 func testDomain(t *testing.T, types ...uint16) *Domain {
 	t.Helper()
-	domain, err := NewDomain("t.example.com", 255, 63, types, 0)
+	domain, err := NewDomain("t.example.com", 255, 63, types, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}

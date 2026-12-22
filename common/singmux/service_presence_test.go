@@ -11,12 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	localsmux "github.com/xtls/xray-core/common/singmux/internal/mplsmux"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 func TestServicePresenceOwnsOnlyLiveSMUXDataStreams(t *testing.T) {
@@ -129,11 +128,11 @@ func (d *presenceServiceDispatcher) PresenceProvider() session.PresenceProvider 
 	return d.provider
 }
 
-func (*presenceServiceDispatcher) Dispatch(context.Context, X.Destination) (*transport.Link, error) {
+func (*presenceServiceDispatcher) Dispatch(context.Context, X.Destination) (*buf.Link, error) {
 	return nil, io.ErrClosedPipe
 }
 
-func (d *presenceServiceDispatcher) DispatchLink(ctx context.Context, destination X.Destination, link *transport.Link) error {
+func (d *presenceServiceDispatcher) DispatchLink(ctx context.Context, destination X.Destination, link *buf.Link) error {
 	d.mode <- session.PresenceModeFromContext(ctx)
 	d.atDispatch <- d.tracker.active.Load()
 	d.dispatched <- destination
@@ -144,9 +143,8 @@ func (d *presenceServiceDispatcher) DispatchLink(ctx context.Context, destinatio
 	return err
 }
 
-func (*presenceServiceDispatcher) Start() error      { return nil }
-func (*presenceServiceDispatcher) Close() error      { return nil }
-func (*presenceServiceDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*presenceServiceDispatcher) Start() error { return nil }
+func (*presenceServiceDispatcher) Close() error { return nil }
 
 type presenceServiceProvider struct {
 	tracker   *presenceServiceTracker

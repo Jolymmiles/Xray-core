@@ -41,7 +41,7 @@ func BenchmarkProcessTracksConnection(b *testing.B) {
 	for _, count := range []int{1, 10000} {
 		b.Run("users="+strconv.Itoa(count), func(b *testing.B) {
 			validator, users := newBenchmarkUsers(b, count)
-			handler := &Handler{validator: validator}
+			handler := &Handler{validator: validator, ctx: context.Background()}
 			b.ReportAllocs()
 			i := 0
 			for b.Loop() {
@@ -70,7 +70,7 @@ func BenchmarkProcessWorkerContext(b *testing.B) {
 
 func BenchmarkProcessTracksConnectionParallel(b *testing.B) {
 	validator, users := newBenchmarkUsers(b, 1024)
-	handler := &Handler{validator: validator}
+	handler := &Handler{validator: validator, ctx: context.Background()}
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		i := 0

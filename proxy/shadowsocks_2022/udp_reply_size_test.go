@@ -10,9 +10,8 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // ServerUDPSession.EncodeServerPacket wrote the reply header, address and
@@ -34,14 +33,14 @@ func TestEncodeServerPacketKeepsLargeRepliesWhole(t *testing.T) {
 			common.Must2(rand.Read(key))
 			clientCodec, err := NewUDPPacketCodec(method, [][]byte{key})
 			common.Must(err)
-			serverCodec, err := NewUDPServerCodec(method, key, time.Minute)
+			serverCodec, err := NewUDPServerCodec(method, key, nil, time.Minute)
 			common.Must(err)
 			clientSession, err := clientCodec.NewClientSession()
 			common.Must(err)
 
 			req, err := clientSession.EncodePacket(dests[0], []byte("ping"))
 			common.Must(err)
-			decodedReq, err := serverCodec.DecodePacket(req.Bytes())
+			_, decodedReq, err := serverCodec.DecodePacket(req.Bytes())
 			req.Release()
 			common.Must(err)
 
@@ -109,14 +108,14 @@ func TestUDPReplyLoopDropsRepliesTheSocketRefusesAsTooLong(t *testing.T) {
 				common.Must2(rand.Read(key))
 				clientCodec, err := NewUDPPacketCodec(method, [][]byte{key})
 				common.Must(err)
-				serverCodec, err := NewUDPServerCodec(method, key, time.Minute)
+				serverCodec, err := NewUDPServerCodec(method, key, nil, time.Minute)
 				common.Must(err)
 				clientSession, err := clientCodec.NewClientSession()
 				common.Must(err)
 
 				req, err := clientSession.EncodePacket(dest, []byte("init"))
 				common.Must(err)
-				decodedReq, err := serverCodec.DecodePacket(req.Bytes())
+				_, decodedReq, err := serverCodec.DecodePacket(req.Bytes())
 				req.Release()
 				common.Must(err)
 
@@ -154,7 +153,7 @@ func TestUDPReplyLoopDropsRepliesTheSocketRefusesAsTooLong(t *testing.T) {
 			writer.Close()
 			done := make(chan struct{})
 			go func() {
-				handleUDPResponse(s, &transport.Link{Reader: reader}, dest, encode)
+				handleUDPResponse(s, &buf.Link{Reader: reader}, dest, encode)
 				close(done)
 			}()
 			select {

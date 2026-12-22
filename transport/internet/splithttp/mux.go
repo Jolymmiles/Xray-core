@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"math"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,7 +24,21 @@ type XmuxClient struct {
 	LeftRequests atomic.Int32
 	UnreusableAt time.Time
 	NotUsed      atomic.Bool
+	// uploads counts the packet-up POSTs in flight. They do not count as
+	// running for maxConcurrency, but a retired client closes only once they
+	// end or xmuxRetiredUploadTimeout passes (docs/FORK.md).
+	uploads      atomic.Int32
+	drainExpired atomic.Bool
+	drainTimer   atomic.Pointer[time.Timer]
+	closeOnce    sync.Once
+	closed       atomic.Bool
 }
+
+// xmuxRetiredUploadTimeout bounds how long a retired client stays open for
+// its POSTs in flight. A POST normally ends one round trip after its body;
+// a peer that withholds the responses must not keep a connection open per
+// rotation.
+var xmuxRetiredUploadTimeout = 30 * time.Second
 
 func (c *XmuxClient) AddRunning() {
 	c.Running.Add(1)
@@ -34,11 +49,61 @@ func (c *XmuxClient) DoneRunning() {
 	c.maybeClose()
 }
 
-// close the XmuxConn if it is not used and has no running requests
-func (c *XmuxClient) maybeClose() {
-	if c.NotUsed.Load() && c.Running.Load() <= 0 {
-		common.Close(c.XmuxConn)
+// tryAddUpload counts a POST in the client unless XMUX has retired it.
+func (c *XmuxClient) tryAddUpload() bool {
+	c.uploads.Add(1)
+	if c.NotUsed.Load() {
+		c.doneUpload()
+		return false
 	}
+	return true
+}
+
+func (c *XmuxClient) doneUpload() {
+	c.uploads.Add(-1)
+	c.maybeClose()
+}
+
+// retire takes the client out of use. It closes once its running dials and
+// its POSTs end, or its dials end and the drain for its POSTs expires.
+func (c *XmuxClient) retire() {
+	c.NotUsed.Store(true)
+	if c.uploads.Load() > 0 {
+		timer := time.AfterFunc(xmuxRetiredUploadTimeout, c.expireUploads)
+		c.drainTimer.Store(timer)
+		// The last POST may have closed the client since the count, before
+		// the timer was there to stop.
+		if c.closed.Load() {
+			timer.Stop()
+		}
+	}
+	c.maybeClose()
+}
+
+// expireUploads lets the retired client close with POSTs in flight, which
+// closing it ends.
+func (c *XmuxClient) expireUploads() {
+	c.drainExpired.Store(true)
+	c.maybeClose()
+}
+
+// close the XmuxConn if it is not used and has no running requests or POSTs
+func (c *XmuxClient) maybeClose() {
+	if c.NotUsed.Load() && c.Running.Load() <= 0 && (c.uploads.Load() <= 0 || c.drainExpired.Load()) {
+		c.close()
+	}
+}
+
+// close closes the XmuxConn once, however many of retirement, the end of
+// its last dial or POST, the drain and the dialer close reach it.
+func (c *XmuxClient) close() {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		if timer := c.drainTimer.Load(); timer != nil {
+			timer.Stop()
+		}
+		common.Close(c.XmuxConn)
+	})
 }
 
 type XmuxManager struct {
@@ -56,6 +121,19 @@ func NewXmuxManager(xmuxConfig *XmuxConfig, newConnFunc func() XmuxConn) *XmuxMa
 		connections: xmuxConfig.GetNormalizedMaxConnections().rand(),
 		newConnFunc: newConnFunc,
 		xmuxClients: make([]*XmuxClient, 0),
+	}
+}
+
+func (m *XmuxManager) detachClients() []*XmuxClient {
+	clients := m.xmuxClients
+	m.xmuxClients = nil
+	return clients
+}
+
+func closeXmuxClients(clients []*XmuxClient) {
+	for _, xmuxClient := range clients {
+		xmuxClient.NotUsed.Store(true)
+		xmuxClient.close()
 	}
 }
 
@@ -98,8 +176,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClien
 				", leftUsage = ", xmuxClient.leftUsage,
 				", LeftRequests = ", xmuxClient.LeftRequests.Load(),
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
-			xmuxClient.NotUsed.Store(true)
-			xmuxClient.maybeClose()
+			xmuxClient.retire()
 			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
 		} else {
 			i++

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -23,10 +23,6 @@ func (d addressDialer) Dial(ctx context.Context, _ net.Destination) (stat.Connec
 	var dialer stdnet.Dialer
 	return dialer.DialContext(ctx, "tcp", d.address)
 }
-
-func (addressDialer) DestIpAddress() net.IP { return nil }
-
-func (addressDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 // A server-first protocol through an HTTP proxy: the proxy's 200 response and
 // the server's greeting arrive in one read, and the tunnel hands the greeting
@@ -77,7 +73,8 @@ func TestHTTPTunnelHalfCloseReachesProxy(t *testing.T) {
 				received <- string(request)
 			}()
 
-			conn, err := setUpHTTPTunnel(context.Background(), net.TCPDestination(net.LocalHostIP, 3128), "example.com:25", nil, addressDialer{address: listener.Addr().String()}, nil, nil)
+			client := &Client{parent: &proxyman.Handler{Transport: addressDialer{address: listener.Addr().String()}}}
+			conn, err := client.setUpHTTPTunnel(context.Background(), net.TCPDestination(net.LocalHostIP, 3128), "example.com:25", nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

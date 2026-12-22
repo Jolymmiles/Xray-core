@@ -6,11 +6,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	appstats "github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/stats"
 )
 
 type exactOnlineMap interface {
@@ -20,15 +19,37 @@ type exactOnlineMap interface {
 	ReleaseOnlineLease(uint64)
 }
 
+// presencePolicy and onlineMaps are the parts of the policy and stats
+// instances the tracker uses; tests give their own.
+type presencePolicy interface {
+	ForLevel(uint32) policy.Session
+}
+
+type onlineMaps interface {
+	GetOrRegisterOnlineMap(string) (stats.OnlineMap, error)
+}
+
 type presenceTracker struct {
-	policy      policy.Manager
-	stats       stats.Manager
+	policy      presencePolicy
+	stats       onlineMaps
 	warningNow  func() time.Time
 	warningSink func(string)
 	lastWarning atomic.Int64
 }
 
-func newPresenceTracker(policyManager policy.Manager, statsManager stats.Manager) *presenceTracker {
+func newPresenceTracker(policyManager *policy.Instance, statsManager *stats.Instance) *presenceTracker {
+	var p presencePolicy
+	if policyManager != nil {
+		p = policyManager
+	}
+	var m onlineMaps
+	if statsManager != nil {
+		m = statsManager
+	}
+	return newPresenceTrackerOf(p, m)
+}
+
+func newPresenceTrackerOf(policyManager presencePolicy, statsManager onlineMaps) *presenceTracker {
 	return &presenceTracker{
 		policy:     policyManager,
 		stats:      statsManager,
@@ -89,7 +110,7 @@ func formatPresenceIP(ip netip.Addr) string {
 }
 
 func exactMapFromOnlineMap(onlineMap stats.OnlineMap) exactOnlineMap {
-	exactMap, ok := onlineMap.(*appstats.OnlineMap)
+	exactMap, ok := onlineMap.(*stats.ExactOnlineMap)
 	if !ok {
 		return nil
 	}

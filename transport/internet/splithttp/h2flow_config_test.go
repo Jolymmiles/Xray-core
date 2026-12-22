@@ -139,8 +139,10 @@ func TestH2TransportGrantsWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	stream, connInc := readSettings(t, conn)
-	if stream != 6<<20 || connInc != 16<<20 {
-		t.Fatalf("client granted %d per stream and %d per connection, want %d and %d", stream, connInc, 6<<20, 16<<20)
+	// The connection window starts at 65535; the client raises it to the
+	// configured window, as Chrome does, where net/http added the window to it.
+	if window := connInc + 65535; stream != 6<<20 || window != 16<<20 {
+		t.Fatalf("client granted %d per stream and %d per connection, want %d and %d", stream, window, 6<<20, 16<<20)
 	}
 }
 
@@ -166,7 +168,7 @@ func TestH2ServerGrantsWindows(t *testing.T) {
 			listen, err := ListenXH(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
 				ProtocolName:     "splithttp",
 				ProtocolSettings: &Config{Path: "shs", H2Flow: tc.flow},
-			}, func(conn stat.Connection) { conn.Close() })
+			}, func(_ context.Context, conn stat.Connection) { conn.Close() })
 			common.Must(err)
 			defer listen.Close()
 

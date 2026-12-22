@@ -1,4 +1,4 @@
-package internet
+package internet_test
 
 import (
 	"context"
@@ -9,22 +9,22 @@ import (
 
 	"github.com/xtls/reality"
 
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
 	custommask "github.com/xtls/xray-core/transport/internet/finalmask/header/custom"
 	"github.com/xtls/xray-core/transport/internet/finalmask/sudoku"
 )
 
 // TestTcpmaskProxyRealityContractChain drives the exact production composition
-// of transport/internet/tcp.ListenTCP: the system listener carries PROXY
-// handling, the capture layer wraps it, and FinalMask wraps both before
+// of raw.ListenTCP, FinalMask.ListenTCP: the system listener carries PROXY
+// handling, the capture layer wraps it, and the masks wrap both before
 // any connection reaches reality.Server. Every built-in mask that can be
 // constructed from public config must keep the accepted connection satisfying
 // reality.CloseWriteConn, with half-close delivering FIN to the peer.
 func TestTcpmaskProxyRealityContractChain(t *testing.T) {
 	rows := []struct {
 		name string
-		mask finalmask.TCPMask
+		mask internet.TCPMask
 	}{
 		{name: "fragment", mask: &fragment.Config{}},
 		{name: "sudoku", mask: &sudoku.Config{Password: "tcpmask-contract-secret", Ascii: "prefer_entropy"}},
@@ -33,15 +33,8 @@ func TestTcpmaskProxyRealityContractChain(t *testing.T) {
 
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			base, err := new(DefaultListener).Listen(context.Background(), &stdnet.TCPAddr{
-				IP: stdnet.ParseIP("127.0.0.1"),
-			}, &SocketConfig{AcceptProxyProtocol: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			hubView := CapturePhysicalPeerListener(base) // mirrors tcp.ListenTCP
-			listen := func(context.Context, stdnet.Addr) (stdnet.Listener, error) { return hubView, nil }
-			listener, err := finalmask.NewFinalMask([]finalmask.TCPMask{row.mask}, nil, nil, listen, nil, nil).Listen(context.Background(), hubView.Addr())
+			masks := internet.NewFinalMask([]internet.TCPMask{row.mask}, nil, &internet.SocketConfig{AcceptProxyProtocol: true})
+			listener, err := masks.ListenTCP(context.Background(), &stdnet.TCPAddr{IP: stdnet.ParseIP("127.0.0.1")})
 			if err != nil {
 				t.Fatal(err)
 			}

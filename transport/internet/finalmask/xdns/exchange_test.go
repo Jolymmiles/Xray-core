@@ -2,6 +2,7 @@ package xdns
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // The exchange tests come from TaiLerV's sync/upstream-2026-10-02 branch
@@ -19,17 +20,17 @@ import (
 
 // testDialer reaches resolvers over plain loopback sockets, like the
 // finalmask dialer without masks.
-func testDialer() *finalmask.Dialer {
-	return &finalmask.Dialer{
-		DialTCP: func(dest net.Destination) (net.Conn, error) {
+func testDialer() *internet.MaskDialer {
+	return &internet.MaskDialer{
+		DialTCP: func(_ context.Context, dest net.Destination) (net.Conn, error) {
 			return stdnet.Dial("tcp", dest.NetAddr())
 		},
-		DialUDP: func(dest net.Destination) (net.Conn, error) {
+		DialUDP: func(_ context.Context, dest net.Destination) (net.PacketConn, net.Addr, error) {
 			conn, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return &net.PacketConnWrapper{PacketConn: conn, Dest: &net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)}}, nil
+			return conn, &net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)}, nil
 		},
 	}
 }
@@ -118,7 +119,7 @@ func TestUDPResolverExchangeAndClose(t *testing.T) {
 	t.Cleanup(func() { _ = server.Close() })
 	clientConfig := testServerConfig()
 	clientConfig.Resolvers = []*ResolverProto{{Type: "udp", Addr: raw.LocalAddr().String()}}
-	client, err := NewClient(clientConfig, testDialer())
+	client, err := NewClient(context.Background(), clientConfig, testDialer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +204,7 @@ func TestTCPResolverExchange(t *testing.T) {
 	forwarder := startTCPForwarder(t, raw.LocalAddr())
 	clientConfig := testServerConfig()
 	clientConfig.Resolvers = []*ResolverProto{{Type: "tcp", Addr: forwarder.String()}}
-	client, err := NewClient(clientConfig, testDialer())
+	client, err := NewClient(context.Background(), clientConfig, testDialer())
 	if err != nil {
 		t.Fatal(err)
 	}

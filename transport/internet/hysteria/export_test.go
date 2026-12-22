@@ -1,25 +1,21 @@
 package hysteria
 
-// processPool returns the process-wide client pool that Dial uses, creating
-// it as Dial does.
-func processPool() *clientManager {
-	initmanager.Do(func() {
-		manager = &clientManager{
-			m: make(map[dialerConf]*client),
-		}
-		go manager.clean()
-	})
-	return manager
-}
+import (
+	"runtime"
+	"strings"
+)
 
-// CleanPooledClients runs one cleaner pass over the process-wide client pool
-// and returns the pool size after it. The pass may overlap the background
-// cleaner and dials; a client added after the pass took its snapshot stays
-// in the pool until a later pass.
-func CleanPooledClients() int {
-	pool := processPool()
-	pool.cleanOnce()
-	pool.RLock()
-	defer pool.RUnlock()
-	return len(pool.m)
+// OpenQUICConnections returns how many QUIC connections, of either side,
+// run in this process: each runs one quic-go loop until it closes.
+func OpenQUICConnections() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	return strings.Count(string(buf), "quic-go.(*Conn).run(")
 }

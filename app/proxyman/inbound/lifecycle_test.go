@@ -9,55 +9,81 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
+	"github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
-func TestUDPWorkerCloseAllowsAdmittedCleanupToFinish(t *testing.T) {
+// blockingPacketConn reads nothing until it is closed, inside a synctest
+// bubble.
+type blockingPacketConn struct {
+	stdnet.PacketConn
+	closed chan struct{}
+}
+
+func (c *blockingPacketConn) ReadFrom([]byte) (int, stdnet.Addr, error) {
+	<-c.closed
+	return 0, nil, io.ErrClosedPipe
+}
+
+func (c *blockingPacketConn) Close() error {
+	close(c.closed)
+	return nil
+}
+
+func (*blockingPacketConn) LocalAddr() stdnet.Addr {
+	return &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: 1}
+}
+
+// The cleanup of idle sessions and the shutdown of the listener ran on two
+// goroutines that shared its lock, and a shutdown that held it while an
+// admitted cleanup waited for it never returned. The dispatch loop now runs
+// both: Close returns once a cleanup that ended an idle session is done, with
+// the session closed.
+func TestUDPListenerCloseAfterCleanupOfIdleSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// A session as getConnection opens it: Close now closes the
-		// sessions it finds.
-		_, sessionWriter := pipe.New()
-		worker := &udpWorker{activeConn: map[connID]*udpConn{
-			{}: {lastActivityTime: time.Now().Unix(), done: done.New(), writer: sessionWriter},
-		}}
-		continueCleanup := make(chan struct{})
-		cleanupResult := make(chan error, 1)
-		worker.checker = &task.Periodic{
-			Interval: time.Hour,
-			Execute: func() error {
-				<-continueCleanup
-				// Detect the lock inversion without leaving a permanently blocked
-				// cleanup goroutine on the failing implementation.
-				if !worker.TryLock() {
-					return fmt.Errorf("shutdown holds the mutex required by cleanup")
-				}
-				worker.Unlock()
-				return worker.clean()
-			},
+		ctx, cancel := context.WithCancel(context.Background())
+		source := net.UDPDestination(net.LocalHostIP, 40000)
+		sessionReader, sessionWriter := pipe.New()
+		sessionCtx, sessionCancel := context.WithCancel(ctx)
+		session := &udpSessionConn{source: source, reader: sessionReader, writer: sessionWriter, ctx: sessionCtx, cancel: sessionCancel}
+		session.updateActivity()
+		l := &udpListener{
+			ctx:        ctx,
+			cancel:     cancel,
+			conn:       &blockingPacketConn{closed: make(chan struct{})},
+			cache:      make(chan *udp.Packet, 1),
+			activeConn: map[net.Destination]*udpSessionConn{source: session},
+			done:       make(chan struct{}),
 		}
-		go func() { cleanupResult <- worker.checker.Start() }()
+		go l.readLoop()
+		go l.dispatchLoop()
+
+		// The first cleanup that finds the session idle runs a period after it
+		// went idle.
+		time.Sleep(udpSessionIdleTimeout + udpSessionCleanupPeriod)
 		synctest.Wait()
+		l.mu.Lock()
+		sessions := len(l.activeConn)
+		l.mu.Unlock()
+		if sessions != 0 || sessionCtx.Err() == nil {
+			t.Fatalf("after the cleanup the listener holds %d sessions, the idle one canceled: %v", sessions, sessionCtx.Err() != nil)
+		}
+
 		closeResult := make(chan error, 1)
-		go func() { closeResult <- worker.Close() }()
+		go func() { closeResult <- l.Close() }()
 		synctest.Wait()
 		select {
-		case <-closeResult:
-			t.Fatal("shutdown returned before admitted cleanup finished")
+		case err := <-closeResult:
+			if err != nil {
+				t.Fatal(err)
+			}
 		default:
-		}
-		close(continueCleanup)
-		if err := <-cleanupResult; err != nil {
-			t.Error(err)
-		}
-		if err := <-closeResult; err != nil {
-			t.Fatal(err)
+			t.Fatal("Close did not return after the cleanup")
 		}
 	})
 }
@@ -122,8 +148,9 @@ func TestTCPWorkerContextRemainsUsableByAsyncChildAfterProcessReturns(t *testing
 		useContext: make(chan struct{}),
 		result:     make(chan escapedContextResult, 1),
 	}
-	worker := &tcpWorker{ctx: context.Background(), proxy: proxy, tag: "vless-in"}
-	worker.handleConnection(new(lifecycleConnection))
+	worker := testWorker(net.Network_TCP, net.LocalHostIP, proxy, nil)
+	worker.handler.Tag = "vless-in"
+	worker.handleConnection(context.Background(), new(lifecycleConnection))
 
 	close(proxy.useContext)
 	select {

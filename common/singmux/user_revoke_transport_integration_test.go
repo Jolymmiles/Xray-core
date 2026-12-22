@@ -55,7 +55,7 @@ const (
 
 type revokeTransportCell struct {
 	name    string
-	carrier string // "vless" or "trojan"
+	carrier string // "vless", "vmess" or "trojan"
 	network string // "ws", "httpupgrade", "grpc", "xhttp", or "raw"
 	mode    string // XHTTP mode
 	stalled bool   // the victim stops reading before rmu
@@ -63,14 +63,17 @@ type revokeTransportCell struct {
 	// reader resumes: XHTTP's httpServerConn.Close waits for the mutex its
 	// Write holds while HTTP/2 flow control blocks that Write.
 	knownStallLimit bool
-	mux             bool // the victim client carries UDP over Mux.Cool XUDP
+	mux             bool   // the victim client carries UDP over Mux.Cool XUDP
+	smux            string // the clients' sing-box multiplex protocol, "smux" or "h2mux"
 }
 
 // TestRemovedUserConnectionsTransportProcess removes a user while it holds
 // live TCP flows through an Xray client on each transport. Each flow must end
 // within revokeTransportEndWindow on both sides of the server, the other
 // user's flow keeps echoing, a new flow of the removed user never reaches the
-// destination, and adu lets the same running client in again. The
+// destination, and adu lets the same running client in again. The smux cells
+// run on the transports whose reads end only when the server ends the request
+// that carries them: the SMUX and H2MUX servers wait for their reader. The
 // stalled-reader cells remove the user while the server's downlink write to it
 // is blocked because the local reader stopped reading.
 func TestRemovedUserConnectionsTransportProcess(t *testing.T) {
@@ -90,6 +93,12 @@ func TestRemovedUserConnectionsTransportProcess(t *testing.T) {
 		{name: "xhttp-stream-up", carrier: "vless", network: "xhttp", mode: "stream-up"},
 		{name: "xhttp-stream-one", carrier: "vless", network: "xhttp", mode: "stream-one"},
 		{name: "trojan-websocket", carrier: "trojan", network: "ws"},
+		{name: "grpc-smux", carrier: "vless", network: "grpc", smux: "smux"},
+		{name: "grpc-h2mux", carrier: "vless", network: "grpc", smux: "h2mux"},
+		{name: "vmess-grpc-smux", carrier: "vmess", network: "grpc", smux: "smux"},
+		{name: "vmess-grpc-h2mux", carrier: "vmess", network: "grpc", smux: "h2mux"},
+		{name: "xhttp-stream-one-smux", carrier: "vless", network: "xhttp", mode: "stream-one", smux: "smux"},
+		{name: "xhttp-stream-one-h2mux", carrier: "vless", network: "xhttp", mode: "stream-one", smux: "h2mux"},
 		{name: "websocket-stalled-reader", carrier: "vless", network: "ws", stalled: true},
 		{name: "xhttp-stream-one-stalled-reader", carrier: "vless", network: "xhttp", mode: "stream-one", stalled: true, knownStallLimit: true},
 	}
@@ -464,23 +473,21 @@ func revokeTransportServerConfig(t *testing.T, cell revokeTransportCell, serverP
 func revokeTransportClientConfig(t *testing.T, cell revokeTransportCell, victim bool, serverPort, socksPort int, certificate string) []byte {
 	t.Helper()
 	var settings map[string]any
-	if cell.carrier == "vless" {
+	if cell.carrier != "trojan" {
 		id := revokeTransportBystanderUUID
 		if victim {
 			id = revokeTransportVictimUUID
 		}
-		settings = map[string]any{"vnext": []any{map[string]any{
-			"address": "127.0.0.1", "port": serverPort,
-			"users": []any{map[string]any{"id": id, "encryption": "none"}},
-		}}}
+		settings = map[string]any{"address": "127.0.0.1", "port": serverPort, "id": id}
+		if cell.carrier == "vless" {
+			settings["encryption"] = "none"
+		}
 	} else {
 		password := revokeTransportBystanderPassword
 		if victim {
 			password = revokeTransportVictimPassword
 		}
-		settings = map[string]any{"servers": []any{map[string]any{
-			"address": "127.0.0.1", "port": serverPort, "password": password,
-		}}}
+		settings = map[string]any{"address": "127.0.0.1", "port": serverPort, "password": password}
 	}
 	outbound := map[string]any{
 		"protocol":       cell.carrier,
@@ -488,7 +495,10 @@ func revokeTransportClientConfig(t *testing.T, cell revokeTransportCell, victim 
 		"streamSettings": revokeTransportStreamSettings(false, cell, certificate, ""),
 	}
 	if cell.mux {
-		outbound["mux"] = map[string]any{"enabled": true, "concurrency": 8, "xudpConcurrency": 8}
+		settings["multiplex"] = map[string]any{"maxInnerConns": 8, "xudpMaxInnerConns": 8}
+	}
+	if cell.smux != "" {
+		outbound["smux"] = map[string]any{"enabled": true, "protocol": cell.smux, "maxConnections": 1}
 	}
 	return revokeTransportJSON(t, map[string]any{
 		"log": map[string]any{"loglevel": "info"},
@@ -506,7 +516,7 @@ func revokeTransportAccount(carrier string, victim bool) map[string]any {
 	if victim {
 		email, id, password = revokeTransportVictimEmail, revokeTransportVictimUUID, revokeTransportVictimPassword
 	}
-	if carrier == "vless" {
+	if carrier != "trojan" {
 		return map[string]any{"id": id, "email": email}
 	}
 	return map[string]any{"password": password, "email": email}

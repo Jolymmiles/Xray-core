@@ -6,10 +6,10 @@ import (
 	"net"
 	"sync"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/stats"
 )
 
 // BufferToBytesWriter is a Writer that writes alloc.Buffer into underlying writer.
@@ -283,6 +283,12 @@ func (w *BufferedWriter) Flush() error {
 
 func (w *BufferedWriter) flushInternal() error {
 	if w.buffer.IsEmpty() {
+		// An allocated buffer that holds nothing goes back to the pool
+		// (docs/FORK.md).
+		if w.buffer != nil {
+			w.buffer.Release()
+			w.buffer = nil
+		}
 		return nil
 	}
 
@@ -310,6 +316,15 @@ func (w *BufferedWriter) SetBuffered(f bool) error {
 	return nil
 }
 
+// Discard returns what w holds to the pool without writing it, for a request
+// that ends before its first write (docs/FORK.md). w stays usable.
+func (w *BufferedWriter) Discard() {
+	w.Lock()
+	defer w.Unlock()
+	w.buffer.Release()
+	w.buffer = nil
+}
+
 // SetFlushNext will wait the next WriteMultiBuffer to flush and set buffered = false
 func (w *BufferedWriter) SetFlushNext() {
 	w.Lock()
@@ -334,6 +349,10 @@ func (w *BufferedWriter) Close() error {
 		return err
 	}
 	return common.Close(w.writer)
+}
+
+func (w *BufferedWriter) Interrupt() {
+	common.Interrupt(w.writer)
 }
 
 // SequentialWriter is a Writer that writes MultiBuffer sequentially into the underlying io.Writer.

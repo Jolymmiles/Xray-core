@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +18,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/tls"
 	"github.com/xtls/xray-core/transport/internet/tls/refreshtest"
 )
@@ -36,17 +36,14 @@ func h3ResolverConfig(congestion string) *ResolverProto {
 // has to be closed with it rather than left to the garbage collector.
 func TestDOHResolverH3ClosesTheSocketOfAFailedDial(t *testing.T) {
 	dialed := make(chan *trackedPacketConn, 1)
-	dialer := &finalmask.Dialer{
-		DialUDP: func(net.Destination) (net.Conn, error) {
+	dialer := &internet.MaskDialer{
+		DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
 			socket := &trackedPacketConn{blockingPacketConn: newBlockingPacketConn()}
 			dialed <- socket
-			return &net.PacketConnWrapper{
-				PacketConn: socket,
-				Dest:       &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 443},
-			}, nil
+			return socket, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 443}, nil
 		},
 	}
-	resolver, err := NewDOHResolver(h3ResolverConfig(""), dialer)
+	resolver, err := NewDOHResolver(context.Background(), h3ResolverConfig(""), dialer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,16 +70,16 @@ func TestDOHResolverH3ClosesTheSocketOfAFailedDial(t *testing.T) {
 // it. A DoH server does not, and the h3 dial panicked on it in a goroutine
 // nothing recovers, taking the process down on the first query.
 func TestNewDOHResolverRejectsBrutalCongestion(t *testing.T) {
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+	dialer := &internet.MaskDialer{DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
 		t.Error("a resolver with an unsupported congestion control dialed")
-		return nil, io.ErrClosedPipe
+		return nil, nil, io.ErrClosedPipe
 	}}
-	if resolver, err := NewDOHResolver(h3ResolverConfig("brutal"), dialer); err == nil {
+	if resolver, err := NewDOHResolver(context.Background(), h3ResolverConfig("brutal"), dialer); err == nil {
 		resolver.Close()
 		t.Fatal(`NewDOHResolver accepted "congestion": "brutal"`)
 	}
 	for _, congestion := range []string{"", "reno", "bbr", "force-brutal"} {
-		resolver, err := NewDOHResolver(h3ResolverConfig(congestion), dialer)
+		resolver, err := NewDOHResolver(context.Background(), h3ResolverConfig(congestion), dialer)
 		if err != nil {
 			t.Fatalf("NewDOHResolver refused %q: %v", congestion, err)
 		}
@@ -116,10 +113,10 @@ func TestDOHResolverTLSNamesTheServerOfItsURL(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	caPEM, _ := ca.ToPEM()
-	dialer := &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) {
+	dialer := &internet.MaskDialer{DialTCP: func(context.Context, net.Destination) (net.Conn, error) {
 		return stdnet.Dial("tcp", server.Listener.Addr().String())
 	}}
-	resolver, err := NewDOHResolver(&ResolverProto{
+	resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 		Type:   "https",
 		Addr:   "https://dns.example/dns-query",
 		Worker: 1,
@@ -185,14 +182,14 @@ func TestDOHResolverH3PinnedCAWithoutServerName(t *testing.T) {
 		}
 	})
 
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+	dialer := &internet.MaskDialer{DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
 		local, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return &net.PacketConnWrapper{PacketConn: local, Dest: socket.LocalAddr()}, nil
+		return local, socket.LocalAddr(), nil
 	}}
-	resolver, err := NewDOHResolver(&ResolverProto{
+	resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 		Type:       "https",
 		Addr:       "https://dns.example/dns-query",
 		Worker:     1,
@@ -220,6 +217,110 @@ func TestDOHResolverH3PinnedCAWithoutServerName(t *testing.T) {
 	}
 }
 
+// The resolver ends with its owner, the outbound, as with Close: over h3 the
+// socket of its idle connection stayed open, and a reader stayed blocked.
+func TestDOHResolverClosesWithItsOwner(t *testing.T) {
+	ca, caHash := cert.MustGenerate(nil, cert.Authority(true), cert.KeyUsage(x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign))
+	issued, _ := cert.MustGenerate(ca, cert.DNSNames("dns.example"))
+	certPEM, keyPEM := issued.ToPEM()
+	caPEM, _ := ca.ToPEM()
+	leaf, err := gotls.X509KeyPair(append(certPEM, caPEM...), keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http3.Server{
+		TLSConfig: &gotls.Config{Certificates: []gotls.Certificate{leaf}},
+		Handler:   http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("answer")) }),
+	}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Close()
+		listener.Close()
+		select {
+		case <-served:
+		case <-time.After(5 * time.Second):
+			t.Error("the h3 server did not stop")
+		}
+	})
+
+	owner, endOwner := context.WithCancel(context.Background())
+	defer endOwner()
+	dialed := make(chan *closeRecorder, 1)
+	resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
+		Type:       "https",
+		Addr:       "https://dns.example/dns-query",
+		Worker:     1,
+		TlsConfig:  &tls.Config{NextProtocol: []string{"h3"}, PinnedPeerCertSha256: [][]byte{caHash[:]}},
+		QuicConfig: &internet.QuicParams{DisableChromeParrot: true},
+	}, &internet.MaskDialer{
+		OwnerCtx: owner,
+		DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
+			local, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				return nil, nil, err
+			}
+			socket := &closeRecorder{PacketConn: local, closed: make(chan struct{})}
+			dialed <- socket
+			return socket, listener.LocalAddr(), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(resolver.Close)
+
+	read := make(chan error)
+	go func() {
+		for {
+			_, err := resolver.Read(make([]byte, 64))
+			read <- err
+			if err != nil {
+				return
+			}
+		}
+	}()
+	resolver.Send([]byte("query"))
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer")
+	}
+
+	endOwner()
+	select {
+	case <-(<-dialed).closed:
+	case <-time.After(5 * time.Second):
+		t.Error("the connection's socket stayed open after the owner ended")
+	}
+	select {
+	case err := <-read:
+		if err != io.ErrClosedPipe {
+			t.Errorf("Read after the owner ended = %v, want %v", err, io.ErrClosedPipe)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Read stayed blocked after the owner ended")
+	}
+}
+
+type closeRecorder struct {
+	stdnet.PacketConn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *closeRecorder) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.PacketConn.Close()
+}
+
 // A resolver refused for its congestion control builds no TLS config, and one
 // that dials again reuses the TLS config it was built with. That is a client's
 // config, so a certificate in it starts no refresh worker that would outlive
@@ -229,10 +330,10 @@ func TestDOHResolverBuildsItsTLSConfigOnce(t *testing.T) {
 		tlsConfig, baseline := refreshtest.Config(t, tls.Certificate_ENCIPHERMENT)
 		tlsConfig.NextProtocol = []string{"h3"}
 		for range 3 {
-			resolver, err := NewDOHResolver(&ResolverProto{
+			resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 				Type: "https", Addr: "https://dns.example/dns-query", Worker: 1,
 				TlsConfig: tlsConfig, QuicConfig: &internet.QuicParams{Congestion: "brutal"},
-			}, &finalmask.Dialer{})
+			}, &internet.MaskDialer{})
 			if err == nil {
 				resolver.Close()
 				t.Fatal(`NewDOHResolver accepted "congestion": "brutal"`)
@@ -244,12 +345,12 @@ func TestDOHResolverBuildsItsTLSConfigOnce(t *testing.T) {
 	})
 	t.Run("redialed", func(t *testing.T) {
 		tlsConfig, baseline := refreshtest.Config(t, tls.Certificate_ENCIPHERMENT)
-		dialer := &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) {
+		dialer := &internet.MaskDialer{DialTCP: func(context.Context, net.Destination) (net.Conn, error) {
 			local, peer := stdnet.Pipe()
 			peer.Close()
 			return tcpAddressed{local}, nil
 		}}
-		resolver, err := NewDOHResolver(&ResolverProto{
+		resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 			Type: "https", Addr: "https://dns.example/dns-query", Worker: 1, TlsConfig: tlsConfig,
 		}, dialer)
 		if err != nil {
@@ -272,9 +373,9 @@ func TestDOHResolverBuildsItsTLSConfigOnce(t *testing.T) {
 	})
 	t.Run("closed", func(t *testing.T) {
 		tlsConfig, baseline := refreshtest.Config(t, tls.Certificate_ENCIPHERMENT)
-		resolver, err := NewDOHResolver(&ResolverProto{
+		resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 			Type: "https", Addr: "https://dns.example/dns-query", Worker: 1, TlsConfig: tlsConfig,
-		}, &finalmask.Dialer{})
+		}, &internet.MaskDialer{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -330,10 +431,10 @@ func TestDOHResolverRefusesRedirects(t *testing.T) {
 			server.TLS = &gotls.Config{Certificates: []gotls.Certificate{leaf}}
 			server.StartTLS()
 			t.Cleanup(server.Close)
-			dialer := &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) {
+			dialer := &internet.MaskDialer{DialTCP: func(context.Context, net.Destination) (net.Conn, error) {
 				return stdnet.Dial("tcp", server.Listener.Addr().String())
 			}}
-			resolver, err := NewDOHResolver(&ResolverProto{
+			resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 				Type: "https", Addr: "https://dns.example/dns-query", Worker: 1,
 				TlsConfig: &tls.Config{PinnedPeerCertSha256: [][]byte{caHash[:]}},
 			}, dialer)
@@ -366,14 +467,14 @@ func TestDOHResolverRefusesRedirects(t *testing.T) {
 					t.Error("the h3 server did not stop")
 				}
 			})
-			dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+			dialer := &internet.MaskDialer{DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
 				local, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
-				return &net.PacketConnWrapper{PacketConn: local, Dest: socket.LocalAddr()}, nil
+				return local, socket.LocalAddr(), nil
 			}}
-			resolver, err := NewDOHResolver(&ResolverProto{
+			resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
 				Type: "https", Addr: "https://dns.example/dns-query", Worker: 1,
 				TlsConfig:  &tls.Config{NextProtocol: []string{"h3"}, PinnedPeerCertSha256: [][]byte{caHash[:]}},
 				QuicConfig: &internet.QuicParams{DisableChromeParrot: true},

@@ -10,18 +10,17 @@ import (
 	"testing"
 	"time"
 
+	xhttp2 "github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // While a TLS handshake hangs, for example because a censor drops the flow
-// after the ClientHello, the HTTP/2 client must wait on its one pending dial.
-// Go 1.27 made x/net's http2.Transport wrap net/http, which before x/net
-// v0.60.0 dialed once per waiting request; that defeats xmux.maxConnections
-// and produces the connection burst censors block on. Builds use
-// -tags http2legacy, which keeps x/net's own connection pool
-// (XTLS/Xray-core#6797).
+// after the ClientHello, the HTTP/2 client must wait on its one pending dial:
+// a dial per waiting request defeats xmux.maxConnections and produces the
+// connection burst censors block on (XTLS/Xray-core#6797). The client's ALPN
+// negotiation dials once for every request waiting on it.
 func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -59,15 +58,16 @@ func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 	})
 
 	streamSettings := &internet.MemoryStreamConfig{
-		ProtocolName:     protocolName,
+		ProtocolName:     "splithttp",
 		ProtocolSettings: &Config{},
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{ServerName: "localhost", Fingerprint: "chrome"},
 	}
 	port := listener.Addr().(*stdnet.TCPAddr).Port
-	client := createHTTPClient(net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings).(*DefaultDialerClient)
-	if client.httpVersion != "2" {
-		t.Fatalf("XHTTP client chose HTTP/%s, want HTTP/2", client.httpVersion)
+	client := createHTTPClient(context.Background(), net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings, nil).(*DefaultDialerClient)
+	// Several ALPN protocols: the client takes the one the server picks, h2.
+	if _, ok := client.client.Transport.(*xhttp2.ALPNTransport); !ok {
+		t.Fatalf("XHTTP client transport is %T, want ALPN negotiation", client.client.Transport)
 	}
 
 	const requests = 16
@@ -89,6 +89,6 @@ func TestHTTP2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
 	waiting.Wait()
 
 	if dials := accepted.Load(); dials != 1 {
-		t.Fatalf("%d requests waiting on a hung TLS handshake opened %d TCP connections, want 1; build with -tags http2legacy (XTLS/Xray-core#6797)", requests, dials)
+		t.Fatalf("%d requests waiting on a hung TLS handshake opened %d TCP connections, want 1 (XTLS/Xray-core#6797: common/http2, like x/net since v0.60.0, shares one dial)", requests, dials)
 	}
 }

@@ -86,7 +86,7 @@ func TestUDPConnDropsRepliesTooLongForIP(t *testing.T) {
 		t.Run(family.name, func(t *testing.T) {
 			sent := [][]byte{[]byte("ping"), bytes.Repeat([]byte{2}, family.longest+1), []byte("pong")}
 			handler := replyHandler{replies: sent, written: make(chan error, 1)}
-			dev, _, err := CreateNetTUN([]netip.Addr{
+			dev, _, err := CreateNetTUN(t.Context(), []netip.Addr{
 				netip.MustParseAddr("10.66.0.1"),
 				netip.MustParseAddr("fd00::1"),
 			}, nil, 1420, handler)

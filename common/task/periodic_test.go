@@ -21,17 +21,17 @@ func TestPeriodicTaskStop(t *testing.T) {
 	common.Must(task.Start())
 	time.Sleep(time.Second * 5)
 	common.Must(task.Close())
-	if got := value.Load(); got != 3 {
-		t.Fatal("expected 3, but got ", got)
+	if got := value.Load(); got != 2 {
+		t.Fatal("expected 2, but got ", got)
 	}
 	time.Sleep(time.Second * 4)
-	if got := value.Load(); got != 3 {
-		t.Fatal("expected 3, but got ", got)
+	if got := value.Load(); got != 2 {
+		t.Fatal("expected 2, but got ", got)
 	}
 	common.Must(task.Start())
 	time.Sleep(time.Second * 3)
-	if got := value.Load(); got != 5 {
-		t.Fatal("Expected 5, but ", got)
+	if got := value.Load(); got != 3 {
+		t.Fatal("Expected 3, but ", got)
 	}
 	common.Must(task.Close())
 }

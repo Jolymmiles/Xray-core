@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -53,7 +53,7 @@ func hardeningConfig() *Config {
 
 func hardeningTestDomain(t *testing.T) *Domain {
 	t.Helper()
-	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeTXT}, 0)
+	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeTXT}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,13 +167,22 @@ func TestServerKeepsFragmentsOfDifferentPacketsApart(t *testing.T) {
 // DNS over TCP prefixes every message with its length as a big-endian uint16
 // (RFC 1035 section 4.2.2).
 func TestTCPResolverFramesMessagesWithLength(t *testing.T) {
-	client, server := stdnet.Pipe()
-	defer server.Close()
-	resolver := &TCPResolver{conn: client, closeCh: make(chan struct{})}
-	defer client.Close()
+	dialer := newPipeDialer()
+	resolver, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(resolver.Close)
 
 	message := []byte("dns message")
-	go resolver.Send(message)
+	resolver.Send(message)
+	var server stdnet.Conn
+	select {
+	case server = <-dialer.peers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resolver did not dial for its first message")
+	}
+	defer server.Close()
 
 	_ = server.SetReadDeadline(time.Now().Add(5 * time.Second))
 	frame := make([]byte, 2+len(message))
@@ -386,20 +395,15 @@ func TestClientCloseReleasesStalledWrite(t *testing.T) {
 // XDNS reaches the network only through its resolvers. FinalMask must not open
 // a base socket for it that nothing owns.
 func TestFinalMaskDialOwnsEveryXDNSSocket(t *testing.T) {
-	var mu sync.Mutex
-	var dialed []*trackedPacketConn
-	dialUDP := func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
-		conn := &trackedPacketConn{blockingPacketConn: newBlockingPacketConn()}
-		mu.Lock()
-		dialed = append(dialed, conn)
-		mu.Unlock()
-		return conn, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
-	}
+	// FinalMask opens its sockets, base or for a mask, with the system dialer.
+	system := new(trackingSystemDialer)
+	internet.UseAlternativeSystemDialer(system)
+	t.Cleanup(func() { internet.UseAlternativeSystemDialer(nil) })
 	config := &Config{
 		Domains:   []*DomainProto{{Name: hardeningDomain, LenLimit: 255, LabelLimit: 63}},
 		Resolvers: []*ResolverProto{{Type: "udp", Addr: "192.0.2.53:53"}},
 	}
-	mask := finalmask.NewFinalMask(nil, []finalmask.UDPMask{config}, nil, nil, dialUDP, nil)
+	mask := internet.NewFinalMask(nil, []internet.UDPMask{config}, nil)
 	conn, err := mask.DialUDP(context.Background(), net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 443))
 	if err != nil {
 		t.Fatal(err)
@@ -407,14 +411,35 @@ func TestFinalMaskDialOwnsEveryXDNSSocket(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	dialed := system.dialed
 	for i, socket := range dialed {
 		if !socket.isClosed() {
 			t.Fatalf("socket %d of %d dialed for XDNS was left open after Close", i+1, len(dialed))
 		}
 	}
 }
+
+// trackingSystemDialer opens a trackedPacketConn for every UDP dial and
+// keeps it.
+type trackingSystemDialer struct {
+	mu     sync.Mutex
+	dialed []*trackedPacketConn
+}
+
+func (d *trackingSystemDialer) Dial(_ context.Context, _ net.Address, dest net.Destination, _ *internet.SocketConfig) (net.Conn, error) {
+	if dest.Network != net.Network_UDP {
+		return nil, io.ErrClosedPipe
+	}
+	conn := &trackedPacketConn{blockingPacketConn: newBlockingPacketConn()}
+	d.mu.Lock()
+	d.dialed = append(d.dialed, conn)
+	d.mu.Unlock()
+	return &net.PacketConnWrapper{PacketConn: conn, Dest: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}}, nil
+}
+
+func (*trackingSystemDialer) DestIpAddress() net.IP { return nil }
 
 type trackedPacketConn struct {
 	*blockingPacketConn
@@ -441,8 +466,8 @@ func newPipeDialer() *pipeDialer {
 	return &pipeDialer{peers: make(chan stdnet.Conn, 8), write: make(chan struct{}, 8)}
 }
 
-func (d *pipeDialer) dialer() *finalmask.Dialer {
-	return &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) {
+func (d *pipeDialer) dialer() *internet.MaskDialer {
+	return &internet.MaskDialer{DialTCP: func(context.Context, net.Destination) (net.Conn, error) {
 		d.mu.Lock()
 		d.dials++
 		port := 5300 + d.dials
@@ -476,21 +501,26 @@ func (c *resolverPipeConn) Write(p []byte) (int, error) {
 }
 
 // A DNS server that stops reading must not keep Close from tearing the
-// resolver down: Close has to interrupt the stalled write.
+// resolver down: Close has to interrupt a worker's stalled write.
 func TestTCPResolverCloseInterruptsStalledSend(t *testing.T) {
 	dialer := newPipeDialer()
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53"}, dialer.dialer())
+	resolver, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := <-dialer.peers
-	t.Cleanup(func() { _ = peer.Close() })
 
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
 		resolver.Send([]byte("query"))
 	}()
+	var peer stdnet.Conn
+	select {
+	case peer = <-dialer.peers:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resolver never dialed")
+	}
+	t.Cleanup(func() { _ = peer.Close() })
 	select {
 	case <-dialer.write:
 	case <-time.After(5 * time.Second):
@@ -505,28 +535,40 @@ func TestTCPResolverCloseInterruptsStalledSend(t *testing.T) {
 	select {
 	case <-closed:
 	case <-time.After(5 * time.Second):
-		t.Fatal("Close blocked behind a Send stalled on an unread TCP conn")
+		t.Fatal("Close blocked behind a write stalled on an unread TCP conn")
 	}
 	<-sent
 }
 
-// Addr runs on the client's receive loop while Send may redial after the
+// Addr runs on the client's receive loop while a worker redials after its
 // previous conn failed; the address published by a redial must be read
 // without a data race.
 func TestTCPResolverRedialPublishesAddressSafely(t *testing.T) {
 	dialer := newPipeDialer()
-	resolver, err := NewTCPResolver(&ResolverProto{Type: "tcp", Addr: "192.0.2.53:53"}, dialer.dialer())
+	resolver, err := NewTCPResolver(context.Background(), &ResolverProto{Type: "tcp", Addr: "192.0.2.53:53", Worker: 1}, dialer.dialer())
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = (<-dialer.peers).Close()
 
-	var drains sync.WaitGroup
+	// Each peer takes one query and hangs up, so that the worker's read
+	// fails and its next query dials again.
+	received := make(chan struct{}, 8)
+	var peers sync.WaitGroup
 	draining := make(chan struct{})
 	go func() {
 		defer close(draining)
 		for peer := range dialer.peers {
-			drains.Go(func() { _, _ = io.Copy(io.Discard, peer) })
+			peers.Go(func() {
+				defer peer.Close()
+				var length [2]byte
+				if _, err := io.ReadFull(peer, length[:]); err != nil {
+					return
+				}
+				if _, err := io.CopyN(io.Discard, peer, int64(int(length[0])<<8|int(length[1]))); err != nil {
+					return
+				}
+				received <- struct{}{}
+			})
 		}
 	}()
 	stop := make(chan struct{})
@@ -543,7 +585,7 @@ func TestTCPResolverRedialPublishesAddressSafely(t *testing.T) {
 			}
 		}
 	}()
-	// Closing the resolver closes the client ends, which ends every drain;
+	// Closing the resolver closes the client ends, which ends every peer;
 	// no dial can follow, so the peers channel can be closed.
 	t.Cleanup(func() {
 		stopReading()
@@ -551,15 +593,18 @@ func TestTCPResolverRedialPublishesAddressSafely(t *testing.T) {
 		resolver.Close()
 		close(dialer.peers)
 		<-draining
-		drains.Wait()
+		peers.Wait()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for dialer.dialCount() < 2 {
-		if time.Now().After(deadline) {
-			t.Fatal("resolver did not redial after its conn failed")
-		}
+	// The worker publishes a conn's address before it writes the query on
+	// it, so the second query's arrival follows the redial's address.
+	for range 2 {
 		resolver.Send([]byte("query"))
+		select {
+		case <-received:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the resolver did not deliver a query on a fresh conn")
+		}
 	}
 	stopReading()
 	<-reading
@@ -587,10 +632,10 @@ func (c *stallingPacketConn) WriteTo([]byte, net.Addr) (int, error) {
 func TestUDPResolverCloseInterruptsStalledSend(t *testing.T) {
 	conn := &stallingPacketConn{blockingPacketConn: newBlockingPacketConn(), writing: make(chan struct{}, 1)}
 	t.Cleanup(func() { _ = conn.Close() })
-	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
-		return &net.PacketConnWrapper{PacketConn: conn, Dest: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}}, nil
+	dialer := &internet.MaskDialer{DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
+		return conn, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
 	}}
-	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: "192.0.2.53:53"}, dialer)
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: "192.0.2.53:53"}, dialer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,13 +664,111 @@ func TestUDPResolverCloseInterruptsStalledSend(t *testing.T) {
 	<-sent
 }
 
+// A redial runs under the resolver's lock and ends with the resolver's
+// context, so Close has to end that context before it takes the lock.
+func TestUDPResolverCloseEndsAStalledRedial(t *testing.T) {
+	broken := newBlockingPacketConn()
+	_ = broken.Close()
+	var dials atomic.Int32
+	redialing, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
+		if dials.Add(1) == 1 {
+			return broken, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
+		}
+		close(redialing)
+		select {
+		case <-ctx.Done():
+		case <-release:
+		}
+		return nil, nil, io.ErrClosedPipe
+	}}
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: "192.0.2.53:53"}, dialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		// Send dials again once the receiver has dropped the broken socket.
+		for dials.Load() < 2 {
+			resolver.Send([]byte("query"))
+		}
+	}()
+	select {
+	case <-redialing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send never dialed again")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		resolver.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited for a dial that only Close can end")
+	}
+	<-sent
+}
+
+// lingeringPacketConn is a socket whose pending read returns only once the
+// test lets it go, some time after the socket was closed.
+type lingeringPacketConn struct {
+	*blockingPacketConn
+	release chan struct{}
+}
+
+func (c *lingeringPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.release
+	return 0, nil, io.EOF
+}
+
+// Close returns once the resolver has stopped, whoever called it first: the
+// end of the resolver's owner closes it too.
+func TestUDPResolverSecondCloseWaitsForTheFirst(t *testing.T) {
+	conn := &lingeringPacketConn{blockingPacketConn: newBlockingPacketConn(), release: make(chan struct{})}
+	dialer := &internet.MaskDialer{DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
+		return conn, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
+	}}
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: "192.0.2.53:53"}, dialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go resolver.Close()
+	<-conn.closed
+
+	second := make(chan struct{})
+	go func() {
+		defer close(second)
+		resolver.Close()
+	}()
+	select {
+	case <-second:
+		t.Error("the second Close returned while the resolver was still reading its socket")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(conn.release)
+	select {
+	case <-second:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second Close did not return")
+	}
+	if _, err := resolver.Read(make([]byte, 1)); err != io.ErrClosedPipe {
+		t.Fatalf("Read after Close = %v, want %v", err, io.ErrClosedPipe)
+	}
+}
+
 // cnameTestDomain answers with CNAME records. Their payload is the only one
 // that can decode to far more bytes than the response occupies on the wire:
 // DNS name compression folds the suffix shared by every fragment name into a
 // two-byte pointer.
 func cnameTestDomain(t *testing.T) *Domain {
 	t.Helper()
-	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeCNAME}, 0)
+	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeCNAME}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -686,7 +829,7 @@ func TestClientDropsCNAMEPayloadLargerThanDecodeBuffer(t *testing.T) {
 // report a length beyond it: a payload of exactly len(buffer) fits, one more
 // byte is rejected.
 func TestRespDecodeRejectsPayloadThatDoesNotFit(t *testing.T) {
-	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeCNAME, TypeTXT}, 0)
+	domain, err := NewDomain(hardeningDomain, 255, 63, []uint16{TypeCNAME, TypeTXT}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +886,7 @@ func TestNewDomainNormalisesName(t *testing.T) {
 		{"bücher.example.", "xn--bcher-kva.example."},
 		{"xn--bcher-kva.example.", "xn--bcher-kva.example."},
 	} {
-		domain, err := NewDomain(tc.configured, 255, 63, []uint16{TypeTXT}, 0)
+		domain, err := NewDomain(tc.configured, 255, 63, []uint16{TypeTXT}, 0, "")
 		if err != nil {
 			t.Errorf("NewDomain(%q): %v", tc.configured, err)
 			continue
@@ -785,7 +928,7 @@ func TestNewDomainRejectsNamesThatCannotBePacked(t *testing.T) {
 		strings.Repeat("a", 64) + ".example",
 		strings.Repeat("a.", 127) + "example",
 	} {
-		domain, err := NewDomain(configured, 255, 63, []uint16{TypeTXT}, 0)
+		domain, err := NewDomain(configured, 255, 63, []uint16{TypeTXT}, 0, "")
 		if err == nil {
 			t.Errorf("NewDomain(%q) = %q, want an error", configured, domain.name.String())
 			continue
@@ -810,7 +953,7 @@ func TestNewDomainLimitErrorsNameTheDomain(t *testing.T) {
 		{"t.example", 5, "lenLimit 5"},
 		{"t.example", 20, "fewer than 17"},
 	} {
-		_, err := NewDomain(tc.configured, tc.lenLimit, 63, []uint16{TypeTXT}, 0)
+		_, err := NewDomain(tc.configured, tc.lenLimit, 63, []uint16{TypeTXT}, 0, "")
 		if err == nil {
 			t.Errorf("NewDomain(%q) with lenLimit %d succeeded, want an error", tc.configured, tc.lenLimit)
 			continue
@@ -885,5 +1028,39 @@ func TestServerMarksEDNSErrorRepliesAsResponses(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The client ends with its owner, as its resolvers do: a removed outbound must
+// not leave a reader waiting for them.
+func TestClientClosesWithItsOwner(t *testing.T) {
+	owner, end := context.WithCancel(context.Background())
+	defer end()
+	config := hardeningConfig()
+	config.Resolvers = []*ResolverProto{{Type: "udp", Addr: "192.0.2.53:53"}}
+	client, err := NewClient(context.Background(), config, &internet.MaskDialer{
+		OwnerCtx: owner,
+		DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
+			conn, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
+			return conn, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	read := make(chan error, 1)
+	go func() {
+		_, _, err := client.ReadFrom(make([]byte, 64))
+		read <- err
+	}()
+	end()
+	select {
+	case err := <-read:
+		if err != io.ErrClosedPipe {
+			t.Fatalf("ReadFrom = %v, want %v", err, io.ErrClosedPipe)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadFrom outlives the client's owner")
 	}
 }

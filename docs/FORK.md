@@ -23,9 +23,9 @@ guard it.
   `reality-opts.support-x25519mlkem768: true` keeps it (not run); Xray
   `ios`, `qq` and the older `hello*` forms, `helloedge_85` and
   `helloedge_106` among them. Xray `chrome`, `firefox`, `safari`, `edge`,
-  their current `hello*` forms, `randomized` and `randomizednoalpn` pass. Xray `random` depends on the fingerprint drawn at
-  process start and passes on some starts only. `android` and `360` have no TLS 1.3
-  and work in neither mode. Field 100 (`require_mlkem`) of the REALITY
+  their current `hello*` forms, `random`, `randomized` and `randomizednoalpn`
+  pass; since b1dfdf25 `random` draws only from fingerprints with the hybrid
+  group. `android` and `360` have no TLS 1.3 and work in neither mode. Field 100 (`require_mlkem`) of the REALITY
   `Config` message is fork-owned and outside upstream's blocks (1-13 server,
   21-27 client, 31); if upstream claims it or ships the option under another
   number or type, migrate persisted protobuf configs and API clients rather
@@ -53,8 +53,8 @@ guard it.
   fingerprint's ALPS for a protocol the hello no longer offers, and the
   extension with it when none is left: Chromium adds ALPS for the protocols
   it puts in ALPN, so a WebSocket or HTTPUpgrade hello that offers http/1.1
-  alone carries no ALPS, where upstream keeps ALPS for h2 next to it
-  (`TestHelloOffersALPSOnlyForItsALPN`). The `randomized` and
+  alone carries no ALPS (`TestHelloOffersALPSOnlyForItsALPN`); upstream
+  trims ALPS for that hello as well since 167a1b1a. The `randomized` and
   `randomizednoalpn` presets always offer X25519MLKEM768 with its key share
   and send key shares for X25519MLKEM768 and X25519 only; upstream draws the
   hybrid group and its key share independently, so a process could start
@@ -89,6 +89,16 @@ guard it.
   `transport/internet/reality/uclient_test.go`,
   `transport/internet/reality/randomized_test.go` and
   `transport/internet/grpc/dial_test.go`.
+  Since 881d5abd a standalone full `Close` on an Xray uTLS client,
+  including REALITY, closes the underlying socket without sending
+  `close_notify`. This does not guarantee a TCP FIN. An earlier
+  `CloseWrite` still sends the alert, for example when VLESS finishes
+  uploading outside direct copy and keeps the response side open.
+  The handshake has a 30 s upper bound. Dynamic record sizing is off
+  on these clients and on the REALITY server, so even the first record
+  can carry a full payload. Upstream's
+  `ChromeClient`, which the DoH and ECH-config resolvers, geodata downloads
+  and `xray tls ping` use, is built on `ClientHandshake` here.
 - uTLS comes from the fork `github.com/Jolymmiles/utls`, branch
   `fix/keep-secondary-key-shares-a13c59f` at `f03e50a18427` (a `replace` in
   `go.mod`; the module path stays `github.com/refraction-networking/utls`):
@@ -265,6 +275,14 @@ guard it.
   it closes. Covered by `proxy/vision_buffers_test.go`,
   `proxy/vision_carrier_test.go` and `TestVisionReaderSwitchTakesBufferedTLSInput`
   (`proxy/vision_reader_test.go`).
+- The VLESS client checks Vision's outer TLS version before it sends anything,
+  as upstream does since e17392a9, but only for a carrier that Vision copies
+  directly (`VisionCarrier.HandshakeTLS` and `InvalidTLSVersion`,
+  `proxy/vision_carrier.go`), as the server does. With VLESS encryption the
+  encrypted layer carries Vision, and the outer TLS may be 1.2; upstream's
+  check looks at the outer connection and refuses that, after the encryption
+  handshake is on the wire. Without encryption TLS 1.2 stays refused. Covered
+  by `TestVisionOverOuterTLS12` (`proxy/vless/encryption`).
 - The REALITY client's spider, which browses the site over the connection
   when the server shows a real certificate (the server forwarded the hello to
   its target, or a middlebox redirected or intercepted it), works over TCP as
@@ -282,25 +300,64 @@ guard it.
   a redirect to another host no longer starts a second HTTP/2 session on it,
   which the site rejected. Covered by
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
-- Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and
-  `-tags http2legacy`, which keeps x/net's own `http2.Transport` and
-  `http2.Server` (the XHTTP client, H2MUX and DoH among them; MASQUE uses only
-  x/net's framer). Without the tag, Go 1.27's x/net wraps net/http. Before
-  x/net v0.60.0 the wrapped client dialed once per waiting request while a
-  TLS handshake hung, defeating XHTTP `xmux.maxConnections`
-  (XTLS/Xray-core#6797); v0.60.0 coalesces those dials again. Dropping the tag
-  still changes what a TLS terminator such as a CDN sees: the XHTTP client's
-  first SETTINGS frame advertises `MAX_FRAME_SIZE` 1048576 instead of 16384.
-  It also changes redial pacing when a fresh connection dies right after its
-  handshake. Both modes then open about one connection per waiting request,
-  the first ones back to back; with the tag HTTP/2's retry loop delays the
-  rest by 1 to 32 seconds, while without it requests that miss net/http's
-  pool redial with no delay and no retry limit. Covered by
+- Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and, as
+  upstream's do, no `http2legacy` tag: x/net's `http2.Transport` and
+  `http2.Server` wrap net/http (H2MUX and DoH among them; MASQUE uses only
+  x/net's framer). The XHTTP client uses neither since 58d5fcd6: it runs on
+  `common/http2`, upstream's copy of x/net's own HTTP/2 client (below).
+  From b98f8a0a until this sync the fork built with the tag, which keeps
+  x/net's own HTTP/2 stack: Go 1.27's wrapped
+  client dialed once per waiting request while a TLS handshake hung, which
+  defeated XHTTP `xmux.maxConnections` and made the connection burst a
+  censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
+  again, and `go.mod` requires v0.65.0. XHTTP no longer depends on that
+  floor; it holds for the x/net HTTP/2 clients that remain and dial through
+  its pool, which wrap net/http: DoH, geodata downloads, REALITY's spider
+  and ECH config fetches. H2MUX and the HTTP proxy client pass x/net a
+  connection they dialed (`NewClientConn`), so the pool never dials for
+  them. No behavioral test covers a dial burst behind a hung handshake on
+  the pooled clients; `TestXNetCoalescesHTTP2Dials` checks the
+  floor. What changes without the tag:
+  - The first SETTINGS frame of every HTTP/2 client that leaves the frame
+    size at its default advertises `MAX_FRAME_SIZE` 1048576 instead of
+    16384: H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH config
+    fetches and REALITY's HTTP/2 client; the XHTTP client on `common/http2`
+    advertises the same. The HTTP/2 peer sees it,
+    a TLS terminator such as a CDN for XHTTP, even under a uTLS handshake;
+    an observer outside the encryption does not. It is what upstream's
+    builds send.
+  - A net/http pool miss can redial immediately. XHTTP uses the retry
+    loop in `common/http2/transport_common.go`. Dial errors and
+    `errClientConnNotEstablished` are terminal. An unusable connection,
+    a GOAWAY excluding the request or REFUSED_STREAM can allow a retry.
+    An empty body or a body with `GetBody` can be replayed. A streaming
+    body without `GetBody` can be reused only on the unusable-connection
+    path before it is read. The first eligible retry is immediate.
+    Further eligible retries wait 1, 2, 4, 8, 16 and 32 seconds unless
+    the request context is canceled.
+  - H2MUX and DoH run on net/http's HTTP/2 server and client. The XHTTP
+    server always ran on net/http and does not change: it advertises
+    `MAX_FRAME_SIZE` 1048576, or 16384 with the h2Flow governor
+    (`xhttpSettings.extra.h2Flow`). The H2MUX server advertises
+    `smux.h2muxMaxReadFrameSize`, 1048576 when unset, with the tag or
+    without it. A server's frame size sizes the per-stream upload buffers
+    of Go clients, which an iOS network extension's memory limit can hit.
+  Before the change, the H2MUX (24/24), SMUX (24/24), VLESS (36/36) and XHTTP
+  Mux.Cool (6/6) process matrices, the SMUX 50-cycle stress (300/300) and the
+  unit and race tests of DoH, SMUX/H2MUX, XHTTP and MASQUE ran without the
+  tag. To return to x/net's own stack, for example if a later x/net brings
+  the dial burst back or the fingerprint matters, pass the tag
+  to every build and test: the release `go build` lines, `GOFLAGS` in the
+  CI, pre-release and test jobs, the Dockerfiles, and every command that
+  names its own `-tags` (CI vet, `testing/gates.sh`,
+  `testing/release/structural_presence.sh`, AGENTS.md and TESTING.md),
+  since an explicit `-tags` replaces the tags in `GOFLAGS`; and turn
+  `TestShippedBuildsUseOneHTTP2Stack` around to require the tag.
+  The tag does not reach the XHTTP client. Covered by
   `transport/internet/splithttp/http2_dial_test.go` (one dial while a
-  handshake hangs), `transport/internet/splithttp/http2_preface_test.go` (the
-  client's SETTINGS with and without the tag) and
-  `testing/release/build_contract_test.go` (release builds pass the tag). No
-  test pins the redial pacing.
+  handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
+  (the XHTTP client's SETTINGS) and `testing/release/build_contract_test.go` (Go
+  1.27.5, x/net v0.60.0 or later, no build passes the tag).
   Go's TLS defaults are kept as they are. Since 1.27.5 they rank P-384 and
   P-521 above X25519 and P-256, and `tlsdemote256ecc=0` would restore the old
   order. A client with a browser fingerprint sees no difference, because the
@@ -317,8 +374,9 @@ guard it.
   `TestDefaultServerTakesTheKeyShareOfAFingerprint`
   (`transport/internet/tls/server_group_test.go`).
 - Two modules stay behind their latest version. `lukechampine.com/blake3` is
-  held at v1.4.1: v1.5 buffers 16 KiB in every `Hasher`, which grows from about
-  3 KiB to 18 KiB, and `New` and `DeriveKey` do not pool it. Deriving a key for
+  held at v1.4.1 (upstream moved to v1.5.3): v1.5 buffers 16 KiB in every
+  `Hasher`, which grows from about 3 KiB to 18 KiB, and `New` and `DeriveKey`
+  do not pool it. Deriving a key for
   Shadowsocks 2022 (on UDP before the packet is authenticated), VLESS
   encryption or an XUDP Global ID then allocates 5 to 6 times the bytes and
   takes two to three times as long; the longer inputs v1.5 speeds up are not
@@ -327,19 +385,71 @@ guard it.
   v1.2.0: v1.3 rounds the search time down to whole seconds, so the realm
   mask's UPnP discovery fails at once with `portMapping.timeout` 1 and asks
   routers to answer within 1 s instead of 2 otherwise. No test covers it.
+- Releases publish Linux amd64 and arm64 only (e4280d48): the `build` job
+  of `.github/workflows/release.yml` is the fork's, with a `[linux]` ×
+  `[amd64, arm64]` matrix, and the fork takes none of upstream's release
+  matrix (its `build-release-only` job for Windows, the BSDs and 32-bit or
+  MIPS Linux, the Windows and macOS `GOAMD64`/`GOARM64` case, the Wintun
+  assets). Every action of `release.yml` and `pre-release-validation.yml`
+  is pinned by a full commit SHA, and `build` uploads its files with the
+  fork's pinned `actions/upload-artifact` step. A sync that touches
+  `release.yml` keeps the fork's file. Covered by
+  `TestReleaseWorkflowBuildsLinuxOnly` and
+  `TestReleaseWorkflowActionsArePinnedBySHA`
+  (`testing/release/release_workflow_test.go`).
 - The XHTTP client bounds its TLS and REALITY handshake to 10 s
   (`handshakeTimeout` in `transport/internet/splithttp/dialer.go`), over
   HTTP/1.1 and HTTP/2; HTTP/3 keeps quic-go's own timeouts. Upstream closed
-  XTLS/Xray-core#7379 unmerged, and its dialer passes the dial's context,
-  which has no deadline, so a handshake blackholed after ClientHello held
-  every request queued behind that dial for good. The crypto/tls branch
+  XTLS/Xray-core#7379 unmerged, so until 58d5fcd6 a handshake blackholed
+  after ClientHello held every request queued behind that dial for good;
+  58d5fcd6 bounds the handshake to 10 s too, and the fork keeps its dial,
+  which closes the socket on any failure and names the bound. The crypto/tls branch
   (`fingerprint: "unsafe"`) now runs its handshake in the dial as the uTLS
   and REALITY branches do, instead of on the first write. A timeout reaches
   the log as `XHTTP: TLS handshake did not finish in 10s`. Keep the bound
   when an upstream sync rewrites `dialContext`. Covered by
   `Test_DialBlackholedHandshake` (one case per branch).
-- XHTTP inbounds accept Mux.Cool TCP sessions; upstream (XTLS/Xray-core#4128)
-  limits them to pure XUDP. In packet-up and stream-up the server can poke an
+- The XHTTP client runs on upstream's `common/http2` (58d5fcd6), a copy of
+  x/net's own HTTP/2 client that holds at most 8 KiB of a streamed request
+  body per stream. In TLS auto mode the first connection selects HTTP/2
+  or HTTP/1.1 by ALPN. Only negotiated h2 connections get HTTP/2 wrappers
+  in this mode. REALITY forces HTTP/2 even without ALPN and applies its
+  browser startup shaping when configured. Both HTTP/2 paths use the
+  h2Flow governor when enabled. `ownByClient` preserves the TLS state
+  needed for negotiation and closes transport sockets with the client.
+  Explicit HTTP/1.1 packet uploads use `pooledUploadConn` directly.
+  A receive window set in `h2Flow` overrides the client's `h2Params`
+  (`clientHTTP2Config`), as on the server. By default, the first connection
+  WINDOW_UPDATE adds 1073676289 to 65535 for a total of 1 GiB. Previously
+  net/http added 1 GiB. A configured connection window also specifies the
+  total. The default SETTINGS are those of net/http's wrapped client; against
+  the `http2legacy` builds before this sync `MAX_FRAME_SIZE` grew from 16384 to
+  1048576 (above). Explicit
+  `h2Params` can now change SETTINGS, including `MAX_FRAME_SIZE`. The
+  HTTP/2 peer, such as a terminating CDN, sees these frames inside TLS.
+  Covered by `TestHTTP2ClientPrefaceSettings`,
+  `TestH2TransportGrantsWindows` and the XHTTP process gates.
+- Keep the following changes to upstream's copy of x/net in
+  `common/http2/transport.go` when syncing XHTTP. Reader cleanup stops the
+  idle timer under the connection lock. The last writer cannot restart it
+  after close or extend the separate eviction timer for an unused connection
+  (`TestLastStreamDoesNotRearmClosedConn`,
+  `TestReaderCleanupStopsIdleTimerUnderLock`). A request rejected before
+  stream creation releases its reservation exactly once. Releasing the last
+  one restarts the idle timer for what is left of the connection's idle
+  timeout, because the request may have stopped the timer and a timer that
+  fires during a reservation does nothing. A connection whose timeout has
+  passed closes at once (`TestIdleExpiryDuringReservation`); one that has
+  recorded no idle spell, such as a new one, starts it then. In x/net
+  v0.65.0 the connection stays open until the peer or the client closes it,
+  for example after a peer's `SETTINGS_MAX_CONCURRENT_STREAMS` of 0
+  (`TestFailedReservationKeepsTheIdleTimeout`). When the
+  connection must take no new streams (`doNotReuse` after a peer's protocol
+  error, a GOAWAY, single use), releasing the last reservation of a
+  rejected request closes it once it has no stream, as `forgetStreamID`
+  does; x/net v0.65.0 leaves it open with no idle timer
+  (`TestRejectedReservationClosesConnThatMustNotBeReused`).
+- In packet-up and stream-up an XHTTP server can poke an
   idle downlink with a Mux.Cool KeepAlive (`xhttpSettings.muxKeepAliveSecs`
   and `muxKeepAliveBytes`, off by default); stream-one is never poked. Fields
   100 and 101 of the splithttp `Config` message are fork-owned: renumber them
@@ -347,47 +457,110 @@ guard it.
   then gave 30 to `h2Params`, and the fork moved its splithttp fields to the
   100+ block so upstream's next numbers stay free. A protobuf config or API
   client built against the old numbers must be regenerated (JSON configs are
-  unaffected). Covered by `common/mux/server_test.go` and
+  unaffected). Upstream (e17392a9) moved the Mux.Cool server into the VLESS
+  and VMess inbounds (`proxy/vless/multiplex`); the poke is the fork's
+  multiplex server's (`proxy/vless/multiplex/keepalive.go`), and upstream's
+  engine has none. Mux.Cool TCP sessions over XHTTP, which the fork allowed
+  where upstream (XTLS/Xray-core#4128) limited XHTTP to XUDP, are upstream's
+  behavior again since 35805f93, which drops that limit; the JSON loader warns
+  about `settings.multiplex` of a VLESS outbound over XHTTP instead. Covered
+  by `proxy/vless/multiplex/fork_keepalive_test.go` and
   `common/singmux/xhttp_muxcool_integration_test.go`.
-- The TCP worker serves an accepted connection inline
-  (`tcpWorker.handleConnection`, `aa7aaf17`); upstream starts a goroutine per
-  connection. The XHTTP GET handler runs `addConn` itself, so the call returns
-  only when the session is over, and its `select` on the request context
-  after the call cannot see the GET end. The handler closes the session's
-  connection when the request context ends (`context.AfterFunc` before
-  `addConn`); upstream needs no such hook. Without it a packet-up session
-  whose client went away kept its upload queue read blocked, and a Mux.Cool
-  session that held an XUDP flow never went idle, so the handler and the
-  session's goroutines stayed until the process exited. The blocked read is
+- A stream-up response pads its downlink at once and then after an interval
+  drawn anew from `scStreamUpServerSecs` for each write
+  (`transport/internet/splithttp/stream_up_padding.go`), as the server did
+  before upstream's b56ffef3. That commit moved the padding to a
+  `task.Periodic`, which draws one interval per request and waits it out
+  before the first write: a quiet stream-up response then sent nothing for
+  20 to 80 s after its headers, and strictly periodic writes after that, a
+  rhythm a passive observer of the response can fingerprint. Covered by
+  `transport/internet/splithttp/stream_up_padding_test.go` and
+  `TestStreamUpResponsePadsAtOnce` in `hub_stream_up_padding_test.go`.
+- The inbound worker serves an accepted connection inline
+  (`inboundWorker.handleConnection`, `aa7aaf17`); upstream starts a goroutine
+  per connection. Every listener therefore calls the handler from a goroutine
+  of the connection's own. XDRIVE's called it from the loop that polls for
+  announcements, so a server served one session at a time and read no new
+  announcement until it ended; it starts a goroutine now
+  (`TestListenerAcceptsWhileAnEarlierSessionIsServed`,
+  `transport/internet/xdrive/accept_test.go`). A gRPC or XHTTP stream-one
+  connection reads the request that carries it, and on the server a read that
+  waits for the client ended only with the RPC method or with `ServeHTTP`. A
+  SMUX or H2MUX server returns only after its reader has, so a `Close`, as in
+  `RemoveUser`, left the carrier open for as long as the client kept it. The
+  gRPC handler runs in a goroutine of its own now, and the RPC returns as soon
+  as the connection is closed. An XHTTP `Close` wakes the read with a read
+  deadline instead (over HTTP/1.1 it then closes the connection after the end
+  of the response, since net/http cancels the later requests on it), and
+  `ServeHTTP`
+  still returns only after the handler:
+  net/http and quic-go count their streams, stop a client that resets them
+  quickly (CVE-2023-44487) and recover a panic by that call. The client sees
+  the stream end as that of any finished connection, over HTTP/2 with a
+  clean end of the response and RST_STREAM NO_ERROR, and its other streams
+  go on. Covered by `TestServerCloseEndsAReadThatWaitsForTheClient`
+  (`transport/internet/grpc/hub_test.go`),
+  `TestStreamOneCloseEndsAReadThatWaitsForTheClient`,
+  `TestStreamOneReadAfterCloseEnds`,
+  `TestStreamOneHoldsItsRequestUntilTheHandlerReturns`,
+  `TestStreamOneRapidResetStaysWithinTheStreamLimit`,
+  `TestWokenHTTP1ConnectionCarriesNoOtherRequest`
+  (`transport/internet/splithttp/hub_request_close_test.go`) and the smux
+  cells of `TestRemovedUserConnectionsTransportProcess` (`common/singmux`,
+  integration). The XHTTP handler runs `addConn` itself, so the call returns
+  only when the session is over, and its `select` on the request context after
+  the call cannot see the GET end.
+  The handler closes the session's connection when the request context ends
+  (`context.AfterFunc` before `addConn`); upstream needs no such hook.
+  Without it a packet-up session whose client went away kept its upload
+  queue read blocked, and a Mux.Cool session that held an XUDP flow never
+  went idle, so the handler and the session's goroutines stayed until the
+  process exited. The blocked read is
   covered by `TestSplitHTTPGetClosesConnWhenRequestContextEnds`; no test runs
   a Mux.Cool session with an XUDP flow through the hook.
-- Outbound `mux.maxReuseTimes` sets how many sessions one Mux.Cool
-  connection of the main pool admits over its lifetime before new sessions
-  open another connection. The main pool also carries UDP when
-  `xudpConcurrency` is 0; the XUDP pool keeps upstream's fixed 1024. It
-  ports the option of XTLS/Xray-core#4231 (head `a0bf239fc1`, not merged
-  upstream) with these differences: 0 or no key keeps upstream's fixed
-  budget, 1024 since v26.11.9 (`bb335c6b`, 128 before), where the PR raises
-  the default to 60000 and so keeps connections alive longer;
-  a value outside 0-60000 fails the config, from JSON and from protobuf or
-  the HandlerService API alike, where the PR clamps values above 60000 and
-  lets a negative one through; `ClientStrategy.MaxConnection` keeps its
-  name. The PR's `CopyChunk` frame copy, its per-session log line and its
-  benchmark are not ported: the fork already drains a frame whose session
-  write fails and keeps the connection, while the PR's server
-  `handleStatusNew` would end it. Upstream v26.11.9 also raises a
-  `concurrency` of 0-128 to 128, kept here. The budget counts admissions, not age: one
-  long session keeps its connection open, and an exhausted connection closes
-  once its last session ends. Field 30 of `MultiplexingConfig` is fork-owned;
-  if upstream claims it or ships the option under another number or type,
-  migrate persisted protobuf configs and API clients rather than renumber
-  silently. Covered by `TestMuxConfigBuildMaxReuseTimes`,
-  `TestNewHandlerAppliesMuxMaxReuseTimes`,
-  `TestNewHandlerRejectsInvalidMuxMaxReuseTimes`,
-  `TestClientManagerReplacesExhaustedCarrier`,
-  `TestClientSessionManagerLargestBudgetNeverWrapsIDs`,
+- `settings.multiplex.maxReuseTimes` and `xudpMaxReuseTimes` are upstream's
+  (7a229698, XTLS/Xray-core#4231, which the fork had ported as
+  `mux.maxReuseTimes`): 0 or no key is 1024, and XDRIVE takes 65535. The
+  fork applies the 1024 in `NewClient` (`proxy/vless/multiplex/client.go`),
+  so a protobuf config or a HandlerService AddOutbound gets it too; upstream
+  applies it from JSON only, and a zero budget from protobuf admits sessions
+  until the 65535 IDs of a connection run out
+  (`TestNewClientAppliesTheDefaultReuseBudget`,
+  `proxy/vless/multiplex/fork_reuse_default_test.go`). A value above 65535, the session IDs one connection has, fails the
+  config, from JSON and from protobuf or the HandlerService API alike
+  (`Multiplex.ValidateConfig`, which the VLESS and VMess outbounds call);
+  upstream takes it and admits sessions until the IDs run out. A negative
+  value fails in both. A handler that `NewHandler` rejects this way, or for
+  any other reason after it registered its traffic counters, unregisters the
+  counters it registered (`ClaimTrafficCounters`,
+  `app/stats/traffic_claims.go`), as the fork's handler did before the
+  check moved into the outbounds, unless a handler built with the same tag
+  meanwhile took them and was accepted, and closes the proxy it built; the
+  claims that track this end with construction
+  (`TestTrafficCounterClaimsEndWithConstruction`). An inbound that
+  `NewAlwaysOnInboundHandler` rejects leaves no counters either
+  (`TestRejectedInboundLeavesNoCounters`,
+  `app/proxyman/inbound/always_counters_test.go`); one that is built but
+  cannot start, for a port in use, still does, as upstream's. Upstream
+  leaves the counters of every rejected handler, and a failed SMUX client
+  left the proxy open (`TestNewHandlerRejectedRegistersNoCounters`,
+  `app/proxyman/outbound/handler_counters_test.go`;
+  `TestNewHandlersRejectedTogetherRegisterNoCounters`,
+  `app/proxyman/outbound/handler_claims_test.go`;
+  `TestNewHandlerRejectedKeepsACounterAnotherHandlerTook`,
+  `TestNewHandlerClosesTheProxyItRejects` and
+  `TestNewHandlerRefusesSMuxNextToTheXDrivePool`,
+  `app/proxyman/outbound/handler_rejection_test.go`). A client carrier that has admitted its budget closes
+  once its last session and the ENDs it owes are gone (`retireIfSpentLocked`
+  in `proxy/vless/multiplex/carrier.go`), where upstream's waits for its idle
+  timer, 16 to 32 s, before a new session opens another. Covered by
+  `TestOutboundMultiplexConfig` (`infra/conf/xray_test.go`),
+  `TestNewRefusesAReuseBudgetAboveTheSessionIDs` (`proxy/vless/outbound`,
+  `proxy/vmess/outbound`), `TestForkPoolReplacesAnExhaustedConnection` and
+  `TestForkClientWorkerLargestBudgetNeverWrapsIDs`
+  (`proxy/vless/multiplex/fork_server_test.go`), and
   `TestMuxCoolMaxReuseTimesProcess` and
-  `TestMuxCoolMaxReuseTimesOldServerProcess`.
+  `TestMuxCoolMaxReuseTimesOldServerProcess` (`common/singmux`, integration).
 - A UDP datagram above `buf.Size` (8 KiB) stays whole when an inbound reads
   it, up to the 65535 bytes the framing's length allows, and its size never
   ends a session or a mux connection. sing-box clients send such datagrams
@@ -406,13 +579,14 @@ guard it.
   stalls holds no more memory than it sent and one regular buffer, as with
   upstream's VLESS reader; the XUDP reader keeps its metadata buffer and the
   VMess reader its input buffer meanwhile, a second regular buffer. A
-  complete datagram holds a buffer of 32 KiB (8193 to 32768 bytes) or of
-  128 KiB (above), while the pipe limit counts bytes: a 512 KiB pipe of
-  8193-byte datagrams holds 2 MiB where upstream's held 1 MiB, less than one
-  of tiny datagrams in regular buffers holds on either. VMess chooses by the
-  encoded chunk, whose tag and padding count, so with AES-GCM and no padding a
-  payload of 8177 to 8192 bytes takes the copy into a 32 KiB buffer as well,
-  where upstream returned a regular one. With sniffing on, the dispatcher
+  complete datagram holds a `bytespool` buffer of the next power of two,
+  16, 32 or 64 KiB (since upstream's 67756b36; 32 or 128 KiB before), while
+  the pipe limit counts bytes: a 512 KiB pipe of 8193-byte datagrams holds
+  1 MiB, as upstream's did in pairs of regular buffers, less than one of tiny
+  datagrams in regular buffers holds on either. VMess chooses by the encoded
+  chunk, whose tag and padding count, so with AES-GCM and no padding a
+  payload of 8177 to 8192 bytes takes the copy into a `bytespool` buffer as
+  well, where upstream returned a regular one. With sniffing on, the dispatcher
   lends the QUIC sniffer the first buffer of a UDP flow however long
   (`cachedReader.Datagrams`), so that a datagram longer than the 32 KiB its
   payload holds ends sniffing at once, where sniffing waited out its 200 ms
@@ -490,12 +664,13 @@ guard it.
   (`proxy/vmess/encoding`), `TestPacketReaderKeepsLargeDatagramsWhole`,
   `TestPacketReaderTakesMemoryAsTheDatagramArrives` and
   `TestPacketWriterSendsWhatReadersTake` (`proxy/trojan`),
-  `TestPacketReaderKeepsLargePacketsWhole`,
-  `TestPacketReaderTakesMemoryAsThePacketArrives`,
-  `TestServerWorkerKeepsLargePacketsWhole`,
-  `TestWriterDropsPacketsOlderReadersRefuse`,
-  `TestWriterSendsThePacketAfterADroppedFirstOneToItsDestination` and
-  `TestWriterKeepsTheSessionTargetForThePacketsOfItsAddress` (`common/mux`),
+  `TestForkPacketReaderKeepsLargePacketsWhole`,
+  `TestForkPacketReaderTakesMemoryAsThePacketArrives`,
+  `TestForkServerWorkerKeepsLargePacketsWhole`,
+  `TestForkWriterDropsPacketsOlderReadersRefuse`,
+  `TestForkWriterSendsThePacketAfterADroppedFirstOneToItsDestination` and
+  `TestForkWriterKeepsTheSessionTargetForThePacketsOfItsAddress`
+  (`proxy/vless/multiplex`),
   `TestPacketReaderKeepsLargePacketsWhole`,
   `TestPacketReaderTakesMemoryAsThePacketArrives`,
   `TestPacketWriterSendsTheDatagramAfterASkippedFirstOneToItsDestination`,
@@ -559,9 +734,12 @@ guard it.
   freedom and the UDP of the other outbounds, the socket itself drops a
   datagram that its read cut short (`FinalMask.ListenRawPacket` and
   `DialRawUDP`), where upstream's masks decode the start of the packet as a
-  whole one. The QUIC transports, mKCP's dialer and WireGuard, which reject a
-  damaged packet themselves, keep the plain socket (`ListenPacket`,
-  `DialUDP`). The xdns server consumes DNS messages on the hub socket and keeps its
+  whole one. The mKCP listener reads its socket the same way, with masks and
+  without (`internet.DropCutDatagrams`), on every system: mKCP has no
+  checksum, so upstream's listener takes the segments in the start of a cut
+  datagram, and on Windows it stops serving after one. The QUIC transports and
+  WireGuard, which reject a damaged packet themselves, and mKCP's dialer keep
+  the plain socket (`ListenUDP`, `DialUDP`). The xdns server consumes DNS messages on the hub socket and keeps its
   native read behavior. The xdns client, xicmp and udphop use their own sockets.
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
@@ -589,10 +767,11 @@ guard it.
   datagram without a sign, so that a UDP mask or a QUIC transport over the
   link (`FakePacketConn`) no longer takes the start of a packet for a whole
   one; `common/net/cnc/BASELINE.md` has its cost. The packet connection of
-  `core.DialUDP` (`udp.DialDispatcher`) dispatches a datagram above 8192
-  bytes in one buffer, where upstream's dispatches its first 8192 bytes as a
-  whole one and reports a short write without an error, and drops a reply
-  longer than the read, where upstream's copies its start. Both virtual
+  `core.DialUDP` (`udpPacketConn`, `core/functions.go`) dispatches a
+  datagram above 8192 bytes in one buffer, where upstream's dispatches its
+  first 8192 bytes as a whole one and reports a short write without an
+  error, and drops a reply longer than the read, where upstream's copies its
+  start. Both virtual
   connections wait for the next fitting datagram or closure after a drop.
   Their read deadlines do not interrupt that wait.
   Covered by `TestIsMessageTooLong`, `TestIsTruncated` and, on Windows,
@@ -604,16 +783,20 @@ guard it.
   `TestDatagramReaderSkipsSocketTooLongError` (`common/buf`),
   `TestRawListenerPreservesXDNSServerPacketReads`,
   `TestRawHeaderMaskAbovePreservingMaskDropsOversizedDatagram` and
-  `TestWholeDatagramConnDropsMessageTooLong` (`transport/internet/finalmask`),
+  `TestWholeDatagramConnDropsMessageTooLong` (`transport/internet`; the
+  first in `transport/internet/finalmask/xdns`),
   `TestPassthroughFilterPreservesHubPacketMetadata`,
   `TestHubDropsDatagramsLongerThanItsBuffer`,
   `TestMaskedHubDropsDatagramsLongerThanItsBuffer`,
-  `TestHubServesOnAfterAReadOfATooLongDatagram`,
-  `TestHubStopsServingOnOtherReadErrors`,
+  `TestHubServesOnAfterAReadOfATooLongDatagram` and
+  `TestHubStopsServingOnOtherReadErrors` (`app/proxyman/inbound`, whose
+  `udpListener` replaced the UDP hub upstream removed in b813aa5f),
+  `TestListenerDropsDatagramsLongerThanItsBuffer` and
+  `TestListenerServesOnAfterAReadOfATooLongDatagram`
+  (`transport/internet/kcp`),
   `TestDispatcherConnWritesDatagramsWhole`,
   `TestDispatcherConnDropsRepliesLongerThanTheRead` and
-  `TestDispatcherConnHandlesDomainSourceWithoutPanic`
-  (`transport/internet/udp`),
+  `TestDispatcherConnHandlesDomainSourceWithoutPanic` (`core`),
   `TestTempUDPConnDropsDatagramsLongerThanTheRead` and
   `TestUDPReaderDropsPacketsLongerThanARead` (`proxy/socks`),
   `TestUDPReaderDropsPacketsLongerThanARead` (`proxy/shadowsocks`),
@@ -653,18 +836,20 @@ guard it.
   `transport/internet/splithttp/BASELINE.md` holds its benchmarks and gates.
   Covered by the `h2flow*_test.go` tests and
   `common/singmux/xhttp_flow_verify_integration_test.go`.
-- The Hysteria client-pool cleaner (`clientManager.cleanOnce` in
-  `transport/internet/hysteria/dialer.go`) snapshots the process-wide pool
-  and releases the pool lock before it waits for an instance's status or a
-  client's lock, as upstream's XTLS/Xray-core#7122 (`2bea2df6`) now does too.
-  Unlike upstream, a forced client is closed before it is removed, and
-  removed only if the pool still holds that pointer, so overlapping passes
-  keep a replacement client; upstream deletes the key whatever it now holds.
-  Keep this when syncing nearby code. Covered by
-  `transport/internet/hysteria/instance_cleanup_test.go`
-  (`TestCleanerWaitingForInstanceStatusDoesNotBlockDials`,
-  `TestCleanerWaitingForOneClientDoesNotBlockOthers`,
-  `TestConcurrentCleanersKeepReplacementClients`).
+- Hysteria dials through upstream's per-outbound client pool (b813aa5f),
+  which replaced the process-wide pool whose cleaner the fork had fixed;
+  closing the outbound closes its clients (XTLS/Xray-core#7100). A cleaner
+  pass (`dialer.cleanOnce`, upstream's loop body as a method) still releases
+  the pool lock before it waits for a client's lock, as the fork's did, and
+  only `Close` removes clients, so the fork's rule that a pass keeps a
+  replacement client has nothing left to guard. The `cleaning` field is a
+  test hook that holds a pass at one client. Covered by
+  `transport/internet/hysteria/dialer_pool_test.go`
+  (`TestDialerCloseClosesItsClients`,
+  `TestClientOfClosedDialerRefusesDialsWithoutPoolLock`,
+  `TestCleanerKeepsAndResetsLiveClients`,
+  `TestCleanerWaitingForOneClientDoesNotBlockOthers`) and
+  `instance_restart_test.go` (no QUIC connection outlives its instance).
 - A Hysteria client dial honors its context as in upstream's
   XTLS/Xray-core#7119 (`7c2e05dc`), with two differences. `client.dial`
   checks the context after it takes the client lock: a done context and a
@@ -695,6 +880,32 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
+  and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
+  (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding
+  optimizations. Upstream's caches the last address in the reader and the
+  writer and reuses one 1500-byte read buffer per reader. The fork's reader
+  caches the last address (`lastAddress`), its writer reuses one buffer and
+  the header it encoded, and its addresses live in pooled slabs (below).
+  Both split a datagram that QUIC refuses as too large
+  (`quic.DatagramTooLargeError`, wrapped or not) into at most 255
+  fragments. Upstream's tests run on the fork's code:
+  `TestUDPReaderFragments`, `TestUDPReaderDestinations`,
+  `TestUDPWriterAddress` and `TestUDPWriterFragmentation`
+  (`proxy/hysteria/client_test.go`, the reader's defragger held by value),
+  `TestParseUDPMessage` and `TestParseUDPMessageInvalid`
+  (`protocol_test.go`; `ParseUDPMessage` takes no last address, so the
+  cached-address cases of upstream's first test are not run) and
+  `TestFragUDPMessageFragCountBoundary` (moved to `frag_count_test.go`).
+  A sync that touches these files keeps the fork's and reruns those tests.
+- dokodemo-door's TPROXY reply writer (`PacketWriter`) guards its map of
+  per-source sockets with a mutex that no socket write holds: the SMUX
+  client ends the link when one copy is done while the other may still
+  write a reply, so `Close` ranged over the map as a failed write changed
+  it, and closed that socket twice. Each socket is closed once, and a write
+  after `Close` ends with `io.ErrClosedPipe`; upstream has the same race
+  (`TestPacketWriterClosesWhileAReplyIsWritten`,
+  `proxy/dokodemo/packet_writer_close_test.go`).
 - Packet buffers keep a UDP packet's address in their own pooled slab
   (`buf.SetManagedUDPIPv4`, `SetManagedUDPIPv6`, `SetManagedUDPDomain`; since
   `5e7bb42e`). Only the Hysteria UDP reader stores them, which saves an
@@ -705,7 +916,7 @@ guard it.
   - key maps by value, such as `netip.AddrPort`, not by `net.Destination`
     (dokodemo's TPROXY `PacketWriter`);
   - copy an address that outlives the packet with `net.OwnedAddress`
-    (`transport/internet/udp` dispatcher's `dest`).
+    (the UDP dispatcher's `dest`, `app/routing/udp.go`).
 
   `ManagedUDPIPv4` and `ManagedUDPDomain` answer only while `b.UDP` still
   points at the slab. Keep this when syncing upstream code that touches
@@ -713,7 +924,7 @@ guard it.
   - `TestEndpointOverrideMatchesManagedAddresses` (`common/buf/override_test.go`);
   - `TestManagedUDPAccessorsFollowReplacedDestination` (`common/buf/writer_test.go`);
   - `TestPacketWriterReusesTargetSocketForSlabAddresses` (`proxy/dokodemo`);
-  - `TestDispatcherSourceOutlivesPacketBuffer` (`transport/internet/udp`);
+  - `TestDispatcherSourceOutlivesPacketBuffer` (`app/routing`);
   - `TestUDPReaderPacketsFollowSniffedTargetOverride` and
     `TestUDPWriterSendsSniffedTargetOverride` (`proxy/hysteria`).
 - The dispatcher gives an outbound link's reader a timeout
@@ -734,7 +945,7 @@ guard it.
   pending releases its buffers when it ends. The
   Shadowsocks 2022 outbound does not wrap: its zero timeout takes only data a
   pipe already holds, and a wrapper started with a zero timeout almost never
-  has the first read done, as in upstream. Callers of `buf.CopyOnceTimeout`
+  has the first read done, as in upstream. Callers of `buf.CopyFirstTimeout`
   (Trojan, VMess, Shadowsocks, Mux.Cool) still skip their 100 ms wait on a
   plain reader. Covered by `TestHTTPOutboundServerFirst`
   (`testing/scenarios/http_test.go`) and
@@ -749,6 +960,35 @@ guard it.
   on a loopback server with 16 such connections. The flow is routed as after
   a sniffing timeout, without waiting it out. Covered by
   `app/dispatcher/sniff_cache_bound_test.go`.
+- The TLS sniffer reads a ClientHello that the client fragments across
+  handshake records (RFC 8446, Section 5.1), as Xray's fragment mask does,
+  up to `MaxClientHelloLength`; upstream reads the first record only and
+  takes a fragmented hello for something else. Since upstream's 57134e75 the
+  sniffer refuses a record longer than 16384 bytes or of another TLS version
+  and asks for more data while the first record is incomplete, as upstream
+  does; the fork applies the length bound to every record it reassembles
+  (`TestSniffTLSRefusesAnOverlongContinuationRecord`); upstream also checks the message type and the handshake version in
+  the first record, which the fork checks on the reassembled message, where
+  the first record of a fragmented hello may hold less than its header.
+  Covered by `TestSniffTLSClientHelloAcrossRecords`
+  (`common/protocol/tls/sniff_records_test.go`) and
+  `TestSniffStopsCachingOnceTheSnifferSeesNoMore`
+  (`app/dispatcher/sniff_cache_bound_test.go`).
+- The routing view of a TCP connection from an inbound worker is the fork's
+  per-connection context (`session.ContextWithConnection`), not upstream's
+  `routing/session.Context`. Both expose `GetOriginalTarget`, and the
+  `process` rule and the script's process lookup read the original target
+  through it; upstream's 43b357a1 asserts `routing/session.Context`, which
+  gave the finder no destination here
+  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView` and
+  `TestProcessRuleSeesTheOriginalTargetOfEveryRoutingView`,
+  `app/router/process_original_target_test.go`).
+  The rule webhook reads the inbound name, user level and original and
+  route targets from either view too: the connection view is also the
+  connection's context, so the event takes them from its inbound and
+  outbound, where upstream's assertion left them out
+  (`TestWebhookEventCarriesSessionFieldsOnEveryRoutingView`,
+  `app/router/webhook_routing_view_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
   XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
@@ -779,6 +1019,29 @@ guard it.
   that mutex to close the resolvers, waits forever behind a resolver write
   that blocks until close. Covered by `TestClientCloseReleasesStalledWrite`
   in `transport/internet/finalmask/xdns/hardening_test.go`.
+- The XDNS TCP resolver keeps upstream's pool of `worker` connections
+  (`14df0738`, 32 by default), each sending a query and reading its answer.
+  Upstream's `Close` only signals the workers, so a worker stalled on a DNS
+  server that stops reading or answering kept its connection and goroutine,
+  and readers of the resolver waited forever. Here the resolver tracks each
+  worker's live connection, `Close` closes them and returns once every
+  worker has returned, and a redial publishes its address atomically.
+  Covered by `TestTCPResolverCloseInterruptsStalledSend`,
+  `TestTCPResolverRedialPublishesAddressSafely` and
+  `TestTCPResolverFramesMessagesWithLength` in
+  `transport/internet/finalmask/xdns/hardening_test.go`.
+- The XDNS client, its resolvers (TCP, UDP and DoH) and `udphop` dial their
+  sockets themselves, and close them when their outbound is removed or the
+  instance
+  closes, as `Close` does; a blocked read then returns. Upstream (b813aa5f)
+  only ends their context, so the DoH resolver kept its reader and the socket
+  of an idle h3 connection, and udphop its sockets, until the connection
+  above closed them. Covered by `TestClientClosesWithItsOwner`
+  (`transport/internet/finalmask/xdns/hardening_test.go`),
+  `TestDOHResolverClosesWithItsOwner`
+  (`transport/internet/finalmask/xdns/resolver_doh_test.go`) and
+  `TestUDPHopConnClosesWithItsOwner`
+  (`transport/internet/finalmask/udphop/conn_test.go`).
 - The XDNS server reassembles upload fragments by client ID, fragment ID
   and the 3-byte nonce the client repeats in every fragment of one packet;
   upstream keys by client ID and fragment ID only. That one-byte ID repeats
@@ -848,6 +1111,122 @@ guard it.
   bytes it had acknowledged. Covered by
   `TestTCPSegmentPutTogetherWithSegments` in
   `proxy/tun/fragment_kept_test.go`.
+- The server side of the `proxy-protocol` TCP mask (upstream's 7daa8e4b)
+  reads the PROXY header with the fork's wrapper, the one behind sockopt
+  `acceptProxyProtocol` (`internet.AcceptProxyProtocol`), where upstream
+  returns a bare `proxyproto.Conn`. That type has no `CloseWrite`, so under
+  another mask (`fragment`, `custom`, `xmc`, `sudoku`) REALITY's half-close
+  of a failed probe sent no FIN, and no accepted peer, so the inbound
+  counted the user online at the reverse proxy's address. The mask listener
+  carries the header's source past the masks wrapped around it, and the
+  inbound trusts that source when a mask reads the header as it does for
+  sockopt `acceptProxyProtocol`. With two headers, by the sockopt and a mask
+  or by two masks, the accepted peer is the source of the innermost header
+  that has one, as `RemoteAddr` is. Covered by
+  `TestProxyProtocolMaskKeepsProvenanceAndHalfClose`,
+  `TestInnermostProxyHeaderNamesThePeer`
+  (`transport/internet/proxy_protocol_mask_test.go`) and
+  `TestPhysicalPeerFromConnTrustsTheProxyProtocolMask`
+  (`app/proxyman/inbound/worker_presence_test.go`).
+- Upstream's 7daa8e4b moved freedom's `proxyProtocol` to the
+  `proxy-protocol` TCP mask and reserved `proxy_protocol` (field 6 of its
+  `Config`). The JSON loader adds the mask and logs a warning, as upstream's
+  does. A saved protobuf config or a HandlerService AddOutbound that sets the
+  field to 1 or 2 is refused with an error that names the mask, where
+  upstream ignores the field: the backend behind such an outbound would get
+  no PROXY header and take the proxy's address for every client's
+  (`proxy/freedom/legacy_proxy_protocol.go`,
+  `TestNewRefusesTheRemovedProxyProtocol`,
+  `TestFreedomProxyProtocolBecomesTheMask` in `infra/conf`). The mask covers
+  TCP only; the old setting also put the header in front of UDP as a
+  datagram of its own.
+- An outbound that names its server in flat `settings` (VLESS, VMess,
+  Trojan, Shadowsocks, SOCKS, HTTP, MASQUE, Hysteria) fails the config when
+  `address` is missing or null. Since 5d3b40fc upstream builds such an
+  outbound with `0.0.0.0`, which Linux dials as loopback, so a misspelled key
+  passed `xray run -test` and only the connections failed. The address stays
+  mandatory with a transport or mask that dials elsewhere (XDRIVE's `local`
+  and `template` services, `realm`), as it was before 5d3b40fc. Covered by
+  `TestOutboundNeedsAServerAddress` and
+  `TestOutboundWithoutAServerNeedsNoAddress`
+  (`infra/conf/server_address_test.go`).
+- A connection that freedom or the `blackhole` protocol blocks is held for
+  upstream's 30 to 90 s (or the rule's `delay`), so that a probe cannot tell
+  a blocked target from a slow one by the time to the close. Here the hold,
+  and the second that follows a `reply`, end with the connection's context:
+  upstream's 7daa8e4b looks at the timer only, so removing the outbound left
+  a connection whose reader ignores `Interrupt` open for the rest of the
+  hold. Only a removed outbound or a connection that has ended cuts it
+  short (`TestBlockedConnectionEndsWithItsContext`, `proxy/freedom`). A
+  UDP/443 flow that VLESS refuses is drained until it was idle for 30 to
+  89 s, as upstream's; when the flow ends earlier, the timer stops with it
+  (`TestDropUDPLeavesAnEndedFlowAlone`,
+  `TestDropUDPReleasesTheContextOfAnEndedFlow`, `proxy/drop_test.go`).
+- The `filter` TCP mask above a PROXY header, whether sockopt
+  `acceptProxyProtocol` or the `proxy-protocol` mask reads it, judges the
+  source that the header names, so it has to wait for the header. Upstream's
+  filter waits in the accept loop, where one connection that sends nothing
+  holds up every other client of the port for 10 s; and after a malformed or
+  missing header it judges the socket's address, the reverse proxy's, which an
+  allowlist may hold. Here each connection waits for its own header, up to 1024
+  at once (`transport/internet/finalmask/filter/proxied.go`; the next ones stay
+  in the kernel's backlog), and one without a valid header is refused whatever
+  the lists say. A valid header without a source (`UNKNOWN`, `LOCAL`) still
+  stands for the socket's address. A filter below the header, or without one,
+  is upstream's. A peer that reaches the port past the reverse proxy gets no
+  byte: the connection closes after 10 s of silence, and at once after a
+  malformed header or a refused source, as before for the first two. The gRPC
+  server had the same stall without a filter: the fork carries each
+  connection's peers in its address (`net.CarryPhysicalPeerInRemoteAddr`) and
+  read the address in the accept loop. It now reads it when gRPC asks for it,
+  in the connection's goroutine. The peers of an abstract Unix socket have no
+  address, and an accept loop that looked for one asked the PROXY header again;
+  `net.CapturePhysicalPeer` leaves a connection with a header alone now.
+  Covered by
+  `TestFilterAboveProxyHeaderServesPastASilentConnection`,
+  `TestFilterAboveProxyHeaderJudgesTheHeader` and
+  `TestFilterBelowProxyHeaderJudgesTheSocket`,
+  `TestProxiedAbstractUnixSocketServesPastASilentConnection`
+  (`transport/internet/proxy_protocol_filter_test.go`), the
+  `TestProxiedListener*` tests
+  (`transport/internet/finalmask/filter/proxied_test.go`) and
+  `TestListenerServesPastASilentProxiedConnection`
+  (`transport/internet/grpc/hub_test.go`).
+- The XHTTP server captures each connection's physical peer in its HTTP
+  server's `ConnContext` (`internet.ContextWithPhysicalPeer`), which presence
+  counts instead of a trusted `X-Forwarded-For` address. With sockopt
+  `receiveOriginalDestAddress` upstream (b813aa5f) sets a `ConnContext` of its
+  own, to capture the original destination; replacing the fork's left every
+  session on such a listener without a physical peer. The server composes
+  both (`transport/internet/splithttp/hub.go`). Covered by
+  `TestXHTTPKeepsThePhysicalPeerWithOriginalDestination`
+  (`transport/internet/splithttp/hub_conn_context_test.go`).
+- The XMC server mask passes REALITY's half-close on (`serverConn.CloseWrite`),
+  which upstream's mask does not have. After login the mask's `Write` only
+  queues proxy data for the next game tick (upstream's 919d0ae8), so the
+  half-close first writes the queued data, under the tick stream's write
+  lock, then shuts the write side; no tick, keep-alive or answer goes out
+  after the FIN, and reading goes on; a failed write of the queued data is
+  the half-close's error. A tick that failed to write the data it took is
+  not reported, as upstream's mask reports none: REALITY, the only caller,
+  discards the half-close's error. Forwarding the half-close alone sent the
+  FIN before the last record REALITY had written
+  (`TestServerConnKeepsCloseWrite`, `conn_closewrite_test.go`, and
+  `TestCloseWriteSendsTheQueuedDataBeforeTheFIN` and
+  `TestCloseWriteReportsAFailedDrain`, `closewrite_drain_test.go`, in
+  `transport/internet/finalmask/xmc`).
+- The XMC server mask with a Yggdrasil session server stops asking it about a
+  player once the client's connection ends. Upstream (5225121a) asks again
+  for 10 s, about 53 requests, for any peer that sent a login and left, which
+  takes no account. The login reads ahead while it waits
+  (`transport/internet/finalmask/xmc/read_ahead.go`) and takes what it read as
+  its next packets; a peer that sends more than 16 KiB meanwhile is closed,
+  since a client that follows the protocol sends nothing. A connected client
+  sees no difference; one that only shuts its write side is closed at once, as
+  vanilla's server closes it,
+  instead of getting a Login Disconnect up to 10 s later. Covered by
+  `TestSessionCheckEndsWithTheClient` and
+  `TestSessionCheckKeepsWhatTheClientSends` (`login_wait_test.go`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
   carry the same bytes and chunk lengths must match the split every sender
@@ -864,7 +1243,7 @@ guard it.
   without a header (FNV checksum or AES-128-GCM) listed before it, except
   under a QUIC transport (hysteria, xhttp, masque); upstream accepts it
   anywhere. `CheckDatagramIntegrity` in
-  `transport/internet/finalmask/datagram_integrity.go` applies the rule to
+  `transport/internet/finalmask_integrity.go` applies the rule to
   the stream (JSON config build and `ToMemoryStreamConfig`, which also
   serves protobuf configs and the HandlerService API). The UDP dialer, the
   UDP hub and WireGuard use the masks whatever the stream network is, with
@@ -878,8 +1257,17 @@ guard it.
   `TestToMemoryStreamConfigRequiresDatagramIntegrityForGecko`
   (`transport/internet/gecko_integrity_test.go`),
   `TestRawUDPRefusesGeckoWithoutIntegrity`
-  (`transport/internet/udp/gecko_integrity_test.go`) and
+  (`transport/internet/raw_udp_gecko_test.go`) and
   `TestRawUDPInboundsRefuseGeckoUnderNominalQUIC`.
+- `ToMemoryStreamConfig` (`transport/internet/config.go`) returns an error
+  for a mask it cannot build (14484191): an unknown `tcpmasks` or
+  `udpmasks` type ("invalid TCP mask"), or a mask in the list of the other
+  network ("does not mask TCP" or "UDP"). Upstream builds each mask with
+  `common.Must2` and asserts its kind, so such a mask from a protobuf
+  config or the HandlerService API panics the process. Keep the error
+  returns when a sync moves or rewrites the mask loop. Covered by
+  `TestToMemoryStreamConfigRejectsInvalidMasks`
+  (`transport/internet/config_masks_test.go`).
 - WireGuard's kernel TUN wrapper (`proxy/wireguard/tun_linux.go`) closes
   once: wireguard-go closes the device itself when it shuts down after a
   failed bind, and the owner closes it again. Upstream's repeats its teardown
@@ -890,12 +1278,20 @@ guard it.
 - `outbound.Manager.RemoveHandler`, which HandlerService `RemoveOutbound`
   calls, closes the handler it removes, after unpublishing it and without the
   manager lock: a port of upstream XTLS/Xray-core#7112 at `29885292ca`, open
-  when ported. Removal ends what the handler's `Close` ends; in this fork that
-  includes its SMUX sessions and the VLESS reverse's connected bridges, which
-  upstream's reverse leaves running. The fork's reverse `Close` waits for its
-  bridges, so it also cancels the reverse's context and closes each bridge's
-  connection: a bridge stalled in a dial, a TLS or REALITY handshake, or the
-  VLESS encryption handshake does not hold the removal. VLESS `testpre`
+  when ported. Removal closes the handler's SMUX sessions. For VLESS reverse,
+  the fork now uses upstream's `reverse.StartIntranet` in
+  `proxy/vless/reverse/intranet.go`. The outbound's `Close` calls the
+  cancellation it returns (`h.closeReverse`) and does not wait: a dial in
+  progress and each carrier's worker end on the cancelled context after
+  `Close` returns.
+  Cancellation stops the dial loop, cancels pending dials and interrupts
+  established connections through `context.AfterFunc` in
+  `proxy/vless/outbound/outbound.go`. The old `TestReverseStartRejectsAfterClose`
+  tested restarting a closed monitor. It was dropped because
+  `StartIntranet` exposes no `Reverse.Start` method to call after cancellation.
+  `TestReverseCloseCancelsDelayedStart` and
+  `TestReverseStopsDialingAfterClose` check cancellation before the first
+  dial and after dialing has begun, respectively. VLESS `testpre`
   pre-connects stop on `Close`, which may run more than once, and a request
   waiting for a pre-connection returns on `Close` or its own cancellation.
   That is the lifecycle part of upstream XTLS/Xray-core#7113, which upstream
@@ -922,35 +1318,111 @@ guard it.
   authenticated before a removal and registers after it is refused, also when
   the same email is added again. A VLESS reverse of a removed user is not
   published after the removal, and `RemoveUser` keeps the reverse of a tag
-  another user of the same inbound still uses (upstream closes it). Users
-  without an email cannot be removed and are not tracked. Other inbounds with
-  `RemoveUser` (Shadowsocks, Shadowsocks 2022, Hysteria) still keep a removed
-  user's connections. Covered by `proxy/user_connections_test.go`,
+  another user of the same inbound still uses (upstream closes it). An
+  inbound holds one share of each reverse endpoint it published or joined
+  (upstream's `Retain`/`Release`), gives it up in `RemoveUser` and `Close`,
+  and the last share removes the endpoint (`RemoveHandlerIfCurrent`): an
+  outbound of the tag that the inbound did not publish stays, as when the
+  inbound manager closes an inbound it refused for a duplicate tag
+  (`TestAddInboundHandlerRefusingADuplicateKeepsTheOutbounds` in `core`,
+  `TestRemoveUserKeepsAReverseAnotherInboundShares` and
+  `TestCloseKeepsAnOutboundTheInboundDidNotPublish`). The VLESS
+  inbound holds the outbound manager as an interface (`outbound.Manager` of
+  `app/outbound` and `RemoveHandlerIfCurrent`), where upstream's (b813aa5f)
+  holds the concrete manager of `app/proxyman/outbound`, so that the reverse
+  lifecycle tests can stand in for it. Users without an email cannot
+  be removed and are not tracked. Upstream closes a removed user's
+  connections too since 760df396, by a context on the user's
+  account that `Process` derives its own from; the fork keeps its tracker for
+  VLESS, Trojan and VMess, which also closes the connection itself, and does
+  not wire upstream's context there (the VLESS validator is the fork's and
+  sets none). Shadowsocks, Shadowsocks 2022, Hysteria, WireGuard and MASQUE
+  take upstream's: their connections end with the context. Hysteria
+  authenticates once per QUIC connection, so the fork also closes that
+  connection when its user's context ends, with application error 0x107
+  (H3_EXCESSIVE_LOAD), the code apernet/hysteria closes a kicked client
+  with (`transport/internet/hysteria/hub.go`). The CONNECTION_CLOSE frame
+  travels in encrypted 1-RTT packets: a passive observer sees no code, only
+  the client that held the user's auth does. A stream or UDP session opened
+  between the removal and that close is dispatched as upstream's are, under
+  the user's context, which is already done. Upstream's left the connection
+  open and served every new stream
+  (`TestRemoveUserClosesTheUsersQUICConnection`,
+  `proxy/hysteria/remove_user_quic_test.go`). A Shadowsocks UDP session
+  checks its user's context at each packet and ends at the first one after
+  the removal; upstream's session context ends with the user's since
+  b813aa5f, but that cancel reaches the outbound asynchronously, so a
+  packet after the removal can still be forwarded (in repeated runs of
+  the test with the check removed), and the session keeps reading and
+  decoding packets until its connection ends. The
+  Shadowsocks validator accepts an email twice, as upstream's does, and
+  `RemoveUser` removes and cancels every entry with it, where upstream's
+  took the first only (`TestRemoveUserEndsTheUsersTraffic`,
+  `proxy/shadowsocks/remove_user_traffic_test.go`). A Shadowsocks 2022
+  inbound with several users checks the user of each UDP packet too and drops
+  a removed user's; its connection may carry other users' sessions, which go
+  on (`TestRemoveUserStopsTheUsersUDPPackets`). Hysteria and
+  WireGuard replace a user whose auth or key is already in use instead of
+  refusing it, as a panel sync re-adds its users; the replacement keeps the
+  displaced entry's context, where upstream's gets one of its own, so the
+  displaced entry's connections kept running after a later removal. Both
+  also accept one email under several auths or keys, as upstream's do, and
+  `RemoveUser` removes and cancels every one of them, where upstream's
+  removed the first it found and left the others authenticating. An empty
+  email is refused, as by every other inbound: users without an email share
+  it, and the removal would take them all
+  (`TestValidatorRefusesToRemoveAnEmptyEmail`,
+  `TestRemoveUserRefusesAnEmptyEmail`). The
+  fork's Hysteria validator also keeps an email index, which upstream's
+  does not have (its `GetByEmail` ranges over the users): when one auth
+  moves to another email, the index stays on an auth that keeps the old
+  one, and replaces its entry in one store, so a concurrent lookup never
+  misses it
+  (`TestValidatorKeepsTheEmailOfARemainingAuth`,
+  `TestValidatorRemovesEveryAuthOfAnEmail`,
+  `TestRemoveUserRemovesEveryPeerOfAnEmail`).
+  Covered by `TestValidatorReplacementSharesTheRemovalLifetime`
+  (`proxy/hysteria/account/lifetime_test.go`),
+  `TestAddUserUpdateSharesTheRemovalLifetime`
+  (`proxy/wireguard/user_lifetime_test.go`), `proxy/user_connections_test.go`,
   `revoke_test.go` in `proxy/vless/inbound`, `proxy/trojan` and
   `proxy/vmess/inbound`, the `TestRemovedUser*` process tests in
   `common/singmux` and `TestCommanderRemoveUserClosesItsConnections`
   (`testing/scenarios`).
 - HandlerService `RemoveInbound` (`xray api rmi`) and closing the instance
-  end the inbound's live connections; upstream closes only its listeners and
-  leaves each accepted connection running until it ends on its own (SMUX
-  carriers and gRPC streams already ended through their own `Close`). The
-  TCP and Unix socket workers track the connections they serve
-  (`liveConnections`, `app/proxyman/inbound/connections.go`); `Close`
-  cancels each one's context and closes it, in its own goroutine and without
-  waiting, before it closes the listener, whose `Close` may wait for the
-  handlers it started. A connection a closed worker receives is closed
-  without being served. The UDP worker closes its sessions on `Close`, opens
-  none afterwards, and an ended session no longer removes a newer session of
-  the same source. The XHTTP listener over HTTP/1.1 and HTTP/2 closes its
-  HTTP server as well, so the connections a client reuses for its next
-  sessions end with it. Not covered: REALITY authentication and the cover
-  forwarding of a failed one, which the REALITY listener runs before a
-  worker sees the connection, and inbounds without workers (TUN, WireGuard),
-  which close through their own `Close`. Covered by
+  end the inbound's live connections. The fork did so first, with a tracker
+  of its own (`liveConnections`); upstream does it since b813aa5f through
+  the worker's context, and the fork took that mechanism.
+  `inboundWorker.handle` registers each connection's close
+  (`context.AfterFunc`) before anything reads the connection, so one whose
+  PROXY protocol header is still being read ends as well (the fork reads it
+  in the worker); `Close` cancels the worker before it closes the listener,
+  whose `Close` may wait for the handlers it started, and the closes run in
+  their own goroutines. A connection a closed worker receives is closed
+  without being served. The UDP listener closes its sessions on `Close`,
+  opens none afterwards, and an ended session does not remove a newer
+  session of the same source; the XHTTP listener over HTTP/1.1 and HTTP/2
+  closes its HTTP server as well, so the connections a client reuses for its
+  next sessions end with it. Upstream now does all of this too; keep the
+  fork's tests when syncing this code. Not covered: REALITY authentication
+  and the cover forwarding of a failed one, which the REALITY listener runs
+  before a worker sees the connection, and inbounds without workers (TUN,
+  WireGuard), which close through their own `Close`. Covered by
   `app/proxyman/inbound/close_connections_test.go`,
   `TestListenerCloseEndsServedConnections`
   (`transport/internet/splithttp`) and
   `TestRemovedInboundConnectionsProcess` (`common/singmux`).
+- An instance that is closed or closing refuses a new handler
+  (`AddInboundHandler`, `AddOutboundHandler`, HandlerService `AddInbound`
+  and `AddOutbound`) with an error and registers neither the handler nor
+  its counters. Upstream returns success and keeps a handler that never
+  serves. The inbound and outbound managers refuse a handler too once the
+  context it is added with has ended; the counters of such a handler, built
+  just before the instance closed, stay in the statistics of the closed
+  instance. Covered by
+  `TestAddHandlerRefusedByAClosedInstance` and
+  `TestManagersRefuseAHandlerAfterTheInstanceClosed`
+  (`core/add_handler_closed_test.go`).
 - A server connection with the `http` TCP header
   (`transport/internet/headers/http`) orders its first `Write` against
   `Close`, which removing a user now calls from another goroutine: the peer
@@ -965,12 +1437,23 @@ guard it.
   readers after the dial keep Gorilla's one-reader, one-writer limit. A dial
   that completes after `Close` closes the connection it dialed instead of
   publishing it, `Close` runs once, and a deadline set before the first write
-  returns an error where upstream's panicked on the nil connection. The
+  returns an error. Upstream rewrote this connection in 9e4260f6 and applies
+  such a deadline once the dial completes; the fork keeps its own. The
   handshake and early-data bytes are upstream's. Covered by
   `TestEarlyDataConnConcurrentReadWriteClose`,
   `TestEarlyDataCloseDuringDialClosesTheDialedConnection` and
   `TestEarlyDataDeadlines` (`transport/internet/websocket/early_data_test.go`)
   and `TestReverseCloseOverWebSocketEarlyData` (`proxy/vless/outbound`).
+- A WebSocket connection with `heartbeatPeriod` stops its heartbeat only
+  after it has sent its close frame and closed the socket
+  (`connection.Close` in `transport/internet/websocket/connection.go`).
+  Upstream's b56ffef3 moved the ping to a `task.Periodic` and stops it
+  first; the fork's `task.Periodic.Close` joins a callback in progress, and a
+  ping that a peer which stopped reading holds in its write ends only when
+  the socket closes, so `Close` waited until something else closed the
+  socket, through shutdown and outbound removal too. Covered by
+  `TestCloseDoesNotWaitForAHeldHeartbeat`
+  (`transport/internet/websocket/close_heartbeat_test.go`).
 - `xray run` bounds its shutdown: after SIGINT or SIGTERM it waits at most
   10 s (`closeTimeout` in `main/run.go`) for `Instance.Close`, then prints
   `Timed out while closing Xray.` and exits 1; a `Close` error prints
@@ -978,117 +1461,827 @@ guard it.
   `09e5e23c24`), open upstream, where the CLI waits for `Close` without a
   bound and ignores its error. Unlike that head, the exit waits for the
   message at most 1 s (`exitMessageTimeout`), so a stdout nobody reads does
-  not hold the process. A feature whose `Close` never returns, such as
-  `app/geodata` waiting for a download nothing cancels, otherwise kept the
-  process relaying established connections and swallowing further SIGTERMs
-  until SIGKILL. The fork also subscribes to the signals before `Start`
-  (`23b5ebbb`); keep both when syncing `main/run.go`. Covered by
+  not hold the process. A feature whose `Close` never returns otherwise
+  kept the process relaying established connections and swallowing further
+  SIGTERMs until SIGKILL, as `app/geodata` did while a download nothing
+  canceled ran (since b813aa5f the download runs under the instance's
+  context, which `Close` cancels). The fork also subscribes to the signals
+  before `Start` (`23b5ebbb`); keep both when syncing `main/run.go`. Covered
+  by
   `TestShutdownAfterSignalIsBounded` (`main/run_shutdown_test.go`),
   `TestShutdownSignalDuringStartup` and, on Linux,
   `TestShutdownAfterSignalIsBoundedWhileStdoutIsBlocked`
   (`main/run_shutdown_linux_test.go`),
-  `TestShutdownSignalEndsProxyingWhenCloseHangs` and
+  `TestShutdownSignalEndsAGeodataDownload` and
   `TestShutdownSignalClosesRelayingXray`
   (`testing/scenarios/shutdown_test.go`).
-- `mux.MutexWriter`, which upstream v26.11.9 (`5745dea2`) puts in front of
-  a Mux.Cool worker's link writer, forwards `Interrupt` and `Close` to that
-  writer without taking its lock. Upstream's embeds only `buf.Writer`, so a
-  worker that ended no longer interrupted its link: the client's carrier and
-  the inbound copying a server worker's responses waited for their own
-  timeouts. Covered by `TestWorkerEndInterruptsWrappedWriter`
-  (`common/mux/mutex_writer_test.go`).
-- A Mux.Cool client worker made by `DialingWorkerFactory` ends its sessions
-  when its carrier returns, and delivers first what the carrier had written.
-  The factory closes the carrier's end of the downlink and interrupts the
-  uplink. The worker's reader then reads the downlink to its end and
-  finishes the worker; if it is held on a write to a session whose
-  application does not read, the factory takes the downlink over
-  (`common/mux/client_downlink.go`): nothing more will arrive and what is
-  left is bounded, so it is sorted by session, each session with something
-  left gets it from a goroutine of its own, after the write that was under
-  way if that was its own, and is closed after it, and every other session
-  is closed at once. No session waits for another's application to read;
-  closing a session interrupts its input and closes its output, and one
-  that waits for its peer still holds the closes after it, or the takeover
-  while a live END or a failed write closes it, as `main`'s cleanup does.
-  Pipes and the connection writers of the inbounds that hand theirs over
-  do not wait; an SMUX inbound's stream can, until its own carrier takes
-  its CLOSE or HALF_CLOSE frame, with no bound on the whole close. The
-  taken worker keeps no session, frame or unread bytes, interrupts the
-  downlink, and is not idle while a session is still handed its reply. With a
-  live carrier the downlink's order stands, Mux.Cool having no flow control
-  of its own, and the reader gives the downlink up only for the time of a
-  write or a log line, one lock per write; a write that meets the end of
-  its output stops that frame and leaves the session open, as `buf.Copy`
-  did. The end of an upload ends its session as it
-  does under a live carrier, Mux.Cool having no half-close, and so does an
-  upload that fails to be read, and one the uplink refuses while the
-  worker is open. An upload the uplink refuses on a closed worker does not:
-  the application ended nothing, and its reply may still be on its way.
-  Such an upload is read on and dropped for as long as its session lasts,
-  since left unread it would hold an application that sends before it
-  reads and hide one that goes away. The factory reports the carrier's
-  error only after all of the above, so that a slow log handler does not
-  hold up the end of the sessions; for the same reason a session reports
-  what stopped its upload after it has dropped the rest of that upload and
-  been closed or kept. Upstream closes the sessions and
-  interrupts the link in `monitor` as soon as the carrier returns, which
-  drops a response already received. The fork moved that cleanup out of
-  `monitor` in `4f01e31b`, after which a failed carrier left its sessions
-  open and silent. When syncing `common/mux/client.go`, do not take
-  upstream's `monitor` cleanup in place of this. Covered by
-  `TestDialingWorkerEndsSessionsWhenCarrierFails`,
-  `TestDialingWorkerDeliversWhatItsCarrierWroteBeforeEnding`
-  (`common/mux/client_carrier_failure_test.go`),
-  `TestDialingWorkerDrainsPastAFullUplinkWhenCarrierFails`
-  (`common/mux/client_carrier_uplink_test.go`),
-  `TestDialingWorkerEndsSiblingsOfASessionThatDoesNotRead`,
-  `TestClientWorkerKeepsTheDownlinkInOrderWhileItsCarrierLives`,
-  `TestDialingWorkerDeliversTheRestOfAFrameItWasWriting`,
-  `TestDialingWorkerSortsWhatItsCarrierLeft`,
+- Upstream replaced common/mux and app/reverse with the multiplex engine
+  of `proxy/vless/multiplex` and the VLESS reverse of `proxy/vless/reverse`
+  (e17392a9). The fork's Mux.Cool behavior is ported onto that engine; its
+  old engine's tests are ported where the property survives and listed below
+  where it does not. A worker that ends interrupts its link's reader and
+  writer before `WaitClosed` returns (`carrier.shutdown`) and does not touch
+  them afterwards, so when the end of the link was what ended the worker, a
+  caller that waited may release what the link reads; upstream's `WaitClosed` returned on the context
+  while the interrupt ran after it, and a VLESS inbound that returned its
+  pooled body reader then had it interrupted after the release. `WaitClosed`
+  does not wait for the worker's reader: after `Close`, a canceled context
+  or the idle timeout it can still be in a read that the interrupt does not
+  wake, and a join would then last as long as the connection, which closes
+  only after the caller returns. The VLESS inbound leaves the reader to the
+  worker for that reason. A NEW frame
+  for a session ID in use neither dispatches nor replaces the session that
+  has it, and its payload is skipped; upstream's closes the owner and opens
+  the newcomer. A NEW whose dispatch fails ends only its own session,
+  with an END that carries the error option (a clean one when the
+  dispatch closed the session's writer before it failed, as an embedded
+  SMUX service does); upstream's also cancels the connection and every
+  other session on it. The reachable trigger is an embedded SMUX carrier's
+  error, which the always-on dispatcher forwards (TCP only); a routing
+  reject is not one, since `DispatchLink` returns nil once it has routed,
+  and a NEW frame's target always has a network. The same branch ends an
+  XUDP binding that `bindXUDP` does not admit with its own session instead
+  of returning an error to the reader: a fresh flow whose dispatch failed
+  and was removed before the binding was admitted (the test's trigger, a
+  UDP dispatch error, has no production source today), and a rebind whose
+  flow failed while it started when another flow holds the key by then:
+  it is not retried, and it sends its END
+  (`TestXUDPRebindReplacedDuringItsRestartSendsItsEND`). Covered by
+  `TestRejectedChildEndsOnlyItsOwnSession`
+  (`proxy/vless/multiplex/fork_rejected_child_test.go`) and
+  `TestRejectedXUDPChildEndsOnlyItsOwnSession`
+  (`fork_rejected_xudp_child_test.go`). A client
+  worker cancels its connection, which starts ending its sessions, before
+  it logs what ended its reader, so a slow log handler does not hold them
+  open; a server worker logs first and then ends its sessions in
+  `carrier.shutdown`, as upstream does. With a fork log output in
+  `backpressure` `"block"` mode and its queue full (up to its block timeout,
+  1 s by default) or in `"sync"` mode (one inline write), that report holds
+  a failed server carrier's sessions open for as long; the server accepts
+  that bounded delay to keep upstream's order. The client keeps its own
+  order because its `Dispatch` waits for its sessions to end
+  (`TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader`).
+  `Close` does not wait for a response write stuck on a link it cannot
+  interrupt. Covered by
+  `TestForkWorkerIsClosedOnlyAfterItInterruptedItsLink`,
+  `TestForkServerWorkerDoneMeansLinkIsFullyReleased`,
+  `TestForkWorkerEndInterruptsItsWriter`,
+  `TestForkServerDuplicateSessionDoesNotDispatchOrReplaceItsOwner`,
+  `TestForkServerWorkerCloseDoesNotWaitForAStuckResponseWrite` and
+  `TestForkClientSkipsKeepAlivePadding`
+  (`proxy/vless/multiplex/fork_server_test.go`,
+  `proxy/vless/multiplex/fork_link_interrupt_test.go`),
+  `TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader` and
+  `TestForkClientClosesASessionBeforeItReportsItsFailedUpload`
+  (`proxy/vless/multiplex/fork_client_lifecycle_test.go`), and
+  `TestRemoveUserEndsAMuxCarrierWithoutRacingItsReader`
+  (`proxy/vless/inbound/reader_lifetime_test.go`).
+- An XUDP flow belongs to its user's ID and its global ID: a session of
+  another user, of the same or another inbound, that names the same global
+  ID gets a flow of its own, and the same user's session rebinds the flow
+  through any inbound. Without a user, a flow belongs to its connection.
+  Upstream keys the flow table by the global ID alone, so any client that
+  learns or guesses one takes the flow and its replies over; its fix for
+  that (XTLS/Xray-core#7642, the fork's port) was closed. A rebind that
+  names another target than the flow's is refused and leaves the flow and
+  its binding alone, where upstream rebinds the flow and keeps sending to
+  its first target. The refused session, and one that finds the flow's
+  binding still starting, gets an END with the error option, as a session
+  whose dispatch fails does; upstream drops the second kind in silence, and
+  its client waits for a reply until its own timeout. Covered by
+  `TestForkXUDPIsolatesTheFlowsOfDifferentUsers`,
+  `TestForkXUDPRebindsTheFlowOfTheSameUserThroughAnotherInbound`,
+  `TestForkXUDPIsolatesTheFlowsOfConnectionsWithoutAUser`,
+  `TestForkXUDPRefusesARebindToAnotherTarget` and
+  `TestXUDPRebindOfAStartingBindingIsRefusedWithAnEND`
+  (`proxy/vless/multiplex/fork_xudp_test.go`).
+- An XUDP flow's dispatch does not end with the connection that opened the
+  flow, which its client can move to another connection: the worker detaches
+  the flow's context from that connection as it dispatches the flow
+  (`ServerWorker.dispatchFlow`), and the context ends with the dispatch. The
+  end of a connection, a removed user's and a removed inbound's included,
+  unbinds the flow, and a flow nobody binds again expires after a minute, as
+  upstream's does. Upstream detaches the context in the outbound handler
+  only, so a client that closed its connection early enough kept the flow
+  from being sniffed and its domain from being resolved for an IP rule
+  (`IPIfNonMatch`, `IPOnDemand`), which sent it past a block rule through
+  the default outbound, and a VLESS reverse refused it. The handler's own
+  detach stays as upstream has it. Covered by
+  `TestXUDPFlowContextEndsWithItsDispatch`
+  (`proxy/vless/multiplex/fork_xudp_test.go`),
+  `TestXUDPFlowIsSniffedAfterItsConnectionClosed` and
+  `TestXUDPFlowMeetsIPRulesAfterItsConnectionClosed`
+  (`app/dispatcher/xudp_flow_lifetime_test.go`) and
+  `TestPublicEndpointTakesAnXUDPFlowAfterItsConnectionClosed`
+  (`proxy/vless/reverse/xudp_flow_lifetime_test.go`).
+- Structural presence (`testing/presence`) on the multiplex engine: the
+  VLESS and VMess inbounds give the server worker the connection user's scope
+  (`NewServerWorkerWithPresence`, `session.SnapshotPresenceOf`). A plain
+  session counts its user online while it lasts and an XUDP flow while a
+  session is bound to it, at the IP of that session's connection: a rebind
+  hands the lease over without a gap as it installs its binding (a binding
+  counts from its admission, like a plain session), and a flow kept for
+  its client's return counts no one. A plain session counts from its
+  admission, not from an accepted dispatch: `DispatchLink` returns only
+  when the session's outbound ends, so no earlier acceptance exists to
+  wait for.
+  A session that the dispatcher rejects at once (an invalid destination, an
+  embedded SMUX service error) counts its already authenticated user until
+  its END, which follows at once; the old engine, whose dispatch returned
+  on acceptance, activated after it (`TestLegacyMuxPresenceDoesNotActivateFailedDispatch`,
+  dropped). Both are dispatched with external presence. Left to
+  the dispatcher, a plain session's lease would last as long as the
+  connection's context, one for each session the connection ever carried. A
+  reverse data session counts the bridge's user at the IP of the connection
+  that carries it; the control session counts no one. `XUDPManager` is the
+  upstream flow table and owns no presence, so the source audit no longer
+  bans the name. Covered by `TestForkXUDPPresenceFollowsTheBindingOfItsFlow`,
+  `TestForkPlainSessionsCountTheirUserWhileTheyLast`,
+  `TestForkUntrackedSessionsLeavePresenceToTheDispatcher`,
+  `TestForkXUDPConcurrentRebindsLeaveOneBinding` and
+  `TestXUDPThousandRebindsEndAtZero`
+  (`proxy/vless/multiplex/fork_presence_test.go`),
+  `TestVLESSMuxXUDPFlowTakesPresenceFromTheDispatcher`
+  (`proxy/vless/inbound/mux_presence_test.go`),
+  `TestVMessMuxXUDPFlowTakesPresenceFromTheDispatcher`
+  (`proxy/vmess/inbound/mux_presence_test.go`),
+  `TestRVSThousandSlotsEndAtZero` and `TestRVSSlotCountsTheIPOfItsCarrier`
+  (`proxy/vless/reverse/presence_test.go`) and
+  `TestRVSDataSlotIsVisibleThroughStatsService` (`app/stats/command`).
+- A client worker (the reverse's public endpoint on the server, and the
+  VLESS and VMess outbounds) ends its sessions when its connection ends and
+  delivers first what the server had sent for them; the end of an upload
+  ends its session, Mux.Cool having no half-close, and a failed upload marks
+  its END as an error after the last batch is sent. Upstream's worker ends
+  its sessions the moment a write to its connection fails or the
+  connection's context ends, and drops the frames that came in one read with
+  the one it is delivering and the replies still queued on the connection.
+  Here (`carrier.drain` in `proxy/vless/multiplex/downlink.go`) a worker
+  whose connection failed admits no session, refuses uploads and reads on,
+  until the connection ends, for at most one second and 64 KB, and the pool
+  keeps the connection's context until then. Once that context has ended, as
+  at the outbound's idle timeout, nothing more can be read of a real
+  connection, and what had been read is delivered. The frames are sorted by
+  session; if the reader is held on a write to a session whose application
+  does not read, another goroutine reads on from the middle of that frame.
+  A session with something left gets it from a goroutine of its own, after
+  the write that was under way if that was its own, and is closed after it;
+  every other session is closed. So neither the connection nor another
+  session waits for an application, which has five minutes, the default idle
+  timeout, to read its rest; a bridge's user counts as online no longer than
+  the connection lasts. Reading on also ends with the last session it is
+  for. An upload that the failed connection refuses
+  does not end its session, since the application ended nothing: it is read
+  on and dropped while the session lasts, as left unread it would hold an
+  application that sends before it reads and hide one that goes away. A session
+  whose opening frame the connection refused has no reply to wait for and ends
+  at once. So does one whose application leaves or ends its upload, and every
+  session at `Close`, also one that already gets its rest, and when the pool's
+  context ends, as with its outbound. A reverse's public endpoint closes its
+  worker when the
+  context of the bridge's connection ends: when the bridge's user or inbound is
+  removed, and with XHTTP or gRPC also when the request that carries the
+  connection ends. It also leaves a reply that it has written to its
+  application, where upstream's interrupts the application's writer once the
+  bridge's connection has ended, which empties a pipe the application has
+  not read yet. The old engine read the connection through a pipe and so did
+  one thing more: it noticed that a connection had died while the reader was
+  held on a session's write. This engine reads the connection itself, as
+  upstream's does, and in that state notices it by a write or at the
+  outbound's idle timeout, which then ends the siblings.
+  Covered by `TestForkPoolEndsSessionsWhenCarrierFails`,
+  `TestForkPoolDeliversWhatItsCarrierWroteBeforeEnding`
+  (`proxy/vless/multiplex/fork_carrier_failure_test.go`),
+  `TestForkClientKeepsQueuedReplyWhenUploadIsRefusedAfterCarrierFails`,
+  `TestForkClientKeepsQueuedReplyWhenFirstUploadIsCutShort`,
+  `TestForkClientDealsWithARefusedLastBatch`,
+  `TestForkClientStopsReadingARefusedInputOnceItsSessionEnded`,
+  `TestForkClientEndsAnAbandonedSessionWhileItsReplyWaits`,
+  `TestForkClientHandsOutRepliesPastASessionThatDoesNotRead`,
+  `TestForkClientDeliversTheRestOfAFrameItWasWriting`,
+  `TestForkClientSortsWhatItsFailedCarrierLeft`,
+  `TestForkClientKeepsDatagramsApartBehindASessionThatDoesNotRead`,
+  `TestForkClientDropsWhatFollowsAWriteThatFailed`,
+  `TestForkClientBoundsWhatItDoesForAFailedCarrier`,
+  `TestForkClientCloseEndsItsSessionsWhileItDrains`,
+  `TestForkClientCloseEndsASessionThatStillGetsItsReply`,
+  `TestForkClientReadsNothingInPlaceOfAHeldReaderAfterClose`,
+  `TestForkClientEndsASessionWhoseOpeningFrameIsRefused`,
+  `TestForkPoolEndsItsSessionsWithItsContext`,
+  `TestForkClientDrainsOnPastTheEndOfASessionThatHadEnded`,
+  `TestForkClientReportsAFrameThatItsClosedConnectionDrops`
+  (`proxy/vless/multiplex/fork_failed_carrier_test.go`),
+  `TestReplyOutlivesTheConnectionOfItsBridge`,
+  `TestBridgeConnectionEndsAtOnceWithItsContext`,
+  `TestRemovedBridgeUserEndsASessionThatStillGetsItsReply`,
+  `TestBridgeUserIsOfflineOnceTheConnectionEnded`
+  (`proxy/vless/reverse/bridge_end_test.go`),
+  `TestForkClientDropsARefusedUploadBeforeItReportsIt`,
+  `TestForkClientKeepsTheDownlinkInOrderWhileItsCarrierLives`,
+  `TestForkClientEndsSiblingsOfASessionThatDoesNotRead`,
+  `TestForkClientClosesASessionWhoseOutputFailsAndGoesOn`,
+  `TestForkClientEndsASessionWithItsUpload`,
+  `TestForkClientSendsTheLastBatchAndMarksAFailedUpload` and
+  `TestForkClientEndsItsSessionsPastAFullUplink`
+  (`proxy/vless/multiplex/fork_client_lifecycle_test.go`). The first,
+  timed read keeps that guarantee at the end of input: `buf.CopyFirstTimeout`,
+  which the Mux.Cool, Trojan, Shadowsocks and VMess clients use instead of
+  upstream's `buf.CopyOnceTimeout`, writes a batch that a read returns with
+  EOF, and releases a batch of empty buffers, where upstream's drops either
+  unreleased; a batch read with another error is released unwritten (see
+  below). `buf.Copy` releases an empty batch read with an error too
+  (`TestCopyReleasesAnEmptyBatchReadWithAnError`). An empty batch read
+  without an error is released as well, where upstream's writes it: for the
+  VMess and Shadowsocks chunk writers that is the chunk that ends the
+  request, so the server dropped the rest of the upload. The client sends its
+  header alone then, as after the 100 ms without data, and goes on
+  (`TestClientSendsWhatFollowsAnEmptyFirstRead` in `proxy/trojan`,
+  `proxy/shadowsocks` and `proxy/vmess/outbound`). A first read that ends
+  with EOF ends the request normally, its last batch sent: in the Mux.Cool
+  client (a clean END, after a NEW frame alone if the input was empty:
+  `TestForkClientOpensTheSessionAfterAnEmptyFirstRead`) and in the Trojan,
+  Shadowsocks and VMess clients,
+  which flush their header and that batch, where upstream's return the EOF
+  as an error before flushing; the copy that follows meets the end again,
+  as upstream's does. `buf.CopyFirstTimeout`, which these clients use,
+  returns nil at the end of input and a write error as it is, so a first
+  write that fails, also with an error wrapping EOF, still fails the
+  request
+  (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/trojan`,
+  `proxy/shadowsocks` and `proxy/vmess/outbound`). A first read that fails
+  with another error writes nothing, as in upstream and sing-box
+  (`../sing-box/route/conn.go`, `kickWriteHandshake`), when the link's
+  reader takes a timeout, as the dispatcher gives one where it sniffs or
+  counts user stats; behind a plain reader these clients, as upstream's,
+  send the header and then what the copy reads before its error:
+  `buf.CopyFirstTimeout` releases the batch read with it and returns the
+  error as a read error (`buf.IsReadError`), the Trojan, Shadowsocks and
+  VMess clients return it
+  after `BufferedWriter.Discard` gives their buffered header back to the
+  pool, where upstream's leave that buffer to the garbage collector, and
+  Mux.Cool sends only the failed END, as upstream's does; a buffered
+  writer also releases an empty buffer when it flushes
+  (`TestCopyFirstTimeoutWritesNothingOnAReadError`,
+  `TestBufferedWriterDiscardsWhatItHolds`,
+  `TestBufferedWriterReleasesAnEmptyBufferOnFlush`,
+  `TestClientWritesNothingWhenTheFirstReadFails` in the three client
+  packages, `TestForkClientSendsNothingOfAFailedFirstRead` in
+  `proxy/vless/multiplex`). Wire shape, for a censor that watches record
+  sizes, timing and the connection's lifecycle after the handshake
+  (passive classification; an active probe does not reach these client
+  paths): a request whose input ends empty within the first 100 ms, the
+  common case of a pipe closed without data, sends its header alone right
+  after the handshake, then half-closes (Trojan and Shadowsocks
+  `CloseWrite`, VMess its termination chunk) and waits for the reply,
+  where upstream's sent nothing and dropped the reply of a server-first
+  flow; a batch that came with the EOF shares the header's write. sing-box
+  writes the header alone and half-closes on the same source EOF
+  (`../sing-box/route/conn.go`, `kickWriteHandshake`), Mihomo writes the
+  Trojan header at dial (`../mihomo/adapter/outbound/trojan.go`), and
+  upstream Xray sends the header alone once the 100 ms pass without data,
+  so common clients already send this shape; no classifier was run against
+  it. A request whose first read fails otherwise, as when the inbound's
+  client resets, sends no application data: the connection carries the
+  handshake and then the close, as with upstream and sing-box, and the
+  server dials no target for it
+  (`TestClientSendsTheHeaderAloneWhenTheInputEndsEmpty` and
+  `TestClientWritesNothingWhenTheFirstReadFails/interrupt` in the three
+  client packages, both on a real pipe). The direct VLESS client reads its
+  first payload itself and ends the same way: a batch read with EOF goes
+  with the header (`TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
+  `proxy/vless/outbound`), and a read that fails otherwise writes nothing
+  and releases its data, behind either reader, since the client wraps a
+  plain one in a timeout wrapper (`TestFirstReadErrorWritesNothing`); its
+  buffered header goes back to the pool, as in the Trojan, Shadowsocks and
+  VMess clients (`TestBufferedWriterDiscardsWhatItHolds` in `common/buf`).
+  The Shadowsocks 2022 and HTTP clients also read their first payload
+  themselves and end the same way at EOF, but a failed first read still
+  sends, as upstream's do, the Shadowsocks 2022 request header without
+  the data that came with the error
+  (`TestClientFirstReadEndsTheRequest/reset`) or the HTTP CONNECT
+  request with that data, before the error ends the request. The
+  Shadowsocks 2022 client also releases an empty remainder
+  (`TestClientFirstReadEndsTheRequest`) and puts a first buffer in the
+  request header as early data only up to what the header's 16-bit length
+  leaves after the address and padding length, about 65 KB, sending the
+  rest as body data, where upstream's put it all in the header and the
+  length wrapped past 65535 bytes, so the server refused the request;
+  sing-shadowsocks splits a long first buffer the same way, at a bound a
+  few dozen bytes lower. A first buffer that fits still goes whole in the
+  header, so the first flight keeps upstream's size
+  (`TestClientSendsALongFirstPayload`). The HTTP client sends a batch its
+  first read returns with EOF with the request header and then reads EOF
+  again, as upstream's (`TestClientEndsWithAFirstPayloadReadWithEOF` in
+  `proxy/http`), and abandons its timeout wrapper when Process returns,
+  not before its copy starts: the read the timeout left pending goes to the
+  copy, a request that fails before its copy releases that read, and a copy
+  still waiting on it when Process returns ends then
+  (`TestClientSettlesItsFirstRead`,
+  `TestClientHandsTheTimeoutWrapperToItsCopy`,
+  `TestClientProcessReturnEndsTheCopyOfAPendingRead`). The dispatcher's
+  sniffing keeps a batch it
+  reads with EOF for the outbound instead of dropping it, then the error
+  that ended the input, which a read returns once the cached bytes are read
+  instead of reading past it (not with them: the DNS proxy's reader and the
+  UDP endpoint override drop a batch that comes with an error), and
+  releases an empty batch
+  (`TestSniffCacheKeepsABatchReadWithEOF`,
+  `app/dispatcher/sniff_terminal_batch_test.go`;
+  `TestSniffCacheKeepsTheErrorThatEndedTheInput` and
+  `TestSniffCacheReleasesAnEmptyBatch`,
+  `app/dispatcher/sniff_terminal_state_test.go`;
+  `TestSniffCacheHandsOverADatagramBeforeTheEnd`,
+  `app/dispatcher/sniff_terminal_udp_test.go`) (also
+  `TestCopyFirstTimeoutOutcomes`, `common/buf/copy_once_timeout_test.go`;
+  `TestForkClientSendsAFirstBatchReadWithEOF`,
+  `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
+- The VMess server ends a response as it did before upstream's 5e861653 moved
+  the inbound to `DispatchLink`, whose chunk writer has nothing to close
+  (`responseWriter`, `proxy/vmess/inbound/response.go`):
+  - A finished response, one whose writer the outbound closes, ends with the
+    termination chunk at once, also while the client keeps its upload open, if
+    the request uses chunks and the account does not set
+    `NoTerminationSignal`. Without data it is the response header and the end
+    of the connection. Upstream's sends no chunk, so the client learns the end
+    from the connection's, a second later (the outbound's `uplinkOnly`) or not
+    at all while it keeps uploading, and drops the header of an empty
+    response, so that the client fails with `Unable to Read Header Len`.
+  - A broken response, one whose writer the outbound interrupts, also for a
+    refused target, ends the connection without a chunk, after the header if
+    no data went before. So does the end of a Mux.Cool connection.
+  - The inbound has an idle timer again, with the timeouts of the user's
+    level, on SMUX and Mux.Cool connections too; upstream leaves the timeout
+    to the outbound and its level. At its expiry (`connIdle`, or `downlinkOnly`
+    after the upload, which ends most UDP sessions) the connection ends
+    without a chunk and, without data, without a header. The outbound's timer
+    mostly expires at the same moment and closes the writer, so the writer asks
+    the inbound's first (`idleTimer.check`); before the sync the two raced,
+    and on one CPU the chunk always went out. An outbound of a level with a
+    shorter timeout ends the response like a finished one.
+  - The signals an outbound gives do not tell a response it gave up from a
+    finished one: Mux.Cool sessions, for one, end the same way in both cases.
+    The inbound therefore judges by its own timer only. A response cut for
+    another reason, such as a removed user or a broken SMUX session, can still
+    end with the chunk, as before the sync.
+  - Closing or interrupting the writer does not wait for the client. The write
+    under way, or a goroutine, ends the response, and the inbound keeps the
+    connection until that is done or its idle timer expires. A Mux.Cool
+    session ends with its client's upload and lets its outbound return with a
+    write under way, which cut the chunk in the middle. The VLESS and Trojan
+    inbounds lose the rest of such a write, as they did before the sync.
+  - A batch of empty buffers, which the chunk writer would encode as the end,
+    is dropped.
+
+  A passive observer sees the sizes the fork always sent: a last record with
+  the empty chunk (18 bytes, 34 with an authenticated length, and the
+  padding), and a header record on a connection without data. Two differences
+  to the old inbound stay, as on VLESS, which has always dispatched this way,
+  because only the outbound reads the upload. A connection that ends before
+  the outbound has read it, as for a refused target, is closed with upload
+  bytes unread and the kernel resets it, where the old inbound had read them
+  into its pipe and closed with FIN. And an outbound that returns with a
+  finished response while the client still uploads, as a Mux.Cool session, an
+  SMUX stream without half-close or a DNS server's closed TCP connection
+  makes it, ends the connection right after the chunk, where the old inbound
+  waited `uplinkOnly` for the upload. Covered by `TestResponseEnd`,
+  `TestResponseEndThroughOutbounds`, `TestResponseEndThroughTheDNSOutbound`,
+  `TestResponseEndForASlowClientOfMuxCool` and the tests of
+  `response_test.go` (`proxy/vmess/inbound`) and, with processes,
+  `TestTCPHalfCloseProcessMatrix/vmess` (`common/singmux`).
+- Data read for a link and left unread returns to the buffer pool when the
+  link ends early; upstream leaves it to the garbage collector.
+  `buf.TimeoutWrapperReader` abandons a read its timeout left pending on
+  `Interrupt` too, so the sniff cache's and the outbound handler's
+  `common.Interrupt` reach it, without interrupting the inbound's reader;
+  `Abandon` may run while another goroutine reads, and every read after it,
+  also one already waiting on the pending read, ends with an error instead
+  of skipping the abandoned batch (`TestSniffCacheInterruptAbandonsAPendingRead`,
+  `app/dispatcher/sniff_pending_interrupt_test.go`;
+  `TestTimeoutWrapperAbandonsWhileItIsRead`,
+  `TestTimeoutWrapperEndsTheReadsAfterAbandon`,
+  `TestTimeoutWrapperReadsStartedAfterAbandonEndAtOnce`,
+  `TestTimeoutWrapperEndsAWaitingReadOnAbandon`,
+  `TestTimeoutWrapperTakesNoReleasedReadAfterAbandon`,
+  `TestTimeoutWrapperReadsAfterAnIdleAbandonEndAtOnce` and
+  `TestTimeoutWrapperInterruptAbandonsAPendingRead`, `common/buf/io_test.go`). After
+  SMUX, the outbound handler ends the reader and writer it was given, also
+  when the open failed, which left the sniff cache's batch out of the pool
+  and the writer open. The writer ends as after `Process`:
+  an error, a failed open included, interrupts it, so the inbound sees its
+  downlink aborted rather than a clean end, and a clean end closes it, so
+  the replies still queued are kept. The UDP endpoint override wrappers pass
+  `Interrupt` and `Close` on, where upstream's end them: a response to an
+  address that the outbound replaced ended only when the outbound returned,
+  after its `uplinkOnly`, and nothing could interrupt a reader behind one
+  (`TestEndpointOverridePassesTheEndOn`, `common/buf/override_test.go`;
+  `TestResponseEndWithAReplacedUDPAddress`, `proxy/vmess/inbound`). Toward the SMUX carrier
+  nothing changes. Toward the inbound's peer, which a passive observer
+  sees when the inbound is a remote proxy connection, a failed SMUX open
+  now ends the connection as any failed outbound does in upstream's
+  handler, instead of as a clean end with no reply
+  (`TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride` and
+  `TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride`,
+  `app/proxyman/outbound/smux_endpoint_override_test.go`). The singmux
+  client itself closes the link's writer on a clean end, on UDP and on TCP
+  with or without half-close, and interrupts it only on an error or a
+  cancellation; it interrupted it on every end, which dropped the replies
+  the link still held (`TestDispatchCleanEndKeepsTheAcceptedReplies`,
+  `common/singmux/clean_end_replies_test.go`). A DNS proxy request that ends on
+  a refused reply or a failed write releases the queries it had read and not
+  answered, and its response the replies read with the last one; a TCP DNS
+  message shorter than its length releases its buffer, a TCP writer an
+  empty message it skips, and a UDP reader a batch it reads with an error,
+  which no reader the proxy has today returns
+  (`TestRequestReleasesQueriesReadWithAFailedOne`,
+  `proxy/dns/unread_release_test.go`;
+  `TestRelayRepliesReleasesTheRepliesReadAhead`,
+  `proxy/dns/relay_replies_test.go`; `TestTCPReaderReleasesAShortMessage`
+  and `TestTCPWriterReleasesAnEmptyMessage`,
+  `common/protocol/dns/short_message_test.go`;
+  `TestUDPReaderReleasesABatchReadWithAnError`,
+  `common/protocol/dns/udp_reader_release_test.go`).
+- SMUX carriers reach an inbound as a dispatch to singmux's destination.
+  Upstream dropped the inbound-level mux server that intercepted Mux.Cool
+  and SMUX this way, so the fork wraps every always-on inbound's dispatcher
+  in `smuxDispatcher` (`app/proxyman/inbound/smux_dispatcher.go`), which
+  serves SMUX, passes the dispatcher's presence provider on, and closes the
+  inbound's SMUX carriers on `Close`. A Mux.Cool carrier is served only by a
+  VLESS or VMess inbound, from its own request command, so a UDP packet to
+  `v1.mux.cool`, for example over Hysteria, is an ordinary destination and
+  Mux.Cool over Hysteria, Trojan or Shadowsocks no longer exists. Covered by
+  `app/proxyman/inbound/smux_dispatcher_test.go` and the SMUX process
+  matrices in `common/singmux`.
+- A Brutal SMUX carrier of an outbound sets its rate on the socket dialed
+  for it. Every outbound hands the connection it dialed to the carrier whose
+  context asks for one (`physicalConnPublisher` in
+  `app/proxyman/outbound/handler.go`), except one with
+  `sockopt.dialerProxy`: there the last outbound of the chain dials the
+  socket and hands it over, though it has no SMUX itself. An outbound that
+  dials for no carrier does one context lookup per dial for this. Covered by
+  `TestHandlerTransportPublishesOnlyLatestSuccessfulPhysicalConnection` and
+  `TestBrutalSMUXGetsTheSocketBehindDialerProxy`
+  (`app/proxyman/outbound/singmux_dialer_test.go`).
+- An outbound with the legacy `mux` block enabled fails the config and names
+  `settings.multiplex` of the VLESS or VMess outbound, its upstream
+  replacement; a disabled block only logs a warning, and an unparsable one
+  fails. Upstream ignores the block. The fork runs on servers, where a
+  client config that silently lost its multiplexing is the worse outcome.
+  A saved protobuf sender or a HandlerService AddOutbound gets the same
+  answer: `NewHandler` reads the removed `SenderConfig.multiplex_settings`
+  (field 4, now reserved) from the message's unknown fields and refuses it
+  when enabled, warns when disabled
+  (`app/proxyman/outbound/legacy_mux.go`,
+  `TestNewHandlerRefusesAnEnabledLegacyMultiplexSender`); upstream builds
+  such a sender without multiplexing. Enabling `smux` alongside `settings.multiplex` would multiplex the same
+  connections twice. Both the JSON builder and `NewHandler` reject this
+  combination, including protobuf and HandlerService configs
+  (`TestNewHandlerRefusesSMuxWithMultiplex` in
+  `app/proxyman/outbound/handler_test.go`). The JSON builder also rejects
+  `concurrency` and `xudpConcurrency` in `settings.multiplex`, which upstream
+  renamed to `maxInnerConns` and
+  `xudpMaxInnerConns` (7a229698) and ignores, leaving the pools off. Covered by `TestOutboundMultiplexConfig`
+  and `TestOutboundRefusesSMuxWithMultiplex` (`infra/conf/xray_test.go`)
+  and the legacy-mux cases in `infra/conf/masque_test.go` and
+  `infra/conf/transport_test.go`.
+- Old-engine tests whose checks moved or changed in the rewrite.
+  - `TestClientWorkerDoneMeansLinkIsFullyReleased` shared its invariant with
+    the server test. Both workers now use the same `carrier.shutdown`, covered
+    by `TestForkServerWorkerDoneMeansLinkIsFullyReleased`.
+  - `TestLegacyMuxPresenceDoesNotActivateFailedDispatch` assumed synchronous
+    dispatch before activation. The worker now activates the lease on
+    admission, then dispatches asynchronously. A dispatch error ends only
+    that session and its flow, which releases the lease; the carrier stays
+    up (`TestRejectedChildEndsOnlyItsOwnSession`).
+  - `TestLegacyMuxPresenceOwnsOnlyPublishedDataSessions` is covered for TCP
+    and UDP by `TestForkPlainSessionsCountTheirUserWhileTheyLast`, which
+    checks external presence and lease release while the carrier stays open.
+  - `TestDialingWorkerClosesBeforeItReportsItsCarrier` also checked the old
+    pipe handoff, which no longer exists.
+    `TestForkClientEndsItsSessionsBeforeItReportsWhatEndedItsReader` checks
+    that a blocked error log does not hold sessions open.
+  - `TestNewHandlerAppliesMuxMaxReuseTimes` inspected pools that the outbound
+    handler no longer owns. The `maxReuseTimes=1` cases of
+    `TestMuxCoolMaxReuseTimesProcess` count the TCP connections the client
+    opens over TLS and REALITY to verify the budget reaches the pool.
+- Old-engine tests with no counterpart on the multiplex engine, by reason.
+  The old engine's internals, whose properties the tests of the client
+  worker above check through the new ones:
   `TestDialingWorkerSortsTheFramesItHandsNothingOutOf`,
-  `TestDialingWorkerKeepsDatagramsApartBehindASessionThatDoesNotRead`,
-  `TestDialingWorkerEndsAWaitingSessionWhenItsWriteFailsOrTheWorkerCloses`,
-  `TestDialingWorkerDropsWhatFollowsAWriteThatFailed`,
-  `TestClientWorkerClosesASessionWhoseOutputFailsAndGoesOn`,
-  `TestDialingWorkerIsNotIdleWhileASessionWaitsForItsReply`,
-  `TestDialingWorkerHandsTheDownlinkOutWhileAFailedWriteIsReported`,
-  `TestClientWorkerLeavesASessionWhoseOutputEnded`,
-  `TestClientWorkerFinishesBeforeItReportsWhatEndedItsReader`,
-  `TestDialingWorkerReportsAFailedWriteAtItsFramesEnd`,
-  `TestDialingWorkerHandsTheDownlinkOutBeforeItReportsItsCarrier`,
-  `TestDialingWorkerHandsOutTheRestBeforeItClosesTheOthers` and
-  `TestDialingWorkerLeavesTheDownlinkAloneAfterItWasTaken`
-  (`common/mux/client_carrier_siblings_test.go`),
-  `TestSessionRegistryClosedAroundAKeptSessionAdmitsNothing`
-  (`common/mux/registry_test.go`),
+  `TestDialingWorkerLeavesTheDownlinkAloneAfterItWasTaken`,
   `TestTakeoverReleasesTheDownlinkAndKeepsALateReaderOut`,
   `TestTakeoverLeavesAReaderThatStoppedAlone`,
-  `TestClientWorkerReleasesWhatItsReaderHeldWhenItEnds` and
-  `TestTailReportsAFailedWriteAfterItsSessionCloses`
-  (`common/mux/client_downlink_test.go`),
-  `TestDialingWorkerKeepsQueuedReplyWhenUploadIsRefusedAfterCarrierFails`,
-  `TestDialingWorkerEndsAnAbandonedSessionWhileItsReplyWaits`,
-  `TestDialingWorkerEndsASessionWithItsUploadWhileCarrierLives`,
-  `TestDialingWorkerEndsASessionWhoseInputFailsOnce`,
-  `TestDialingWorkerStopsReadingAnInputOnceItsSessionEnded`,
-  `TestDialingWorkerDropsARefusedUploadBeforeItReportsIt`,
-  `TestDialingWorkerReleasesTheUploadItDrops`,
-  `TestDialingWorkerEndsASessionRefusedWhileOpenThoughItsCarrierReturnsMeanwhile`,
-  `TestDialingWorkerKeepsQueuedReplyWhenTheRefusedBatchIsTheLast`,
-  `TestClientWorkerSendsTheLastBatchAndMarksAFailedUpload`
-  and `TestDialingWorkerClosesBeforeItReportsItsCarrier`
-  (`common/mux/client_carrier_upload_test.go`),
-  `TestDialingWorkerKeepsQueuedReplyWhenFirstUploadIsCutShort`,
-  `TestDialingWorkerEndsASessionWhoseOpeningFrameIsRefused`,
+  `TestClientWorkerReleasesWhatItsReaderHeldWhenItEnds`,
+  `TestDialingWorkerIsNotIdleWhileASessionWaitsForItsReply`,
   `TestDialingWorkerEndsAnUnansweredSessionWhenCarrierFails`,
-  `TestDialingWorkerEndsASessionWhoseRefusalReturnsAfterItsCarrier` and
-  `TestClientWorkerEndsASessionWhoseUploadIsRefusedWhileOpen`
-  (`common/mux/client_carrier_first_batch_test.go`),
-  `TestDialingWorkerEndsASessionWhoseFirstPayloadIsRefusedWhileOpen`,
-  `TestDialingWorkerDropsTheRestOfACutFirstPayload` and
-  `TestClientWorkerMarksTheEndAfterAFailedFirstRead`
-  (`common/mux/client_carrier_first_payload_test.go`).
+  `TestDialingWorkerEndsASessionWhoseRefusalReturnsAfterItsCarrier`,
+  `TestClientWorkerMarksTheEndAfterAFailedFirstRead` and
+  `TestDialingWorkerHandsOutTheRestBeforeItClosesTheOthers`; there is no
+  finished worker left to close under a session that still gets its reply.
+  Reports of a failed write to a session, which the engine does not log:
+  `TestDialingWorkerHandsTheDownlinkOutWhileAFailedWriteIsReported`,
+  `TestDialingWorkerHandsTheDownlinkOutBeforeItReportsItsCarrier`,
+  `TestDialingWorkerReportsAFailedWriteAtItsFramesEnd` and
+  `TestTailReportsAFailedWriteAfterItsSessionCloses`. A write that meets the
+  end of its output, which closes the session here as any failed write does:
+  `TestClientWorkerLeavesASessionWhoseOutputEnded`. Uploads refused while
+  the connection lives, a state the engine does not have, since it writes to
+  the connection itself and a refused write is the connection's failure:
+  `TestDialingWorkerEndsASessionRefusedWhileOpenThoughItsCarrierReturnsMeanwhile`,
+  `TestClientWorkerEndsASessionWhoseUploadIsRefusedWhileOpen` and
+  `TestDialingWorkerEndsASessionWhoseFirstPayloadIsRefusedWhileOpen`. The old session
+  registry, XUDP runtime and response sink, which the engine replaces with
+  its carrier and flow table: the `registry_test.go`, `runtime_test.go`,
+  `response_sink_shutdown_test.go` and `xudp_runtime_test.go` tests not named
+  above, `TestClientSessionManagerLargestBudgetNeverWrapsIDs` excepted, and
+  `TestRVSClientWorkerOwnsOnlyDataSessions`, whose property
+  `TestRVSDataSlotIsVisibleThroughStatsService` checks. `MutexWriter`, which
+  the engine does not have: `TestWorkerEndInterruptsWrappedWriter`, whose
+  property `TestForkWorkerEndInterruptsItsWriter` checks. Mux.Cool started
+  by the dispatcher, which the engine does not do:
+  `TestServerDoesNotStartMuxCoolOverUDP`,
+  `TestServerCloseStartsBothOwnersBeforeWaiting`,
+  `TestServerCloseShutsDownSMUXServiceAndLegacyRuntime` and the process test
+  `TestHysteriaMuxCoolServerSurvivesCarrierTeardown`. The old server's
+  benchmarks: `BenchmarkServerWorkerFinishLifecycle`,
+  `BenchmarkServerWorkerCloseIdempotent` and
+  `BenchmarkServerWorkerKeepAliveFrames` with its baseline. The legacy
+  reverse (app/reverse, the `reverse` config's bridges and portals), which
+  upstream removed: its `bridge_internal_test.go`, `portal_internal_test.go`
+  and `portal_test.go` tests and the process test `TestReverseVersionSkew`.
+  `TestLegacyMuxVersionSkew` and `TestXUDPVersionSkew` stay: a current client
+  takes Mux.Cool from `settings.multiplex`, an old one from its legacy sender
+  field, so they check the Mux.Cool and XUDP wire both ways. They, with
+  `TestDirectVersionSkew` and `TestWireGuardVersionSkew`, run against the
+  fork's v26.8.15 and v26.11.10-1249 and upstream's v26.11.9, the last
+  releases before the rewrite (`versionSkewReleases` in
+  `testing/scenarios/version_skew_process_test.go`).
+- Upstream rewrote the XDRIVE client (c932fd8f) and removed its tests. The
+  fork's dial over TLS goes through `ClientHandshake` with a client config, as
+  every other dialer's (see the uTLS and certificate refresh entries above),
+  and `TestServiceClientDialsStartNoCertificateRefreshWorkers` keeps the
+  servers it dials from the removed tests. Upstream now reserves the XMUX
+  connection under the pool lock (`AddRunning` in `client.go`), as 8713d6a4
+  did; `TestSessionsReserveTheirConnection` (`session_reserve_test.go`) is
+  ported to the rewritten client and catches a reservation made after the
+  lock in about half its runs. The retry delay that 62cbb7a6 copied per
+  template storage is a constant now.
+- `Close` on an XDRIVE Google Drive connection ends at the latest one minute
+  (`slotStallTimeout`) after the last progress of this side's own data.
+  Upstream restarted that minute with every credit it wrote for the peer's
+  frames, so a peer that kept sending, also one whose UUID the server had
+  refused, kept the connection, its goroutines and its session open for as
+  long as it liked. A peer that still takes our last data has the full minute
+  for each step. Covered by
+  `TestSlotConnCloseDoesNotWaitForAPeerThatKeepsSending` and
+  `TestSlotConnCloseDeliversItsLastDataToASlowPeer`
+  (`transport/internet/xdrive/close_test.go`).
+- An XDRIVE template expands its placeholders in one pass, and `{name}` and
+  `{prefix}` are percent-encoded in a URL except for their `/`. Upstream
+  expanded the values again and put names in as they were. With `flatten` the
+  server's `Delete` takes names from a listing, so anyone who can write to the
+  storage could name an object `streams~id~{secret0}` and find the server's
+  secret in the URL of the DELETE, or add a query or a path to it. XDRIVE's own
+  names go out unchanged. A listed name with `/`, `\`, `%`, `&`, `"` or a
+  control character is not deleted: the template does not say whether its
+  listing has the escapes of a WebDAV href, of XML or of JSON, so the name
+  could mean another object. `Delete` removes the rest of the session and
+  reports the name, and the operator deletes such an object by hand. Covered
+  by `TestTemplateDeletePlacesListedNamesAsData`,
+  `TestTemplateDeleteRefusesAmbiguousListedNames`,
+  `TestTemplateKeepsTheTargetsOfItsOwnNames` and
+  `TestSubstExpandsTheTemplateOnce`
+  (`transport/internet/xdrive/template_test.go`).
+- XDRIVE follows a `Retry-After` of Google Drive for at most 8 s
+  (`driveMaxBackoff`), as it does for S3. Every session of a storage profile
+  shares that cooldown, and upstream took any value, so one answer could stop
+  them all until the restart; the cooldown that XDRIVE doubles by itself still
+  goes up to 30 s. A Drive announcement that is not Base64, describes no slot
+  ring or exceeds 1 MiB is reported once and then left alone, where upstream
+  downloaded it again at every poll until the session TTL. Covered by
+  `TestDriveCooldownCapsRetryAfter` and
+  `TestListenerReadsABadDriveAnnouncementOnce`
+  (`transport/internet/xdrive/drive_test.go`).
+- Closing an XDRIVE S3 or template storage closes the connections of its root
+  client, which serves the listener and the token requests, as Drive's does.
+  Upstream closed only the idle ones, so a request in flight kept its
+  connection. Covered by `TestStorageCloseEndsTheRootConnections`
+  (`transport/internet/xdrive/root_client_test.go`).
+- XDRIVE template requests keep the template's secrets with the host they were
+  configured for. The OAuth form follows no redirect to another host or from
+  https to http. Other requests follow one, since a service can keep its
+  objects on another host, but without the template's headers and the Referer,
+  and not at all with a body made from `put.body`. Upstream follows them all
+  as Go does, which drops only `Authorization` and cookies, so a header such
+  as `X-API-Key`, the form with the refresh token and, through the Referer, a
+  secret in the URL reached the other host. A template whose service redirects
+  to another host that needs its headers does not work; name that host in the
+  template. The errors of a request do not contain its URL. Covered by
+  `TestTemplateTokenRequestStaysWithItsHost`,
+  `TestTemplateRedirectLeavesSecretsBehind` and `TestTemplateErrorsHoldNoURL`
+  (`transport/internet/xdrive/template_test.go`).
+- XDRIVE repeats an S3 request whose HTTP/2 connection was closed for an
+  unanswered PING. Upstream took `http2: client connection lost` for a final
+  error, and the first final error of a read ends the session's WAL reader.
+  Covered by `TestS3RepeatsARequestOfASilentlyLostConnection`
+  (`transport/internet/xdrive/s3_test.go`).
+- XDRIVE takes upstream's HTTP/2 PING periods (c932fd8f), and they cost
+  camouflage. The client sends a PING after 1.5 s without a frame on a
+  connection to S3 or template storage and after 10 s on one to Google Drive,
+  where the fork waited 45 s before, as Chrome does. It does so on a connection
+  without a request too, so an observer of the path sees a pair of small
+  records at that fixed period until the connection has been idle for 300 s,
+  which no browser shows. The short periods stay because only an unanswered
+  PING shows that a connection died without a sign, and the other side of a
+  session does not wait for 45 s and the 15 s of an answer: it gives up a
+  missing segment after 30 s and Drive's full slot ring after a minute. A
+  positive `xmux.hKeepAlivePeriod` sets another period and a negative one turns
+  the PINGs off, for a client that would rather lose such a session. A PING
+  only while a request waits for its answer would serve both, but net/http
+  offers none. Covered by `TestSessionSurvivesASilentlyCutConnection`
+  (`transport/internet/xdrive/silent_cut_test.go`).
+- XDRIVE over HTTP/3 has Chrome's ClientHello and transport parameters and its
+  zero-length source connection ID (ChromeParrot) for S3 and template storage,
+  unless `quicParams.disableChromeParrot` is set. Upstream (ea4ba94d) turned
+  this off for every service, because Google's server sends a client with
+  Chrome's ClientHello no intermediate certificates. That holds for Google
+  Drive only, so only Drive goes without it: its HTTP/3 connections have
+  quic-go's own ClientHello, transport parameters and 4-byte connection ID,
+  and an observer can tell them from a browser's. HTTP/2, the default, is not
+  affected. Covered by
+  `TestServiceClientParrotsChromeOverH3ExceptForDrive`
+  (`transport/internet/xdrive/client_test.go`).
+- XDRIVE puts native multiplex on every non-reverse VLESS client connection,
+  and the fork checks the config it ends up with. A `settings.multiplex`
+  block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool
+  of 128 to it, so `"allow"` stays allowed and `"skip"` fails as it does
+  with a pool size; upstream drops a block without a pool size before
+  XDRIVE adds its pool, losing the policy. `smux`, which only the fork
+  has, fails next to the pool XDRIVE adds, from JSON and in `NewHandler`;
+  the fork's own check used to run before that pool existed. A protobuf
+  config or a HandlerService call without a multiplex gets the pool too
+  (`proxy/vless/outbound/outbound.go`), where upstream's dials without
+  multiplexing; that path refuses `"skip"` too. Covered by
+  `TestXDriveChecksItsEffectiveMultiplex` (`infra/conf/xdrive_multiplex_test.go`)
+  and `TestNewGivesXDriveAPoolWithoutAMultiplexConfig`
+  (`proxy/vless/outbound/multiplex_config_test.go`).
+- Upstream removed the feature registry (78275015): core builds every
+  component from fixed tables (`core/creators.go`, `core/transports.go`); since
+  b813aa5f proxies read their dependencies from the instance in their
+  context (`runtime.Instance` of `core/runtime`, `runtime.MustFromContext`)
+  and an outbound its handler (`FromContext` of `app/proxyman/outbound`),
+  where `proxy.Dependencies` carried them before. The fork follows it. Its
+  exact online map is `stats.ExactOnlineMap`, since upstream's interface took
+  the name `OnlineMap`. The dispatcher keeps its own fields
+  and takes its router through `routeSource`, and its presence tracker takes
+  the policy and stats through interfaces of the methods it calls, so that
+  tests give their own. `xray run` builds its server through
+  `startXrayServer`, which the shutdown tests replace, as they can no longer
+  register a feature that hangs in `Close`. The release stamp lives in
+  `common/version` with upstream's version numbers: `HHMM` next to `Major`,
+  `Minor` and `Patch` (`.claude/skills/release/SKILL.md`). Tests of packages
+  that core's tables import can no longer import core, so they wire the
+  components they need themselves (`proxy/vless/outbound/instance_test.go`)
+  and set `internet.Transports`; `outbound.ContextWithHandler` gives a test
+  the handler an outbound reads, as `inbound.ContextWithHandler` does for
+  inbounds; `TestInstanceAddFeatureSynchronizesWithClose`
+  went with `AddFeature`, and `TestTimeoutOnlySessionEndsOnItsIdleTimeout`
+  waits for an idle timeout of 1 s, since a policy holds whole seconds.
+- Fixes to code that b813aa5f and 88227214 brought, from review round 8 of
+  the sync. `core.DialUDP`'s packet conn (`core/functions.go`) closes from
+  its context without calling the stop function being assigned, and admits a
+  reply under a mutex against `Close`'s final drain; upstream's races on a
+  context already done and can keep up to 16 pooled replies after `Close`
+  (`TestUDPPacketConnClosesOnAnAlreadyCanceledContext`, run under `-race`,
+  `TestUDPPacketConnReleasesRepliesArrivingAfterClose` and
+  `TestUDPPacketConnAdmitsNoReplyAfterTheFinalDrain`). XHTTP's HTTP/1.1
+  uploads register the client's lifetime once per pooled socket
+  (`dialPooledUploadConn`), closing the client closes the socket, a socket
+  the pool drops at a GC closes once nothing holds it, and a post after
+  `Close` fails; upstream registers it once per post and leaves pooled
+  sockets open (`TestHTTP11UploadSocketsLiveWithTheClient`,
+  `TestHTTP11UploadSocketDroppedByThePoolCloses`,
+  `TestHTTP11UploadSocketClosesOnce`,
+  `TestHTTP11UploadSocketOfADialOvertakenByCloseClosesOnce`, under `-race`
+  for its callback; the post after `Close` in the "HTTP/1.1 after Close"
+  case of `TestPostPacketReleasesAPayloadItDoesNotSend`). HTTP/1.1
+  posts, explicit or after ALPN picked http/1.1, stay pipelined as
+  upstream's: a post returns once its request is written and never waits for
+  an earlier answer (`TestHTTP11UploadsDoNotWaitForResponses`). Upstream
+  never reads the responses, and that stalls an upload: the server writes
+  each answer before it reads the next post, so once the unread answers fill
+  the client's receive window and the server's send buffer the server stops
+  reading and no later post on the socket arrives. Measured with the real
+  client and server on loopback (`GOMAXPROCS=1`, so the pool keeps one
+  socket; default `xPaddingBytes`, about 660 bytes an answer): an `xmux`
+  without `hMaxRequestTimes` stalled after 4216 posts with 373 KB unread at
+  the client and 2.4 MB queued at the server; infra/conf's default `xmux`
+  (600 to 900 requests a client) did not stall on loopback, but a WAN path
+  with smaller buffers fits fewer answers, and that was not measured. Here a
+  drain per socket (`H1Conn`) reads and discards the answers, parses none,
+  and closes the socket once the server ends it or the read fails
+  (`TestHTTP11UploadDrainsResponses`). As upstream's, a refused or lost post
+  goes unnoticed, and a refusal of one session's post fails no other
+  session's post on the shared socket
+  (`TestHTTP11UploadRefusalDoesNotFailAnotherSession`); a socket the server
+  closed leaves the pool and the next post takes another, for answers with
+  or without a body (`TestHTTP11UploadMovesOnFromASocketTheServerClosed`,
+  POST and HEAD). Camouflage: a passive observer of the TCP flow (or of the
+  CDN's view of it) sees the client ACK the answers and keep its window open,
+  as any client that reads its responses does, where upstream's window
+  closes and the server's segments end in zero-window probes; and the client
+  closes a socket right after the server's FIN (over TLS a close_notify
+  alert, then its own FIN), instead of leaving it half-closed until its next
+  post, which the server answers with a reset, or a GC. The requests and their
+  timing are unchanged. Active probing does not apply to a client. Limits:
+  measured on loopback only; no browser-side capture was compared, so a
+  browser's reading pattern (record sizes, delayed ACKs) and whether it
+  sends close_notify before its FIN may differ.
+  A post that fails before it builds its request releases its
+  payload (`TestPostPacketReleasesAPayloadItDoesNotSend`). A client's `Close` closes
+  every connection of its HTTP/1.1 or HTTP/2 transport, not only those idle
+  at that moment. Cancellation is asynchronous. The idle sweep can see an
+  active stream before the HTTP/2 writer sends its reset and removes the
+  stream. A pending reset acknowledgement uses an admission slot but does
+  not prevent `common/http2` from closing an idle connection
+  (`TestXMUXDrainClosesTheRetiredConnections`). XMUX counts each packet-up
+  POST in its client until the POST ends, apart from the running count that
+  `maxConcurrency` reads, and closes a client it retires only after its last
+  POST, or once its dials have ended and `xmuxRetiredUploadTimeout` (30 s)
+  has passed, so a peer withholding the responses cannot keep a connection
+  open per rotation; the dialer's `Close` cancels the context of every
+  client it made, retired ones included, and a drain timer never outlives
+  its client. Upstream closes a retired client at
+  once, which ends an HTTP/2 or HTTP/3 POST awaiting its response, and, with
+  the fork's HTTP/1.1 sockets closing with their client, would end an
+  HTTP/1.1 POST still writing its request
+  (`TestXMUXRetirementKeepsAnHTTP11UploadInFlight`,
+  `TestXMUXRetirementKeepsAnHTTP2UploadAwaitingItsResponse`,
+  `TestXMUXRetiredClientClosesAfterItsLastUpload`,
+  `TestXMUXRetiredClientClosesWhenItsUploadsOutlastTheDrain`,
+  `TestXMUXDrainKeepsARetiredClientWithARunningDial`,
+  `TestXMUXDialerCloseEndsUploadsOfARetiredClient`,
+  `TestXMUXDrainTimerStopsOnAClosedClient`). The HTTP proxy client ends
+  only the refused stream of a shared HTTP/2 connection, and its `Close`
+  closes every HTTP/2 connection it dialed, not only the cached one. A dial
+  still in its TLS handshake, HTTP/2 preface or CONNECT ends with its
+  context, which the outbound handler cancels before it closes the client,
+  as upstream's does, also when the proxy reads nothing after the TLS
+  handshake: the HTTP/2 preface, written with no context, fits in the
+  socket's buffers. The same holds when the proxy accepts a CONNECT but
+  never takes the payload that came with it, where upstream waits until the
+  connection ends. A CONNECT that the proxy refuses fails with the proxy's
+  answer at once, whether or not the proxy takes the payload. A CONNECT that
+  fails returns only once the HTTP/2 body
+  writer has let go of that payload, whose buffer is pooled; upstream's does
+  not wait, and the next user of the buffer could write into the request.
+  The client counts the tunnels of each HTTP/2
+  connection, a CONNECT in flight included, and closes one that has had none for
+  `net.ConnIdleTimeout` (300 s), as the XHTTP client's connections close, so
+  one replaced in the cache does not stay open. Pruning a peer-closed
+  connection stops its idle timer and prevents a later tunnel release from
+  starting another (`TestHTTP2PruningStopsIdleClose`).
+  The client counts tunnels in place of
+  net/http's idle timeout: RoundTrip stops that timer, then refuses a
+  connection idle past the timeout without starting it again, and the
+  stream counts that net/http reports include a reset awaiting its
+  acknowledgement and a full connection that frees up again, so neither can
+  tell a connection free to close. A refused application protocol closes
+  the socket. Upstream's
+  `Close` closes only the cached connection, so one replaced in the cache
+  stays open until the proxy ends it
+  (`TestHTTPHandlerCloseEndsAPendingConnect`,
+  `TestHTTP2ReplacedConnectionClosesWhenIdle`,
+  `TestHTTP2CachedConnectAcrossTheIdleCloseLeavesNoConnection`,
+  `TestHTTP2DialEndsWithItsCallerWhenTheProxyReadsNothing`,
+  `TestHTTP2ConnectEndsWithItsCallerWhenTheProxyTakesNoPayload`,
+  `TestHTTP2RefusedConnectReportsTheAnswerOfTheProxy`,
+  `TestHTTP2CanceledConnectLeavesTheFirstPayloadAlone` (with `-race`),
+  `TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout`,
+  `TestHTTP2IdleCloseSparesAConnectionWithATunnel`,
+  `TestHTTPClientClosesASocketOfAnUnsupportedProtocol`,
+  `TestHTTP2RefusedConnectKeepsTheOtherTunnel`,
+  `TestHTTP2ClientCloseClosesEveryConnectionItDialed`). A Hysteria dial also
+  ends with its dialer's context, so the dialer's `Close` does not wait for a
+  dial whose caller never gives up
+  (`TestDialerCloseEndsADialItsCallerNeverCancels`). A failed readv ends the
+  read with its error instead of another readiness wait, as upstream's
+  88227214 made the POSIX reader do (`TestReadVReaderReturnsTheReadError`;
+  the Windows reader stays upstream's). The raw `ListenTCP` closes its
+  listener once after a bad header, as upstream does
+  (`TestListenTCPClosesTheListenerOnceOnABadHeader`).
+  Tests that upstream deleted with the old TCP and UDP transport packages
+  stay next to the moved code:
+  `TestGetOriginalDestination`
+  (`transport/internet/original_destination_linux_test.go`) and the three
+  `TestRetrieveOriginalDest*` OpenBSD cases
+  (`transport/internet/original_destination_openbsd_test.go`).
+  `TestSpliceCopyCountsTrafficBeforeTheEnd` (`proxy`) guards 300ad019.
+  Upstream's `TestVMessGCMMux` starts each wave of three connections once
+  the target closed the previous wave's: the client frees a session's slot of
+  `maxInnerConns: 4` only when it reads the connection's EOF, and then sends
+  the END that ends the target's connection (`tcp.Server.ConnClosed`).
+  Started as the test's connections returned, a wave could find the slots
+  taken under load and open a second carrier.
 - The maintained SMUX implementation is the in-tree stack under
   `common/singmux`. Mux-related production code must not directly import
   SagerNet, MetaCubeX, Hashicorp, or another mux implementation.

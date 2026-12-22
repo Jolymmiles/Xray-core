@@ -19,7 +19,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -32,12 +31,14 @@ import (
 // and its exit.
 const shutdownTimeout = 10 * time.Second
 
-// TestShutdownSignalEndsProxyingWhenCloseHangs stops Xray while app/geodata
-// downloads an asset whose body never ends. The download runs on a context
-// nothing cancels and reads until EOF, so geodata's Close waits for it. Xray
-// used to keep relaying established connections and to ignore further
-// SIGTERMs until it was killed.
-func TestShutdownSignalEndsProxyingWhenCloseHangs(t *testing.T) {
+// TestShutdownSignalEndsAGeodataDownload stops Xray while app/geodata
+// downloads an asset whose body never ends. The download used to run on a
+// context nothing canceled and to read until EOF, so geodata's Close waited
+// for it: Xray kept relaying established connections until the close timeout
+// of xray run. Since b813aa5f the download runs under the instance's context,
+// which Close cancels, and Xray exits at once and cleanly.
+// main/run_shutdown_test.go covers the close timeout.
+func TestShutdownSignalEndsAGeodataDownload(t *testing.T) {
 	assets := t.TempDir()
 	if err := os.WriteFile(filepath.Join(assets, "test.dat"), []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
@@ -92,20 +93,13 @@ func TestShutdownSignalEndsProxyingWhenCloseHangs(t *testing.T) {
 	if err := xray.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	if !xray.exitedWithin(shutdownTimeout + 5*time.Second) {
+	// Well under the close timeout of xray run.
+	if !xray.exitedWithin(shutdownTimeout / 2) {
 		t.Fatalf("Xray was still running %s after SIGTERM; an established connection still relayed data: %t\n%s",
 			time.Since(start).Round(time.Second), echoes(held) == nil, xray.output())
 	}
-	elapsed := time.Since(start)
-
-	if code := xray.cmd.ProcessState.ExitCode(); code != 1 {
-		t.Fatalf("exit code %d, want 1\n%s", code, xray.output())
-	}
-	if elapsed < shutdownTimeout {
-		t.Fatalf("Xray exited %s after SIGTERM, before the %s close timeout\n%s", elapsed, shutdownTimeout, xray.output())
-	}
-	if !strings.Contains(xray.output(), "Timed out while closing Xray.") {
-		t.Fatalf("output lacks the close timeout\n%s", xray.output())
+	if code := xray.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("exit code %d, want 0\n%s", code, xray.output())
 	}
 	requireClosedByPeer(t, held)
 	if content, err := os.ReadFile(filepath.Join(assets, "test.dat")); err != nil || string(content) != "original" {
