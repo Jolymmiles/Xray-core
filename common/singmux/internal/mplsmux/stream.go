@@ -416,6 +416,14 @@ func (s *Stream) Abort() error {
 	return s.session.scheduleClose(s.id)
 }
 
+// ClosedByPeer reports a stream the peer closed on a carrier that is open.
+// The end of the carrier can end a write with io.EOF too.
+func (s *Stream) ClosedByPeer() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.remoteClosed && !s.session.IsClosed()
+}
+
 func (s *Stream) remoteWriteStopped() {
 	s.stateMu.Lock()
 	if !s.remoteWriteClosed {

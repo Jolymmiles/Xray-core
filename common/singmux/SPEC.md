@@ -86,12 +86,12 @@ receiver must bound the diagnostic length before allocating memory.
 
 Without logical half-close, an SMUX close frame closes the whole stream, so a
 client that half-closes ends it. The server still dispatches the request and
-the bytes sent before the close, also when the close arrives before the
-server writes the status; replies after the close are lost. An Xray client
-then ends the local connection cleanly, as the sing-box and Mihomo clients
-do (checked against sing-box v1.14.10 and v1.15.0-beta.4 and Mihomo
-v1.19.35). H2MUX streams and negotiated logical half-close carry the replies
-that follow a half-close.
+the bytes sent before the close, also when the close arrives before the server
+writes the status; replies after the close are lost. A stream whose carrier
+ended before the status is not dispatched. An Xray client then ends the local
+connection cleanly, as the sing-box and Mihomo clients do (checked against
+sing-box v1.14.10 and v1.15.0-beta.4 and Mihomo v1.19.35). H2MUX streams and
+negotiated logical half-close carry the replies that follow a half-close.
 
 Compatible servers may emit the response lazily with the first bytes written
 by the destination. The client therefore consumes the status on its first read,
