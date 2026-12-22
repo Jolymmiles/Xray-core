@@ -18,8 +18,10 @@ type streamResponseError struct{ message string }
 func (e *streamResponseError) Error() string { return e.message }
 
 type retryConn struct {
-	ctx    context.Context
-	opener func(context.Context) (net.Conn, error)
+	ctx context.Context
+	// opener opens the replacement stream; cause is the error that ended the
+	// failed one.
+	opener func(ctx context.Context, cause error) (net.Conn, error)
 
 	readMu      sync.Mutex
 	writePermit chan struct{}
@@ -37,11 +39,11 @@ type retryConn struct {
 	closed        bool
 }
 
-func newRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context) (net.Conn, error)) *retryConn {
+func newRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context, error) (net.Conn, error)) *retryConn {
 	return newBoundedRetryConn(ctx, initial, opener, 1)
 }
 
-func newBoundedRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context) (net.Conn, error), maxRetries int) *retryConn {
+func newBoundedRetryConn(ctx context.Context, initial net.Conn, opener func(context.Context, error) (net.Conn, error), maxRetries int) *retryConn {
 	if maxRetries < 1 {
 		maxRetries = 1
 	}
@@ -97,7 +99,7 @@ func (c *retryConn) remember(payload []byte) {
 	c.replay = append(c.replay, payload...)
 }
 
-func (c *retryConn) replaceLocked(failed net.Conn) (net.Conn, []byte, error) {
+func (c *retryConn) replaceLocked(failed net.Conn, cause error) (net.Conn, []byte, error) {
 	c.stateMu.Lock()
 	if c.closed || c.conn != failed || c.confirmed || c.retries >= c.maxRetries || !c.replayAllowed {
 		current := c.conn
@@ -118,7 +120,7 @@ func (c *retryConn) replaceLocked(failed net.Conn) (net.Conn, []byte, error) {
 	c.stateMu.Unlock()
 
 	_ = failed.Close()
-	replacement, err := c.opener(c.ctx)
+	replacement, err := c.opener(c.ctx, cause)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -167,7 +169,7 @@ func (c *retryConn) Write(payload []byte) (int, error) {
 		if writeErr == nil {
 			continue
 		}
-		replacement, replay, retryErr := c.replaceLocked(connection)
+		replacement, replay, retryErr := c.replaceLocked(connection, writeErr)
 		if retryErr != nil {
 			return total, writeErr
 		}
@@ -269,7 +271,7 @@ func (c *retryConn) awaitResponse(connection net.Conn) error {
 		if !ownsWrite {
 			return err
 		}
-		replacement, replay, retryErr := c.replaceLocked(connection)
+		replacement, replay, retryErr := c.replaceLocked(connection, err)
 		if retryErr != nil {
 			c.releaseWrite()
 			return err
