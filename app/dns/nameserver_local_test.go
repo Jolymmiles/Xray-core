@@ -6,7 +6,7 @@ import (
 	"time"
 
 	. "github.com/xtls/xray-core/app/dns"
-	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
 )
 

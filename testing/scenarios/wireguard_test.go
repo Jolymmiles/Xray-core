@@ -117,9 +117,9 @@ func TestWireguard(t *testing.T) {
 		},
 	}
 
-	tcpPorts := pickVersionSkewTCPPorts(t, 2)
-	clientPort, client6Port := tcpPorts[0], tcpPorts[1]
-	clientUDPPort := udp.PickPort()
+	clientPort := pickPort(t)
+	client6Port := pickPort(t)
+	clientUDPPort := pickPort(t)
 	dokodemoInbound := func(port net.Port, dest net.Destination) *core.InboundHandlerConfig {
 		return &core.InboundHandlerConfig{
 			ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
@@ -233,9 +233,8 @@ func runWireguardScenario(t *testing.T, clientNoKernelTun bool, whileConnected f
 		}
 	}
 
-	serverPort := udp.PickPort()
-	tcpPorts := pickVersionSkewTCPPorts(t, 2)
-	commandPort := tcpPorts[0]
+	serverPort := pickPort(t)
+	commandPort := pickPort(t)
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&stats.Config{}),
@@ -298,7 +297,7 @@ func runWireguardScenario(t *testing.T, clientNoKernelTun bool, whileConnected f
 		t.Fatal("wireguard server user key did not survive configuration")
 	}
 
-	clientPort := tcpPorts[1]
+	clientPort := pickPort(t)
 	clientConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{

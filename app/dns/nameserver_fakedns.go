@@ -3,7 +3,7 @@ package dns
 import (
 	"context"
 
-	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 )

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"

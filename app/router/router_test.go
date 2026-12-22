@@ -13,7 +13,7 @@ import (
 	wireDNS "github.com/miekg/dns"
 	"github.com/xtls/xray-core/app/dispatcher"
 	appdns "github.com/xtls/xray-core/app/dns"
-	dns "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/proxyman"
 	. "github.com/xtls/xray-core/app/router"
 	routing_session "github.com/xtls/xray-core/app/router/session"

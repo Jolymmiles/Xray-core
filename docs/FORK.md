@@ -302,7 +302,14 @@ guard it.
   client dialed once per waiting request while a TLS handshake hung, which
   defeated XHTTP `xmux.maxConnections` and made the connection burst a
   censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
-  again, and `go.mod` requires v0.65.0. What changes without the tag:
+  again, and `go.mod` requires v0.65.0. XHTTP no longer depends on that
+  floor; it holds for the x/net HTTP/2 clients that remain and dial through
+  its pool, which wrap net/http: DoH, geodata downloads, REALITY's spider
+  and ECH config fetches. H2MUX and the HTTP proxy client pass x/net a
+  connection they dialed (`NewClientConn`), so the pool never dials for
+  them. No behavioral test covers a dial burst behind a hung handshake on
+  the pooled clients; `TestXNetCoalescesHTTP2Dials` checks the
+  floor. What changes without the tag:
   - The first SETTINGS frame of every HTTP/2 client that leaves the frame
     size at its default advertises `MAX_FRAME_SIZE` 1048576 instead of
     16384: H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH config
@@ -343,6 +350,18 @@ guard it.
   handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
   (the XHTTP client's SETTINGS) and `testing/release/build_contract_test.go` (Go
   1.27.5, x/net v0.60.0 or later, no build passes the tag).
+- Releases publish Linux amd64 and arm64 only (e4280d48): the `build` job
+  of `.github/workflows/release.yml` is the fork's, with a `[linux]` ×
+  `[amd64, arm64]` matrix, and the fork takes none of upstream's release
+  matrix (its `build-release-only` job for Windows, the BSDs and 32-bit or
+  MIPS Linux, the Windows and macOS `GOAMD64`/`GOARM64` case, the Wintun
+  assets). Every action of `release.yml` and `pre-release-validation.yml`
+  is pinned by a full commit SHA, and `build` uploads its files with the
+  fork's pinned `actions/upload-artifact` step. A sync that touches
+  `release.yml` keeps the fork's file. Covered by
+  `TestReleaseWorkflowBuildsLinuxOnly` and
+  `TestReleaseWorkflowActionsArePinnedBySHA`
+  (`testing/release/release_workflow_test.go`).
 - The XHTTP client bounds its TLS and REALITY handshake to 10 s
   (`handshakeTimeout` in `transport/internet/splithttp/dialer.go`), over
   HTTP/1.1 and HTTP/2; HTTP/3 keeps quic-go's own timeouts. Upstream closed
@@ -772,6 +791,24 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
+  and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
+  (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding
+  optimizations. Upstream's caches the last address in the reader and the
+  writer and reuses one 1500-byte read buffer per reader. The fork's reader
+  caches the last address (`lastAddress`), its writer reuses one buffer and
+  the header it encoded, and its addresses live in pooled slabs (below).
+  Both split a datagram that QUIC refuses as too large
+  (`quic.DatagramTooLargeError`, wrapped or not) into at most 255
+  fragments. Upstream's tests run on the fork's code:
+  `TestUDPReaderFragments`, `TestUDPReaderDestinations`,
+  `TestUDPWriterAddress` and `TestUDPWriterFragmentation`
+  (`proxy/hysteria/client_test.go`, the reader's defragger held by value),
+  `TestParseUDPMessage` and `TestParseUDPMessageInvalid`
+  (`protocol_test.go`; `ParseUDPMessage` takes no last address, so the
+  cached-address cases of upstream's first test are not run) and
+  `TestFragUDPMessageFragCountBoundary` (moved to `frag_count_test.go`).
+  A sync that touches these files keeps the fork's and reruns those tests.
 - dokodemo-door's TPROXY reply writer (`PacketWriter`) guards its map of
   per-source sockets with a mutex that no socket write holds: the SMUX
   client ends the link when one copy is done while the other may still
@@ -1036,6 +1073,15 @@ guard it.
   `TestRawUDPRefusesGeckoWithoutIntegrity`
   (`transport/internet/raw_udp_gecko_test.go`) and
   `TestRawUDPInboundsRefuseGeckoUnderNominalQUIC`.
+- `ToMemoryStreamConfig` (`transport/internet/config.go`) returns an error
+  for a mask it cannot build (14484191): an unknown `tcpmasks` or
+  `udpmasks` type ("invalid TCP mask"), or a mask in the list of the other
+  network ("does not mask TCP" or "UDP"). Upstream builds each mask with
+  `common.Must2` and asserts its kind, so such a mask from a protobuf
+  config or the HandlerService API panics the process. Keep the error
+  returns when a sync moves or rewrites the mask loop. Covered by
+  `TestToMemoryStreamConfigRejectsInvalidMasks`
+  (`transport/internet/config_masks_test.go`).
 - WireGuard's kernel TUN wrapper (`proxy/wireguard/tun_linux.go`) closes
   once: wireguard-go closes the device itself when it shuts down after a
   failed bind, and the owner closes it again. Upstream's repeats its teardown

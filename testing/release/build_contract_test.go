@@ -62,7 +62,7 @@ func TestReleaseBuildsUseGo1275(t *testing.T) {
 			}
 		}
 		if isWorkflow(path) {
-			for _, job := range workflowJobs(lines) {
+			for _, job := range workflowJobs(lines, newGoDetector(root)) {
 				if job.runsGo && (!job.setsUpGoFromMod || job.goBeforeSetup) {
 					t.Errorf("%s: job %s runs go without an unconditional actions/setup-go step, with go-version-file: go.mod, before it", path, job.name)
 				}
@@ -85,16 +85,68 @@ var (
 	goVersionFromMod = regexp.MustCompile(`^\s*go-version-file:\s*['"]?go\.mod['"]?\s*(#.*)?$`)
 )
 
-var goCommand = regexp.MustCompile(`\bgo (build|test|vet|run|mod|list|install|generate)\b`)
+// goCommand is a go subcommand, after an optional -C <dir> that changes
+// directory first: go -C .interop/sing-box build is a build.
+var goCommand = regexp.MustCompile(`\bgo(?:\s+-C(?:\s+|=)\S+)?\s+(?:build|clean|doc|env|fix|fmt|generate|get|install|list|mod|run|test|tool|version|vet|work)\b`)
+
+// scriptPath is a shell script a line runs or names, relative to the
+// checkout root as workflow steps and the release scripts call them.
+var scriptPath = regexp.MustCompile(`(?:^|[\s;&|(=])(?:\./)?((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.sh)\b`)
+
+// goDetector tells whether a workflow line runs go, itself or through a
+// script of the checkout that does, directly or through another script.
+type goDetector struct {
+	root    string
+	scripts map[string]bool
+}
+
+func newGoDetector(root string) *goDetector {
+	return &goDetector{root: root, scripts: map[string]bool{}}
+}
+
+func (d *goDetector) runsGo(line string) bool {
+	if goCommand.MatchString(line) {
+		return true
+	}
+	for _, match := range scriptPath.FindAllStringSubmatch(line, -1) {
+		if d.scriptRunsGo(filepath.ToSlash(filepath.Clean(match[1]))) {
+			return true
+		}
+	}
+	return false
+}
+
+// scriptRunsGo reads a script once; a script that calls itself back, or a
+// path that is not a file of the checkout, runs no go by itself.
+func (d *goDetector) scriptRunsGo(path string) bool {
+	if runs, seen := d.scripts[path]; seen {
+		return runs
+	}
+	d.scripts[path] = false
+	content, err := os.ReadFile(filepath.Join(d.root, filepath.FromSlash(path)))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(content), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if d.runsGo(line) {
+			d.scripts[path] = true
+			return true
+		}
+	}
+	return false
+}
 
 // workflowJobs splits a workflow's jobs section by its two-space job keys
 // and each job into its steps.
-func workflowJobs(lines []string) []workflowJob {
+func workflowJobs(lines []string, detector *goDetector) []workflowJob {
 	var jobs []workflowJob
 	var step []string
 	flush := func() {
 		if len(jobs) > 0 && len(step) > 0 {
-			applyWorkflowStep(&jobs[len(jobs)-1], step)
+			applyWorkflowStep(&jobs[len(jobs)-1], step, detector)
 		}
 		step = nil
 	}
@@ -124,7 +176,7 @@ func workflowJobs(lines []string) []workflowJob {
 // applyWorkflowStep records what one step does for its job. Only a setup-go
 // step that always runs counts, with go-version-file: go.mod under its
 // with key, and only before the job's first go command.
-func applyWorkflowStep(job *workflowJob, step []string) {
+func applyWorkflowStep(job *workflowJob, step []string, detector *goDetector) {
 	isSetup := false
 	for _, line := range step {
 		if setupGoStep.MatchString(line) {
@@ -133,7 +185,7 @@ func applyWorkflowStep(job *workflowJob, step []string) {
 	}
 	if !isSetup {
 		for _, line := range step {
-			if goCommand.MatchString(line) {
+			if detector.runsGo(line) {
 				job.runsGo = true
 				if !job.setsUpGoFromMod {
 					job.goBeforeSetup = true
@@ -171,9 +223,15 @@ func applyWorkflowStep(job *workflowJob, step []string) {
 }
 
 // x/net v0.60.0 is the first whose wrapped HTTP/2 client coalesces the dials
-// of requests that wait on one hung TLS handshake; an older one would bring
-// the XHTTP connection burst back without the http2legacy tag
-// (TestHTTP2ClientSharesOneDialWhileHandshakeHangs). The module checked is
+// of requests that wait on one hung TLS handshake (XTLS/Xray-core#6797). XHTTP
+// no longer depends on it: its client runs on common/http2 since 58d5fcd6.
+// The x/net HTTP/2 clients that remain and dial through its pool wrap
+// net/http: DoH, geodata downloads, REALITY's spider and ECH config fetches.
+// H2MUX and the HTTP proxy client hand x/net a connection they dialed
+// themselves (NewClientConn), so the pool never dials for them. With an older
+// x/net each pooled client could dial once per request waiting on a hung
+// handshake; no behavioral test covers that burst on them, so this floor
+// is their only guard. The module checked is
 // the one the build selects, a replace directive included, and it must be
 // golang.org/x/net itself at a release, not a prerelease, of v0.60.0 or later.
 func TestXNetCoalescesHTTP2Dials(t *testing.T) {
@@ -199,10 +257,10 @@ func TestXNetCoalescesHTTP2Dials(t *testing.T) {
 	}
 	match := regexp.MustCompile(`^v0\.(\d+)\.(\d+)$`).FindStringSubmatch(version)
 	if match == nil {
-		t.Fatalf("the build selects golang.org/x/net %q, want a release v0.60.0 or later", version)
+		t.Fatalf("the build selects golang.org/x/net %q, want a release v0.60.0 or later, which coalesces the dials of the x/net HTTP/2 clients (DoH, geodata, REALITY spider, ECH) while a handshake hangs", version)
 	}
 	if minor, _ := strconv.Atoi(match[1]); minor < 60 {
-		t.Fatalf("the build selects golang.org/x/net %s, want v0.60.0 or later", version)
+		t.Fatalf("the build selects golang.org/x/net %s, want v0.60.0 or later, which coalesces the dials of the x/net HTTP/2 clients (DoH, geodata, REALITY spider, ECH) while a handshake hangs", version)
 	}
 }
 

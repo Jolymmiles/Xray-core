@@ -24,13 +24,27 @@ var versionSkewReleases = []struct{ label, revision string }{
 	{"upstream-v26.11.9", "676eaf66f8f05d4d558ee7a74b4736623d3feeb9"},
 }
 
-// forEachVersionSkewRelease builds each old release and runs test against it
-// in a subtest named after the release.
-func forEachVersionSkewRelease(t *testing.T, test func(t *testing.T, oldBinary string)) {
+// versionSkewCell pairs the binary a cell runs as server with the one it runs
+// as client.
+type versionSkewCell struct{ serverBinary, clientBinary string }
+
+// forEachVersionSkewCell runs test once with the new binary on both sides,
+// then, for each old release, built once, with the old binary as client and
+// as server, in subtests named after the release and the pairing.
+func forEachVersionSkewCell(t *testing.T, test func(t *testing.T, cell versionSkewCell)) {
 	t.Helper()
+	t.Run("new-client-new-server", func(t *testing.T) {
+		test(t, versionSkewCell{serverBinary: testBinaryPath, clientBinary: testBinaryPath})
+	})
 	for _, release := range versionSkewReleases {
 		t.Run(release.label, func(t *testing.T) {
-			test(t, buildVersionSkewBinary(t, release.revision))
+			oldBinary := buildVersionSkewBinary(t, release.revision)
+			t.Run("old-client-new-server", func(t *testing.T) {
+				test(t, versionSkewCell{serverBinary: testBinaryPath, clientBinary: oldBinary})
+			})
+			t.Run("new-client-old-server", func(t *testing.T) {
+				test(t, versionSkewCell{serverBinary: oldBinary, clientBinary: testBinaryPath})
+			})
 		})
 	}
 }

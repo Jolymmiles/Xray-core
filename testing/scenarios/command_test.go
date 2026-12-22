@@ -45,8 +45,8 @@ func TestCommanderListenConfigurationItem(t *testing.T) {
 	common.Must(err)
 	defer tcpServer.Close()
 
-	tcpPorts := pickVersionSkewTCPPorts(t, 2)
-	clientPort, cmdPort := tcpPorts[0], tcpPorts[1]
+	clientPort := pickPort(t)
+	cmdPort := pickPort(t)
 	clientConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&commander.Config{
@@ -134,8 +134,8 @@ func TestCommanderRemoveHandler(t *testing.T) {
 	common.Must(err)
 	defer tcpServer.Close()
 
-	tcpPorts := pickVersionSkewTCPPorts(t, 2)
-	clientPort, cmdPort := tcpPorts[0], tcpPorts[1]
+	clientPort := pickPort(t)
+	cmdPort := pickPort(t)
 	clientConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&commander.Config{
@@ -228,8 +228,8 @@ func TestCommanderListHandlers(t *testing.T) {
 	common.Must(err)
 	defer tcpServer.Close()
 
-	tcpPorts := pickVersionSkewTCPPorts(t, 2)
-	clientPort, cmdPort := tcpPorts[0], tcpPorts[1]
+	clientPort := pickPort(t)
+	cmdPort := pickPort(t)
 	clientConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&commander.Config{
@@ -342,9 +342,8 @@ func TestCommanderAddRemoveUser(t *testing.T) {
 	u1 := protocol.NewID(uuid.New())
 	u2 := protocol.NewID(uuid.New())
 
-	tcpPorts := pickVersionSkewTCPPorts(t, 3)
-	cmdPort := tcpPorts[0]
-	serverPort := tcpPorts[1]
+	cmdPort := pickPort(t)
+	serverPort := pickPort(t)
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&commander.Config{
@@ -413,7 +412,7 @@ func TestCommanderAddRemoveUser(t *testing.T) {
 		},
 	}
 
-	clientPort := tcpPorts[2]
+	clientPort := pickPort(t)
 	clientConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&policy.Config{
@@ -516,8 +515,8 @@ func TestCommanderStats(t *testing.T) {
 	defer tcpServer.Close()
 
 	userID := protocol.NewID(uuid.New())
-	tcpPorts := pickVersionSkewTCPPorts(t, 3)
-	serverPort, cmdPort := tcpPorts[1], tcpPorts[0]
+	serverPort := pickPort(t)
+	cmdPort := pickPort(t)
 
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
@@ -601,7 +600,7 @@ func TestCommanderStats(t *testing.T) {
 		},
 	}
 
-	clientPort := tcpPorts[2]
+	clientPort := pickPort(t)
 	clientConfig := &core.Config{
 		Inbound: []*core.InboundHandlerConfig{
 			{
