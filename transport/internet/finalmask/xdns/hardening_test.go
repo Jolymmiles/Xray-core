@@ -664,6 +664,104 @@ func TestUDPResolverCloseInterruptsStalledSend(t *testing.T) {
 	<-sent
 }
 
+// A redial runs under the resolver's lock and ends with the resolver's
+// context, so Close has to end that context before it takes the lock.
+func TestUDPResolverCloseEndsAStalledRedial(t *testing.T) {
+	broken := newBlockingPacketConn()
+	_ = broken.Close()
+	var dials atomic.Int32
+	redialing, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, _ net.Destination) (net.PacketConn, net.Addr, error) {
+		if dials.Add(1) == 1 {
+			return broken, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
+		}
+		close(redialing)
+		select {
+		case <-ctx.Done():
+		case <-release:
+		}
+		return nil, nil, io.ErrClosedPipe
+	}}
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: "192.0.2.53:53"}, dialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		// Send dials again once the receiver has dropped the broken socket.
+		for dials.Load() < 2 {
+			resolver.Send([]byte("query"))
+		}
+	}()
+	select {
+	case <-redialing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send never dialed again")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		resolver.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited for a dial that only Close can end")
+	}
+	<-sent
+}
+
+// lingeringPacketConn is a socket whose pending read returns only once the
+// test lets it go, some time after the socket was closed.
+type lingeringPacketConn struct {
+	*blockingPacketConn
+	release chan struct{}
+}
+
+func (c *lingeringPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.release
+	return 0, nil, io.EOF
+}
+
+// Close returns once the resolver has stopped, whoever called it first: the
+// end of the resolver's owner closes it too.
+func TestUDPResolverSecondCloseWaitsForTheFirst(t *testing.T) {
+	conn := &lingeringPacketConn{blockingPacketConn: newBlockingPacketConn(), release: make(chan struct{})}
+	dialer := &internet.MaskDialer{DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
+		return conn, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, nil
+	}}
+	resolver, err := NewUDPResolver(context.Background(), &ResolverProto{Type: "udp", Addr: "192.0.2.53:53"}, dialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go resolver.Close()
+	<-conn.closed
+
+	second := make(chan struct{})
+	go func() {
+		defer close(second)
+		resolver.Close()
+	}()
+	select {
+	case <-second:
+		t.Error("the second Close returned while the resolver was still reading its socket")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(conn.release)
+	select {
+	case <-second:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second Close did not return")
+	}
+	if _, err := resolver.Read(make([]byte, 1)); err != io.ErrClosedPipe {
+		t.Fatalf("Read after Close = %v, want %v", err, io.ErrClosedPipe)
+	}
+}
+
 // cnameTestDomain answers with CNAME records. Their payload is the only one
 // that can decode to far more bytes than the response occupies on the wire:
 // DNS name compression folds the suffix shared by every fragment name into a
