@@ -145,19 +145,21 @@ func newTemplateStorage(streamSettings *internet.MemoryStreamConfig, config *Con
 
 	h1Hosts := new(sync.Map)
 	client := newServiceClient(context.Background(), h1Hosts, streamSettings, driveTimeout, conc)
-	return &templateStorage{
+	s := &templateStorage{
 		templateShared: &templateShared{
 			conns: newConnPool(config.Xmux, 0, func(connCtx context.Context) *http.Client {
 				return newServiceClient(connCtx, h1Hosts, streamSettings, driveTimeout, conc)
 			}),
 			tmpl:        tmpl,
-			tokenClient: client,
+			tokenClient: &http.Client{Transport: client.Transport, CheckRedirect: templateTokenRedirect},
 			folder:      config.RemoteFolder,
 			secrets:     config.Secrets,
 		},
 		client:   client,
 		inflight: make(chan struct{}, conc),
-	}, nil
+	}
+	client.CheckRedirect = s.redirect
+	return s, nil
 }
 
 // session shares the XMUX pool and token cache.
@@ -165,10 +167,47 @@ func (s *templateStorage) session() backend {
 	transport := &sessionTransport{pool: s.conns}
 	return &templateStorage{
 		templateShared: s.templateShared,
-		client:         &http.Client{Transport: transport},
+		client:         &http.Client{Transport: transport, CheckRedirect: s.redirect},
 		inflight:       make(chan struct{}, cap(s.inflight)),
 		release:        transport.Close,
 	}
+}
+
+func leavesHost(req *http.Request, via []*http.Request) bool {
+	return slices.ContainsFunc(via, func(r *http.Request) bool {
+		return r.URL.Host != req.URL.Host || r.URL.Scheme == "https" && req.URL.Scheme != "https"
+	})
+}
+
+func templateTokenRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 || leavesHost(req, via) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+// A service can redirect to another host that has the object. That host gets
+// nothing in which the template can have a secret: no headers, among them the
+// Referer with the previous URL, and no body made from put.body.
+func (s *templateShared) redirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return http.ErrUseLastResponse
+	}
+	if leavesHost(req, via) {
+		if req.Body != nil && s.tmpl.Put.Body != "" {
+			return http.ErrUseLastResponse
+		}
+		clear(req.Header)
+	}
+	return nil
+}
+
+// Errors go to the log, and the URL of a request can hold secrets.
+func withoutURL(err error) error {
+	if urlErr, ok := err.(*url.Error); ok {
+		return urlErr.Err
+	}
+	return err
 }
 
 const (
@@ -354,7 +393,7 @@ func (s *templateStorage) fetchTemplateToken(ctx context.Context) (string, time.
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tmpl.Auth.TokenURL,
 		strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", 0, permanentAdapterError(errors.New("failed to build the token request").Base(err))
+		return "", 0, permanentAdapterError(errors.New("failed to build the token request: invalid URL"))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
@@ -363,7 +402,7 @@ func (s *templateStorage) fetchTemplateToken(ctx context.Context) (string, time.
 	}
 	resp, err := s.tokenClient.Do(req)
 	if err != nil {
-		return "", 0, errors.New("failed to fetch the token").Base(err)
+		return "", 0, errors.New("failed to fetch the token").Base(withoutURL(err))
 	}
 	defer resp.Body.Close()
 	limit := int64(adapterMaxMetadataBody)
@@ -462,7 +501,7 @@ func (s *templateStorage) do(ctx context.Context, op *opTemplate, vars map[strin
 		}
 		req, err := http.NewRequestWithContext(ctx, method, url, reader)
 		if err != nil {
-			return 0, nil, errors.New("failed to build request").Base(err)
+			return 0, nil, errors.New("failed to build request: invalid URL or method")
 		}
 		for k, v := range authHeaders {
 			req.Header.Set(k, v)
@@ -486,7 +525,7 @@ func (s *templateStorage) do(ctx context.Context, op *opTemplate, vars map[strin
 			if ctx.Err() != nil {
 				return 0, nil, ctx.Err()
 			}
-			lastErr = errors.New("request failed").Base(err)
+			lastErr = errors.New("request failed").Base(withoutURL(err))
 			if errors.Cause(err) == errSessionClosed {
 				return 0, nil, lastErr
 			}
@@ -712,7 +751,7 @@ func (s *templateStorage) Close() error {
 	} else {
 		s.closeTokenWorkers()
 		s.conns.Close()
-		s.client.Transport.(*serviceTransport).Close() // The root also uses this client for tokens.
+		s.client.Transport.(*serviceTransport).Close() // The token client shares it.
 	}
 	return nil
 }

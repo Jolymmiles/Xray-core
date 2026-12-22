@@ -1801,6 +1801,19 @@ guard it.
   Upstream closed only the idle ones, so a request in flight kept its
   connection. Covered by `TestStorageCloseEndsTheRootConnections`
   (`transport/internet/xdrive/root_client_test.go`).
+- XDRIVE template requests keep the template's secrets with the host they were
+  configured for. The OAuth form follows no redirect to another host or from
+  https to http. Other requests follow one, since a service can keep its
+  objects on another host, but without the template's headers and the Referer,
+  and not at all with a body made from `put.body`. Upstream follows them all
+  as Go does, which drops only `Authorization` and cookies, so a header such
+  as `X-API-Key`, the form with the refresh token and, through the Referer, a
+  secret in the URL reached the other host. A template whose service redirects
+  to another host that needs its headers does not work; name that host in the
+  template. The errors of a request do not contain its URL. Covered by
+  `TestTemplateTokenRequestStaysWithItsHost`,
+  `TestTemplateRedirectLeavesSecretsBehind` and `TestTemplateErrorsHoldNoURL`
+  (`transport/internet/xdrive/template_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,
   and the fork checks the config it ends up with. A `settings.multiplex`
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool

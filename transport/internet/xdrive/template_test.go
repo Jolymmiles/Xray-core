@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // objectService is a storage service with JSON listings. It takes an object's
@@ -185,5 +187,144 @@ func TestSubstExpandsTheTemplateOnce(t *testing.T) {
 		if got, want := subst("{folder}/{name}?{secret0}{unknown}", vars), "{name}/{secret0}{secret1}?{secret1}{unknown}"; got != want {
 			t.Fatalf("subst returned %q, want %q", got, want)
 		}
+	}
+}
+
+// redirectingServices are a storage service that sends every request on, with
+// status, to a second service on another host, and what each of them received.
+type redirectingServices struct {
+	origin, other *httptest.Server
+	mu            sync.Mutex
+	kept, left    []*http.Request
+	leftBody      string
+}
+
+func newRedirectingServices(t *testing.T, status int) *redirectingServices {
+	s := new(redirectingServices)
+	answer := func(w http.ResponseWriter) { _, _ = io.WriteString(w, `{"access_token":"issued"}`) }
+	s.other = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.left, s.leftBody = append(s.left, r), string(body)
+		answer(w)
+	}))
+	t.Cleanup(s.other.Close)
+	s.origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.kept = append(s.kept, r)
+		switch path, moves := strings.CutPrefix(r.URL.Path, "/moves"); {
+		case !moves:
+			answer(w)
+		case strings.HasPrefix(path, "/away"):
+			http.Redirect(w, r, s.other.URL+path, status)
+		default:
+			http.Redirect(w, r, path, status)
+		}
+	}))
+	t.Cleanup(s.origin.Close)
+	return s
+}
+
+func (s *redirectingServices) storage(t *testing.T, path, putBody string) *templateStorage {
+	object := map[string]any{"url": s.origin.URL + path + "/{name}?key={secret0}", "headers": map[string]string{"X-Key": "{secret0}"}}
+	put := maps.Clone(object)
+	put["method"], put["body"] = "PUT", putBody
+	return newTestTemplate(t, map[string]any{
+		"auth": map[string]any{
+			"type": "oauth2", "tokenUrl": s.origin.URL + path + "/token?key=TOP-SECRET",
+			"form": map[string]string{"refresh_token": "{secret0}"}, "header": map[string]string{"X-Token": "{token}"},
+		},
+		"put": put, "get": object, "delete": object,
+		"list": map[string]any{"url": s.origin.URL, "namesRegex": "(x)"},
+	}, "TOP-SECRET")
+}
+
+func TestTemplateTokenRequestStaysWithItsHost(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		services := newRedirectingServices(t, status)
+		if token, _, err := services.storage(t, "/moves/away", "").fetchTemplateToken(context.Background()); err == nil {
+			t.Errorf("status %d: the token request followed a redirect to another host and got %q", status, token)
+		}
+		if len(services.left) != 0 {
+			t.Errorf("status %d: another host received the token request: %s with body %q and Referer %q", status, services.left[0].Method, services.leftBody, services.left[0].Referer())
+		}
+	}
+	services := newRedirectingServices(t, http.StatusTemporaryRedirect)
+	if token, _, err := services.storage(t, "/moves", "").fetchTemplateToken(context.Background()); err != nil || token != "issued" {
+		t.Errorf("a redirect on the same host returned token %q, %v", token, err)
+	}
+}
+
+// A service can keep its objects on another host. A redirect there works, but
+// what the template sent to the first host stays there.
+func TestTemplateRedirectLeavesSecretsBehind(t *testing.T) {
+	ctx := context.Background()
+	t.Run("another host", func(t *testing.T) {
+		services := newRedirectingServices(t, http.StatusTemporaryRedirect)
+		storage := services.storage(t, "/moves/away", "")
+		storage.token, storage.tokenExpiry = "issued", time.Now().Add(time.Hour)
+		if _, err := storage.Get(ctx, "a"); err != nil {
+			t.Errorf("Get: %v", err)
+		}
+		if err := storage.session().(*templateStorage).Put(ctx, "a", []byte("data")); err != nil {
+			t.Errorf("Put: %v", err)
+		}
+		if len(services.left) != 2 || services.leftBody != "data" {
+			t.Fatalf("the other host received %d requests, the last with body %q", len(services.left), services.leftBody)
+		}
+		for _, r := range services.left {
+			for _, name := range []string{"X-Key", "X-Token", "Referer"} {
+				if value := r.Header.Get(name); value != "" {
+					t.Errorf("%s sent %s %q to another host", r.Method, name, value)
+				}
+			}
+		}
+	})
+	t.Run("another host, body from the template", func(t *testing.T) {
+		services := newRedirectingServices(t, http.StatusTemporaryRedirect)
+		storage := services.storage(t, "/moves/away", `{"key":"{secret0}","data":"{data}"}`)
+		storage.token, storage.tokenExpiry = "issued", time.Now().Add(time.Hour)
+		if err := storage.Put(ctx, "a", []byte("data")); err == nil || len(services.left) != 0 {
+			t.Errorf("Put returned %v, another host received body %q", err, services.leftBody)
+		}
+	})
+	t.Run("same host", func(t *testing.T) {
+		services := newRedirectingServices(t, http.StatusTemporaryRedirect)
+		storage := services.storage(t, "/moves", "")
+		storage.token, storage.tokenExpiry = "issued", time.Now().Add(time.Hour)
+		if _, err := storage.Get(ctx, "a"); err != nil {
+			t.Fatal(err)
+		}
+		if last := services.kept[len(services.kept)-1]; last.Header.Get("X-Key") != "TOP-SECRET" || last.Header.Get("X-Token") != "issued" {
+			t.Errorf("a redirect on the same host lost the headers: %v", last.Header)
+		}
+	})
+}
+
+// A template can have secrets in its URLs, and errors go to the log.
+func TestTemplateErrorsHoldNoURL(t *testing.T) {
+	captureLogs(t)
+	for name, host := range map[string]string{"unreachable": "http://service.invalid", "invalid": "http://user:TOP-SECRET/x@service.invalid"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { // For the backoff between the attempts.
+				object := map[string]any{"url": host + "/{name}?key={secret0}"}
+				storage := newTestTemplate(t, map[string]any{
+					"auth": map[string]any{"type": "oauth2", "tokenUrl": host + "/token?key=TOP-SECRET"},
+					"put":  object, "get": object, "delete": object, "list": map[string]any{"url": host, "namesRegex": "(x)"},
+				}, "TOP-SECRET")
+				fail := roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF })
+				storage.client.Transport.(*serviceTransport).plain.RegisterProtocol("http", fail)
+				_, _, tokenErr := storage.fetchTemplateToken(t.Context())
+				storage.token, storage.tokenExpiry = "issued", time.Now().Add(time.Hour)
+				_, err := storage.Get(t.Context(), "a")
+				for _, err := range []error{tokenErr, err} {
+					if err == nil || strings.Contains(err.Error(), "TOP-SECRET") {
+						t.Errorf("error: %v", err)
+					}
+				}
+			})
+		})
 	}
 }
