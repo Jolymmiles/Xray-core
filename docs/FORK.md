@@ -418,10 +418,12 @@ guard it.
 - From Hysteria 2.14.1 (apernet/hysteria#1744) the string and file
   masquerades answer CONNECT with 405 Method Not Allowed, as a web server
   that is no forward proxy does; their 200 read as an open tunnel to a
-  prober. The default 404 masquerade and the proxy masquerade keep their
-  answers, the latter the site's own. Upstream Xray answers 200
-  (`TestMasqueradeRefusesConnect`,
-  `transport/internet/hysteria/masquerade_connect_test.go`). From the same
+  prober. Upstream Xray answers 200 (`TestMasqueradeRefusesConnect`,
+  `transport/internet/hysteria/masquerade_connect_test.go`). The default
+  404 masquerade keeps its answer. The proxy masquerade answers CONNECT
+  with 502 and an empty body, whatever the site behind it would say:
+  `httputil.ReverseProxy` refuses the method before it dials, and the error
+  handler answers 502, as in Hysteria 2.14.1 and on `main`. From the same
   release (apernet/hysteria#1746) a `brutalUp` or `brutalDown` whose bytes
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
