@@ -259,9 +259,8 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 		if !stop() {
 			return
 		}
-		// The saved reader and writer, not the endpoint override wrappers:
-		// a wrapper passes neither Interrupt nor Close on, so a failed open
-		// left the sniff cache's batch out of the pool and the writer open
+		// The reader and writer end here also after a failed open, which left
+		// the sniff cache's batch out of the pool and the writer open
 		// (docs/FORK.md). The writer ends as after Process: an error
 		// interrupts it, and a clean end closes it, which keeps the replies
 		// still queued.

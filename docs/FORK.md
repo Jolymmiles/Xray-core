@@ -1837,14 +1837,17 @@ guard it.
   `TestTimeoutWrapperTakesNoReleasedReadAfterAbandon`,
   `TestTimeoutWrapperReadsAfterAnIdleAbandonEndAtOnce` and
   `TestTimeoutWrapperInterruptAbandonsAPendingRead`, `common/buf/io_test.go`). After
-  SMUX, the outbound handler ends the reader and writer it was given, not
-  the UDP endpoint override wrappers it put on them, which pass neither
-  `Interrupt` nor `Close` on: a failed open left the sniff cache's batch
-  out of the pool and the writer open. The writer ends as after `Process`:
+  SMUX, the outbound handler ends the reader and writer it was given, also
+  when the open failed, which left the sniff cache's batch out of the pool
+  and the writer open. The writer ends as after `Process`:
   an error, a failed open included, interrupts it, so the inbound sees its
   downlink aborted rather than a clean end, and a clean end closes it, so
-  the replies still queued are kept; forwarding the singmux client's
-  `Interrupt` through the wrapper dropped them. Toward the SMUX carrier
+  the replies still queued are kept. The UDP endpoint override wrappers pass
+  `Interrupt` and `Close` on, where upstream's end them: a response to an
+  address that the outbound replaced ended only when the outbound returned,
+  after its `uplinkOnly`, and nothing could interrupt a reader behind one
+  (`TestEndpointOverridePassesTheEndOn`, `common/buf/override_test.go`;
+  `TestResponseEndWithAReplacedUDPAddress`, `proxy/vmess/inbound`). Toward the SMUX carrier
   nothing changes. Toward the inbound's peer, which a passive observer
   sees when the inbound is a remote proxy connection, a failed SMUX open
   now ends the connection as any failed outbound does in upstream's
