@@ -865,3 +865,33 @@ timing shows no regression and no gain is claimed; the change also saves
 one allocation per frame. No process-level throughput was
 measured for this change: `testing/gates.sh smux xhttp` and the
 stress-and-reconnect runs are its process gates.
+
+## Carrier robustness and admission (2026-12-22)
+
+Host: AMD Ryzen 9 9950X, Linux 7.2.12+deb13-amd64, Go 1.27.5, linux/amd64,
+`-tags http2legacy`, reserved CPUs 14, 15, 30 and 31. Three test binaries of
+`common/singmux/internal/mplsmux` ran in turn, 11 rounds of one second each:
+
+```sh
+go test ./common/singmux/internal/mplsmux -run '^$' \
+  -bench '^BenchmarkStreamRoundTrip32KiB$' -benchmem -benchtime=1s
+```
+
+| Revision | Median | Range | Allocations |
+| --- | --- | --- | --- |
+| `a53a2adc`, before | 4941 ns/op | 4902-5027 | 0 |
+| `71c02812`, bounded aborts, deadlines and admission | 5069 ns/op | 4976-5131 | 0 |
+| `363ecf51`, with close frames past a deadline | 5109 ns/op | 5018-5196 | 0 |
+
+The engine takes 3.4% longer per 32 KiB round trip over an in-memory carrier.
+The third case that the close backlog adds to the writer's `select` is a likely
+cause; it was not measured alone. A repeat with 11 more rounds, in which the
+last binary also dropped one lock per received frame, gave 4913, 5020 and
+5059 ns/op, so that lock was kept.
+
+The process comparison does not show it. `363ecf51` against `v26.8.25-1457`,
+`TestCandidatePerformanceAgainstPreviousRelease` with `-count=3`, two carriers
+each, gave candidate-to-release ratios of the median cycle time of 1.048,
+0.956, 0.924, 0.948, 1.026 and 1.007, inside the 10% budget. The host was
+shared, and `XRAY_NATIVE_LINUX_RELEASE` was not set, so the run records the
+numbers and does not enforce the release budget.
