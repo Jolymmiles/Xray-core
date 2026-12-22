@@ -501,7 +501,8 @@ func (c *serverConn) login() error {
 		return fmt.Errorf("decrypt shared secret")
 	}
 
-	c.reader = newCryptoReaderWithBlock(c.reader, blockCipher, sharedSecret)
+	ahead := &readAhead{source: c.reader}
+	c.reader = newCryptoReaderWithBlock(ahead, blockCipher, sharedSecret)
 	c.writer = newCryptoWriterWithBlock(c.writer, blockCipher, sharedSecret)
 
 	// From here the connection is encrypted and every rejection is a Login
@@ -522,7 +523,12 @@ func (c *serverConn) login() error {
 		}
 
 		serverID := minecraftServerID(string(serverId), sharedSecret, c.rsaPublicKey)
-		profile, err = c.verifyYggdrasilLogin(string(username), uuid, serverID)
+		ctx, stop := ahead.watch(c.ctx)
+		profile, err = c.verifyYggdrasilLogin(ctx, string(username), uuid, serverID)
+		stop()
+		if cause := context.Cause(ctx); cause == errClientGone {
+			return cause
+		}
 		if err != nil {
 			reason = yggdrasilRejectReason(err)
 		} else if !c.yggdrasilAllows(profile) {
@@ -731,8 +737,8 @@ func statusResponse(version protocolVersion) string {
 	)
 }
 
-func (c *serverConn) verifyYggdrasilLogin(username string, uuid UUID, serverID string) (loginProfile, error) {
-	ctx, cancel := context.WithTimeout(c.ctx, yggdrasilVerifyTimeout)
+func (c *serverConn) verifyYggdrasilLogin(ctx context.Context, username string, uuid UUID, serverID string) (loginProfile, error) {
+	ctx, cancel := context.WithTimeout(ctx, yggdrasilVerifyTimeout)
 	defer cancel()
 
 	poll := yggdrasilVerifyFirstPoll

@@ -1142,6 +1142,16 @@ guard it.
   `TestCloseWriteSendsTheQueuedDataBeforeTheFIN` and
   `TestCloseWriteReportsAFailedDrain`, `closewrite_drain_test.go`, in
   `transport/internet/finalmask/xmc`).
+- The XMC server mask with a Yggdrasil session server stops asking it about a
+  player once the client's connection ends. Upstream (5225121a) asks again
+  for 10 s, about 53 requests, for any peer that sent a login and left, which
+  takes no account. The login reads ahead while it waits
+  (`transport/internet/finalmask/xmc/read_ahead.go`) and takes what it read
+  as its next packets. A connected client sees no difference; one that only
+  shuts its write side is closed at once, as vanilla's server closes it,
+  instead of getting a Login Disconnect up to 10 s later. Covered by
+  `TestSessionCheckEndsWithTheClient` and
+  `TestSessionCheckKeepsWhatTheClientSends` (`login_wait_test.go`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
   carry the same bytes and chunk lengths must match the split every sender
