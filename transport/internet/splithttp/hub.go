@@ -214,7 +214,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 			}
 			httpSC := &httpServerConn{
 				Instance:       done.New(),
-				Reader:         request.Body,
+				body:           request.Body,
 				ResponseWriter: writer,
 			}
 			err = currentSession.uploadQueue.Push(Packet{
@@ -385,7 +385,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 
 		httpSC := &httpServerConn{
 			Instance:       done.New(),
-			Reader:         request.Body,
+			body:           request.Body,
 			ResponseWriter: writer,
 		}
 		localAddr := h.localAddr
@@ -423,22 +423,14 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		// idle enough to end it.
 		stopCloseOnDone := context.AfterFunc(request.Context(), func() { conn.Close() })
 		defer stopCloseOnDone()
-		if sessionId == "" {
-			// stream-one reads the body of this request, and a read that waits
-			// for the client ends only when this handler returns, so the
-			// handler must not wait for addConn in turn (docs/FORK.md).
-			go h.ln.addConn(connCtx, stat.Connection(virtualConn))
-		} else {
-			h.ln.addConn(connCtx, stat.Connection(virtualConn))
-		}
-
 		// "A ResponseWriter may not be used after [Handler.ServeHTTP] has returned."
+		defer conn.Close()
+		h.ln.addConn(connCtx, stat.Connection(virtualConn))
+
 		select {
 		case <-connCtx.Done():
 		case <-httpSC.Wait():
 		}
-
-		conn.Close()
 	} else {
 		errors.LogInfo(h.ln.ctx, "unsupported method: ", request.Method)
 		writer.WriteHeader(http.StatusMethodNotAllowed)
@@ -448,8 +440,18 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 type httpServerConn struct {
 	sync.Mutex
 	*done.Instance
-	io.Reader // no need to Close request.Body
+	body    io.Reader // no need to Close request.Body
+	reading atomic.Bool
 	http.ResponseWriter
+}
+
+func (c *httpServerConn) Read(b []byte) (int, error) {
+	c.reading.Store(true) // before Done, so that this read or Close sees the other
+	defer c.reading.Store(false)
+	if c.Done() {
+		return 0, io.ErrClosedPipe
+	}
+	return c.body.Read(b)
 }
 
 func (c *httpServerConn) Write(b []byte) (int, error) {
@@ -465,10 +467,21 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// Close also ends a read that waits for the client. Without that only the
+// return of ServeHTTP would, which waits for the reader's handler in turn. It
+// touches the deadline for such a read only: over HTTP/1.1 the deadline is the
+// connection's, which can carry another request after this one.
 func (c *httpServerConn) Close() error {
 	c.Lock()
 	defer c.Unlock()
-	return c.Instance.Close()
+	if c.Done() {
+		return nil
+	}
+	err := c.Instance.Close()
+	if c.reading.Load() {
+		_ = http.NewResponseController(c.ResponseWriter).SetReadDeadline(time.Unix(1, 0))
+	}
+	return err
 }
 
 type Listener struct {

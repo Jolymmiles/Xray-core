@@ -483,23 +483,29 @@ guard it.
   announcements, so a server served one session at a time and read no new
   announcement until it ended; it starts a goroutine now
   (`TestListenerAcceptsWhileAnEarlierSessionIsServed`,
-  `transport/internet/xdrive/accept_test.go`). gRPC and XHTTP stream-one
-  start one too. Their connection reads the request that carries it, and on
-  the server only the return of the RPC method or of `ServeHTTP` ends a read
-  that waits for the client. Both return as soon as the connection is
-  closed, while the handler may still run: a SMUX or H2MUX server returns
-  only after its reader has, so without this a `Close`, as in `RemoveUser`,
-  left the carrier open for as long as the client kept it. The client sees
+  `transport/internet/xdrive/accept_test.go`). A gRPC or XHTTP stream-one
+  connection reads the request that carries it, and on the server a read that
+  waits for the client ended only with the RPC method or with `ServeHTTP`. A
+  SMUX or H2MUX server returns only after its reader has, so a `Close`, as in
+  `RemoveUser`, left the carrier open for as long as the client kept it. The
+  gRPC handler runs in a goroutine of its own now, and the RPC returns as soon
+  as the connection is closed. An XHTTP `Close` wakes the read with a read
+  deadline instead, and `ServeHTTP` still returns only after the handler:
+  net/http and quic-go count their streams, stop a client that resets them
+  quickly (CVE-2023-44487) and recover a panic by that call. The client sees
   the stream end as that of any finished connection, over HTTP/2 with a
   clean end of the response and RST_STREAM NO_ERROR, and its other streams
   go on. Covered by `TestServerCloseEndsAReadThatWaitsForTheClient`
   (`transport/internet/grpc/hub_test.go`),
-  `TestStreamOneCloseEndsAReadThatWaitsForTheClient`
+  `TestStreamOneCloseEndsAReadThatWaitsForTheClient`,
+  `TestStreamOneReadAfterCloseEnds`,
+  `TestStreamOneHoldsItsRequestUntilTheHandlerReturns`,
+  `TestStreamOneRapidResetStaysWithinTheStreamLimit`
   (`transport/internet/splithttp/hub_request_close_test.go`) and the smux
   cells of `TestRemovedUserConnectionsTransportProcess` (`common/singmux`,
-  integration). In the other XHTTP modes the GET handler runs `addConn`
-  itself, so the call returns only when the session is over, and its
-  `select` on the request context after the call cannot see the GET end.
+  integration). The XHTTP handler runs `addConn` itself, so the call returns
+  only when the session is over, and its `select` on the request context after
+  the call cannot see the GET end.
   The handler closes the session's connection when the request context ends
   (`context.AfterFunc` before `addConn`); upstream needs no such hook.
   Without it a packet-up session whose client went away kept its upload
