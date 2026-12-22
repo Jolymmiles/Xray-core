@@ -85,6 +85,13 @@ var (
 	goVersionFromMod = regexp.MustCompile(`^\s*go-version-file:\s*['"]?go\.mod['"]?\s*(#.*)?$`)
 )
 
+var (
+	shellShebang = regexp.MustCompile(`^#!.*\b(?:ba|da|z)?sh\b`)
+	goBuildLine  = regexp.MustCompile(`(?m)^//go:build .*$`)
+	buildTag     = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_.]*`)
+	tagsFlag     = regexp.MustCompile(`\s-tags[= ](?:'([^']*)'|"([^"]*)"|([^\s'"]+))`)
+)
+
 // goCommand is a go subcommand, after an optional -C <dir> that changes
 // directory first: go -C .interop/sing-box build is a build.
 var goCommand = regexp.MustCompile(`\bgo(?:\s+-C(?:\s+|=)\S+)?\s+(?:build|clean|doc|env|fix|fmt|generate|get|install|list|mod|run|test|tool|version|vet|work)\b`)
@@ -283,6 +290,43 @@ func TestShippedBuildsUseOneHTTP2Stack(t *testing.T) {
 	}
 }
 
+// A build or test command names only build tags that a source file of the
+// repository tests for: a tag whose files are gone changes nothing and hides
+// that the command no longer does what it says.
+func TestBuildFilesPassOnlyTagsTheSourcesUse(t *testing.T) {
+	root := repositoryRoot(t)
+	used := make(map[string]bool)
+	for _, path := range trackedFiles(t, root) {
+		if !strings.HasSuffix(path, ".go") {
+			continue
+		}
+		for _, line := range goBuildLine.FindAllString(string(readFile(t, filepath.Join(root, filepath.FromSlash(path)))), -1) {
+			for _, tag := range buildTag.FindAllString(strings.TrimPrefix(line, "//go:build"), -1) {
+				used[tag] = true
+			}
+		}
+	}
+	scanned := 0
+	for _, path := range buildFiles(t, root) {
+		for number, line := range strings.Split(string(readFile(t, filepath.Join(root, filepath.FromSlash(path)))), "\n") {
+			if strings.Contains(line, "sing-box build") {
+				continue // the tags of another repository
+			}
+			for _, match := range tagsFlag.FindAllStringSubmatch(line, -1) {
+				scanned++
+				for _, tag := range buildTag.FindAllString(strings.Join(match[1:], " "), -1) {
+					if !used[tag] {
+						t.Errorf("%s:%d passes the build tag %q, which no source file tests for: %s", path, number+1, tag, strings.TrimSpace(line))
+					}
+				}
+			}
+		}
+	}
+	if scanned == 0 {
+		t.Fatal("found no -tags flag in a workflow, Dockerfile or script")
+	}
+}
+
 // goStringsNaming returns, as path:line: literal, the string literals of the
 // tracked Go sources outside third_party and the fixtures that contain word:
 // the process tests pass flags and environment to the go build of the Xray
@@ -321,7 +365,8 @@ var stringFixtureFiles = map[string]bool{
 	"testing/release/build_contract_test.go": true, // this test
 }
 
-// buildFiles are the tracked workflows, Dockerfiles and shell scripts.
+// buildFiles are the tracked workflows, Dockerfiles and shell scripts. A
+// script without an extension is known by its shebang line.
 func buildFiles(t *testing.T, root string) []string {
 	t.Helper()
 	var paths []string
@@ -329,7 +374,8 @@ func buildFiles(t *testing.T, root string) []string {
 		base := filepath.Base(path)
 		switch {
 		case strings.HasPrefix(path, "third_party/"):
-		case isWorkflow(path), strings.HasPrefix(base, "Dockerfile"), strings.HasSuffix(path, ".sh"):
+		case isWorkflow(path), strings.HasPrefix(base, "Dockerfile"), strings.HasSuffix(path, ".sh"),
+			filepath.Ext(path) == "" && isShellScript(t, filepath.Join(root, filepath.FromSlash(path))):
 			paths = append(paths, path)
 		}
 	}
@@ -337,6 +383,12 @@ func buildFiles(t *testing.T, root string) []string {
 		t.Fatal("found no workflow, Dockerfile or script")
 	}
 	return paths
+}
+
+func isShellScript(t *testing.T, path string) bool {
+	t.Helper()
+	line, _, _ := strings.Cut(string(readFile(t, path)), "\n")
+	return shellShebang.MatchString(line)
 }
 
 func isWorkflow(path string) bool {
