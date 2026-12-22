@@ -61,6 +61,10 @@ type Client struct {
 	retired  []clientSession
 	pending  map[clientSession]int
 	closed   bool
+	// dialing is closed when the carrier dial in progress ends, nil while
+	// none is. A client dials one carrier at a time, outside mu: a dial
+	// with its TLS or REALITY handshake may take seconds.
+	dialing chan struct{}
 }
 
 type clientSession interface {
@@ -232,13 +236,35 @@ func (c *Client) openStreamWithOwner(ctx context.Context) (net.Conn, clientSessi
 		}
 		canCreate := !c.brutal.Enabled && (c.maxConnections == 0 || len(c.sessions) < c.maxConnections)
 		if selected == nil || leastStreams >= c.streamLimit && canCreate {
-			var err error
-			selected, err = c.createSession(ctx)
+			if dialing := c.dialing; dialing != nil {
+				// Another open is dialing the carrier this one needs: wait
+				// for it as long as this context allows, then choose again.
+				c.mu.Unlock()
+				select {
+				case <-dialing:
+					continue
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			}
+			dialing := make(chan struct{})
+			c.dialing = dialing
+			c.mu.Unlock()
+			session, err := c.createSession(ctx)
+			c.mu.Lock()
+			c.dialing = nil
+			close(dialing)
 			if err != nil {
 				c.mu.Unlock()
 				return nil, nil, err
 			}
-			c.sessions = append(c.sessions, selected)
+			if c.closed {
+				c.mu.Unlock()
+				_ = session.Close()
+				return nil, nil, net.ErrClosed
+			}
+			c.sessions = append(c.sessions, session)
+			selected = session
 		}
 		if c.pending == nil {
 			c.pending = make(map[clientSession]int)
