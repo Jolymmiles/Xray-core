@@ -143,10 +143,21 @@ func (timeoutReader) ReadMultiBufferTimeout(time.Duration) (MultiBuffer, error) 
 	return nil, ErrReadTimeout
 }
 
+// emptyFirstReader returns mb from its timed first read, without an error.
+type emptyFirstReader struct{ mb MultiBuffer }
+
+func (r *emptyFirstReader) ReadMultiBuffer() (MultiBuffer, error) { return nil, io.EOF }
+
+func (r *emptyFirstReader) ReadMultiBufferTimeout(time.Duration) (MultiBuffer, error) {
+	return r.mb, nil
+}
+
 // CopyFirstTimeout, the first read of the Trojan, Shadowsocks, VMess and
 // Mux.Cool clients, writes the last batch read with EOF and releases an empty
-// one, both without an error, passes a timeout on, and returns a write error
-// that comes with EOF as the write error it is (docs/FORK.md).
+// one, both without an error, releases an empty batch read without an error,
+// which a chunk writer would encode as the end of the request, passes a
+// timeout on, and returns a write error that comes with EOF as the write
+// error it is (docs/FORK.md).
 func TestCopyFirstTimeoutOutcomes(t *testing.T) {
 	t.Run("batch with EOF", func(t *testing.T) {
 		writer := &collectWriter{}
@@ -162,6 +173,14 @@ func TestCopyFirstTimeoutOutcomes(t *testing.T) {
 		err := CopyFirstTimeout(&lastBatchReader{mb: MultiBuffer{b}}, writer, time.Second)
 		if err != nil || writer.got != "" || b.Cap() != 0 {
 			t.Fatalf("err=%v wrote %q kept capacity %d", err, writer.got, b.Cap())
+		}
+	})
+	t.Run("empty without an error", func(t *testing.T) {
+		b := New()
+		defer b.Release()
+		err := CopyFirstTimeout(&emptyFirstReader{mb: MultiBuffer{b}}, failingWriter{errors.New("an empty batch was written")}, time.Second)
+		if err != nil || b.Cap() != 0 {
+			t.Fatalf("err=%v kept capacity %d", err, b.Cap())
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {

@@ -1542,9 +1542,17 @@ guard it.
   EOF, and releases a batch of empty buffers, where upstream's drops either
   unreleased; a batch read with another error is released unwritten (see
   below). `buf.Copy` releases an empty batch read with an error too
-  (`TestCopyReleasesAnEmptyBatchReadWithAnError`). A first read that ends
+  (`TestCopyReleasesAnEmptyBatchReadWithAnError`). An empty batch read
+  without an error is released as well, where upstream's writes it: for the
+  VMess and Shadowsocks chunk writers that is the chunk that ends the
+  request, so the server dropped the rest of the upload. The client sends its
+  header alone then, as after the 100 ms without data, and goes on
+  (`TestClientSendsWhatFollowsAnEmptyFirstRead` in `proxy/trojan`,
+  `proxy/shadowsocks` and `proxy/vmess/outbound`). A first read that ends
   with EOF ends the request normally, its last batch sent: in the Mux.Cool
-  client (a clean END) and in the Trojan, Shadowsocks and VMess clients,
+  client (a clean END, after a NEW frame alone if the input was empty:
+  `TestForkClientOpensTheSessionAfterAnEmptyFirstRead`) and in the Trojan,
+  Shadowsocks and VMess clients,
   which flush their header and that batch, where upstream's return the EOF
   as an error before flushing; the copy that follows meets the end again,
   as upstream's does. `buf.CopyFirstTimeout`, which these clients use,

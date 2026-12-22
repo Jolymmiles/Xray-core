@@ -1,8 +1,10 @@
 package trojan
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	n "net"
 	"strings"
 	"testing"
@@ -130,5 +132,55 @@ func TestClientSendsTheHeaderAloneWhenTheInputEndsEmpty(t *testing.T) {
 	}
 	if c.writes.Load() != 1 || !c.half.Load() {
 		t.Fatalf("writes=%d half=%v, want the header write and a half-close", c.writes.Load(), c.half.Load())
+	}
+}
+
+// lateInput has nothing at its first, timed read, which returns an empty
+// batch without an error, as a reader does whose connection returned no bytes
+// or whose datagram was empty, and then its payload.
+type lateInput struct{ empty, late *buf.Buffer }
+
+func (r *lateInput) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
+	return buf.MultiBuffer{r.empty}, nil
+}
+
+func (r *lateInput) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if r.late == nil {
+		return nil, io.EOF
+	}
+	mb := buf.MultiBuffer{r.late}
+	r.late = nil
+	return mb, nil
+}
+
+// A first read that returns nothing and no error is no end of the input: the
+// header goes alone and the request goes on (docs/FORK.md).
+func TestClientSendsWhatFollowsAnEmptyFirstRead(t *testing.T) {
+	dest := net.TCPDestination(net.LocalHostIP, 80)
+	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+	defer cancel()
+	empty := buf.New()
+	defer empty.Release()
+	c, _, done := startFirstRead(t, ctx, &lateInput{empty: empty, late: buf.FromBytes([]byte("late"))})
+	var wire bytes.Buffer
+	for range 2 { // the header, then the payload
+		select {
+		case p := <-c.data:
+			wire.Write(p)
+		case err := <-done:
+			t.Fatalf("Process() = %v after %d writes", err, c.writes.Load())
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	header := &ConnReader{Reader: &wire}
+	if err := header.ParseHeader(); err != nil {
+		t.Fatal(err)
+	}
+	if header.Target != dest || wire.String() != "late" {
+		t.Fatalf("target=%v payload=%q, want %v and %q", header.Target, wire.String(), dest, "late")
+	}
+	if empty.Cap() != 0 {
+		t.Fatalf("the empty batch kept a buffer of capacity %d", empty.Cap())
 	}
 }

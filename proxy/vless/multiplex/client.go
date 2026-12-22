@@ -223,13 +223,18 @@ func (c *ClientWorker) TotalConnections() uint32 {
 }
 
 // writeFirstPayload sends the NEW frame with what the input has within
-// 100 ms, also a last batch read with EOF (docs/FORK.md).
+// 100 ms, also a last batch read with EOF, or alone when it has nothing, also
+// when it ended (docs/FORK.md). After a first packet that the writer dropped,
+// the next packet opens the session instead.
 func writeFirstPayload(s *Session) error {
 	err := buf.CopyFirstTimeout(s.input, s, time.Millisecond*100)
-	if err == buf.ErrNotTimeoutReader || err == buf.ErrReadTimeout {
+	if err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
+		return err
+	}
+	if s.first && s.dropped == nil {
 		return s.WriteMultiBuffer(nil)
 	}
-	return err
+	return nil
 }
 
 func fetchInput(ctx context.Context, s *Session) {
