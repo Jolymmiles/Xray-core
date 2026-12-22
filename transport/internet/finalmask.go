@@ -1,6 +1,7 @@
 package internet
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -527,6 +528,11 @@ func (l *finalMaskTCPListener) Accept() (net.Conn, error) {
 	source := conn
 	var accepted net.Conn
 	for _, mask := range l.tcpMasks {
+		if before := cmp.Or(accepted, source); acceptsProxyProtocol(mask) && conn != before {
+			// A header without a source stands for the one read before it, which
+			// a mask in between hides.
+			conn = net.PreservePhysicalPeer(before, conn)
+		}
 		newConn, err := mask.WrapConnServer(l.ctx, conn)
 		if err != nil {
 			_ = conn.Close()

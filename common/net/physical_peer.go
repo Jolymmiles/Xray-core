@@ -128,12 +128,15 @@ func HasProxyHeader(conn Conn) bool {
 	}
 }
 
-// CapturePhysicalPeer freezes the current RemoteAddr on a connection.
+// CapturePhysicalPeer freezes the current RemoteAddr on a connection. That of
+// a connection with a PROXY header is the header's source, not a physical
+// peer, and asking for it waits for the header: such a connection, for example
+// from an abstract Unix socket, whose peer has no address, stays without one.
 func CapturePhysicalPeer(conn Conn) Conn {
 	if conn == nil {
 		return nil
 	}
-	if _, ok := PhysicalPeer(conn); ok {
+	if _, ok := PhysicalPeer(conn); ok || acceptedProxyPeerSourceFromConn(conn) != nil {
 		return conn
 	}
 	peer := clonePhysicalPeer(conn.RemoteAddr())

@@ -2,13 +2,18 @@ package internet_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	stdnet "net"
+	"os"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/filter"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
@@ -28,7 +33,12 @@ func allowSources(t *testing.T, sources ...string) *filter.Config {
 // connections that an accept loop, as the transports run it, gets.
 func acceptFrom(t *testing.T, fm internet.FinalMask) (string, <-chan stdnet.Conn) {
 	t.Helper()
-	listener, err := fm.ListenTCP(context.Background(), &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1)})
+	return acceptOn(t, fm, &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1)})
+}
+
+func acceptOn(t *testing.T, fm internet.FinalMask, address stdnet.Addr) (string, <-chan stdnet.Conn) {
+	t.Helper()
+	listener, err := fm.ListenTCP(context.Background(), address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,18 +60,24 @@ func acceptFrom(t *testing.T, fm internet.FinalMask) (string, <-chan stdnet.Conn
 // dialAndSend connects to addr and sends each part in a segment of its own.
 func dialAndSend(t *testing.T, addr string, parts ...string) *stdnet.TCPConn {
 	t.Helper()
-	conn, err := stdnet.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	conn := dialNetwork(t, "tcp", addr)
 	for _, part := range parts {
 		if _, err := io.WriteString(conn, part); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return conn.(*stdnet.TCPConn)
+}
+
+func dialNetwork(t *testing.T, network, addr string) stdnet.Conn {
+	t.Helper()
+	conn, err := stdnet.DialTimeout(network, addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	return conn
 }
 
 func nextAccepted(t *testing.T, accepted <-chan stdnet.Conn) stdnet.Conn {
@@ -174,5 +190,40 @@ func TestFilterBelowProxyHeaderJudgesTheSocket(t *testing.T) {
 	}
 	if remote := conn.RemoteAddr().String(); remote != "192.0.2.1:1234" {
 		t.Fatalf("RemoteAddr = %s, want the header's source", remote)
+	}
+}
+
+// The peers of an abstract Unix socket have no address. Asking such a
+// connection for one again asks its PROXY header, which the accept loop must
+// not wait for.
+func TestProxiedAbstractUnixSocketServesPastASilentConnection(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("abstract Unix sockets are Linux only")
+	}
+	stacks := proxiedFilters(allowSources(t, "198.51.100.0/24"))
+	stacks["no filter"] = internet.NewFinalMask(nil, nil, &internet.SocketConfig{AcceptProxyProtocol: true})
+	for name, fm := range stacks {
+		t.Run(name, func(t *testing.T) {
+			address := fmt.Sprintf("@xray-test-%d-%s", os.Getpid(), strings.ReplaceAll(name, " ", "-"))
+			_, accepted := acceptOn(t, fm, &stdnet.UnixAddr{Name: address, Net: "unix"})
+			dialNetwork(t, "unix", address) // silent
+			if name == "no filter" {
+				nextAccepted(t, accepted)
+			}
+			client := dialNetwork(t, "unix", address)
+			if _, err := io.WriteString(client, "PROXY TCP4 198.51.100.7 203.0.113.1 1234 443\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			conn := nextAccepted(t, accepted)
+			if remote := conn.RemoteAddr().String(); remote != "198.51.100.7:1234" {
+				t.Errorf("RemoteAddr = %s", remote)
+			}
+			if peer, ok := net.PhysicalPeer(conn); ok {
+				t.Errorf("PhysicalPeer = %v, want none", peer)
+			}
+			if peer, _ := net.AcceptedProxyPeer(conn); peer.String() != "198.51.100.7" {
+				t.Errorf("AcceptedProxyPeer = %v", peer)
+			}
+		})
 	}
 }

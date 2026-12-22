@@ -127,6 +127,8 @@ func TestInnermostProxyHeaderNamesThePeer(t *testing.T) {
 	}{
 		{"sockopt and mask", internet.NewFinalMask([]internet.TCPMask{mask()}, nil, &internet.SocketConfig{AcceptProxyProtocol: true})},
 		{"two masks", internet.NewFinalMask([]internet.TCPMask{mask(), mask()}, nil, nil)},
+		{"sockopt and mask with one between", internet.NewFinalMask([]internet.TCPMask{mask(), &fragment.Config{}}, nil, &internet.SocketConfig{AcceptProxyProtocol: true})},
+		{"two masks with one between", internet.NewFinalMask([]internet.TCPMask{mask(), &fragment.Config{}, mask()}, nil, nil)},
 	} {
 		for _, tc := range []struct{ name, inner, want string }{
 			{"proxied", "PROXY TCP4 198.51.100.2 203.0.113.1 10002 443\r\n", "198.51.100.2"},

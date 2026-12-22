@@ -2,8 +2,11 @@ package grpc
 
 import (
 	"context"
+	"fmt"
 	"io"
 	stdnet "net"
+	"os"
+	"runtime"
 	"testing"
 	"time"
 
@@ -26,13 +29,22 @@ func TestListenerServesPastASilentProxiedConnection(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name  string
+		unix  bool
 		masks []internet.TCPMask
 	}{
-		{"no filter", nil},
-		{"filtered", []internet.TCPMask{&filter.Config{AllowedSourceIps: rules}}},
+		{"no filter", false, nil},
+		{"filtered", false, []internet.TCPMask{&filter.Config{AllowedSourceIps: rules}}},
+		{"abstract Unix socket", true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			listener, err := Listen(context.Background(), net.LocalHostIP, tcp.PickPort(), &internet.MemoryStreamConfig{
+			address, port, network := net.LocalHostIP, tcp.PickPort(), "tcp"
+			if tc.unix {
+				if runtime.GOOS != "linux" {
+					t.Skip("abstract Unix sockets are Linux only")
+				}
+				address, port, network = net.DomainAddress(fmt.Sprintf("@xray-grpc-test-%d", os.Getpid())), 0, "unix"
+			}
+			listener, err := Listen(context.Background(), address, port, &internet.MemoryStreamConfig{
 				ProtocolName:     "grpc",
 				ProtocolSettings: &Config{ServiceName: "service"},
 				FinalMask:        internet.NewFinalMask(tc.masks, nil, &internet.SocketConfig{AcceptProxyProtocol: true}),
@@ -42,7 +54,7 @@ func TestListenerServesPastASilentProxiedConnection(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = listener.Close() })
 			dial := func() stdnet.Conn {
-				conn, err := stdnet.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+				conn, err := stdnet.DialTimeout(network, listener.Addr().String(), 5*time.Second)
 				if err != nil {
 					t.Fatal(err)
 				}
