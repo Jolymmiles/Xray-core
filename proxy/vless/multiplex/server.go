@@ -36,6 +36,16 @@ func NewServerWorkerWithPresence(ctx context.Context, dispatch func(context.Cont
 // backend failures use the link. Upstream also cancels the connection, and
 // with it every other session it carries (docs/FORK.md).
 func (w *ServerWorker) dispatchFlow(ctx context.Context, dest net.Destination, flow *inboundFlow, output buf.Writer) {
+	if flow.GlobalID != [8]byte{} {
+		// The client can move an XUDP flow to another connection, so the end
+		// of the one that opened it must not cut short the flow's sniffing,
+		// a DNS lookup of its routing, or its admission to a reverse
+		// (docs/FORK.md). The flow ends its reader and writer instead, which
+		// ends the dispatch and with it this context.
+		detached, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		ctx = detached
+	}
 	if err := w.dispatch(ctx, dest, &buf.Link{Reader: flow, Writer: output}); err != nil {
 		if flow.GlobalID != [8]byte{} {
 			XUDPManager.Lock()

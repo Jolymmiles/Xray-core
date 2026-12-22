@@ -319,3 +319,39 @@ func TestXUDPRebindOfAStartingBindingIsRefusedWithAnEND(t *testing.T) {
 	unblock()
 	waitXUDPBindings(t, globalID, "the flow once it has started", sameFlow(openOn(first, 1), flow))
 }
+
+// A flow is dispatched for as long as it lasts, not for as long as the
+// connection that opened it: the end of that connection, as of a removed
+// user's, does not cancel the flow's context. A flow that no session binds
+// again expires, which ends its dispatch and the context with it, and so
+// what the dispatcher keeps while the context lasts.
+func TestXUDPFlowContextEndsWithItsDispatch(t *testing.T) {
+	server, client := forkLinkPair()
+	connection, closeConnection := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
+		User: vlessUser("alice", "46464646-4646-4646-4646-464646464646"),
+	}))
+	defer closeConnection()
+	flow := make(chan context.Context, 1)
+	w := NewServerWorker(connection, func(ctx context.Context, _ net.Destination, link *buf.Link) error {
+		flow <- ctx
+		_ = buf.Copy(link.Reader, buf.Discard)
+		return nil
+	}, server)
+	globalID := newGlobalID()
+	common.Must(client.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "a")))
+	waitXUDPBindings(t, globalID, "the flow", openOn(w, 1))
+	closeConnection()
+	<-w.WaitClosed()
+	waitXUDPBindings(t, globalID, "the flow of a closed connection", xudpBinding{})
+	ctx := <-flow
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("the flow's context ended with the connection that opened it: %v", err)
+	}
+	sweepXUDP(time.Now().Add(2 * time.Minute))
+	waitXUDPBindings(t, globalID, "the flow after it expired")
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flow's context outlives its dispatch")
+	}
+}

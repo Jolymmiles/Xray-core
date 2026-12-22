@@ -1527,6 +1527,25 @@ guard it.
   `TestForkXUDPRefusesARebindToAnotherTarget` and
   `TestXUDPRebindOfAStartingBindingIsRefusedWithAnEND`
   (`proxy/vless/multiplex/fork_xudp_test.go`).
+- An XUDP flow's dispatch does not end with the connection that opened the
+  flow, which its client can move to another connection: the worker detaches
+  the flow's context from that connection as it dispatches the flow
+  (`ServerWorker.dispatchFlow`), and the context ends with the dispatch. The
+  end of a connection, a removed user's and a removed inbound's included,
+  unbinds the flow, and a flow nobody binds again expires after a minute, as
+  upstream's does. Upstream detaches the context in the outbound handler
+  only, so a client that closed its connection early enough kept the flow
+  from being sniffed and its domain from being resolved for an IP rule
+  (`IPIfNonMatch`, `IPOnDemand`), which sent it past a block rule through
+  the default outbound, and a VLESS reverse refused it. The handler's own
+  detach stays as upstream has it. Covered by
+  `TestXUDPFlowContextEndsWithItsDispatch`
+  (`proxy/vless/multiplex/fork_xudp_test.go`),
+  `TestXUDPFlowIsSniffedAfterItsConnectionClosed` and
+  `TestXUDPFlowMeetsIPRulesAfterItsConnectionClosed`
+  (`app/dispatcher/xudp_flow_lifetime_test.go`) and
+  `TestPublicEndpointTakesAnXUDPFlowAfterItsConnectionClosed`
+  (`proxy/vless/reverse/xudp_flow_lifetime_test.go`).
 - Structural presence (`testing/presence`) on the multiplex engine: the
   VLESS and VMess inbounds give the server worker the connection user's scope
   (`NewServerWorkerWithPresence`, `session.SnapshotPresenceOf`). A plain
