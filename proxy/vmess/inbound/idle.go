@@ -69,8 +69,10 @@ func (t *idleTimer) check() {
 	expire := t.expire
 	t.expire = nil
 	t.timer.Stop()
-	t.access.Unlock()
+	// Under the lock: whoever checks meanwhile must find the expiry done.
+	// expire must not call the timer.
 	expire()
+	t.access.Unlock()
 }
 
 func (t *idleTimer) stop() {

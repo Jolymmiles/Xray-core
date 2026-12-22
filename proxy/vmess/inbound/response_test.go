@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	stdnet "net"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -292,4 +293,40 @@ func TestResponseWriterSendsTheHeaderAfterDroppedData(t *testing.T) {
 	if got := <-read; got != "header " {
 		t.Fatalf("the client read %q, want the header", got)
 	}
+}
+
+// The end of the outbound can come while the idle timer is expiring. It must
+// not pass for the end of the response then either.
+func TestResponseEndDuringIdleExpiryWritesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newTestResponse(t)
+		read := make(chan string, 1)
+		go func() {
+			all, _ := io.ReadAll(r.client)
+			read <- string(all)
+		}()
+		if err := <-r.write("hello"); err != nil {
+			t.Fatal(err)
+		}
+		expiring := make(chan struct{})
+		r.idle.access.Lock()
+		r.idle.expire = func() {
+			close(expiring)
+			// Let the other side run. It may wait for a lock, so no sleep:
+			// the time of the bubble would stand still.
+			for i := 0; i < 1000 && r.state.Load() == responseOpen; i++ {
+				runtime.Gosched()
+			}
+			r.cut()
+		}
+		r.idle.access.Unlock()
+		go func() {
+			<-expiring
+			_ = r.Close()
+		}()
+		r.serve()
+		if got := <-read; got != "header hello" {
+			t.Fatalf("idle-cut response sent %q", got)
+		}
+	})
 }

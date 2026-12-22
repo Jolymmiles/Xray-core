@@ -1817,9 +1817,10 @@ guard it.
     and on one CPU the chunk always went out. An outbound of a level with a
     shorter timeout ends the response like a finished one.
   - The signals an outbound gives do not tell a response it gave up from a
-    finished one: the DNS outbound cancels its own context after each finished
-    request, and Mux.Cool sessions end the same way in both cases. The inbound
-    therefore judges by its own timer only.
+    finished one: Mux.Cool sessions, for one, end the same way in both cases.
+    The inbound therefore judges by its own timer only. A response cut for
+    another reason, such as a removed user or a broken SMUX session, can still
+    end with the chunk, as before the sync.
   - Closing or interrupting the writer does not wait for the client. The write
     under way, or a goroutine, ends the response, and the inbound keeps the
     connection until that is done or its idle timer expires. A Mux.Cool
