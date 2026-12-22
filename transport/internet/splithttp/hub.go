@@ -423,7 +423,14 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		// idle enough to end it.
 		stopCloseOnDone := context.AfterFunc(request.Context(), func() { conn.Close() })
 		defer stopCloseOnDone()
-		h.ln.addConn(connCtx, stat.Connection(virtualConn))
+		if sessionId == "" {
+			// stream-one reads the body of this request, and a read that waits
+			// for the client ends only when this handler returns, so the
+			// handler must not wait for addConn in turn (docs/FORK.md).
+			go h.ln.addConn(connCtx, stat.Connection(virtualConn))
+		} else {
+			h.ln.addConn(connCtx, stat.Connection(virtualConn))
+		}
 
 		// "A ResponseWriter may not be used after [Handler.ServeHTTP] has returned."
 		select {

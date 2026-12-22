@@ -97,6 +97,8 @@ func TestRemovedUserConnectionsTransportProcess(t *testing.T) {
 		{name: "grpc-h2mux", carrier: "vless", network: "grpc", smux: "h2mux"},
 		{name: "vmess-grpc-smux", carrier: "vmess", network: "grpc", smux: "smux"},
 		{name: "vmess-grpc-h2mux", carrier: "vmess", network: "grpc", smux: "h2mux"},
+		{name: "xhttp-stream-one-smux", carrier: "vless", network: "xhttp", mode: "stream-one", smux: "smux"},
+		{name: "xhttp-stream-one-h2mux", carrier: "vless", network: "xhttp", mode: "stream-one", smux: "h2mux"},
 		{name: "websocket-stalled-reader", carrier: "vless", network: "ws", stalled: true},
 		{name: "xhttp-stream-one-stalled-reader", carrier: "vless", network: "xhttp", mode: "stream-one", stalled: true, knownStallLimit: true},
 	}
