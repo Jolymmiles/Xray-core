@@ -142,6 +142,18 @@ go test -tags integration ./common/singmux -run '^TestSMUXProcessInteropMatrix$'
 go test -tags integration ./common/singmux -run '^TestH2MUXProcessInteropMatrix$' -count=1 -v
 ```
 
+The silent-stream flood gate opens streams that never send their stream
+request on authenticated VLESS carriers, 600 and 2000 on one SMUX carrier, 600
+on each of four, and 200 on each of four H2MUX carriers. A sing-box client of
+the same Xray server must then get five of five connections, the flooding
+carriers must stay open, and the server must refuse exactly the streams past
+the bounds in `ENGINE_SPEC.md`. `XRAY_E2E_BIN` runs it against another server
+version for comparison.
+
+```sh
+go test -tags integration ./common/singmux -run '^TestSilentStreamFloodProcess$' -count=1 -v
+```
+
 The separate VLESS TCP server gate keeps SMUX out of the topology and covers
 the complete TLS/REALITY and no-flow/Vision matrix against all three clients
 (12 scenarios). Sing-box is built with uTLS for REALITY. Mihomo readiness is

@@ -412,7 +412,9 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 // rejectConnect answers CONNECT with 405, as a web server that is no forward
 // proxy does: the string and file masquerades ignore the method, and their
 // 200 reads as an established tunnel to a prober (Hysteria 2.14.1,
-// apernet/hysteria#1744). The proxy masquerade keeps the site's own answer.
+// apernet/hysteria#1744). The proxy masquerade answers 502 with an empty body
+// whatever the site would say: httputil.ReverseProxy refuses CONNECT before it
+// dials and calls its error handler, as in Hysteria 2.14.1.
 func rejectConnect(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {

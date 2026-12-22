@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/session"
@@ -68,7 +69,7 @@ func (s *Service) serveH2Mux(ctx context.Context, carrier net.Conn, owner *servi
 	server.ServeConn(carrier, &http2.ServeConnOpts{
 		Context: ctx,
 		Handler: owner.wrapH2MuxHandler(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			s.handleH2MuxStream(writer, request, carrier, brutal, presence)
+			s.handleH2MuxStream(writer, request, carrier, owner, brutal, presence)
 		})),
 	})
 	if err := ctx.Err(); err != nil {
@@ -77,18 +78,17 @@ func (s *Service) serveH2Mux(ctx context.Context, carrier net.Conn, owner *servi
 	return net.ErrClosed
 }
 
-func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Request, carrier net.Conn, brutal *serverBrutalController, presence session.PresenceScope) {
+func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Request, carrier net.Conn, owner *serviceCarrier, brutal *serverBrutalController, presence session.PresenceScope) {
 	if request.Method != http.MethodConnect {
 		http.Error(writer, "CONNECT required", http.StatusMethodNotAllowed)
 		return
 	}
 
-	handshakeSlots := s.pendingHandshakeSlots()
-	select {
-	case handshakeSlots <- struct{}{}:
-	case <-request.Context().Done():
+	if request.Context().Err() != nil {
 		return
-	default:
+	}
+	slot, admitted := s.admitStream(owner)
+	if !admitted {
 		http.Error(writer, "too many pending handshakes", http.StatusServiceUnavailable)
 		return
 	}
@@ -98,7 +98,7 @@ func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Re
 	writer.WriteHeader(http.StatusOK)
 	if err := controller.Flush(); err != nil {
 		_ = controller.SetWriteDeadline(time.Time{})
-		<-handshakeSlots
+		slot.release()
 		return
 	}
 	_ = controller.SetWriteDeadline(time.Time{})
@@ -110,7 +110,7 @@ func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Re
 		localAddr:  carrier.LocalAddr(),
 		remoteAddr: carrier.RemoteAddr(),
 	}
-	s.handleStream(request.Context(), stream, handshakeSlots, brutal, presence)
+	s.handleStream(request.Context(), stream, slot, brutal, presence)
 }
 
 type h2MuxServerStream struct {
@@ -122,7 +122,7 @@ type h2MuxServerStream struct {
 	remoteAddr net.Addr
 	writeMu    sync.Mutex
 	closeOnce  sync.Once
-	closed     bool
+	closed     atomic.Bool
 }
 
 func (s *h2MuxServerStream) Read(payload []byte) (int, error) {
@@ -137,7 +137,7 @@ func (s *h2MuxServerStream) Read(payload []byte) (int, error) {
 func (s *h2MuxServerStream) Write(payload []byte) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return 0, net.ErrClosed
 	}
 	select {
@@ -155,8 +155,15 @@ func (s *h2MuxServerStream) Write(payload []byte) (int, error) {
 func (s *h2MuxServerStream) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
-		s.writeMu.Lock()
-		s.closed = true
+		s.closed.Store(true)
+		// The handler returns after Close, and no write may outlive it. A write
+		// in progress may be parked on HTTP/2 flow control until the peer
+		// reads; an expired write deadline ends it, and resets the stream,
+		// instead of waiting for the peer.
+		if !s.writeMu.TryLock() {
+			_ = s.controller.SetWriteDeadline(time.Now())
+			s.writeMu.Lock()
+		}
 		s.writeMu.Unlock()
 		err = s.body.Close()
 	})

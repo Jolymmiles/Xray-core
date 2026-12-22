@@ -77,7 +77,8 @@ func TestServiceReleasesAdmissionSlotAfterHandshake(t *testing.T) {
 	releaseHandlers := func() { releaseOnce.Do(func() { close(dispatcher.release) }) }
 	defer releaseHandlers()
 	service := NewService(dispatcher)
-	service.maxPendingHandshakes = 2
+	// One slot in all: the second and third stream need the first one's.
+	service.carrierPendingHandshakes = 1
 	service.streamHandshakeTimeout = time.Second
 	clientConn, serverConn := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -131,80 +132,5 @@ func TestServiceReleasesAdmissionSlotAfterHandshake(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("stream handler did not finish after dispatcher release")
 		}
-	}
-}
-
-func TestServiceRejectsExcessPendingHandshakeWithoutWaitingForTimeout(t *testing.T) {
-	dispatcher := &echoDispatcher{target: make(chan X.Destination, 1)}
-	service := NewService(dispatcher)
-	service.maxPendingHandshakes = 2
-	service.streamHandshakeTimeout = time.Second
-
-	startCarrier := func() (*localsmux.Session, context.CancelFunc) {
-		clientConn, serverConn := net.Pipe()
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() { _ = service.NewConnection(ctx, serverConn) }()
-		if err := writeCarrierRequest(clientConn, protocolSMUX, nil); err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		config := localsmux.DefaultConfig()
-		config.KeepAliveDisabled = true
-		session, err := localsmux.Client(clientConn, config)
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		return session, cancel
-	}
-
-	firstCarrier, cancelFirst := startCarrier()
-	defer cancelFirst()
-	defer firstCarrier.Close()
-	first, err := firstCarrier.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Close()
-	second, err := firstCarrier.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-
-	third, err := firstCarrier.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer third.Close()
-	if err := third.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := third.Read(make([]byte, 1)); err == nil {
-		t.Fatal("first carrier did not consume both pending-handshake slots")
-	}
-
-	secondCarrier, cancelSecond := startCarrier()
-	defer cancelSecond()
-	defer secondCarrier.Close()
-	crossCarrier, err := secondCarrier.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer crossCarrier.Close()
-	if err := crossCarrier.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	started := time.Now()
-	_, err = crossCarrier.Read(make([]byte, 1))
-	if err == nil {
-		t.Fatal("second carrier bypassed the service-wide pending-handshake limit")
-	}
-	var timeout net.Error
-	if errors.As(err, &timeout) && timeout.Timeout() {
-		t.Fatalf("excess handshake waited for its deadline instead of failing fast: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed >= 50*time.Millisecond {
-		t.Fatalf("excess handshake rejection took %s", elapsed)
 	}
 }

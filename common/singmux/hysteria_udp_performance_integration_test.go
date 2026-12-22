@@ -277,8 +277,11 @@ type hysteriaUDPReplyReader interface {
 func receiveHysteriaReplies(reader hysteriaUDPReplyReader, relay netip.AddrPort, targets []*net.UDPAddr, packets int, sent, received, lastReceive *atomic.Int64, tokens chan<- struct{}) error {
 	buffer := make([]byte, 2048)
 	seen := make([]bool, packets)
+	// The sample ends after one second without an accepted reply: a datagram
+	// it rejects does not renew the deadline.
+	idleDeadline := time.Now().Add(time.Second)
 	for received.Load() < int64(packets) {
-		if err := reader.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		if err := reader.SetReadDeadline(idleDeadline); err != nil {
 			return err
 		}
 		n, peer, err := reader.ReadFromUDPAddrPort(buffer)
@@ -293,6 +296,7 @@ func receiveHysteriaReplies(reader hysteriaUDPReplyReader, relay netip.AddrPort,
 		}
 		received.Add(1)
 		lastReceive.Store(time.Now().UnixNano())
+		idleDeadline = time.Now().Add(time.Second)
 		select {
 		case tokens <- struct{}{}:
 		default:
@@ -454,5 +458,50 @@ func TestHysteriaLoadReportsReceiveError(t *testing.T) {
 				t.Fatalf("receiveHysteriaReplies() = %v, want %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// junkHysteriaUDPReplyReader is a relay that keeps sending datagrams the
+// receiver rejects, one every 50 ms, until the read deadline passes.
+type junkHysteriaUDPReplyReader struct {
+	relay    netip.AddrPort
+	started  time.Time
+	deadline time.Time
+}
+
+var errJunkStillRead = errors.New("junk still read 3s after the last reply")
+
+func (r *junkHysteriaUDPReplyReader) SetReadDeadline(deadline time.Time) error {
+	r.deadline = deadline
+	return nil
+}
+
+func (r *junkHysteriaUDPReplyReader) ReadFromUDPAddrPort(buffer []byte) (int, netip.AddrPort, error) {
+	if time.Since(r.started) > 3*time.Second {
+		return 0, netip.AddrPort{}, errJunkStillRead
+	}
+	wait := 50 * time.Millisecond
+	if remaining := time.Until(r.deadline); remaining < wait {
+		time.Sleep(max(remaining, 0))
+		return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+	}
+	time.Sleep(wait)
+	return copy(buffer, "junk"), r.relay, nil
+}
+
+// A relay that sends only datagrams the receiver rejects ends the sample after
+// one idle second, as silence does: the idle deadline renews after accepted
+// replies only.
+func TestHysteriaLoadEndsAfterAnIdleSecondOfRejectedReplies(t *testing.T) {
+	relay := netip.MustParseAddrPort("127.0.0.1:1080")
+	targets := []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 53}}
+	reader := &junkHysteriaUDPReplyReader{relay: relay, started: time.Now()}
+	var sent, received, lastReceive atomic.Int64
+	sent.Store(1)
+	if err := receiveHysteriaReplies(reader, relay, targets, 1, &sent, &received, &lastReceive, make(chan struct{}, 1)); err != nil {
+		t.Fatalf("receiveHysteriaReplies() = %v, want the idle end after 1s", err)
+	}
+	if elapsed := time.Since(reader.started); elapsed > 2*time.Second {
+		t.Fatalf("the sample ended after %v of rejected replies, want about 1s", elapsed)
 	}
 }

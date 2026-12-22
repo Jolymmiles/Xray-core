@@ -23,10 +23,14 @@ open frames are ignored for compatibility.
 Each stream is a full-duplex `net.Conn` until either endpoint sends a close
 frame. SMUX v1 has no separate logical half-close command: command 1 terminates
 the peer stream, delivers already-buffered data before EOF, and makes later
-writes return EOF. A carrier write already queued before a concurrent close
+writes return EOF. A data frame that arrives after the peer's close frame is
+dropped; it does not discard the data that came before. A carrier write already queued before a concurrent close
 reports its actual write result, not a synthetic EOF. A local close discards
 unread data, sends one close frame, and removes the stream from its session.
 Carrier failure wakes all pending stream and accept operations.
+Stream deadlines follow `net.Conn`: once a read or write deadline has passed,
+the operation fails with a timeout even if buffered data or a free carrier
+queue slot would let it proceed.
 
 When `Config.LogicalHalfClose` is negotiated, command 4 is a directional
 write-close with zero payload. Local `CloseWrite` is ordered after accepted data,
@@ -47,9 +51,39 @@ and stream level; pressure stops carrier reads until the application consumes
 data. Size-class pools cover the standard frame sizes without retaining
 arbitrarily large allocations.
 
-The Xray server bounds active SMUX stream handlers at 512. Carrier and stream
-handshakes each have a 10-second deadline, and context cancellation closes a
-blocked carrier immediately.
+An abort (server admission reject, a failed stream handshake, or a stalled
+receive) never blocks its caller and never ends unrelated streams: its close frame takes a free queue
+slot, or else waits in a backlog of at most 4096 close frames that the writer
+sends, in one carrier write, after the frame it is writing. Only a full backlog,
+which a peer reaches by opening streams while it stops reading the carrier,
+fails the session.
+
+A write that waits for a queue slot holds up no other operation: every submit
+waits with its own deadline.
+
+`Close` queues its close frame behind the accepted data and waits for the
+carrier write, at most until the stream's write deadline or 30 seconds. A close
+frame that is not queued by then, or whose deadline passed before `Close`, goes
+out as an aborted stream's does. The peer therefore learns of every close on a
+carrier that works. `Close` also ends a write of its stream that still waits
+for the queue or the carrier; its own close frame then goes out the same way,
+without waiting. The bytes of that write may reach the peer or not.
+
+The Xray server bounds the streams that wait for their stream request, not
+the active ones. Each carrier holds at most 512 such pending handshakes, as
+many as the whole inbound held before, since a client that opens many streams
+at once sends their open frames ahead of their requests. Its first 8 take
+slots of its own; the rest take slots of a pool of 512 that every carrier of
+the inbound shares, SMUX and H2MUX alike. A stream past its carrier's cap, or
+past its slots while the pool is full, is refused at once:
+an SMUX close frame, or HTTP 503 on H2MUX. The own slots keep every carrier
+admitting streams while others hold the whole pool, so one client cannot
+refuse every user's new streams; the pending handshakes of an inbound are
+bounded by 512 plus 8 per carrier. A stream returns its slot when its
+handshake ends. Active streams are bounded by outbound policy timeouts, and
+on H2MUX by the HTTP/2 limit of 250 concurrent streams per carrier. Carrier
+and stream handshakes each have a 10-second deadline, and context
+cancellation closes a blocked carrier immediately.
 
 Keepalive is configurable and disabled by the Xray SMUX integration. When
 enabled, each side sends a stream-zero keepalive at the configured interval and
