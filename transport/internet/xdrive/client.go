@@ -247,12 +247,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 	defer context.AfterFunc(connCtx, t.CloseIdleConnections)
 	// No server offers h3 by ALPN over TCP, so use it only when asked for alone.
 	if !slices.Equal(tlsConfig.NextProtocol, []string{http3.NextProtoH3}) {
-		h2 := &http.HTTP2Config{SendPingTimeout: 1500 * time.Millisecond, PingTimeout: 2500 * time.Millisecond}
-		if config.GetService() == "google-drive" || config.GetService() == "Google Drive" {
-			h2.SendPingTimeout, h2.PingTimeout = 10*time.Second, 10*time.Second
-		} else if period != 0 {
-			h2.PingTimeout = 0
-		}
+		h2 := &http.HTTP2Config{SendPingTimeout: net.ChromeH2KeepAlivePeriod} // An observer sees the PINGs (docs/FORK.md).
 		if period != 0 {
 			h2.SendPingTimeout = h3KeepAlive
 		}
@@ -264,6 +259,9 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 		return &http.Client{Transport: t}
 	}
 	quicParams := cmp.Or(streamSettings.QuicParams, &internet.QuicParams{}) // Empty BBR profile selects standard.
+	// Google Drive sends a client with Chrome's ClientHello no intermediate certificates.
+	isDrive := config.GetService() == "google-drive" || config.GetService() == "Google Drive"
+	chromeParrot := !isDrive && !quicParams.DisableChromeParrot
 	h3 := &http3.Transport{QUICConfig: &quic.Config{
 		InitialStreamReceiveWindow:     quicParams.InitStreamReceiveWindow,
 		MaxStreamReceiveWindow:         quicParams.MaxStreamReceiveWindow,
@@ -273,6 +271,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 		KeepAlivePeriod:                cmp.Or(time.Duration(quicParams.KeepAlivePeriod)*time.Second, h3KeepAlive),
 		MaxIncomingStreams:             quicParams.MaxIncomingStreams,
 		DisablePathMTUDiscovery:        quicParams.DisablePathMtuDiscovery || (runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin"),
+		ChromeParrot:                   chromeParrot,
 	}}
 
 	h3.Dial = func(ctx context.Context, addr string, _ *gotls.Config, cfg *quic.Config) (*quic.Conn, error) {
@@ -290,10 +289,13 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 				return nil, fmt.Errorf("unexpected UDP connection type %T", conn)
 			}
 
-			// Set SNI before pinning/ECH.
+			// Set SNI before pinning/ECH; ChromeParrot rejects the server-only certificate callback.
 			gotlsConfig := tlsConfig.GetClientTLSConfig(tls.WithDestination(host))
 			gotlsConfig.GetCertificate = nil
 			tr := &quic.Transport{Conn: packet.PacketConn, DisableGSO: quicParams.DisableGSO}
+			if chromeParrot {
+				tr.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}
+			}
 			// Some packet connections ignore deadlines: close the socket before joining QUIC's receive loop.
 			closers := common.ChainedClosable{packet.PacketConn, tr}
 			qconn, err := tr.Dial(ctx, packet.RemoteAddr(), gotlsConfig, cfg)

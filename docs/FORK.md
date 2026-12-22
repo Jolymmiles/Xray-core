@@ -1819,6 +1819,29 @@ guard it.
   error, and the first final error of a read ends the session's WAL reader.
   Covered by `TestS3RepeatsARequestOfASilentlyLostConnection`
   (`transport/internet/xdrive/s3_test.go`).
+- XDRIVE sends an HTTP/2 PING after 45 s without a frame, as Chrome does and
+  as it did before the sync, for every service; a positive
+  `xmux.hKeepAlivePeriod` replaces the 45 s and a negative one turns the PINGs
+  off. Upstream (c932fd8f) waits 1.5 s for S3 and template storage and 10 s
+  for Google Drive, also on a connection without a request, so an observer of
+  the path sees a pair of small records at that fixed period until the idle
+  timeout of 300 s, which no browser does. The price is that a connection that
+  died without a sign is found after up to 60 s instead of 4 s or 20 s, and
+  the session pauses that long. A Drive session with an unfinished write on
+  such a connection ends, with upstream's values as well, because XDRIVE does
+  not repeat a Drive update. Covered by `TestServiceClientPingsAsChromeDoes`
+  (`transport/internet/xdrive/client_test.go`).
+- XDRIVE over HTTP/3 has Chrome's ClientHello and transport parameters and its
+  zero-length source connection ID (ChromeParrot) for S3 and template storage,
+  unless `quicParams.disableChromeParrot` is set. Upstream (ea4ba94d) turned
+  this off for every service, because Google's server sends a client with
+  Chrome's ClientHello no intermediate certificates. That holds for Google
+  Drive only, so only Drive goes without it: its HTTP/3 connections have
+  quic-go's own ClientHello, transport parameters and 4-byte connection ID,
+  and an observer can tell them from a browser's. HTTP/2, the default, is not
+  affected. Covered by
+  `TestServiceClientParrotsChromeOverH3ExceptForDrive`
+  (`transport/internet/xdrive/client_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,
   and the fork checks the config it ends up with. A `settings.multiplex`
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool
