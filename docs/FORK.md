@@ -1686,7 +1686,12 @@ guard it.
   it itself when it is done, and has five seconds before the connection
   closes. A passive observer sees the sizes the fork always sent: a last
   record with the empty chunk (18 bytes, 34 with an authenticated length, and
-  the padding), and a header record on a connection without data. Covered by
+  the padding), and a header record on a connection without data. One
+  difference to the old inbound stays, as on VLESS, which has always
+  dispatched this way: only the outbound reads the upload, once it has its
+  target, so a connection that ends before that, as for a refused target, is
+  closed with upload bytes unread and the kernel resets it, where the old
+  inbound had read them into its pipe and closed with FIN. Covered by
   `TestResponseEnd`, `TestResponseWriterClosesPastAWriteInFlight`,
   `TestResponseWriterGivesUpOnAClientThatDoesNotRead`,
   `TestResponseWriterTakesOnlyData` and

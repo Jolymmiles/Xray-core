@@ -215,6 +215,8 @@ func TestResponseEnd(t *testing.T) {
 		_ = conn.CloseWrite()
 		drain(conn)
 	})
+	// closing ends its empty response once it has read the whole upload.
+	closing := startTarget(t, drain)
 	finished := startTarget(t, func(conn *stdnet.TCPConn) {
 		_, _ = conn.Write([]byte("hello"))
 		_ = conn.CloseWrite()
@@ -244,7 +246,7 @@ func TestResponseEnd(t *testing.T) {
 		dialResponse(t, server, responseUser, tcp, empty, true).expect(t, "header", "close")
 	})
 	t.Run("empty after the upload", func(t *testing.T) {
-		client := dialResponse(t, server, responseUser, tcp, empty, true)
+		client := dialResponse(t, server, responseUser, tcp, closing, true)
 		client.endUpload(t)
 		client.expect(t, "header", "close")
 	})
