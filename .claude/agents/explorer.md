@@ -1,6 +1,6 @@
 ---
 name: explorer
-description: Mechanical runner for the AGENTS.md explorer role. Use for test, build, gate, and git commands, file or symbol lookups, and simple fact collection whose result needs no judgement. Default model is Google Gemini 4 Hydrogen (gemini-4-hydrogen, medium) via T3 antigravity, CLIProxy (gemini-4-hydrogen-medium), or agy CLI; frontmatter model: haiku applies only to native Claude Code Agent invocations. The brief names the exact commands or questions and any path the explorer may write.
+description: "Mechanical runner for the AGENTS.md explorer role. Use for test, build, gate, and git commands, file or symbol lookups, and simple fact collection whose result needs no judgement. Default model is Google Gemini 4 Hydrogen (gemini-4-hydrogen, medium) via T3 antigravity, CLIProxy (gemini-4-hydrogen-medium), or agy CLI; frontmatter model: haiku applies only to native Claude Code Agent invocations. The brief names the exact commands or questions and any path the explorer may write."
 model: haiku
 tools: Bash, Read, Grep, Glob, Write, Edit, mcp__semble__search, mcp__semble__find_related
 ---
