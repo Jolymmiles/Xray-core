@@ -162,6 +162,12 @@ the negotiated rate. An unlocked rule still permits application settings.
 
 This implementation always requests per-packet addressing. A datagram is
 `destination payload_length(2) payload`. The payload is limited to 65535 bytes.
+Without flag bit 1 a datagram is `payload_length(2) payload` in both
+directions: the client's go to the stream's destination, and a reply carries
+no source, so the server sends each reply as it comes, as a Mux.Cool UDP
+session without XUDP does. sing-box v1.14.10 and v1.15.0-beta.4 open such a
+stream for a UDP dial of their own through the mux, such as a DNS server
+whose detour is the mux outbound; Mihomo v1.19.35 and Xray set flag bit 1.
 The writer sends a datagram, like a stream request, a carrier request with
 its padding and a Brutal response, in one write: on SMUX one frame, where a
 field written on its own would be a small frame of constant size.

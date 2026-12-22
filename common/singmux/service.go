@@ -463,8 +463,9 @@ func (s *Service) handleStream(ctx context.Context, stream net.Conn, slot handsh
 		writer = &negotiatedStreamWriter{Writer: writer, stream: stream.(interface{ CloseWrite() error })}
 	}
 	if flags&streamFlagUDP != 0 {
-		reader = &packetReader{stream: stream}
-		writer = &packetWriter{stream: stream, destination: destination}
+		unaddressed := flags&streamFlagPacketAddr == 0
+		reader = &packetReader{stream: stream, unaddressed: unaddressed, destination: destination}
+		writer = &packetWriter{stream: stream, unaddressed: unaddressed, destination: destination}
 	}
 	lease := presence.Prepare().Activate()
 	defer lease.Close()

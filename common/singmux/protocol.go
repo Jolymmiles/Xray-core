@@ -355,15 +355,34 @@ func readPacket(reader io.Reader) (X.Destination, []byte, error) {
 		return X.Destination{}, nil, err
 	}
 	destination.Network = X.Network_UDP
-	var encodedLength [2]byte
-	if _, err := io.ReadFull(reader, encodedLength[:]); err != nil {
-		return X.Destination{}, nil, err
-	}
-	payload := make([]byte, int(binary.BigEndian.Uint16(encodedLength[:])))
-	if _, err := io.ReadFull(reader, payload); err != nil {
+	payload, err := readPacketPayload(reader)
+	if err != nil {
 		return X.Destination{}, nil, err
 	}
 	return destination, payload, nil
+}
+
+// appendPacketPayload appends a datagram of a UDP stream without per-packet
+// addressing: its length and payload, which go to the stream in one write.
+func appendPacketPayload(encoded, payload []byte) ([]byte, error) {
+	if len(payload) > maxWirePayload {
+		return nil, errors.New("UDP payload is too large")
+	}
+	encoded = binary.BigEndian.AppendUint16(encoded, uint16(len(payload)))
+	return append(encoded, payload...), nil
+}
+
+// readPacketPayload reads a datagram's length and payload.
+func readPacketPayload(reader io.Reader) ([]byte, error) {
+	var encodedLength [2]byte
+	if _, err := io.ReadFull(reader, encodedLength[:]); err != nil {
+		return nil, err
+	}
+	payload := make([]byte, int(binary.BigEndian.Uint16(encodedLength[:])))
+	if _, err := io.ReadFull(reader, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 func writeStreamResponse(writer io.Writer, responseErr error) error {
