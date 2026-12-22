@@ -23,14 +23,14 @@ func NewValidator(ctx context.Context) *Validator {
 
 // Add a trojan user, Email must be empty or unique.
 func (v *Validator) Add(u *protocol.MemoryUser) error {
-	a := u.Account.(*MemoryAccount)
-	a.Ctx, a.Cancel = context.WithCancel(v.ctx)
 	if u.Email != "" {
 		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
 		if loaded {
 			return errors.New("User ", u.Email, " already exists.")
 		}
 	}
+	a := u.Account.(*MemoryAccount)
+	a.Ctx, a.Cancel = context.WithCancel(v.ctx)
 	v.users.Store(hexString(a.Key), u)
 	return nil
 }
