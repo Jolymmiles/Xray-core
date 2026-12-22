@@ -89,7 +89,8 @@ var (
 	shellShebang = regexp.MustCompile(`^#!.*\b(?:ba|da|z)?sh\b`)
 	goBuildLine  = regexp.MustCompile(`(?m)^//go:build .*$`)
 	buildTag     = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_.]*`)
-	tagsFlag     = regexp.MustCompile(`\s-tags[= ](?:'([^']*)'|"([^"]*)"|([^\s'"]+))`)
+	tagsFlag     = regexp.MustCompile(`(?:^|[\s'"=])-tags(?:=|\s+)(?:'([^']*)'|"([^"]*)"|([^\s'"]+))`)
+	shellValue   = regexp.MustCompile(`\$\{[^}]*\}|\$\w+`)
 )
 
 // goCommand is a go subcommand, after an optional -C <dir> that changes
@@ -308,22 +309,73 @@ func TestBuildFilesPassOnlyTagsTheSourcesUse(t *testing.T) {
 	}
 	scanned := 0
 	for _, path := range buildFiles(t, root) {
-		for number, line := range strings.Split(string(readFile(t, filepath.Join(root, filepath.FromSlash(path)))), "\n") {
-			if strings.Contains(line, "sing-box build") {
-				continue // the tags of another repository
-			}
-			for _, match := range tagsFlag.FindAllStringSubmatch(line, -1) {
-				scanned++
-				for _, tag := range buildTag.FindAllString(strings.Join(match[1:], " "), -1) {
-					if !used[tag] {
-						t.Errorf("%s:%d passes the build tag %q, which no source file tests for: %s", path, number+1, tag, strings.TrimSpace(line))
-					}
+		for _, command := range passedTags(string(readFile(t, filepath.Join(root, filepath.FromSlash(path))))) {
+			scanned++
+			for _, tag := range command.tags {
+				if !used[tag] {
+					t.Errorf("%s:%d passes the build tag %q, which no source file tests for", path, command.line, tag)
 				}
 			}
 		}
 	}
 	if scanned == 0 {
 		t.Fatal("found no -tags flag in a workflow, Dockerfile or script")
+	}
+}
+
+type taggedCommand struct {
+	line int // of the command's end
+	tags []string
+}
+
+// passedTags returns the literal tags of every -tags flag in a script,
+// workflow or Dockerfile, also one in GOFLAGS or on a continuation line. A
+// tag that a variable holds is not known here.
+func passedTags(content string) []taggedCommand {
+	var commands []taggedCommand
+	command := ""
+	for number, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if start, continued := strings.CutSuffix(line, "\\"); continued {
+			command += start
+			continue
+		}
+		command += line
+		if !strings.Contains(command, "sing-box build") { // the tags of another repository
+			for _, match := range tagsFlag.FindAllStringSubmatch(command, -1) {
+				tags := shellValue.ReplaceAllString(strings.Join(match[1:], " "), " ")
+				commands = append(commands, taggedCommand{number + 1, buildTag.FindAllString(tags, -1)})
+			}
+		}
+		command = ""
+	}
+	return commands
+}
+
+func TestPassedTags(t *testing.T) {
+	for script, want := range map[string]string{
+		"go build -tags one,two ./...":                 "one two",
+		"go test -tags 'one two' ./...":                "one two",
+		"go vet -tags=\"one\" ./...":                   "one",
+		"GOFLAGS=-tags=one go build":                   "one",
+		"  GOFLAGS: '-trimpath -tags=one'":             "one",
+		"ENV GOFLAGS=\"-tags=one\"":                    "one",
+		"-tags=one":                                    "one",
+		"go test -v \\\n  -tags \\\n  one \\\n  ./...": "one",
+		"go build -tags \"$TAGS ${MORE:-x} one\"":      "one",
+		"go build -tags $TAGS":                         "",
+		"  # go build -tags one":                       "",
+		"go -C .interop/sing-box build -tags one":      "",
+	} {
+		var got []string
+		for _, command := range passedTags(script) {
+			got = append(got, command.tags...)
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%q passes the tags %q, want %q", script, got, want)
+		}
 	}
 }
 
