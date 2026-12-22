@@ -37,6 +37,10 @@ func (c *TrojanClientConfig) Build() (proto.Message, error) {
 
 	config := &trojan.ClientConfig{}
 
+	address, err := c.Address.buildServer("Trojan")
+	if err != nil {
+		return nil, err
+	}
 	if c.Port == 0 {
 		return nil, errors.New("Invalid Trojan port.")
 	}
@@ -45,7 +49,7 @@ func (c *TrojanClientConfig) Build() (proto.Message, error) {
 	}
 
 	config.Server = &protocol.ServerEndpoint{
-		Address: c.Address.Build(),
+		Address: address,
 		Port:    uint32(c.Port),
 		User: &protocol.User{
 			Level: uint32(c.Level),

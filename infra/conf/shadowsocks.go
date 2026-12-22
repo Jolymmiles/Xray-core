@@ -195,6 +195,10 @@ func (v *ShadowsocksClientConfig) Build() (proto.Message, error) {
 	}
 	errors.PrintNonRemovalDeprecatedFeatureWarning("Shadowsocks (with no Forward Secrecy, etc.)", "VLESS Encryption")
 
+	address, err := v.Address.buildServer("Shadowsocks")
+	if err != nil {
+		return nil, err
+	}
 	if v.Port == 0 {
 		return nil, errors.New("Invalid Shadowsocks port.")
 	}
@@ -204,7 +208,7 @@ func (v *ShadowsocksClientConfig) Build() (proto.Message, error) {
 
 	if _, err := shadowsocks_2022.GetCipherMethod(v.Cipher); err == nil {
 		config := &shadowsocks_2022.ClientConfig{
-			Address: v.Address.Build(),
+			Address: address,
 			Port:    uint32(v.Port),
 			Method:  v.Cipher,
 			Key:     v.Password,
@@ -217,7 +221,7 @@ func (v *ShadowsocksClientConfig) Build() (proto.Message, error) {
 		return nil, errors.New("unknown cipher method: ", v.Cipher)
 	}
 	ss := &protocol.ServerEndpoint{
-		Address: v.Address.Build(),
+		Address: address,
 		Port:    uint32(v.Port),
 		User: &protocol.User{
 			Level: uint32(v.Level),

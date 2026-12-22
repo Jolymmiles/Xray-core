@@ -21,9 +21,13 @@ func (c *HysteriaClientConfig) Build() (proto.Message, error) {
 		return nil, errors.New("version != 2")
 	}
 
+	address, err := c.Address.buildServer("Hysteria")
+	if err != nil {
+		return nil, err
+	}
 	config := &hysteria.ClientConfig{}
 	config.Server = &protocol.ServerEndpoint{
-		Address: c.Address.Build(),
+		Address: address,
 		Port:    uint32(c.Port),
 	}
 

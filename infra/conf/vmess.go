@@ -122,6 +122,10 @@ func (c *VMessOutboundConfig) Build() (proto.Message, error) {
 	}
 	errors.PrintNonRemovalDeprecatedFeatureWarning("VMess (with no Forward Secrecy, etc.)", "VLESS Encryption")
 
+	address, err := c.Address.buildServer("VMess")
+	if err != nil {
+		return nil, err
+	}
 	multiplex, err := c.Multiplex.Build()
 	if err != nil {
 		return nil, err
@@ -139,7 +143,7 @@ func (c *VMessOutboundConfig) Build() (proto.Message, error) {
 		Experiments: c.Experiments,
 	}
 	spec := &protocol.ServerEndpoint{
-		Address: c.Address.Build(),
+		Address: address,
 		Port:    uint32(c.Port),
 		User: &protocol.User{
 			Level:   c.Level,

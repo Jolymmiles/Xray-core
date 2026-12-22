@@ -261,6 +261,10 @@ func (c *VLessOutboundConfig) Build() (proto.Message, error) {
 	if c.LegacyVnext != nil {
 		return nil, errors.PrintRemovedFeatureError(`VLESS outbound "settings.vnext"`, `flat "settings" ("address", "port", ... directly in "settings")`)
 	}
+	address, err := c.Address.buildServer("VLESS")
+	if err != nil {
+		return nil, err
+	}
 	multiplex, err := c.Multiplex.Build()
 	if err != nil {
 		return nil, err
@@ -280,7 +284,7 @@ func (c *VLessOutboundConfig) Build() (proto.Message, error) {
 	}
 
 	spec := &protocol.ServerEndpoint{
-		Address: c.Address.Build(),
+		Address: address,
 		Port:    uint32(c.Port),
 	}
 	user := &protocol.User{

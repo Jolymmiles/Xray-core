@@ -65,10 +65,14 @@ func (v *HTTPClientConfig) Build() (proto.Message, error) {
 	if v.LegacyServers != nil {
 		return nil, errors.PrintRemovedFeatureError(`HTTP outbound "settings.servers"`, `flat "settings" ("address", "port", ... directly in "settings")`)
 	}
+	address, err := v.Address.buildServer("HTTP")
+	if err != nil {
+		return nil, err
+	}
 	config := new(http.ClientConfig)
 
 	server := &protocol.ServerEndpoint{
-		Address: v.Address.Build(),
+		Address: address,
 		Port:    uint32(v.Port),
 	}
 	if len(v.Username) > 0 {

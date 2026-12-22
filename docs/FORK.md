@@ -1079,6 +1079,16 @@ guard it.
   `TestFreedomProxyProtocolBecomesTheMask` in `infra/conf`). The mask covers
   TCP only; the old setting also put the header in front of UDP as a
   datagram of its own.
+- An outbound that names its server in flat `settings` (VLESS, VMess,
+  Trojan, Shadowsocks, SOCKS, HTTP, MASQUE, Hysteria) fails the config when
+  `address` is missing or null. Since 5d3b40fc upstream builds such an
+  outbound with `0.0.0.0`, which Linux dials as loopback, so a misspelled key
+  passed `xray run -test` and only the connections failed. The address stays
+  mandatory with a transport or mask that dials elsewhere (XDRIVE's `local`
+  and `template` services, `realm`), as it was before 5d3b40fc. Covered by
+  `TestOutboundNeedsAServerAddress` and
+  `TestOutboundWithoutAServerNeedsNoAddress`
+  (`infra/conf/server_address_test.go`).
 - A connection that freedom or the `blackhole` protocol blocks is held for
   upstream's 30 to 90 s (or the rule's `delay`), so that a probe cannot tell
   a blocked target from a slow one by the time to the close. Here the hold,

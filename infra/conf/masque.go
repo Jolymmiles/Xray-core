@@ -18,6 +18,10 @@ type MasqueClientConfig struct {
 }
 
 func (c *MasqueClientConfig) Build() (proto.Message, error) {
+	address, err := c.Address.buildServer("MASQUE")
+	if err != nil {
+		return nil, err
+	}
 	if c.Port == 0 {
 		return nil, errors.New(`MASQUE: "port" is not set`)
 	}
@@ -28,7 +32,7 @@ func (c *MasqueClientConfig) Build() (proto.Message, error) {
 	}
 	return &masque.ClientConfig{
 		Server: &protocol.ServerEndpoint{
-			Address: c.Address.Build(),
+			Address: address,
 			Port:    uint32(c.Port),
 		},
 		RemoteDns: c.RemoteDNS,
