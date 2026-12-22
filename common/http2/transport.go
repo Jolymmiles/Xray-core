@@ -979,8 +979,14 @@ func (cs *clientStream) releaseFailedReservation() {
 		cc.closeConn()
 		return
 	}
-	if cc.tooIdleLocked() {
-		cc.idleTimer.Reset(0)
+	if cc.idleTimer != nil {
+		// writeRequest may have stopped the timer, or it fired during the
+		// reservation. A connection that has recorded no idle spell starts
+		// one now; what tooIdleLocked rejects closes at once.
+		if cc.lastIdle.IsZero() {
+			cc.lastIdle = time.Now()
+		}
+		cc.idleTimer.Reset(cc.idleTimeout - time.Since(cc.lastIdle.Round(0)))
 	}
 	cc.mu.Unlock()
 }

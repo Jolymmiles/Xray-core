@@ -1,6 +1,7 @@
 package http2
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -146,6 +147,117 @@ func TestIdleExpiryDuringReservation(t *testing.T) {
 			t.Fatal("expired socket still open after the last reservation failed")
 		}
 	})
+}
+
+// A request that fails before it gets a stream leaves the connection with a
+// running idle timer. writeRequest may have stopped the timer by then, and a
+// timer that fires during a reservation does nothing.
+func TestFailedReservationKeepsTheIdleTimeout(t *testing.T) {
+	const timeout = 5 * time.Minute
+	newConn := func(t *testing.T, strict bool) (*ClientConn, *Framer) {
+		t.Helper()
+		local, peer := net.Pipe()
+		t.Cleanup(func() {
+			_ = peer.Close()
+			_ = local.Close()
+		})
+		go io.Copy(io.Discard, peer)
+		cc, err := (&Transport{IdleConnTimeout: timeout, StrictMaxConcurrentStreams: strict}).NewClientConn(local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cc, NewFramer(peer, nil)
+	}
+	endStream := func(cc *ClientConn) {
+		cs := &clientStream{cc: cc, peerClosed: make(chan struct{})}
+		close(cs.peerClosed)
+		cc.mu.Lock()
+		cc.idleTimer.Stop()
+		cc.addStreamLocked(cs)
+		cc.mu.Unlock()
+		cc.forgetStreamID(cs.ID)
+	}
+	allowNoStreams := func(t *testing.T, peer *Framer) {
+		t.Helper()
+		if err := peer.WriteSettings(Setting{ID: SettingMaxConcurrentStreams, Val: 0}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+	}
+	reserve := func(t *testing.T, cc *ClientConn) {
+		t.Helper()
+		if !cc.ReserveNewRequest() {
+			t.Fatal("could not reserve the connection")
+		}
+	}
+	roundTrip := func(t *testing.T, ctx context.Context, cc *ClientConn, want error) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cc.RoundTrip(req); err != want {
+			t.Fatalf("RoundTrip returned %v, want %v", err, want)
+		}
+		synctest.Wait()
+	}
+	for _, test := range []struct {
+		name string
+		// fail fails a reserved request on a new connection and returns how
+		// long the connection may stay open after that.
+		fail func(*testing.T) (*ClientConn, time.Duration)
+	}{
+		{"the peer allows no streams", func(t *testing.T) (*ClientConn, time.Duration) {
+			cc, peer := newConn(t, false)
+			endStream(cc)
+			reserve(t, cc)
+			allowNoStreams(t, peer)
+			time.Sleep(time.Minute)
+			roundTrip(t, t.Context(), cc, errClientConnUnusable)
+			return cc, timeout - time.Minute
+		}},
+		{"canceled while it waits for a stream", func(t *testing.T) (*ClientConn, time.Duration) {
+			cc, peer := newConn(t, true)
+			endStream(cc)
+			reserve(t, cc)
+			allowNoStreams(t, peer)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			roundTrip(t, ctx, cc, context.DeadlineExceeded)
+			return cc, timeout
+		}},
+		{"canceled on a new connection past the timeout", func(t *testing.T) (*ClientConn, time.Duration) {
+			cc, _ := newConn(t, false)
+			reserve(t, cc)
+			time.Sleep(timeout + time.Second)
+			cc.reqHeaderMu <- struct{}{} // another request writes its headers
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			roundTrip(t, ctx, cc, context.Canceled)
+			<-cc.reqHeaderMu
+			return cc, timeout
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cc, left := test.fail(t)
+				time.Sleep(left - time.Second)
+				synctest.Wait()
+				select {
+				case <-cc.readerDone:
+					t.Fatalf("the connection closed before its idle timeout: %+v", cc.State())
+				default:
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				select {
+				case <-cc.readerDone:
+				default:
+					t.Fatalf("the connection is open past its idle timeout: %+v", cc.State())
+				}
+			})
+		})
+	}
 }
 
 // A reserved request rejected because the connection may take no new

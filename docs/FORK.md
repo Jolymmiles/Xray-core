@@ -427,10 +427,15 @@ guard it.
   after close or extend the separate eviction timer for an unused connection
   (`TestLastStreamDoesNotRearmClosedConn`,
   `TestReaderCleanupStopsIdleTimerUnderLock`). A request rejected before
-  stream creation releases its reservation exactly once. When the idle
-  timeout passed during the reservation, releasing the last one schedules
-  an immediate idle check so the expired socket closes without waiting
-  for client shutdown (`TestIdleExpiryDuringReservation`). When the
+  stream creation releases its reservation exactly once. Releasing the last
+  one restarts the idle timer for what is left of the connection's idle
+  timeout, because the request may have stopped the timer and a timer that
+  fires during a reservation does nothing. A connection whose timeout has
+  passed closes at once (`TestIdleExpiryDuringReservation`); one that has
+  recorded no idle spell, such as a new one, starts it then. In x/net
+  v0.65.0 the connection stays open until the peer or the client closes it,
+  for example after a peer's `SETTINGS_MAX_CONCURRENT_STREAMS` of 0
+  (`TestFailedReservationKeepsTheIdleTimeout`). When the
   connection must take no new streams (`doNotReuse` after a peer's protocol
   error, a GOAWAY, single use), releasing the last reservation of a
   rejected request closes it once it has no stream, as `forgetStreamID`
