@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	gotls "crypto/tls"
 	stdnet "net"
 
@@ -80,6 +81,15 @@ func (c VisionCarrier) Buffers() (*bytes.Reader, **bytes.Buffer, bool) {
 		return nil, nil, false
 	}
 	return VisionBuffers(c.connection)
+}
+
+// HandshakeTLS completes the handshake of an ordinary TLS carrier, so that
+// InvalidTLSVersion can tell its version before anything is sent on it.
+func (c VisionCarrier) HandshakeTLS(ctx context.Context) error {
+	if connection, ok := c.tlsConnection.(xraytls.Interface); ok {
+		return connection.HandshakeContext(ctx)
+	}
+	return nil
 }
 
 // InvalidTLSVersion reports the negotiated version when an ordinary TLS

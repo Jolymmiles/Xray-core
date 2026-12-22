@@ -3,7 +3,6 @@ package outbound
 import (
 	"bytes"
 	"context"
-	gotls "crypto/tls"
 	"encoding/base64"
 	"io"
 	"strings"
@@ -32,7 +31,6 @@ import (
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // Handler is an outbound connection handler for VLess protocol.
@@ -380,18 +378,15 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
 	timer = signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
 
-	// Vision needs TLS 1.3 outside: check it before anything is sent.
+	// Vision needs TLS 1.3 where TLS is what it copies directly: check it
+	// before anything is sent. VLESS encryption carries Vision itself, over
+	// any outer TLS (docs/FORK.md).
 	if requestAddons.Flow == vless.XRV {
-		if outerTLS, ok := iConn.(interface {
-			tls.Interface
-			ConnectionState() gotls.ConnectionState
-		}); ok {
-			if err := outerTLS.HandshakeContext(ctx); err != nil {
-				return nil, nil, errors.New("failed outer TLS handshake for Vision").Base(err)
-			}
-			if version := outerTLS.ConnectionState().Version; version != gotls.VersionTLS13 {
-				return nil, nil, errors.New("failed to use "+requestAddons.Flow+", found outer tls version ", version).AtWarning()
-			}
+		if err := visionCarrier.HandshakeTLS(ctx); err != nil {
+			return nil, nil, errors.New("failed outer TLS handshake for Vision").Base(err)
+		}
+		if version, invalid := visionCarrier.InvalidTLSVersion(); invalid {
+			return nil, nil, errors.New("failed to use "+requestAddons.Flow+", found outer tls version ", version).AtWarning()
 		}
 	}
 

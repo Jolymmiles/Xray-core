@@ -275,6 +275,14 @@ guard it.
   it closes. Covered by `proxy/vision_buffers_test.go`,
   `proxy/vision_carrier_test.go` and `TestVisionReaderSwitchTakesBufferedTLSInput`
   (`proxy/vision_reader_test.go`).
+- The VLESS client checks Vision's outer TLS version before it sends anything,
+  as upstream does since e17392a9, but only for a carrier that Vision copies
+  directly (`VisionCarrier.HandshakeTLS` and `InvalidTLSVersion`,
+  `proxy/vision_carrier.go`), as the server does. With VLESS encryption the
+  encrypted layer carries Vision, and the outer TLS may be 1.2; upstream's
+  check looks at the outer connection and refuses that, after the encryption
+  handshake is on the wire. Without encryption TLS 1.2 stays refused. Covered
+  by `TestVisionOverOuterTLS12` (`proxy/vless/encryption`).
 - The REALITY client's spider, which browses the site over the connection
   when the server shows a real certificate (the server forwarded the hello to
   its target, or a middlebox redirected or intercepted it), works over TCP as
