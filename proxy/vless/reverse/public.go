@@ -199,14 +199,18 @@ type PublicWorker struct {
 	timer  *signal.ActivityTimer
 }
 
-// holdPresence counts the worker's user online until s ends.
+// holdPresence counts the worker's user online until s or the user's
+// connection ends. s can outlive the connection to get the rest of its reply.
 func (w *PublicWorker) holdPresence(s *multiplex.Session) {
 	if w.scope.Subject().Email == "" {
 		return
 	}
 	lease := w.scope.Prepare().Activate()
 	go func() {
-		<-s.WaitClosed()
+		select {
+		case <-s.WaitClosed():
+		case <-w.client.WaitClosed():
+		}
 		lease.Close()
 	}()
 }

@@ -1622,7 +1622,8 @@ guard it.
   the write that was under way if that was its own, and is closed after it;
   every other session is closed. So neither the connection nor another
   session waits for an application, which has five minutes, the default idle
-  timeout, to read its rest. Reading on also ends with the last session it is
+  timeout, to read its rest; a bridge's user counts as online no longer than
+  the connection lasts. Reading on also ends with the last session it is
   for. An upload that the failed connection refuses
   does not end its session, since the application ended nothing: it is read
   on and dropped while the session lasts, as left unread it would hold an
@@ -1660,11 +1661,14 @@ guard it.
   `TestForkClientCloseEndsASessionThatStillGetsItsReply`,
   `TestForkClientReadsNothingInPlaceOfAHeldReaderAfterClose`,
   `TestForkClientEndsASessionWhoseOpeningFrameIsRefused`,
-  `TestForkPoolEndsItsSessionsWithItsContext`
+  `TestForkPoolEndsItsSessionsWithItsContext`,
+  `TestForkClientDrainsOnPastTheEndOfASessionThatHadEnded`,
+  `TestForkClientReportsAFrameThatItsClosedConnectionDrops`
   (`proxy/vless/multiplex/fork_failed_carrier_test.go`),
   `TestReplyOutlivesTheConnectionOfItsBridge`,
   `TestBridgeConnectionEndsAtOnceWithItsContext`,
-  `TestRemovedBridgeUserEndsASessionThatStillGetsItsReply`
+  `TestRemovedBridgeUserEndsASessionThatStillGetsItsReply`,
+  `TestBridgeUserIsOfflineOnceTheConnectionEnded`
   (`proxy/vless/reverse/bridge_end_test.go`),
   `TestForkClientDropsARefusedUploadBeforeItReportsIt`,
   `TestForkClientKeepsTheDownlinkInOrderWhileItsCarrierLives`,

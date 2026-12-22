@@ -166,6 +166,9 @@ func (c *carrier) retireIfSpentLocked() {
 // No logical lock spans physical I/O or a codec/address callback.
 func (c *carrier) writeAndUnlock(frames buf.MultiBuffer, err error) error {
 	if err != nil || c.Closed() {
+		if err == nil && len(frames) != 0 {
+			err = io.ErrClosedPipe
+		}
 		buf.ReleaseMulti(frames)
 	} else if len(frames) != 0 {
 		if r, ok := c.link.Reader.(*responseReader); ok {

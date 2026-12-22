@@ -942,3 +942,94 @@ func TestForkPoolEndsItsSessionsWithItsContext(t *testing.T) {
 		})
 	}
 }
+
+// A session that its application ended still owes its END when the connection
+// fails. The peer's END for it does not count as the end of another session:
+// the client reads on for that one.
+func TestForkClientDrainsOnPastTheEndOfASessionThatHadEnded(t *testing.T) {
+	quietLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		downR, down := pipe.New(pipe.WithoutSizeLimit())
+		defer down.Close()
+		upR, up := pipe.New(pipe.WithSizeLimit(0))
+		defer upR.Interrupt()
+		w := NewClientWorker(t.Context(), buf.Link{Reader: downR, Writer: up}, ClientStrategy{})
+		pool := NewPool(t.Context(), ClientStrategy{}, nil)
+		pool.workers = []*ClientWorker{w}
+		c := &testCarrier{up: upR, down: down}
+
+		reader := &buf.BufferedReader{Reader: upR}
+		readNew := func() uint16 {
+			var meta FrameMetadata
+			if err := meta.Unmarshal(reader, false); err != nil {
+				t.Fatalf("read NEW: %v", err)
+			}
+			return meta.SessionID
+		}
+		s1 := openHeldApp(t, pool, streamTarget)
+		awaitOpeningFrames()
+		s1.id = readNew()
+		s2 := openHeldApp(t, pool, streamTarget)
+		awaitOpeningFrames()
+		s2.id = readNew()
+		buf.ReleaseMulti(reader.Buffer)
+		synctest.Wait()
+
+		// Nothing reads upR now, so s2's upload blocks inside link.Writer
+		// while holding c.writeMutex (real backpressure on the physical uplink).
+		uploadDone := make(chan error, 1)
+		go func() { uploadDone <- s2.upload(3) }()
+		synctest.Wait()
+
+		// While s2 holds writeMutex, s1 closes locally: s1.closeLocked
+		// decrements c.active from 2 to 1, sets s1.phase = outputDone, and
+		// leaves s1 in c.sessions pending controlLoop's END frame.
+		common.Must(s1.input.Close())
+		<-s1.dispatched
+
+		// Fail the physical uplink: s2's write fails and cancels c.ctx, so
+		// controlLoop exits on c.Closed() without deleting s1 from c.sessions,
+		// and shutdown starts drain() with c.active == 1 (for s2).
+		upR.Interrupt()
+		synctest.Wait()
+
+		// Deliver END(s1) and s2's reply in one coalesced downlink read.
+		batch := oneRead(
+			endFrame(s1.id, false),
+			responseFrame(s2.id, "buffered-reply"),
+			endFrame(s2.id, false),
+		)
+		c.send(batch)
+		synctest.Wait()
+
+		var got string
+		for {
+			mb, err := s2.output.ReadMultiBuffer()
+			got += mb.String()
+			buf.ReleaseMulti(mb)
+			if err != nil {
+				break
+			}
+		}
+		if got != "buffered-reply" {
+			t.Fatalf("the application read %q, want %q", got, "buffered-reply")
+		}
+		<-uploadDone
+	})
+}
+
+// A frame that a closed connection drops was not sent: a session must not
+// take its opening frame for delivered and wait for a reply.
+func TestForkClientReportsAFrameThatItsClosedConnectionDrops(t *testing.T) {
+	quietLogs(t)
+	downR, down := pipe.New(pipe.WithoutSizeLimit())
+	defer down.Close()
+	_, up := pipe.New(pipe.WithoutSizeLimit())
+	w := NewClientWorker(t.Context(), buf.Link{Reader: downR, Writer: up}, ClientStrategy{})
+	w.Close()
+	<-w.WaitClosed()
+	w.writeMutex.Lock()
+	if err := w.writeAndUnlock(endFrame(1, false), nil); err != io.ErrClosedPipe {
+		t.Fatalf("the write returned %v, want %v", err, io.ErrClosedPipe)
+	}
+}

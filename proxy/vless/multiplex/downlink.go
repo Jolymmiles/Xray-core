@@ -189,7 +189,9 @@ func (c *carrier) endByPeer(s *Session) {
 	owned := c.sessions[s.ID] == s
 	if owned {
 		delete(c.sessions, s.ID)
-		c.releaseActiveLocked()
+		if s.phase == outputOpen { // else it has ended already and only owed its END
+			c.releaseActiveLocked()
+		}
 	}
 	c.Unlock()
 	if owned {
