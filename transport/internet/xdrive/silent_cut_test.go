@@ -2,6 +2,7 @@ package xdrive
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -76,7 +77,7 @@ func (n *cutNetwork) pool(service string, cuts bool) *connPool {
 	settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{Service: service}}
 	return newConnPool(nil, 0, func(ctx context.Context) *http.Client {
 		client := newServiceClient(ctx, new(sync.Map), settings, driveTimeout, driveMaxInflight)
-		client.Transport.(*serviceTransport).secure.(*http.Transport).DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+		client.Transport.(*serviceTransport).secure.(*chromiumH2).h2.DialTLSContext = func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
 			local, peer := net.Pipe()
 			n.listener.conns <- peer
 			n.access.Lock()
