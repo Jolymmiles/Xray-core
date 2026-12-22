@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/session"
@@ -122,7 +123,7 @@ type h2MuxServerStream struct {
 	remoteAddr net.Addr
 	writeMu    sync.Mutex
 	closeOnce  sync.Once
-	closed     bool
+	closed     atomic.Bool
 }
 
 func (s *h2MuxServerStream) Read(payload []byte) (int, error) {
@@ -137,7 +138,7 @@ func (s *h2MuxServerStream) Read(payload []byte) (int, error) {
 func (s *h2MuxServerStream) Write(payload []byte) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return 0, net.ErrClosed
 	}
 	select {
@@ -155,8 +156,15 @@ func (s *h2MuxServerStream) Write(payload []byte) (int, error) {
 func (s *h2MuxServerStream) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
-		s.writeMu.Lock()
-		s.closed = true
+		s.closed.Store(true)
+		// The handler returns after Close, and no write may outlive it. A write
+		// in progress may be parked on HTTP/2 flow control until the peer
+		// reads; an expired write deadline ends it, and resets the stream,
+		// instead of waiting for the peer.
+		if !s.writeMu.TryLock() {
+			_ = s.controller.SetWriteDeadline(time.Now())
+			s.writeMu.Lock()
+		}
 		s.writeMu.Unlock()
 		err = s.body.Close()
 	})
