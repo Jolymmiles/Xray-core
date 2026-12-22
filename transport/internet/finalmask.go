@@ -258,7 +258,7 @@ func (fm FinalMask) dialUDPBelowMasks(ctx context.Context, dest net.Destination,
 			return nil, err
 		}
 		if whole {
-			conn = dropCutDatagrams(conn)
+			conn = DropCutDatagrams(conn)
 		}
 	}
 	// A raw path checks every header group; a QUIC path, none.
@@ -289,8 +289,8 @@ func (fm FinalMask) ListenUDP(ctx context.Context, addr net.Addr) (net.PacketCon
 }
 
 // ListenRawPacket is ListenUDP for a path that hands each datagram on as it
-// is, as DialRawUDP is DialUDP for one: the UDP inbounds. It refuses the masks
-// CheckRawUDP refuses.
+// is, as DialRawUDP is DialUDP for one: the UDP inbounds and mKCP. It refuses
+// the masks CheckRawUDP refuses.
 func (fm FinalMask) ListenRawPacket(ctx context.Context, addr net.Addr) (net.PacketConn, error) {
 	if err := fm.CheckRawUDP(); err != nil {
 		return nil, err
@@ -325,7 +325,7 @@ func (fm FinalMask) listenUDPBelowMasks(ctx context.Context, addr net.Addr, whol
 			return nil, err
 		}
 		if whole && lastPreserve < 0 {
-			conn = dropCutDatagrams(conn)
+			conn = DropCutDatagrams(conn)
 		}
 	}
 	wholeAbove := len(fm.udpMasks)

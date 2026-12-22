@@ -58,12 +58,14 @@ func NewListener(ctx context.Context, address net.Address, port net.Port, stream
 	if streamSettings != nil {
 		fm = streamSettings.FinalMask
 	}
-	conn, err := fm.ListenUDP(ctx, addr)
+	// mKCP has no checksum: it would take the segments in the start of a
+	// datagram that the read cut short.
+	conn, err := fm.ListenRawPacket(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 	l.Lock()
-	l.conn = conn
+	l.conn = internet.DropCutDatagrams(conn)
 	l.Unlock()
 	errors.LogInfo(ctx, "listening on ", address, ":", port)
 
@@ -78,6 +80,9 @@ func (l *Listener) handlePackets() {
 		n, addr, err := l.conn.ReadFrom(payload.Extend(buf.Size))
 		if err != nil {
 			payload.Release()
+			if net.IsMessageTooLong(err) {
+				continue
+			}
 			return
 		}
 		payload.Resize(0, int32(n))

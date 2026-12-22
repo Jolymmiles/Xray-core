@@ -696,9 +696,12 @@ guard it.
   freedom and the UDP of the other outbounds, the socket itself drops a
   datagram that its read cut short (`FinalMask.ListenRawPacket` and
   `DialRawUDP`), where upstream's masks decode the start of the packet as a
-  whole one. The QUIC transports, mKCP's dialer and WireGuard, which reject a
-  damaged packet themselves, keep the plain socket (`ListenPacket`,
-  `DialUDP`). The xdns server consumes DNS messages on the hub socket and keeps its
+  whole one. The mKCP listener reads its socket the same way, with masks and
+  without (`internet.DropCutDatagrams`), on every system: mKCP has no
+  checksum, so upstream's listener takes the segments in the start of a cut
+  datagram, and on Windows it stops serving after one. The QUIC transports and
+  WireGuard, which reject a damaged packet themselves, and mKCP's dialer keep
+  the plain socket (`ListenUDP`, `DialUDP`). The xdns server consumes DNS messages on the hub socket and keeps its
   native read behavior. The xdns client, xicmp and udphop use their own sockets.
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
@@ -750,6 +753,9 @@ guard it.
   `TestHubServesOnAfterAReadOfATooLongDatagram` and
   `TestHubStopsServingOnOtherReadErrors` (`app/proxyman/inbound`, whose
   `udpListener` replaced the UDP hub upstream removed in b813aa5f),
+  `TestListenerDropsDatagramsLongerThanItsBuffer` and
+  `TestListenerServesOnAfterAReadOfATooLongDatagram`
+  (`transport/internet/kcp`),
   `TestDispatcherConnWritesDatagramsWhole`,
   `TestDispatcherConnDropsRepliesLongerThanTheRead` and
   `TestDispatcherConnHandlesDomainSourceWithoutPanic` (`core`),
