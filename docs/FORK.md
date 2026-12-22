@@ -656,6 +656,20 @@ guard it.
   dropped, where upstream's readers pass its start on or end the session, and
   the Shadowsocks reader fails the cut packet's authentication and ends the
   session.
+  On Windows `ListenSystemUDP` returns its socket in upstream's
+  `windowsUDPConn` (a9f182b3), which skips a datagram the socket fails with
+  `WSAEMSGSIZE`. It keeps serving the mKCP listener, whose read loop ends on
+  any error, and the xdns server, which reads 512 bytes and backs off after
+  a failed read. The hub, `dropCutDatagrams` and `TempUDPConn` read the
+  socket under it through `internet.SystemUDPConn`, an exact type match, so
+  the hub still takes the source of a read as the physical peer and each
+  keeps its own logged drop. Covered on Linux by
+  `TestDropCutDatagramsReadsTheSocketUnderTheWindowsWrapper`,
+  `TestListenRawPacketKeepsTheSocketUnderTheWindowsWrapper` and
+  `TestSystemUDPConn`; upstream's Windows loop runs in no test here. On
+  Windows the xdns server ignores a query longer than 512 bytes, which Linux
+  cuts to 512 bytes and parses: a prober can tell the two systems apart, as
+  with upstream's builds.
   A UDP mask (`finalmask.udp`) hides the socket from the hub and from these
   readers, on every system, and what it takes off a packet hides the cut from
   a spare byte above it: behind Salamander a reply of 9000 bytes comes out as

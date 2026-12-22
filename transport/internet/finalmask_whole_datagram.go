@@ -22,9 +22,9 @@ type wholeDatagramConn struct {
 }
 
 // dropCutDatagrams returns conn reading as wholeDatagramConn does if it is a
-// UDP socket, and conn itself otherwise.
+// UDP socket (SystemUDPConn), and conn itself otherwise.
 func dropCutDatagrams(conn net.PacketConn) net.PacketConn {
-	socket, ok := conn.(*net.UDPConn)
+	socket, ok := SystemUDPConn(conn)
 	if !ok {
 		return conn
 	}
