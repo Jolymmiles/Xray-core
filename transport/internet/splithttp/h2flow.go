@@ -2095,7 +2095,15 @@ func (c *flowConn) guardDelay() time.Duration {
 // waits for its reader; it used its last trickle, and the rounds go on for
 // the next as far apart as they were.
 func (c *flowConn) armGuard(s *flowStream) {
-	if c.client || s.serverDone || !s.down.waiting.IsZero() || c.downUnsent(s) > 0 {
+	if c.client || s.serverDone {
+		return
+	}
+	if c.downUnsent(s) > 0 {
+		// It has window, also if it waited for some until now.
+		s.down.waiting, s.down.stuckSince = time.Time{}, time.Time{}
+		return
+	}
+	if !s.down.waiting.IsZero() {
 		return
 	}
 	if s.down.stopped {
@@ -2290,10 +2298,11 @@ func (c *flowConn) raiseOf(s *flowStream, room, back int64) (rel, own int64, cap
 	cap = s.down.cap
 	if !steps {
 		// At least where a reader that credits at half its window does, then
-		// twice what it has once it holds all of that.
+		// twice what it holds once it holds all its cap allows, or more: a
+		// cap falls under that at once, what is held only as it is read.
 		grown := int64(cap)
 		if held >= grown {
-			grown *= 2
+			grown = 2 * held
 		}
 		cap = int32(min(int64(c.down.max), max(grown, point)))
 	}
@@ -2427,11 +2436,8 @@ func (c *flowConn) raiseStuck(now time.Time, out []byte) []byte {
 			s.down.stopped = true
 			s.down.waiting, s.down.stuckSince = time.Time{}, time.Time{}
 		case c.downMore(s) > 0:
-			// The budget, the limit or its cap has nothing for it yet, the
+			// The budget, the limit or its reader has nothing for it yet, the
 			// client's window has: the guard comes back for it.
-			if own <= 0 {
-				s.down.cap = cap
-			}
 			s.down.waiting = now
 			again = true
 		default:
@@ -2887,7 +2893,8 @@ func (c *flowConn) refuse(id uint32, s *flowStream) {
 // told twice before it wrote the first reset writes two. The first credit
 // opens the window as far as it goes, for DATA on its way from the stack may
 // have used up what the governor sees, and the second overflows it. Between
-// the two the stack may write a frame or so of DATA on it.
+// the two the stack may write a frame or so of DATA on it, and credit that a
+// client in breach sends right behind may overflow it again.
 func appendOverflow(out []byte, stream uint32, unsent int64) []byte {
 	if open := h2MaxWindow - max(unsent, 0); open > 0 {
 		out = appendWindowUpdate(out, stream, open)

@@ -648,29 +648,69 @@ func TestFlowGuardLeavesADownloadAtTheMostACapAllows(t *testing.T) {
 }
 
 // A download that holds more than twice its cap, as after the cap fell, and
-// more than half the client's window: the guard has nothing for it at first,
-// but its rounds raise the cap until they do.
-func TestFlowGuardRaisesACapThatFellFarUnderWhatIsHeld(t *testing.T) {
-	h := openStreams(t, 0, 16<<20, 1)
-	h.manualGuard()
-	creditOn(h, 0, 1<<30-h2InitWindow)
-	const held = 9 << 20
-	h.locked(func(c *flowConn) {
-		s := c.streams[1]
-		more := held - c.downHeld(s)
-		c.forwardDown(s, more)
-		h.toServer.streams[1] += more
-		s.down.cap = h2InitWindow
-	})
-	sendAll(t, h)
-	for round := 1; round <= 3; round++ {
-		guardRoundAt(t, h, round)
-	}
-	h.locked(func(c *flowConn) {
-		if got := c.downHeld(c.streams[1]); got <= held {
-			t.Fatalf("the download still holds %d of a window of 16 MiB after 3 rounds", got)
+// more than half the client's window: the guard goes by what it holds. Twice
+// the cap was still less than that, so it had nothing for the download, and
+// took a parked one for stopped.
+func TestFlowGuardRaisesADownloadWhoseCapFell(t *testing.T) {
+	for _, sendWindow := range []int64{0, flowServerSendWindow} {
+		h := openStreams(t, sendWindow, 16<<20, 2)
+		h.manualGuard()
+		creditOn(h, 0, 1<<30-h2InitWindow)
+		sendOn(t, h, 3, 8<<10)
+		creditOn(h, 3, 8<<10) // small steps on another stream: the limit stays
+		const held = 9 << 20
+		h.locked(func(c *flowConn) {
+			s := c.streams[1]
+			more := held - c.downHeld(s)
+			c.forwardDown(s, more)
+			h.toServer.streams[1] += more
+			s.down.cap = h2InitWindow
+		})
+		sendOn(t, h, 1, h.toServer.streams[1])
+		for round := 1; round <= 3; round++ {
+			guardRoundAt(t, h, round)
 		}
-	})
+		h.locked(func(c *flowConn) {
+			s := c.streams[1]
+			if got := c.downHeld(s); got <= held || s.down.stopped {
+				t.Fatalf("send window %d: holds %d of a window of 16 MiB after 3 rounds, parked %v, stopped %v", sendWindow, got, s.down.parked, s.down.stopped)
+			}
+		})
+	}
+}
+
+// A download that waits and is given window by other means than its reader's
+// credit waits no more: SETTINGS or a raise that widen the client's window.
+// It kept the wait, and the guard sent a PING for a stream with window left
+// and lifted the limit for good.
+func TestFlowAWiderWindowEndsTheWait(t *testing.T) {
+	for name, widen := range map[string]func(fr *http2.Framer){
+		"SETTINGS": func(fr *http2.Framer) {
+			fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
+		},
+		"WINDOW_UPDATE": func(fr *http2.Framer) { fr.WriteWindowUpdate(1, 6<<20) },
+	} {
+		h := openStreams(t, flowServerSendWindow, 1<<20, 1)
+		h.manualGuard()
+		h.locked(func(c *flowConn) { c.streams[1].down.cap = h2InitWindow })
+		sendAll(t, h)
+		h.locked(func(c *flowConn) {
+			if c.streams[1].down.waiting.IsZero() {
+				t.Fatalf("%s: fixture: it does not wait", name)
+			}
+			c.streams[1].down.cap = 1 << 20
+		})
+		h.fromClient(widen)
+		if h.toServer.streams[1] <= 0 {
+			t.Fatalf("%s: fixture: no window came of it", name)
+		}
+		fireAndAck(t, h)
+		h.locked(func(c *flowConn) {
+			if s := c.streams[1].down; !s.waiting.IsZero() || !s.stuckSince.IsZero() || c.sendWindow == 0 {
+				t.Fatalf("%s: waits %v, limit %d, with %d of window left", name, !s.waiting.IsZero(), c.sendWindow, c.downUnsent(c.streams[1]))
+			}
+		})
+	}
 }
 
 // The guard lifts the limit of a client that has returned nothing in small

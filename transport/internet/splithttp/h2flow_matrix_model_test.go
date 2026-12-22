@@ -106,6 +106,9 @@ func (h *flowHarness) nobodyForgotten(t *testing.T) {
 			t.Fatalf("%d PINGs unanswered, the guard waits for one: %v", len(c.pings), c.guardProbe)
 		}
 		for id, s := range c.streams {
+			if c.downUnsent(s) > 0 && !s.down.waiting.IsZero() {
+				t.Fatalf("stream %d waits with %d of window left", id, c.downUnsent(s))
+			}
 			if s.serverDone || c.downUnsent(s) > 0 || c.downMore(s) <= 0 {
 				continue
 			}
