@@ -436,12 +436,18 @@ func TestForkClientDropsARefusedUploadBeforeItReportsIt(t *testing.T) {
 	inputReader, input := pipe.New(pipe.WithSizeLimit(0))
 	reply, output := pipe.New(pipe.WithSizeLimit(0))
 	defer reply.Interrupt()
-	a := app{input: input, output: reply, dispatched: dispatchSession(t, pool, &buf.Link{Reader: inputReader, Writer: output})}
+	// The client is held on the reply, so that the session lasts longer than
+	// the upload.
+	sink := &heldWriter{Writer: output, writing: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(sink.resume) })
+	defer resume()
+	a := app{input: input, output: reply, dispatched: dispatchSession(t, pool, &buf.Link{Reader: inputReader, Writer: sink})}
 	c := receiveCarrier(t, carriers)
 	frameUntil(t, serveFrames(c), 1, SessionStatusNew, "the session")
 	for _, frame := range []buf.MultiBuffer{responseFrame(1, "first"), responseFrame(1, "last"), endFrame(1, false)} {
 		common.Must(c.down.WriteMultiBuffer(frame))
 	}
+	<-sink.writing
 	c.up.Interrupt()
 	sent := make(chan error, 1)
 	go func() { sent <- errors.Join(a.upload(4), input.Close()) }()
@@ -453,6 +459,7 @@ func TestForkClientDropsARefusedUploadBeforeItReportsIt(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the application is held on its upload")
 	}
+	resume()
 	if got := a.readAll(t, "the session"); got != "firstlast" {
 		t.Fatalf("the application read %q, want its whole reply %q", got, "firstlast")
 	}
