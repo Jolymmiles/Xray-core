@@ -14,6 +14,9 @@ import (
 const (
 	acceptBacklog = 512
 	writeBacklog  = 256
+	// pendingCloseLimit bounds the close frames that wait for a full write
+	// queue (Stream.Abort); one stream adds at most one.
+	pendingCloseLimit = 4096
 )
 
 type outboundFrame struct {
@@ -34,11 +37,16 @@ type Session struct {
 
 	writeQueue chan outboundFrame
 	submitMu   sync.Mutex
-	done       chan struct{}
-	closeOnce  sync.Once
-	loops      sync.WaitGroup
-	errorMu    sync.Mutex
-	lastError  error
+
+	pendingMu     sync.Mutex
+	pendingCloses []uint32
+	pendingSignal chan struct{}
+
+	done      chan struct{}
+	closeOnce sync.Once
+	loops     sync.WaitGroup
+	errorMu   sync.Mutex
+	lastError error
 
 	receiveMu      sync.Mutex
 	receiveUsed    int
@@ -69,6 +77,7 @@ func newSession(conn io.ReadWriteCloser, config *Config, client bool) (*Session,
 		streams:        make(map[uint32]*Stream),
 		accepts:        make(chan *Stream, acceptBacklog),
 		writeQueue:     make(chan outboundFrame, writeBacklog),
+		pendingSignal:  make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		receiveChanged: make(chan struct{}, 1),
 		acceptChanged:  make(chan struct{}),
@@ -264,6 +273,12 @@ func (s *Session) writeLoop() {
 				s.failQueuedWrites(err)
 				return
 			}
+		case <-s.pendingSignal:
+			if err := s.writePendingCloses(); err != nil {
+				s.fail(err)
+				s.failQueuedWrites(err)
+				return
+			}
 		case <-s.done:
 			s.failQueuedWrites(s.terminalError())
 			return
@@ -311,6 +326,37 @@ func (s *Session) trySubmitControl(command frameCommand, streamID uint32) bool {
 		releaseFrameBuffer(encoded)
 		return false
 	}
+}
+
+// queueClose records a close frame that found the write queue full; the write
+// loop sends it after the frame it is writing. It reports false once
+// pendingCloseLimit frames wait.
+func (s *Session) queueClose(streamID uint32) bool {
+	s.pendingMu.Lock()
+	if len(s.pendingCloses) >= pendingCloseLimit {
+		s.pendingMu.Unlock()
+		return false
+	}
+	s.pendingCloses = append(s.pendingCloses, streamID)
+	s.pendingMu.Unlock()
+	notify(s.pendingSignal)
+	return true
+}
+
+// writePendingCloses writes the waiting close frames in one carrier write.
+func (s *Session) writePendingCloses() error {
+	s.pendingMu.Lock()
+	pending := s.pendingCloses
+	s.pendingCloses = nil
+	s.pendingMu.Unlock()
+	if len(pending) == 0 {
+		return nil
+	}
+	encoded := make([]byte, len(pending)*frameHeaderSize)
+	for index, streamID := range pending {
+		encodeFrameHeader((*[frameHeaderSize]byte)(encoded[index*frameHeaderSize:]), frameClose, streamID, 0)
+	}
+	return s.writeFrame(encoded)
 }
 
 func (s *Session) submitWithStateResult(command frameCommand, streamID uint32, payload []byte, state func() (time.Time, <-chan struct{}, error), result chan error) error {
@@ -438,9 +484,10 @@ func (s *Session) readLoop() {
 				continue
 			}
 			if !stream.acceptsData() {
+				// Data after the peer's close is dropped; what came before
+				// stays readable before EOF.
 				releaseReceiveBuffer(payload)
 				s.releaseReceive(length)
-				_ = stream.Abort()
 				continue
 			}
 			enqueueResult := stream.enqueueWithTimeout(payload, s.config.StreamStallTimeout)

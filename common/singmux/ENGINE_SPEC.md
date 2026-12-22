@@ -23,7 +23,8 @@ open frames are ignored for compatibility.
 Each stream is a full-duplex `net.Conn` until either endpoint sends a close
 frame. SMUX v1 has no separate logical half-close command: command 1 terminates
 the peer stream, delivers already-buffered data before EOF, and makes later
-writes return EOF. A carrier write already queued before a concurrent close
+writes return EOF. A data frame that arrives after the peer's close frame is
+dropped; it does not discard the data that came before. A carrier write already queued before a concurrent close
 reports its actual write result, not a synthetic EOF. A local close discards
 unread data, sends one close frame, and removes the stream from its session.
 Carrier failure wakes all pending stream and accept operations.
@@ -46,6 +47,13 @@ racing an asynchronous carrier write. Receive memory is bounded at both session
 and stream level; pressure stops carrier reads until the application consumes
 data. Size-class pools cover the standard frame sizes without retaining
 arbitrarily large allocations.
+
+An abort (server admission reject or a stalled receive) never blocks the
+reader and never ends unrelated streams: its close frame takes a free queue
+slot, or else waits in a backlog of at most 4096 close frames that the writer
+sends, in one carrier write, after the frame it is writing. Only a full backlog,
+which a peer reaches by opening streams while it stops reading the carrier,
+fails the session.
 
 The Xray server bounds active SMUX stream handlers at 512. Carrier and stream
 handshakes each have a 10-second deadline, and context cancellation closes a

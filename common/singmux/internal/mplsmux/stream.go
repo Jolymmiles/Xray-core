@@ -392,7 +392,9 @@ func (s *Stream) closeOnReceiveOverflow() ([]receiveChunk, int, bool) {
 
 // Abort discards unread data and schedules a close frame without waiting for
 // the carrier writer. It is used by bounded server admission and receive-stall
-// cleanup paths where blocking the carrier would retain unrelated streams.
+// cleanup paths where blocking the carrier would retain unrelated streams. A
+// close frame that finds the write queue full waits in a bounded backlog that
+// the writer sends next; only a full backlog fails the session.
 func (s *Stream) Abort() error {
 	queued, queuedBytes, closed := s.closeOnReceiveOverflow()
 	for _, chunk := range queued {
@@ -406,7 +408,7 @@ func (s *Stream) Abort() error {
 	if s.session.IsClosed() {
 		return nil
 	}
-	if s.session.trySubmitControl(frameClose, s.id) {
+	if s.session.trySubmitControl(frameClose, s.id) || s.session.queueClose(s.id) {
 		return nil
 	}
 	s.session.fail(ErrControlQueueFull)
