@@ -4,17 +4,16 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestProductionPresenceOwnershipSourceAudit(t *testing.T) {
-	_, sourceFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("source path unavailable")
+	// go test runs in the package directory. runtime.Caller has no usable path under -trimpath.
+	repositoryRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
 	}
-	repositoryRoot := filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
 	productionRoots := []string{"app", "common", "core", "proxy", "transport"}
 	forbidden := []string{
 		"trackOnlineIP",
