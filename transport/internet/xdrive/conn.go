@@ -27,7 +27,7 @@ type Conn struct {
 	readDeadline  *pipeDeadline
 	writeDeadline *pipeDeadline
 	closing       chan struct{}
-	progress      atomic.Pointer[time.Time] // Last outbound or graceful drain progress.
+	progress      atomic.Pointer[time.Time] // Last progress of this side's own data.
 
 	publishWG sync.WaitGroup // registered before Dial exposes the connection
 	closeOnce sync.Once

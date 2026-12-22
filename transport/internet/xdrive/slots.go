@@ -1094,7 +1094,7 @@ func newSlotReader(dir slotDirection, first []byte, writer *slotWriter) *slotRea
 	}
 	r.frontier.Store(credit.Seq) // Establish frame zero before eagerly probing successors.
 	r.credit.Store(credit)
-	r.wg.Go(func() { r.run(writer.done) })
+	r.wg.Go(r.run)
 	return r
 }
 
@@ -1388,7 +1388,7 @@ func (r *slotReader) confirmRead(n int64) {
 }
 
 // Ordered peer END arrives after the sender has obtained its last required credit.
-func (r *slotReader) ackLoop(live context.Context, writerDone <-chan struct{}) {
+func (r *slotReader) ackLoop(live context.Context) {
 	ctx, cancel := context.WithCancel(context.WithValue(r.ctx, headKey{}, true))
 	defer cancel()
 	stop := context.AfterFunc(live, func() {
@@ -1426,18 +1426,15 @@ func (r *slotReader) ackLoop(live context.Context, writerDone <-chan struct{}) {
 			r.fail(errors.New("cannot publish Drive watermark").Base(err))
 			return
 		}
-		sent, name = current, ""
-		if isClosedChan(writerDone) {
-			r.markProgress()
-		}
+		sent, name = current, "" // Not progress: the peer's data must not hold Conn.Close.
 	}
 }
 
-func (r *slotReader) run(writerDone <-chan struct{}) {
+func (r *slotReader) run() {
 	ctx, finish := context.WithCancelCause(r.ctx)
 	defer finish(nil)
 	defer close(r.ch)
-	r.wg.Go(func() { r.ackLoop(ctx, writerDone) })
+	r.wg.Go(func() { r.ackLoop(ctx) })
 	width := len(r.table.Slots)
 	jobs := make([]*readSlot, 0, width)
 	for ctx.Err() == nil {

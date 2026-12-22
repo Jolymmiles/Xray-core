@@ -1760,6 +1760,16 @@ guard it.
   ported to the rewritten client and catches a reservation made after the
   lock in about half its runs. `template.go` is upstream's: the delay
   62cbb7a6 copied per storage is now a constant.
+- `Close` on an XDRIVE Google Drive connection ends at the latest one minute
+  (`slotStallTimeout`) after the last progress of this side's own data.
+  Upstream restarted that minute with every credit it wrote for the peer's
+  frames, so a peer that kept sending, also one whose UUID the server had
+  refused, kept the connection, its goroutines and its session open for as
+  long as it liked. A peer that still takes our last data has the full minute
+  for each step. Covered by
+  `TestSlotConnCloseDoesNotWaitForAPeerThatKeepsSending` and
+  `TestSlotConnCloseDeliversItsLastDataToASlowPeer`
+  (`transport/internet/xdrive/close_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,
   and the fork checks the config it ends up with. A `settings.multiplex`
   block that sets only `xudpProxyUDP443` is kept, and XDRIVE adds its pool
