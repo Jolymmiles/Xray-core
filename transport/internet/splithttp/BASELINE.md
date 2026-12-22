@@ -228,6 +228,27 @@ the limit at last: it raises each stream to 12 MiB before any DATA, which
 counted as data read, so one stopped reader took all of the connection's
 12 MiB window from the others.
 
+Two properties hold after every step of the matrix and of a random walk over
+opens, sends, credits, raises, resets and SETTINGS (`TestFlowGuardRandomWalk`,
+1.5 million steps in one long run): a PING goes if and only if its ACK
+carries credit, and a download out of window has stopped or waits for a guard
+that comes.
+
+Cost, linux/amd64, AMD Ryzen 9 9950X, Go 1.27.5, `bench-run`, medians of six
+interleaved runs (`BenchmarkFlowRead`, `BenchmarkFlowWrite`,
+`BenchmarkFlowClientFrame/windowupdate`), `34341251`:
+
+| | `a53a2adc` | #97 | `34341251` |
+| --- | --- | --- | --- |
+| Read 1 MiB of client frames | 20.0 µs | 20.3 µs | 20.1 µs |
+| Write 1 MiB of server frames | 13.6 µs | 13.8 µs | 13.2 µs |
+| One stream credit, 1000 streams, one parked | - | 5.53 µs | 0.18 µs |
+| The same with 100 streams | - | 0.56 µs | 0.18 µs |
+
+#97 summed what parked downloads hold over all streams for each credit. The
+benchmark's download is out of window after every credit, which arms the
+guard; that is 0.04 µs of the 0.18. Allocations are unchanged.
+
 Camouflage, for an observer who sees record sizes and times on a REALITY
 connection and cannot read frames:
 
