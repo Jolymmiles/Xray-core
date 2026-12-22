@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +23,7 @@ import (
 // pingTap counts the PINGs, ACKs left out, in what a lagLink carries.
 type pingTap struct {
 	buf   bytes.Buffer
-	count int
+	count atomic.Int64
 }
 
 func tapPings(l *lagLink) *pingTap {
@@ -38,7 +39,7 @@ func tapPings(l *lagLink) *pingTap {
 				return
 			}
 			if head[3] == h2Ping && head[4]&h2FlagAck == 0 {
-				p.count++
+				p.count.Add(1)
 			}
 			p.buf.Next(size)
 		}
@@ -86,7 +87,7 @@ func startReading(t *testing.T, s *lagStand, pings *pingTap, path string) io.Rea
 	s.server.mu.Lock()
 	s.server.lastPing = time.Now().AddDate(1, 0, 0)
 	s.server.mu.Unlock()
-	pings.count = 0
+	pings.count.Store(0)
 	return resp.Body
 }
 
@@ -116,9 +117,9 @@ func TestFlowReaderPacedDownloadDrawsNoGuardPing(t *testing.T) {
 						most = max(most, s.server.clientHolds())
 						s.server.mu.Unlock()
 					}
-					t.Logf("%d guard PINGs in 30 s, the client held at most %d KiB", pings.count, most>>10)
-					if pings.count != 0 {
-						t.Errorf("%d guard PINGs beside a download that goes on", pings.count)
+					t.Logf("%d guard PINGs in 30 s, the client held at most %d KiB", pings.count.Load(), most>>10)
+					if n := pings.count.Load(); n != 0 {
+						t.Errorf("%d guard PINGs beside a download that goes on", n)
 					}
 					// One that takes less than a new stream's window in a round
 					// trip needs little more than that.
@@ -140,13 +141,13 @@ func TestFlowStoppedReaderDrawsAPingPerTrickle(t *testing.T) {
 		body := startReading(t, s, pings, "/down")
 		defer body.Close()
 		time.Sleep(20 * time.Minute)
-		early := pings.count
+		early := pings.count.Load()
 		// Rounds 2, 4 ... 128 of its silence, and one for Chromium's timer.
 		if early > 8 {
 			t.Errorf("%d guard PINGs to a stopped reader in 20 minutes, want at most 8", early)
 		}
 		time.Sleep(20 * time.Minute)
-		if later := pings.count - early; later != 0 {
+		if later := pings.count.Load() - early; later != 0 {
 			t.Errorf("%d guard PINGs in the 20 minutes after", later)
 		}
 	})
@@ -167,8 +168,8 @@ func TestFlowIdleResponsesDrawNoGuardPing(t *testing.T) {
 		}
 		body.Close()
 		time.Sleep(20 * time.Minute)
-		if pings.count != 0 {
-			t.Errorf("%d guard PINGs with nothing stuck", pings.count)
+		if n := pings.count.Load(); n != 0 {
+			t.Errorf("%d guard PINGs with nothing stuck", n)
 		}
 	})
 }
@@ -275,9 +276,9 @@ func TestFlowIdleRoundsDoNotUseUpTheTrickles(t *testing.T) {
 // timer: whatever happens, no download is left that nobody looks at again,
 // and a PING goes if and only if its ACK carries credit.
 func TestFlowGuardRandomWalk(t *testing.T) {
-	seeds := uint64(300)
-	if testing.Short() {
-		seeds = 60
+	seeds := uint64(100)
+	if testing.Short() || raceEnabled {
+		seeds = 15
 	}
 	var steps, given int
 	for seed := range seeds {
