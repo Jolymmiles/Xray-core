@@ -186,7 +186,7 @@ Limits:
 The guard (`armGuard`, `fireGuard`) looks after downloads that used their
 window and get no credit. #97 made it look at each stream, for every client,
 and parks quiet downloads out of the budget; the change that landed it
-(`19ba1f94`) decides when the guard may be seen on the wire. The numbers are
+(`47cf9cf0`) decides when the guard may be seen on the wire. The numbers are
 from real Go HTTP/2 stacks over a connection in memory in a synctest bubble,
 so they repeat to the byte:
 
@@ -201,26 +201,26 @@ One download from a Go client, the PINGs that sample the round trip kept
 off, as where the kernel vouches for it. `a53a2adc` is main before #97, the
 #97 column is its head `8dd4ad50`:
 
-| Reader | | `a53a2adc` | #97 | `19ba1f94` |
+| Reader | | `a53a2adc` | #97 | `47cf9cf0` |
 | --- | --- | --- | --- | --- |
 | 1 MiB/s, RTT 20 ms | guard PINGs in 30 s | 0 | 132 | 0 |
 | 100 KiB/s, RTT 20 ms | guard PINGs in 30 s | 0 | 78 | 0 |
-| 2 KiB/s, RTT 60 ms | most the client held | 256 KiB | 4096 KiB | 256 KiB |
-| 10 KiB/s, RTT 60 ms | most the client held | 256 KiB | 4096 KiB | 256 KiB |
+| 2 KiB/s, RTT 20 ms | most the client held | 256 KiB | 4096 KiB | 256 KiB |
+| 10 KiB/s, RTT 20 ms | most the client held | 256 KiB | 4096 KiB | 256 KiB |
 | Stops for good, RTT 50 ms | guard PINGs in 20 min | 0 | 130 | 6 |
 
 The matrix model, rounds of 200 ms until every download that can finish has,
 with the default limit; "never" is not within 3000:
 
-| Scenario | Reader | #97 | `19ba1f94` |
+| Scenario | Reader | #97 | `47cf9cf0` |
 | --- | --- | --- | --- |
-| One of four readers stops for good | Firefox | never | 37 |
+| One of four readers stops for good | Firefox | never | 35 |
 | One of three stops early | Firefox | never | 23 |
 | A stop, a long pause and a pause | Firefox | never | 98 |
 | Three slow readers and a fast one | Firefox | 318 | 163 |
 | Twelve downloads of 8 MiB | Firefox | 49 | 41 |
 | An event stream turns into a download | Firefox | 53 | 61 |
-| An event stream turns into a download | Chromium, 5 s timer | 96 | 63 |
+| An event stream turns into a download | Chromium, 5 s timer | 96 | 61 |
 
 Every other pair of scenario and reader is within 7 rounds of #97 or faster,
 and the Go rows are the same. Firefox gains because its downloads are held to
@@ -230,33 +230,36 @@ counted as data read, so one stopped reader took all of the connection's
 
 Two properties hold after every step of the matrix and of a random walk over
 opens, sends, credits, raises, resets and SETTINGS (`TestFlowGuardRandomWalk`,
-1.5 million steps in one long run): a PING goes if and only if its ACK
-carries credit, and a download out of window has stopped or waits for a guard
-that comes.
+1.5 million steps in one long run), where the client answers at once: a PING
+goes if and only if its ACK carries credit, and a download out of window has
+stopped or waits for a guard that comes. On a path, credit or a new stream
+that arrives between the PING and its ACK can leave the ACK nothing to carry.
 
 Cost, linux/amd64, AMD Ryzen 9 9950X, Go 1.27.5, `bench-run`, medians of six
 interleaved runs (`BenchmarkFlowRead`, `BenchmarkFlowWrite`,
-`BenchmarkFlowClientFrame/windowupdate`), `34341251`:
+`BenchmarkFlowClientFrame/windowupdate`), `47cf9cf0`:
 
-| | `a53a2adc` | #97 | `34341251` |
+| | `a53a2adc` | #97 | `47cf9cf0` |
 | --- | --- | --- | --- |
-| Read 1 MiB of client frames | 20.0 µs | 20.3 µs | 20.1 µs |
-| Write 1 MiB of server frames | 13.6 µs | 13.8 µs | 13.2 µs |
-| One stream credit, 1000 streams, one parked | - | 5.53 µs | 0.18 µs |
-| The same with 100 streams | - | 0.56 µs | 0.18 µs |
+| Read 1 MiB of client frames | 20.7 µs | 20.8 µs | 20.8 µs |
+| Write 1 MiB of server frames | 13.6 µs | 13.5 µs | 14.1 µs |
+| One stream credit, 1000 streams, one parked | - | 5.76 µs | 0.19 µs |
+| The same with 100 streams | - | 0.59 µs | 0.19 µs |
 
-#97 summed what parked downloads hold over all streams for each credit. The
-benchmark's download is out of window after every credit, which arms the
-guard; that is 0.04 µs of the 0.18. Allocations are unchanged.
+Reads and writes differ by less than their spread of 3 to 6 %. #97 summed
+what parked downloads hold over all streams for each credit. The benchmark's
+download is out of window after every credit, which arms the guard: that is
+0.05 µs of the 0.19. Allocations are unchanged.
 
 Camouflage, for an observer who sees record sizes and times on a REALITY
 connection and cannot read frames:
 
 - A guard PING is a record of 17 bytes of plaintext from the server, answered
-  by one of the same size a round trip later. It goes when its ACK carries
-  credit, so DATA follows it on a download that had stood still for a guard
-  delay (four round trips, 200 ms at least); a download that goes on, at
-  whatever pace, and an idle connection draw none.
+  by one of the same size a round trip later. It goes when there is credit
+  for its ACK to carry and no other PING of the governor is on its way, so
+  DATA follows it on a download that had stood still for a guard delay (four
+  round trips, 200 ms at least). A download that goes on, at whatever pace,
+  and an idle connection draw none.
 - What is left to see: that pair before a stalled download goes on, and up to
   8 of them, each with a frame of DATA or an eighth of what the download
   held, at growing distances over ten minutes on a reader that stopped. main
@@ -265,8 +268,11 @@ connection and cannot read frames:
 - Where the kernel does not vouch for the round trip (a TCP proxy in front),
   the governor still sends one PING a second while streams are open, as
   before (`appendPing`).
-- TLS handshake, lifecycle and answers to probes are not touched; a prober
-  that cannot authenticate never reaches the governor under REALITY.
+- TLS handshake, lifecycle and answers to probes are not touched, but for
+  one that is now stock's: credit that takes a stream's window past 2^31-1
+  resets that stream with FLOW_CONTROL_ERROR, where the governor kept silent
+  (`TestFlowStreamWindowPastTheMostIsAStreamError`). A prober that cannot
+  authenticate never reaches the governor under REALITY.
 - Not measured: a trace against a classifier, or a real path.
 
 Limits:
@@ -275,7 +281,7 @@ Limits:
   each stream may hold whatever the limit, a frame or what the stack is
   shown: 1025 responses of 16 KiB nobody reads pass 16 MiB.
 - Firefox and Chromium lose the budget at the first guard round, as before,
-  see the last points of this file: their first download past 213 KiB waits
+  see the last points of this file: their first download past 208 KiB waits
   for one guard round, then for no budget. For Firefox that round is new.
 - A reader that has returned one to three small credits and goes on slower
   than a credit per guard delay cannot be told from Chromium after its timer
