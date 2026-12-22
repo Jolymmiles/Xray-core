@@ -10,11 +10,10 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
-// Real HTTP/2 stacks over a connection in memory, inside a synctest bubble:
+// The XHTTP client's HTTP/2 stack and net/http's server over a connection in
+// memory, inside a synctest bubble:
 // the clock moves only once every goroutine waits, so a rate is what the
 // windows and the round trip allow, to the byte, however loaded the machine
 // that runs the test is.
@@ -169,11 +168,10 @@ func newLagStand(t *testing.T, setup lagSetup, h http.Handler) (*lagStand, func(
 	protocols.SetUnencryptedHTTP2(true)
 	srv := &http.Server{Handler: h, Protocols: protocols}
 	go srv.Serve(ln)
-	tr := &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
-			return clientEnd, nil
-		},
+	tr := newH2Transport(nil)
+	tr.AllowHTTP = true
+	tr.DialTLSContext = func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
+		return clientEnd, nil
 	}
 	s.client = &http.Client{Transport: tr}
 	return s, func() {

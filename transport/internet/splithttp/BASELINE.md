@@ -188,13 +188,15 @@ The guard (`armGuard`, `fireGuard`) looks after downloads that used their
 window and get no credit. #97 made it look at each stream, for every client,
 and parks quiet downloads out of the budget; the change that landed it
 (`bbff63cb`) decides when the guard may be seen on the wire. The numbers are
-from real Go HTTP/2 stacks over a connection in memory in a synctest bubble,
-so they repeat to the byte:
+from the XHTTP client's HTTP/2 stack and net/http's server over a connection in
+memory in a synctest bubble, so they repeat to the byte. The client was
+x/net's for `a53a2adc` and #97 and is `common/http2` since the upstream sync;
+`bbff63cb` gives the same numbers with either:
 
 ```sh
-go test -tags http2legacy ./transport/internet/splithttp -v \
+go test ./transport/internet/splithttp -v \
   -run 'TestFlowReaderPaced|TestFlowStoppedReaderDraws|KeepsThroughput'
-FLOW_MATRIX=1 go test -tags http2legacy ./transport/internet/splithttp -v \
+FLOW_MATRIX=1 go test ./transport/internet/splithttp -v \
   -run 'TestFlowMatrixRounds'
 ```
 
