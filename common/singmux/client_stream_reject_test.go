@@ -2,9 +2,11 @@ package singmux
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -220,6 +222,103 @@ func TestClientKeepsTheH2MuxCarrierOfARefusedStream(t *testing.T) {
 	}
 	if got := dialer.dials.Load(); got != 1 {
 		t.Fatalf("carrier dials = %d, want 1: a 503 retired a healthy carrier", got)
+	}
+	cancel()
+	select {
+	case <-dispatchResult:
+	case <-time.After(time.Second):
+		t.Fatal("dispatch did not stop after cancellation")
+	}
+}
+
+// refuseFirstOpenSession is a carrier that works but whose first stream the
+// server refuses before the client holds it, as an H2MUX 503 that arrives
+// before the CONNECT returns. Later streams get the status and an echo.
+type refuseFirstOpenSession struct {
+	opens  atomic.Int32
+	closed atomic.Bool
+	peers  sync.WaitGroup
+}
+
+func (s *refuseFirstOpenSession) OpenStream(_ context.Context, accounted func()) (net.Conn, error) {
+	accounted()
+	if s.opens.Add(1) == 1 {
+		return nil, &h2StatusError{code: http.StatusServiceUnavailable}
+	}
+	clientConn, serverConn := net.Pipe()
+	s.peers.Add(1)
+	go func() {
+		defer s.peers.Done()
+		defer serverConn.Close()
+		if _, _, err := readStreamRequest(serverConn); err != nil {
+			return
+		}
+		if err := writeStreamResponse(serverConn, nil); err != nil {
+			return
+		}
+		_, _ = io.Copy(serverConn, serverConn)
+	}()
+	return clientConn, nil
+}
+
+func (s *refuseFirstOpenSession) NumStreams() int { return 0 }
+func (s *refuseFirstOpenSession) IsClosed() bool  { return s.closed.Load() }
+func (s *refuseFirstOpenSession) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+// A stream refused while it opens keeps its carrier and is opened again: the
+// race between an H2MUX 503 and the CONNECT must not decide whether a
+// healthy carrier is retired (SMB-7).
+func TestClientReopensAStreamRefusedWhileItOpens(t *testing.T) {
+	session := &refuseFirstOpenSession{}
+	dialErr := errors.New("the client dialed a new carrier")
+	client := &Client{
+		dialer:           &errorDialer{err: dialErr},
+		protocol:         "h2mux",
+		logicalHalfClose: "off",
+		maxConnections:   1,
+		streamLimit:      defaultMinStreams,
+		sessions:         []clientSession{session},
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		session.peers.Wait()
+	})
+
+	destination := X.TCPDestination(X.DomainAddress("example.com"), 443)
+	clientLink, peerLink := linkPair()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dispatchResult := make(chan error, 1)
+	go func() { dispatchResult <- client.Dispatch(ctx, clientLink, destination) }()
+
+	if err := peerLink.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("hello"))}); err != nil {
+		t.Fatal(err)
+	}
+	response := make(chan string, 1)
+	go func() {
+		buffers, err := peerLink.Reader.ReadMultiBuffer()
+		got := buffers.String()
+		buf.ReleaseMulti(buffers)
+		if err != nil {
+			got = "error: " + err.Error()
+		}
+		response <- got
+	}()
+	select {
+	case got := <-response:
+		if got != "hello" {
+			t.Fatalf("response = %q, want hello", got)
+		}
+	case err := <-dispatchResult:
+		t.Fatalf("dispatch ended instead of reopening the refused stream: %v", err)
+	case <-ctx.Done():
+		t.Fatal("the refused stream was not reopened")
+	}
+	if session.IsClosed() {
+		t.Fatal("a refused stream closed its healthy carrier")
 	}
 	cancel()
 	select {

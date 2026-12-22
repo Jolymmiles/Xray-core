@@ -101,7 +101,8 @@ failed session, removes that session from the selectable pool, opens one
 replacement stream, and replays those bytes. A stream the server refused on a
 carrier that is still open, with an SMUX close frame before the status or an
 H2MUX status other than 200, is replayed the same way but leaves its carrier
-in the pool. Recovery may reuse a different
+in the pool. A stream refused while it opens, before the client holds it, is
+opened again within the same budget; a failed carrier dial is not retried. Recovery may reuse a different
 healthy pooled session and dials a new carrier only when the remaining pool
 cannot serve the stream. A protocol status error is never retried, and payload
 beyond the bounded replay

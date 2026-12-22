@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -184,6 +185,7 @@ type h2ClientStream struct {
 	remoteAddr net.Addr
 	closeOnce  sync.Once
 	closeErr   error
+	closed     atomic.Bool
 
 	deadlineMu      sync.Mutex
 	readTimer       *time.Timer
@@ -207,6 +209,11 @@ func (s *h2ClientStream) Read(payload []byte) (int, error) {
 
 func (s *h2ClientStream) Write(payload []byte) (int, error) {
 	count, err := s.writer.Write(payload)
+	if errors.Is(err, io.ErrClosedPipe) {
+		if refused := s.refusal(); refused != nil {
+			err = refused
+		}
+	}
 	s.deadlineMu.Lock()
 	expired := s.writeExpired
 	s.deadlineMu.Unlock()
@@ -216,11 +223,31 @@ func (s *h2ClientStream) Write(payload []byte) (int, error) {
 	return count, err
 }
 
+// refusal returns the status error of a stream the server answered with a
+// status other than 200. The transport closes the request body of such a
+// stream once it has read the response, so a write fails with
+// io.ErrClosedPipe and would look like a broken carrier; the write waits for
+// the response that ended the stream instead. A stream closed here, or
+// answered with 200, returns nil.
+func (s *h2ClientStream) refusal() error {
+	response, ok := s.reader.(*h2Response)
+	if !ok || s.closed.Load() {
+		return nil
+	}
+	<-response.done
+	var status *h2StatusError
+	if errors.As(response.prepare(), &status) {
+		return status
+	}
+	return nil
+}
+
 func (s *h2ClientStream) CloseWrite() error {
 	return s.writer.Close()
 }
 
 func (s *h2ClientStream) Close() error {
+	s.closed.Store(true)
 	s.closeOnce.Do(func() {
 		s.stopDeadlines()
 		s.cancel()
