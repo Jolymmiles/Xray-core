@@ -68,3 +68,24 @@ func TestValidatorRemovesEveryAuthOfAnEmail(t *testing.T) {
 		}
 	}
 }
+
+// Removing an empty email is refused, as by the other inbounds
+// (docs/FORK.md): users without an email share it, and a removal by it would
+// remove and disconnect all of them.
+func TestValidatorRefusesToRemoveAnEmptyEmail(t *testing.T) {
+	v := NewValidator(context.Background())
+	accounts := []*MemoryAccount{{Auth: "first"}, {Auth: "second"}}
+	for _, a := range accounts {
+		if err := v.Add(&protocol.MemoryUser{Account: a}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := v.DelByEmail(""); err == nil {
+		t.Error("the removal of an empty email succeeded")
+	}
+	for _, a := range accounts {
+		if v.Get(a.Auth) == nil || a.Ctx.Err() != nil {
+			t.Errorf("the user %q without an email was removed", a.Auth)
+		}
+	}
+}

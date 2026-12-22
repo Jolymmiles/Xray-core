@@ -1327,7 +1327,11 @@ guard it.
   displaced entry's connections kept running after a later removal. Both
   also accept one email under several auths or keys, as upstream's do, and
   `RemoveUser` removes and cancels every one of them, where upstream's
-  removed the first it found and left the others authenticating. The
+  removed the first it found and left the others authenticating. An empty
+  email is refused, as by every other inbound: users without an email share
+  it, and the removal would take them all
+  (`TestValidatorRefusesToRemoveAnEmptyEmail`,
+  `TestRemoveUserRefusesAnEmptyEmail`). The
   fork's Hysteria validator also keeps an email index, which upstream's
   does not have (its `GetByEmail` ranges over the users): when one auth
   moves to another email, the index stays on an auth that keeps the old

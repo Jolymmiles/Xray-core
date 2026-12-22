@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 
@@ -153,8 +154,12 @@ func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 
 // DelByEmail removes every user with email and cancels their connections.
 // Add accepts one email under several auths; a removal that took only the
-// one the email index held left the others authenticating (docs/FORK.md).
+// one the email index held left the others authenticating (docs/FORK.md). An
+// empty email is refused: it would take every user without one.
 func (v *Validator) DelByEmail(email string) (err error) {
+	if email == "" {
+		return errors.New("Email must not be empty.")
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	var removed []*protocol.MemoryUser

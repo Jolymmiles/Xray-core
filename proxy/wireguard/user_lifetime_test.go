@@ -78,3 +78,31 @@ func TestRemoveUserRemovesEveryPeerOfAnEmail(t *testing.T) {
 		}
 	}
 }
+
+// Removing an empty email is refused, as by the other inbounds
+// (docs/FORK.md): peers without an email share it, and a removal by it would
+// remove and disconnect all of them.
+func TestRemoveUserRefusesAnEmptyEmail(t *testing.T) {
+	s := &Server{
+		ctx:      context.Background(),
+		users:    &utils.TypedSyncMap[[32]byte, *protocol.MemoryUser]{},
+		dev:      authenticatedTestDevice(t, [32]byte{1}, "198.51.100.10:51820", "10.0.0.2/32"),
+		presence: newWireGuardPresence(),
+	}
+	var accounts []*MemoryAccount
+	for i, ip := range []string{"10.0.0.7/32", "10.0.0.8/32"} {
+		a := &MemoryAccount{Pub: [32]byte{byte(7 + i)}, AllowedIPs: []netip.Prefix{netip.MustParsePrefix(ip)}}
+		if err := s.AddUser(context.Background(), &protocol.MemoryUser{Account: a}); err != nil {
+			t.Fatal(err)
+		}
+		accounts = append(accounts, a)
+	}
+	if err := s.RemoveUser(context.Background(), ""); err == nil {
+		t.Error("the removal of an empty email succeeded")
+	}
+	for i, a := range accounts {
+		if _, found := s.users.Load(a.Pub); !found || a.Ctx.Err() != nil {
+			t.Errorf("peer %d without an email was removed", i)
+		}
+	}
+}

@@ -166,6 +166,9 @@ func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
 }
 
 func (s *Server) RemoveUser(ctx context.Context, email string) error {
+	if email == "" {
+		return errors.New("Email must not be empty.") // it would take every peer without one
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dev == nil {
