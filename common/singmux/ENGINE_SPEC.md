@@ -69,10 +69,20 @@ carrier that works. `Close` also ends a write of its stream that still waits
 for the queue or the carrier; its own close frame then goes out the same way,
 without waiting. The bytes of that write may reach the peer or not.
 
-The Xray server bounds the streams that wait for their stream request, not
-the active ones. Each carrier holds at most 512 such pending handshakes, as
-many as the whole inbound held before, since a client that opens many streams
-at once sends their open frames ahead of their requests. Its first 8 take
+A client sends a stream's open frame when it opens the stream, ahead of its
+stream request, so a burst of new streams reaches the server as its open
+frames and then its requests. The Xray server's SMUX sessions therefore
+accept a remote stream on its first data frame (`Config.AcceptOnFirstData`):
+until then an open is an entry of a few dozen bytes, at most 4096 per
+carrier, the close-frame backlog. An open past that bound, one the peer
+closes or half-closes before any data, and one still without data 10 seconds
+(at most an eighth more) after it arrived are refused with a close frame, as
+the stream handler refused them when it had them. The handler's request
+deadline counts from the open frame, so a stream still has 10 seconds in all.
+
+The Xray server bounds the streams that wait for the rest of their stream
+request, not the active ones. Each carrier holds at most 512 such pending
+handshakes, as many as the whole inbound held before. Its first 8 take
 slots of its own; the rest take slots of a pool of 512 that every carrier of
 the inbound shares, SMUX and H2MUX alike. A stream past its carrier's cap, or
 past its slots while the pool is full, is refused at once:
