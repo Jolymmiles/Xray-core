@@ -681,12 +681,16 @@ guard it.
   `DialRawUDP`), where upstream's masks decode the start of the packet as a
   whole one. The QUIC transports, mKCP's dialer and WireGuard, which reject a
   damaged packet themselves, keep the plain socket (`ListenPacket`,
-  `DialUDP`). The xdns server consumes DNS messages on the hub socket and keeps its
-  native read behavior. The xdns client, xicmp, udphop and turn use their own sockets.
-  A conn of the TURN mask (d936ae39) drops a relayed datagram longer than
-  the read and reads the next, where upstream's fails the read
-  (`errShortPacket`), which ends the session of a raw path such as freedom;
-  `TestConnDropsADatagramLongerThanTheRead`.
+  `DialUDP`). The xdns server consumes DNS messages on the hub socket and
+  keeps its native read behavior. The xdns client, xicmp, udphop and turn
+  use their own sockets. A conn of the TURN mask (d936ae39) drops a relayed
+  datagram longer than the read and reads the next, where upstream's fails
+  the read (`errShortPacket`), which ends the session of a raw path such as
+  freedom (`TestConnDropsADatagramLongerThanTheRead`). It reads each
+  datagram with the address of the peer that sent it, where upstream's
+  gives every datagram the address of the conn's first peer, so a reply
+  that freedom's unconnected UDP gets from a second peer carries its real
+  source (`TestConnReportsThePeerADatagramCameFrom`).
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used

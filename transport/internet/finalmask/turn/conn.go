@@ -15,7 +15,7 @@ import (
 type conn struct {
 	a    *allocation
 	peer *peer
-	q    chan []byte
+	q    chan datagram
 
 	mu    sync.Mutex
 	peers map[*peer]struct{}
@@ -29,12 +29,19 @@ type conn struct {
 	drops xnet.DropLog
 }
 
+// datagram is a payload relayed to a conn and the peer it came from: a conn
+// that wrote to more than one peer reads from each.
+type datagram struct {
+	payload []byte
+	from    *net.UDPAddr
+}
+
 func (a *allocation) newConn(addr *net.UDPAddr) *conn {
 	p := a.peerFor(addr)
 	c := &conn{
 		a:     a,
 		peer:  p,
-		q:     make(chan []byte, 256),
+		q:     make(chan datagram, 256),
 		done:  make(chan struct{}),
 		peers: map[*peer]struct{}{p: {}},
 	}
@@ -45,14 +52,14 @@ func (a *allocation) newConn(addr *net.UDPAddr) *conn {
 	return c
 }
 
-func (c *conn) push(payload []byte) {
+func (c *conn) push(from *net.UDPAddr, payload []byte) {
 	if c.closed.Load() {
 		return
 	}
 	b := make([]byte, len(payload))
 	copy(b, payload)
 	select {
-	case c.q <- b:
+	case c.q <- datagram{payload: b, from: from}:
 	default:
 	}
 }
@@ -89,8 +96,8 @@ func (c *conn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 	for {
 		select {
-		case b := <-c.q:
-			if len(b) > len(p) {
+		case d := <-c.q:
+			if len(d.payload) > len(p) {
 				// Drop it and read the next, as the raw UDP paths of the
 				// fork drop a datagram longer than their read: an error
 				// would end their session (docs/FORK.md).
@@ -99,7 +106,7 @@ func (c *conn) ReadFrom(p []byte) (int, net.Addr, error) {
 				}
 				continue
 			}
-			return copy(p, b), c.peer.addr, nil
+			return copy(p, d.payload), d.from, nil
 		case <-timeout:
 			return 0, nil, readTimeout()
 		case <-c.done:
