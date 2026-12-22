@@ -1119,6 +1119,28 @@ guard it.
   89 s, as upstream's; when the flow ends earlier, the timer stops with it
   (`TestDropUDPLeavesAnEndedFlowAlone`,
   `TestDropUDPReleasesTheContextOfAnEndedFlow`, `proxy/drop_test.go`).
+- The `filter` TCP mask above a PROXY header, whether sockopt
+  `acceptProxyProtocol` or the `proxy-protocol` mask reads it, judges the
+  source that the header names, so it has to wait for the header. Upstream's
+  filter waits in the accept loop, where one connection that sends nothing
+  holds up every other client of the port for 10 s; and after a malformed or
+  missing header it judges the socket's address, the reverse proxy's, which
+  an allowlist may hold. Here each connection waits for its own header, up to
+  1024 at once (`filter/proxied.go`; the next ones stay in the kernel's
+  backlog), and one without a valid header is refused whatever the lists say.
+  A valid header without a source (`UNKNOWN`, `LOCAL`) still stands for the
+  socket's address. A filter below the header, or without one, is upstream's.
+  A peer that reaches the port past the reverse proxy gets no byte: the
+  connection closes after 10 s of silence, and at once after a malformed
+  header or a refused source, as before for the first two. Covered by
+  `TestFilterAboveProxyHeaderServesPastASilentConnection`,
+  `TestFilterAboveProxyHeaderJudgesTheHeader` and
+  `TestFilterBelowProxyHeaderJudgesTheSocket`
+  (`transport/internet/proxy_protocol_filter_test.go`), the
+  `TestProxiedListener*` tests
+  (`transport/internet/finalmask/filter/proxied_test.go`) and
+  `TestListenerServesPastASilentProxiedConnection`
+  (`transport/internet/grpc/hub_test.go`).
 - The XHTTP server captures each connection's physical peer in its HTTP
   server's `ConnContext` (`internet.ContextWithPhysicalPeer`), which presence
   counts instead of a trusted `X-Forwarded-For` address. With sockopt

@@ -95,6 +95,11 @@ func (c *acceptedProxyProtocolConn) AcceptedProxyPeer() netip.Addr {
 	return c.acceptedPeer
 }
 
+// HasProxyHeader waits for the header and reports whether it is valid.
+func (c *acceptedProxyProtocolConn) HasProxyHeader() bool {
+	return c != nil && c.Conn != nil && c.ProxyHeader() != nil
+}
+
 // CloseWrite forwards half-close to the physical connection. proxyproto.Conn
 // re-exports ReadFrom/WriteTo/TCPConn/UnixConn/UDPConn but neither CloseWrite
 // nor SyscallConn, so without these hooks REALITY's server handshake type

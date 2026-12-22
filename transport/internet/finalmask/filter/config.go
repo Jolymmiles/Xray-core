@@ -40,6 +40,18 @@ func (c *Config) Listen(inner net.Listener) (net.Listener, error) {
 	return &listener{Listener: inner, filter: f}, nil
 }
 
+// ListenProxied is Listen above a PROXY header, whose source the filter judges.
+func (c *Config) ListenProxied(inner net.Listener) (net.Listener, error) {
+	f, err := c.buildFilter()
+	if err != nil {
+		return nil, err
+	}
+	if f == nil {
+		return inner, nil
+	}
+	return newProxiedListener(inner, f, headerReads), nil
+}
+
 func (c *Config) WrapConnClient(_ context.Context, conn net.Conn, dest *net.Destination, dialer *internet.MaskDialer) (net.Conn, error) {
 	return conn, nil
 }

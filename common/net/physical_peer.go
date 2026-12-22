@@ -109,6 +109,24 @@ func AcceptedProxyPeer(conn Conn) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
+// HasProxyHeader waits for the PROXY header that conn starts with and reports
+// whether it is valid. RemoteAddr and AcceptedProxyPeer do not tell: after a
+// bad header, as after one without a source, they fall back to the connection
+// that carried it. A connection that reads no PROXY header has none.
+func HasProxyHeader(conn Conn) bool {
+	source := acceptedProxyPeerSourceFromConn(conn)
+	for {
+		switch s := source.(type) {
+		case interface{ HasProxyHeader() bool }:
+			return s.HasProxyHeader()
+		case *physicalPeerConn:
+			source = s.acceptedProxyPeerSource
+		default:
+			return false
+		}
+	}
+}
+
 // CapturePhysicalPeer freezes the current RemoteAddr on a connection.
 func CapturePhysicalPeer(conn Conn) Conn {
 	if conn == nil {

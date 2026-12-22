@@ -178,18 +178,26 @@ func (fm FinalMask) WrapTCPListener(ctx context.Context, listener net.Listener) 
 		return listener, nil
 	}
 	off := 0
+	proxied := fm.SocketSettings != nil && fm.SocketSettings.AcceptProxyProtocol
 	for i, mask := range fm.tcpMasks {
+		proxied = proxied || acceptsProxyProtocol(mask)
 		wrapper, ok := mask.(interface {
 			Listen(net.Listener) (net.Listener, error)
 		})
 		if !ok {
 			continue
 		}
+		listen := wrapper.Listen
+		if wrapper, ok := mask.(interface {
+			ListenProxied(net.Listener) (net.Listener, error)
+		}); ok && proxied {
+			listen = wrapper.ListenProxied
+		}
 		base := listener
 		if i > off {
 			base = &finalMaskTCPListener{Listener: listener, ctx: ctx, tcpMasks: fm.tcpMasks[off:i]}
 		}
-		wrapped, err := wrapper.Listen(base)
+		wrapped, err := listen(base)
 		if err != nil {
 			_ = listener.Close()
 			return nil, err
