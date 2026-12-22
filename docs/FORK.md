@@ -1639,6 +1639,30 @@ guard it.
   `TestCopyFirstTimeoutOutcomes`, `common/buf/copy_once_timeout_test.go`;
   `TestForkClientSendsAFirstBatchReadWithEOF`,
   `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
+- The VMess server ends a response as it did before upstream's 5e861653 moved
+  the inbound to `DispatchLink`, whose chunk writer has nothing to close
+  (`responseWriter`, `proxy/vmess/inbound/response.go`). A finished response
+  ends with the termination chunk as soon as the target ends it, also while
+  the client keeps its upload open, if the request uses chunks and the
+  account does not set `NoTerminationSignal`. Upstream's sends none, so the
+  client learns the end from the connection's: a second later (the outbound's
+  `uplinkOnly`), or not at all while it keeps uploading. A finished response
+  without data is the response header and the end of the connection at once,
+  without a chunk; a broken one, also that of a refused target, ends the
+  connection without a chunk, after the header if no data went before.
+  Upstream's drops the header in both cases, and its client fails with
+  `Unable to Read Header Len`. An SMUX connection counts as one response; a
+  Mux.Cool connection, whose worker interrupts it, ends without a chunk. A
+  batch of empty buffers, which the chunk writer would encode as the end, is
+  dropped. Ending a response does not wait for a write in flight, which ends
+  it itself when it is done, and has five seconds before the connection
+  closes. A passive observer sees the sizes the fork always sent: a last
+  record with the empty chunk (18 bytes, 34 with an authenticated length, and
+  the padding), and a header record on a connection without data. Covered by
+  `TestResponseEnd`, `TestResponseWriterClosesPastAWriteInFlight`,
+  `TestResponseWriterGivesUpOnAClientThatDoesNotRead` and
+  `TestResponseWriterTakesOnlyData` (`proxy/vmess/inbound`) and, with
+  processes, `TestTCPHalfCloseProcessMatrix/vmess` (`common/singmux`).
 - Data read for a link and left unread returns to the buffer pool when the
   link ends early; upstream leaves it to the garbage collector.
   `buf.TimeoutWrapperReader` abandons a read its timeout left pending on

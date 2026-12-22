@@ -263,10 +263,19 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	svrSession.EncodeResponseHeader(response, writer)
 	bodyWriter, err := svrSession.EncodeResponseBody(request, writer)
 	if err != nil {
+		writer.Discard()
 		return errors.New("failed to start decoding response").Base(err)
 	}
 	writer.SetFlushNext()
-	link := &buf.Link{Reader: bodyReader, Writer: bodyWriter}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	account := request.User.Account.(*vmess.MemoryAccount)
+	downlink := &responseWriter{
+		conn: connection, header: writer, body: bodyWriter, endRequest: cancel,
+		signal: request.Option.Has(protocol.RequestOptionChunkStream) && !account.NoTerminationSignal,
+	}
+	defer downlink.release()
+	link := &buf.Link{Reader: bodyReader, Writer: downlink}
 
 	if request.Command == protocol.RequestCommandMux {
 		worker := multiplex.NewServerWorkerWithPresence(ctx, dispatcher.DispatchLink, link, session.SnapshotPresenceOf(ctx, dispatcher))
