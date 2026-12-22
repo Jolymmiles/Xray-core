@@ -39,6 +39,30 @@ func dialDispatcherLink(t *testing.T) (gonet.PacketConn, *pipe.Reader, *pipe.Wri
 	return conn, uplinkReader, downlinkWriter
 }
 
+// readReply reads one reply from conn into p. The connection has no read
+// deadline, so readReply bounds the wait itself: a lost reply fails its test
+// instead of holding the test binary until its global timeout.
+func readReply(t *testing.T, conn gonet.PacketConn, p []byte) (int, gonet.Addr, error) {
+	t.Helper()
+	type read struct {
+		n      int
+		source gonet.Addr
+		err    error
+	}
+	done := make(chan read, 1)
+	go func() {
+		n, source, err := conn.ReadFrom(p)
+		done <- read{n, source, err}
+	}()
+	select {
+	case got := <-done:
+		return got.n, got.source, got.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reply within 5s")
+		return 0, nil, nil
+	}
+}
+
 // The packet connection of DialDispatcher copied what it was written into a
 // regular buffer: of a datagram above buf.Size it dispatched the first 8192
 // bytes as a whole one and reported a short write without an error. It
@@ -92,31 +116,17 @@ func TestDispatcherConnDropsRepliesLongerThanTheRead(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	type read struct {
-		payload []byte
-		source  gonet.Addr
-		err     error
-	}
 	p := make([]byte, buf.Size)
 	for _, want := range sent[1:] {
-		done := make(chan read, 1)
-		go func() {
-			n, source, err := conn.ReadFrom(p)
-			done <- read{bytes.Clone(p[:n]), source, err}
-		}()
-		select {
-		case got := <-done:
-			if got.err != nil {
-				t.Fatalf("waiting for the reply of %d bytes: %v", len(want), got.err)
-			}
-			if got.source == nil || got.source.String() != "127.0.0.7:5300" {
-				t.Errorf("reply source = %v, want 127.0.0.7:5300", got.source)
-			}
-			if !bytes.Equal(got.payload, want) {
-				t.Fatalf("unexpected reply payload of %d bytes, want %d bytes", len(got.payload), len(want))
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("no reply of %d bytes within 5s", len(want))
+		n, source, err := readReply(t, conn, p)
+		if err != nil {
+			t.Fatalf("waiting for the reply of %d bytes: %v", len(want), err)
+		}
+		if source == nil || source.String() != "127.0.0.7:5300" {
+			t.Errorf("reply source = %v, want 127.0.0.7:5300", source)
+		}
+		if !bytes.Equal(p[:n], want) {
+			t.Fatalf("unexpected reply payload of %d bytes, want %d bytes", n, len(want))
 		}
 	}
 	for i, b := range buffers {
@@ -141,7 +151,7 @@ func TestDispatcherConnEmptyReadLeavesQueuedReply(t *testing.T) {
 		t.Fatalf("empty read returned (%d, %v)", n, err)
 	}
 	var p [4]byte
-	n, _, err := conn.ReadFrom(p[:])
+	n, _, err := readReply(t, conn, p[:])
 	if err != nil || string(p[:n]) != "pong" {
 		t.Fatalf("read after empty read = %q, %v", p[:n], err)
 	}
@@ -185,7 +195,7 @@ func TestDispatcherHonorsReplacedDomainDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	var p [4]byte
-	n, addr, err := conn.ReadFrom(p[:])
+	n, addr, err := readReply(t, conn, p[:])
 	if err != nil || addr == nil || addr.String() != "127.0.0.1:5300" || string(p[:n]) != "pong" {
 		t.Fatalf("read %q from %v, %v", p[:n], addr, err)
 	}
@@ -209,7 +219,7 @@ func TestDispatcherConnHandlesDomainSourceWithoutPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	var p [4]byte
-	n, addr, err := conn.ReadFrom(p[:])
+	n, addr, err := readReply(t, conn, p[:])
 	if err != nil || string(p[:n]) != "pong" {
 		t.Fatalf("read %q from %v, %v", p[:n], addr, err)
 	}
