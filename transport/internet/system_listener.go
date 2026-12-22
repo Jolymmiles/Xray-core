@@ -87,7 +87,11 @@ func (c *acceptedProxyProtocolConn) AcceptedProxyPeer() netip.Addr {
 	if c == nil || c.Conn == nil {
 		return netip.Addr{}
 	}
-	_ = c.ProxyHeader()
+	if header := c.ProxyHeader(); header != nil && (header.Command.IsLocal() || header.SourceAddr == nil) {
+		// RemoteAddr is that of the wrapped connection then.
+		peer, _ := net.AcceptedProxyPeer(c.Raw())
+		return peer
+	}
 	return c.acceptedPeer
 }
 

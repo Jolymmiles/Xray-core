@@ -531,8 +531,10 @@ func (l *finalMaskTCPListener) Accept() (net.Conn, error) {
 	}
 	if accepted != nil {
 		// The PROXY header's source reaches the outermost connection, also
-		// through the masks wrapped around the one that read it.
-		source = net.PreservePhysicalPeer(source, accepted)
+		// through the masks wrapped around the one that read it, and replaces
+		// that of a header sockopt acceptProxyProtocol read before.
+		peer, _ := net.PhysicalPeer(source)
+		source = net.WithPhysicalPeer(peer, accepted)
 	}
 	return net.PreservePhysicalPeer(source, conn), nil
 }

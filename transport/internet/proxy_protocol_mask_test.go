@@ -112,3 +112,56 @@ func TestProxyProtocolMaskKeepsProvenanceAndHalfClose(t *testing.T) {
 		t.Errorf("CloseWrite behind the proxy-protocol and fragment masks sent no FIN")
 	}
 }
+
+// Behind two proxies a connection carries two PROXY headers, the outer proxy's
+// first. RemoteAddr and AcceptedProxyPeer both name the source of the innermost
+// header that has one, whether sockopt acceptProxyProtocol or another mask reads
+// the outer header: the inbound counts the user's addresses by the one and
+// routes by the other.
+func TestInnermostProxyHeaderNamesThePeer(t *testing.T) {
+	mask := func() internet.TCPMask { return &proxyprotocol.Config{} }
+	const outer = "PROXY TCP4 198.51.100.1 203.0.113.1 10001 443\r\n"
+	for _, stack := range []struct {
+		name string
+		fm   internet.FinalMask
+	}{
+		{"sockopt and mask", internet.NewFinalMask([]internet.TCPMask{mask()}, nil, &internet.SocketConfig{AcceptProxyProtocol: true})},
+		{"two masks", internet.NewFinalMask([]internet.TCPMask{mask(), mask()}, nil, nil)},
+	} {
+		for _, tc := range []struct{ name, inner, want string }{
+			{"proxied", "PROXY TCP4 198.51.100.2 203.0.113.1 10002 443\r\n", "198.51.100.2"},
+			{"without a source", "PROXY UNKNOWN\r\n", "198.51.100.1"},
+		} {
+			t.Run(stack.name+"/"+tc.name, func(t *testing.T) {
+				listener, err := stack.fm.ListenTCP(context.Background(), &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+				client, err := stdnet.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				if _, err := io.WriteString(client, outer+tc.inner+"x"); err != nil {
+					t.Fatal(err)
+				}
+				conn, err := listener.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+				if remote := conn.RemoteAddr().(*stdnet.TCPAddr).IP.String(); remote != tc.want {
+					t.Errorf("RemoteAddr = %s, want %s", remote, tc.want)
+				}
+				if accepted, _ := corenet.AcceptedProxyPeer(conn); accepted.String() != tc.want {
+					t.Errorf("AcceptedProxyPeer = %s, want %s", accepted, tc.want)
+				}
+			})
+		}
+	}
+}

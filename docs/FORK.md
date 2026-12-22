@@ -1077,8 +1077,11 @@ guard it.
   counted the user online at the reverse proxy's address. The mask listener
   carries the header's source past the masks wrapped around it, and the
   inbound trusts that source when a mask reads the header as it does for
-  sockopt `acceptProxyProtocol`. Covered by
-  `TestProxyProtocolMaskKeepsProvenanceAndHalfClose`
+  sockopt `acceptProxyProtocol`. With two headers, by the sockopt and a mask
+  or by two masks, the accepted peer is the source of the innermost header
+  that has one, as `RemoteAddr` is. Covered by
+  `TestProxyProtocolMaskKeepsProvenanceAndHalfClose`,
+  `TestInnermostProxyHeaderNamesThePeer`
   (`transport/internet/proxy_protocol_mask_test.go`) and
   `TestPhysicalPeerFromConnTrustsTheProxyProtocolMask`
   (`app/proxyman/inbound/worker_presence_test.go`).
