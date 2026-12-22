@@ -1317,7 +1317,10 @@ guard it.
   Shadowsocks validator accepts an email twice, as upstream's does, and
   `RemoveUser` removes and cancels every entry with it, where upstream's
   took the first only (`TestRemoveUserEndsTheUsersTraffic`,
-  `proxy/shadowsocks/remove_user_traffic_test.go`). Hysteria and
+  `proxy/shadowsocks/remove_user_traffic_test.go`). A Shadowsocks 2022
+  inbound with several users checks the user of each UDP packet too and drops
+  a removed user's; its connection may carry other users' sessions, which go
+  on (`TestRemoveUserStopsTheUsersUDPPackets`). Hysteria and
   WireGuard replace a user whose auth or key is already in use instead of
   refusing it, as a panel sync re-adds its users; the replacement keeps the
   displaced entry's context, where upstream's gets one of its own, so the

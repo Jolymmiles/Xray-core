@@ -292,6 +292,11 @@ func (i *MultiUserInbound) processUDP(ctx context.Context, conn stat.Connection,
 			if err != nil || decoded.HeaderType != HeaderTypeClient {
 				continue
 			}
+			if user.Account.(*MemoryAccount).Ctx.Err() != nil {
+				// RemoveUser ends the session asynchronously; until then the
+				// codec still finds the user in it (docs/FORK.md).
+				continue
+			}
 
 			link := sessionItem.link.Load()
 			if link != nil {
