@@ -128,6 +128,11 @@ type firstPayloadFixture struct {
 // The instance comes from outside the bubble, as in the testpre tests.
 func startFirstPayloadRequest(t *testing.T, v *testInstance, flow string, tlsCarrier bool, wrap func(buf.Reader) buf.Reader) (*firstPayloadFixture, uuid.UUID) {
 	t.Helper()
+	return startFirstPayloadRequestTo(t, v, net.TCPDestination(net.DomainAddress("example.com"), 443), flow, tlsCarrier, wrap)
+}
+
+func startFirstPayloadRequestTo(t *testing.T, v *testInstance, target net.Destination, flow string, tlsCarrier bool, wrap func(buf.Reader) buf.Reader) (*firstPayloadFixture, uuid.UUID) {
+	t.Helper()
 	id := uuid.New()
 	h := newFlowHandler(t, v, id, flow)
 
@@ -151,9 +156,7 @@ func startFirstPayloadRequest(t *testing.T, v *testInstance, flow string, tlsCar
 		processed: make(chan error, 1),
 		closeConn: func() { _ = serverEnd.Close(); _ = clientEnd.Close() },
 	}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
-		Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-	}})
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
 	link := &buf.Link{Reader: wrap(reader), Writer: buf.Discard}
 	h.parent = &proxyman.Handler{Transport: pipeDialer{conn: outboundConn}}
 	go func() { f.processed <- h.Process(ctx, link) }()
@@ -273,6 +276,48 @@ func TestVisionPadsHeaderWithoutFirstPayload(t *testing.T) {
 				}
 				if want := block + 21 + int(paddingLength); len(got) != want {
 					t.Fatalf("the peer got %d bytes, want %d: header, then one padding block", len(got), want)
+				}
+			})
+		})
+	}
+}
+
+// A UDP request goes over Vision as XUDP, whose writer frames datagrams only.
+// When none comes within 500 ms, the batch with which the outbound asks Vision
+// for padding must not end the process: the header leaves, and a datagram that
+// comes later still opens the session.
+func TestVisionUDPRequestOutlivesAMissingFirstDatagram(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		wrap func(buf.Reader) buf.Reader
+	}{
+		{name: "plain reader", wrap: plainReader},
+		{name: "timeout reader", wrap: wrappedReader},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			v := newTestpreInstance(t)
+			synctest.Test(t, func(t *testing.T) {
+				target := net.UDPDestination(net.DomainAddress("example.com"), 53)
+				f, id := startFirstPayloadRequestTo(t, v, target, vless.XRV, true, test.wrap)
+				defer f.finish(t)
+
+				time.Sleep(time.Second)
+				synctest.Wait()
+				header := f.peer.bytes()
+				if len(header) < 17 || !bytes.Equal(header[1:17], id.Bytes()) {
+					t.Fatalf("the peer got %x after the 500 ms wait, want a VLESS header", header)
+				}
+
+				payload := []byte("late first datagram")
+				f.reader.send(payload)
+				synctest.Wait()
+				// An XUDP New frame: metadata of the session, its target and
+				// the datagram with its length.
+				frame := append([]byte{0, 0, 1, 1, 2, 0, 53, 2, 11}, "example.com"...)
+				frame = append(frame, 0, byte(len(payload)))
+				frame = append(frame, payload...)
+				if got := f.peer.bytes()[len(header):]; !bytes.Contains(got, frame) {
+					t.Fatalf("the peer got %x after the header, want the XUDP frame %x", got, frame)
 				}
 			})
 		})

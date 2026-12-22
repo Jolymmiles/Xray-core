@@ -556,8 +556,9 @@ guard it.
   packet's address, where it went to the dropped packet's target (upstream's
   XUDP writer does so after an empty or oversized first datagram). Without a
   drop, or for a packet to the dropped one's address, the target stays, so a
-  domain that sniffing or FakeDNS put there still opens the session. The
-  Trojan writer sends up to 8192 bytes, where upstream's fails with
+  domain that sniffing or FakeDNS put there still opens the session. A nil
+  buffer, which the VLESS outbound writes to have Vision pad a header without
+  a payload, counts as no datagram. The Trojan writer sends up to 8192 bytes, where upstream's fails with
   `ErrBufferFull` from 8182 bytes to an IPv4 address, and drops a longer
   datagram; the Shadowsocks 2022 writer drops a datagram too large for a
   packet, where upstream's ends the session. The VLESS, VMess and XUDP writers already dropped what they
@@ -629,9 +630,11 @@ guard it.
   (`proxy/vless/multiplex`),
   `TestPacketReaderKeepsLargePacketsWhole`,
   `TestPacketReaderTakesMemoryAsThePacketArrives`,
-  `TestPacketWriterSendsTheDatagramAfterASkippedFirstOneToItsDestination` and
-  `TestPacketWriterKeepsTheSessionTargetForTheDatagramsOfItsAddress`
-  (`common/xudp`),
+  `TestPacketWriterSendsTheDatagramAfterASkippedFirstOneToItsDestination`,
+  `TestPacketWriterKeepsTheSessionTargetForTheDatagramsOfItsAddress` and
+  `TestPacketWriterTakesANilBufferForNoDatagram` (`common/xudp`),
+  `TestVisionUDPRequestOutlivesAMissingFirstDatagram`
+  (`proxy/vless/outbound`),
   `TestCachedReaderLendsAFirstDatagramLongerThanThePayload` and
   `TestSniffJudgesAFirstDatagramLongerThanThePayload` (`app/dispatcher`),
   `TestUDPWriterDropsDatagramsTooLargeForAPacket`,
