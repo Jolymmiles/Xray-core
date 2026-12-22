@@ -99,6 +99,51 @@ func BenchmarkTimeoutWrapperReaderReady(b *testing.B) {
 	}
 }
 
+// benchmarkCounter is a stats counter for one goroutine.
+type benchmarkCounter int64
+
+func (c *benchmarkCounter) Value() int64 { return int64(*c) }
+func (c *benchmarkCounter) Set(v int64) int64 {
+	old := *c
+	*c = benchmarkCounter(v)
+	return int64(old)
+}
+
+func (c *benchmarkCounter) Add(v int64) int64 {
+	old := *c
+	*c += benchmarkCounter(v)
+	return int64(old)
+}
+
+// BenchmarkTimeoutWrapperReaderReadMultiBuffer measures a read without a
+// deadline, which the dispatcher's links take for every batch, from a reader
+// with a batch ready: the wrapper's own cost, with and without a counter.
+// One op is one batch returned.
+func BenchmarkTimeoutWrapperReaderReadMultiBuffer(b *testing.B) {
+	for _, c := range []struct {
+		name    string
+		counted bool
+	}{
+		{"plain", false},
+		{"counted", true},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			payload := MultiBuffer{FromBytes([]byte("ready"))}
+			reader := &TimeoutWrapperReader{Reader: &immediateReader{payload: payload}}
+			if c.counted {
+				reader.Counter = new(benchmarkCounter)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := reader.ReadMultiBuffer()
+				if err != nil || got.Len() != 5 {
+					b.Fatalf("read %d bytes, want 5: %v", got.Len(), err)
+				}
+			}
+		})
+	}
+}
+
 func TestWriterCreation(t *testing.T) {
 	tcpServer := tcp.Server{}
 	dest, err := tcpServer.Start()

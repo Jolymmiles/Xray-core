@@ -466,3 +466,51 @@ average 6.6). The 0.5 us per accepted connection the microbenchmark
 measures is about 0.02% of a connection here; the process benchmark cannot
 show it. Not measured: contention on the worker context at accept rates
 above what one client process generates.
+
+## UDP packet readers and writers: how to measure (2026-12-21)
+
+The fork keeps a UDP datagram whole up to the 65535 bytes the framings allow
+and drops, rather than cuts, one a writer or socket cannot take (docs/FORK.md,
+UDP datagrams above `buf.Size`). These isolated benchmarks cover the readers
+and writers that change made; each reads from or writes to an in-memory
+stand-in for the peer, so they measure framing and buffering, not a socket or
+a cipher. One op is one datagram. Sizes: 64 and 1200 bytes (a DNS and a QUIC
+datagram), 8192 (`buf.Size`) and 9000 (above it).
+
+| Benchmark | Package | Primitive |
+| --- | --- | --- |
+| `BenchmarkLengthPacketReader` | `proxy/vless/encoding` | VLESS length-prefixed UDP reader |
+| `BenchmarkAuthenticationReaderPacket`, `BenchmarkAuthenticationWriterPacket` | `common/crypto` | VMess packet-mode body reader and writer |
+| `BenchmarkPacketReader`, `BenchmarkPacketWriter` | `proxy/trojan` | Trojan UDP reader and writer |
+| `BenchmarkReadPacket`, `BenchmarkEncodeBatchPacket` | `proxy/vless/multiplex` | Mux.Cool/XUDP packet block reader, UDP session writer |
+| `BenchmarkPacketReader`, `BenchmarkPacketWriter` | `common/xudp` | XUDP client reader and writer |
+| `BenchmarkPacketWriterWrite` | `proxy/freedom` | connected and unconnected UDP writers |
+| `BenchmarkUDPConnClientRead` | `proxy/wireguard` | WireGuard and MASQUE `UDPConnClient` read path |
+
+Two more isolate fixes of the same branch on these paths:
+`BenchmarkTimeoutWrapperReaderReadMultiBuffer` (`common/buf`), the abandon
+lock a read without a deadline now takes (2bf0c9d4, 138ceffe),
+and `BenchmarkPacketWriterWriteMultiBuffer` (`proxy/dokodemo`), the lock
+around the TPROXY reply sockets (3c949672).
+
+Run baseline and candidate on the same idle Linux host, one package at a
+time, and compare medians with `benchstat` (main builds with
+`GOFLAGS=-tags=http2legacy`, this branch without):
+
+```sh
+go test ./proxy/vless/encoding -run '^$' -bench '^BenchmarkLengthPacketReader$' \
+  -benchmem -count=10 -timeout 600s
+```
+
+What a baseline at main `e4b6136b`, before this change, can run:
+
+- The 9000-byte cases of the Trojan and XUDP readers, the 8192-byte case of
+  the Trojan writer and the `9000+1200` case of `UDPConnClient` fail there
+  (refused, or returned cut): they measure the candidate only.
+- There the Mux.Cool reader and writer are `common/mux`'s `PacketReader`
+  and `Writer` (upstream e17392a9 moved them into `proxy/vless/multiplex`):
+  a baseline needs a port of the two benchmarks to that API, and the result
+  mixes the datagram change with upstream's rewrite.
+- There freedom's `NewPacketWriter` takes no context and a `*FinalRule`: a
+  baseline drops the context argument.
+- Every other benchmark above runs there unchanged.
