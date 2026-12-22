@@ -2,6 +2,7 @@ package xdrive
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,7 +32,10 @@ func TestListenerAcceptsWhileAnEarlierSessionIsServed(t *testing.T) {
 	streamSettings := localSettings(t.TempDir())
 	accepted := make(chan stat.Connection, 2)
 	served := make(chan struct{})
+	var sessions sync.WaitGroup
 	listener, err := Serve(context.Background(), net.LocalHostIP, net.Port(0), streamSettings, func(_ context.Context, conn stat.Connection) {
+		sessions.Add(1) // Before the test learns of the session, and so before it waits.
+		defer sessions.Done()
 		accepted <- conn
 		<-served
 		_ = conn.Close()
@@ -40,7 +44,10 @@ func TestListenerAcceptsWhileAnEarlierSessionIsServed(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	t.Cleanup(func() { close(served) })
+	t.Cleanup(func() {
+		close(served)
+		sessions.Wait() // Closing a session writes to the directory.
+	})
 
 	for session := 1; session <= 2; session++ {
 		client, err := Dial(context.Background(), net.Destination{}, streamSettings)
