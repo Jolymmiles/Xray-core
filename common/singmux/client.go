@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -51,6 +52,9 @@ type Client struct {
 	logicalHalfClose string
 	negotiationState byte
 	brutal           BrutalOptions
+	// carrierHandshakeTimeout bounds a new carrier's request, negotiation
+	// and first ping.
+	carrierHandshakeTimeout time.Duration
 
 	mu       sync.Mutex
 	sessions []clientSession
@@ -142,6 +146,8 @@ func NewClient(options Options) (*Client, error) {
 		onlyTCP:          options.OnlyTCP,
 		logicalHalfClose: policy,
 		brutal:           options.Brutal,
+
+		carrierHandshakeTimeout: handshakeTimeout,
 	}, nil
 }
 
@@ -382,28 +388,38 @@ func (c *Client) createSession(ctx context.Context) (clientSession, error) {
 	return legacy, nil
 }
 
-func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (clientSession, error) {
+func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (_ clientSession, attemptErr error) {
 	connection, err := c.dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress(magicDomain), magicPort))
 	if err != nil {
 		return nil, err
 	}
+	deadline := c.carrierHandshakeDeadline(ctx)
 	rawConnection := connection
 	completed := make(chan struct{})
 	watcherDone := make(chan struct{})
+	var timedOut atomic.Bool
+	// A carrier built around a link (cnc.Connection) ignores SetDeadline, so
+	// the watcher also closes it at the handshake deadline.
 	go func() {
 		defer close(watcherDone)
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
 		select {
 		case <-ctx.Done():
+			_ = rawConnection.Close()
+		case <-timer.C:
+			timedOut.Store(true)
 			_ = rawConnection.Close()
 		case <-completed:
 		}
 	}()
-	stopWatcher := func() {
+	defer func() {
 		close(completed)
 		<-watcherDone
-	}
-	defer stopWatcher()
-	deadline := handshakeDeadline(ctx)
+		if attemptErr != nil && timedOut.Load() {
+			attemptErr = carrierHandshakeTimeout(attemptErr)
+		}
+	}()
 	_ = connection.SetDeadline(deadline)
 	var carrierPadding []byte
 	if c.padding {
@@ -455,7 +471,7 @@ func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (cli
 		var h2Session *h2ClientSession
 		h2Session, err = newH2ClientSession(connection)
 		if err == nil {
-			pingContext, cancelPing := context.WithDeadline(ctx, handshakeDeadline(ctx))
+			pingContext, cancelPing := context.WithDeadline(ctx, deadline)
 			err = h2Session.client.Ping(pingContext)
 			cancelPing()
 			if err == nil {
@@ -517,6 +533,18 @@ func (c *Client) exchangeBrutal(ctx context.Context, carrier net.Conn, session c
 	}
 	sendBPS := min(c.brutal.SendBPS, peerReceiveBPS)
 	return configurer.SetBrutal(sendBPS)
+}
+
+func (c *Client) carrierHandshakeDeadline(ctx context.Context) time.Time {
+	timeout := c.carrierHandshakeTimeout
+	if timeout <= 0 {
+		timeout = handshakeTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
+		return contextDeadline
+	}
+	return deadline
 }
 
 func handshakeDeadline(ctx context.Context) time.Time {
