@@ -30,17 +30,24 @@ type Listener struct {
 func (l Listener) Tun(server encoding.GRPCService_TunServer) error {
 	tunCtx, cancel := xctx.ContextWithParents(l.ctx, server.Context())
 	defer cancel()
-	l.handler(tunCtx, encoding.NewHunkConn(server, cancel, l.trustedXForwardedFor))
-	<-tunCtx.Done()
+	l.serve(tunCtx, encoding.NewHunkConn(server, cancel, l.trustedXForwardedFor))
 	return nil
 }
 
 func (l Listener) TunMulti(server encoding.GRPCService_TunMultiServer) error {
 	tunCtx, cancel := xctx.ContextWithParents(l.ctx, server.Context())
 	defer cancel()
-	l.handler(tunCtx, encoding.NewMultiHunkConn(server, cancel, l.trustedXForwardedFor))
-	<-tunCtx.Done()
+	l.serve(tunCtx, encoding.NewMultiHunkConn(server, cancel, l.trustedXForwardedFor))
 	return nil
+}
+
+// serve hands conn to the handler and returns once conn is closed or its
+// stream has ended, not once the handler returns: a Recv that waits for the
+// client ends only with the RPC, and the handler may wait for that Recv
+// (docs/FORK.md).
+func (l Listener) serve(tunCtx context.Context, conn net.Conn) {
+	go l.handler(tunCtx, conn)
+	<-tunCtx.Done()
 }
 
 func (l Listener) Close() error {
