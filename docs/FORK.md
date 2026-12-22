@@ -1688,8 +1688,10 @@ guard it.
   record with the empty chunk (18 bytes, 34 with an authenticated length, and
   the padding), and a header record on a connection without data. Covered by
   `TestResponseEnd`, `TestResponseWriterClosesPastAWriteInFlight`,
-  `TestResponseWriterGivesUpOnAClientThatDoesNotRead` and
-  `TestResponseWriterTakesOnlyData` (`proxy/vmess/inbound`) and, with
+  `TestResponseWriterGivesUpOnAClientThatDoesNotRead`,
+  `TestResponseWriterTakesOnlyData` and
+  `TestResponseWriterSendsTheHeaderAfterDroppedData`
+  (`proxy/vmess/inbound`) and, with
   processes, `TestTCPHalfCloseProcessMatrix/vmess` (`common/singmux`).
 - Data read for a link and left unread returns to the buffer pool when the
   link ends early; upstream leaves it to the garbage collector.

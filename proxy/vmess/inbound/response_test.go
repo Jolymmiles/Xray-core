@@ -114,3 +114,33 @@ func TestResponseWriterTakesOnlyData(t *testing.T) {
 		t.Fatalf("the client read %q, want %q", got, "header hello.")
 	}
 }
+
+// droppingBody drops every batch without an error, as the chunk writer does
+// with a datagram that fits no chunk.
+type droppingBody struct{}
+
+func (droppingBody) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return nil
+}
+
+// A response whose data the chunk writer dropped still has its header to
+// send when it breaks off.
+func TestResponseWriterSendsTheHeaderAfterDroppedData(t *testing.T) {
+	response, client := newTestResponse(t)
+	response.body = droppingBody{}
+	if err := response.WriteMultiBuffer(buf.MergeBytes(nil, []byte("too large"))); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan string, 1)
+	go func() {
+		all, _ := io.ReadAll(client)
+		read <- string(all)
+	}()
+	response.Interrupt()
+	response.release()
+	_ = response.conn.Close()
+	if got := <-read; got != "header " {
+		t.Fatalf("the client read %q, want the header", got)
+	}
+}

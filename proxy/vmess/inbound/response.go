@@ -66,6 +66,7 @@ func (w *responseWriter) writeLocked(mb buf.MultiBuffer) error {
 	err := w.body.WriteMultiBuffer(mb)
 	if err != nil {
 		w.ended = true
+		w.header.Discard()
 	}
 	return err
 }
@@ -102,23 +103,24 @@ func (w *responseWriter) end() error {
 		return nil
 	}
 	defer w.access.Unlock()
-	state := w.state.Load()
-	finished := state == responseFinished
-	if w.ended || w.started && !(finished && w.signal) {
+	if w.ended {
 		return nil
 	}
 	w.ended = true
+	state := w.state.Load()
 	if state == responseCanceled {
 		w.header.Discard()
 		return nil
 	}
 	timeout := time.AfterFunc(responseEndTimeout, func() { _ = w.conn.Close() })
 	defer timeout.Stop()
-	if w.started {
+	if state == responseFinished && w.started && w.signal {
 		return w.body.WriteMultiBuffer(nil)
 	}
+	// The header is still there if no data went out, also when the chunk
+	// writer dropped what there was.
 	err := w.header.Flush()
-	if finished {
+	if state == responseFinished && !w.started {
 		w.endRequest()
 	}
 	return err
