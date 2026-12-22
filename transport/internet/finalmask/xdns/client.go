@@ -52,6 +52,7 @@ type xdnsClient struct {
 	wg        sync.WaitGroup
 	writeMu   sync.Mutex
 	closeOnce sync.Once
+	stopOwner func() bool
 }
 
 func NewClient(ctx context.Context, c *Config, dialer *internet.MaskDialer) (net.PacketConn, error) {
@@ -103,6 +104,10 @@ func NewClient(ctx context.Context, c *Config, dialer *internet.MaskDialer) (net
 		closeCh: make(chan struct{}),
 	}
 	go client.run()
+	if owner := dialer.Owner(); owner != nil {
+		// The owner ending closes the client as Close does.
+		client.stopOwner = context.AfterFunc(owner, func() { client.closeOnce.Do(client.shutdown) })
+	}
 	return client, nil
 }
 
@@ -383,14 +388,19 @@ func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *xdnsClient) Close() error {
-	c.closeOnce.Do(func() {
-		close(c.closeCh)
-		c.deadline.stop()
-		for _, resolver := range c.resolvers {
-			resolver.Close()
-		}
-	})
+	if c.stopOwner != nil {
+		c.stopOwner()
+	}
+	c.closeOnce.Do(c.shutdown)
 	return nil
+}
+
+func (c *xdnsClient) shutdown() {
+	close(c.closeCh)
+	c.deadline.stop()
+	for _, resolver := range c.resolvers {
+		resolver.Close()
+	}
 }
 
 func (c *xdnsClient) LocalAddr() net.Addr { return &net.UDPAddr{IP: []byte{0, 0, 0, 0}} }

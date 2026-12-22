@@ -1030,3 +1030,37 @@ func TestServerMarksEDNSErrorRepliesAsResponses(t *testing.T) {
 		})
 	}
 }
+
+// The client ends with its owner, as its resolvers do: a removed outbound must
+// not leave a reader waiting for them.
+func TestClientClosesWithItsOwner(t *testing.T) {
+	owner, end := context.WithCancel(context.Background())
+	defer end()
+	config := hardeningConfig()
+	config.Resolvers = []*ResolverProto{{Type: "udp", Addr: "192.0.2.53:53"}}
+	client, err := NewClient(context.Background(), config, &internet.MaskDialer{
+		OwnerCtx: owner,
+		DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
+			conn, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
+			return conn, &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	read := make(chan error, 1)
+	go func() {
+		_, _, err := client.ReadFrom(make([]byte, 64))
+		read <- err
+	}()
+	end()
+	select {
+	case err := <-read:
+		if err != io.ErrClosedPipe {
+			t.Fatalf("ReadFrom = %v, want %v", err, io.ErrClosedPipe)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadFrom outlives the client's owner")
+	}
+}

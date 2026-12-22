@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -163,4 +164,33 @@ func TestProxiedListenerPassesAcceptErrors(t *testing.T) {
 			t.Fatalf("Accept() after an error = %v, %v", conn, err)
 		}
 	})
+}
+
+// closeCounter counts the closes of a connection.
+type closeCounter struct {
+	net.Conn
+	closes *atomic.Int32
+}
+
+func (c closeCounter) Close() error {
+	c.closes.Add(1)
+	return c.Conn.Close()
+}
+
+func TestProxiedListenerClosesAWaitingConnectionOnce(t *testing.T) {
+	inner, l := proxiedFilter(t, 1)
+	server, client := net.Pipe()
+	defer client.Close()
+	var closes atomic.Int32
+	inner.queue <- accepted{conn: internet.AcceptProxyProtocol(closeCounter{server, &closes})}
+	// The start of a version 2 header: the listener waits for the rest.
+	if _, err := client.Write([]byte("\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := closes.Load(); got != 1 {
+		t.Fatalf("the connection was closed %d times", got)
+	}
 }

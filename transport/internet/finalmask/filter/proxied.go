@@ -97,7 +97,8 @@ func (l *proxiedListener) run() {
 		}
 		l.wg.Go(func() {
 			defer func() { <-l.slots }()
-			if !l.passes(conn) || !l.hand(accepted{conn: conn}) {
+			valid, owned := l.readHeader(conn)
+			if owned && (!valid || l.filter.rejects(conn.RemoteAddr()) || !l.hand(accepted{conn: conn})) {
 				_ = conn.Close()
 			}
 		})
@@ -114,23 +115,25 @@ func (l *proxiedListener) hand(next accepted) bool {
 	}
 }
 
-// passes waits for the PROXY header of conn. Without a valid one the address
-// of conn is that of the reverse proxy, which says nothing about the source.
-func (l *proxiedListener) passes(conn net.Conn) bool {
+// readHeader waits for the PROXY header of conn and reports whether it is
+// valid. Without a valid one the address of conn is that of the reverse proxy,
+// which says nothing about the source. conn is not owned any more if Close
+// closed it meanwhile.
+func (l *proxiedListener) readHeader(conn net.Conn) (valid, owned bool) {
 	l.mu.Lock()
 	if l.reading == nil {
 		l.mu.Unlock()
-		return false
+		return false, true
 	}
 	l.reading[conn] = struct{}{}
 	l.mu.Unlock()
-	valid := net.HasProxyHeader(conn)
+	valid = net.HasProxyHeader(conn)
 	l.mu.Lock()
+	_, owned = l.reading[conn]
 	delete(l.reading, conn)
 	l.mu.Unlock()
-	if !valid {
+	if owned && !valid {
 		errors.LogDebug(context.Background(), "[filter] closed a connection without a valid PROXY header")
-		return false
 	}
-	return !l.filter.rejects(conn.RemoteAddr())
+	return valid, owned
 }
