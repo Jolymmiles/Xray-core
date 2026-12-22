@@ -28,81 +28,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// counterClaims tracks, per stats manager and counter name, the outbound
-// handlers being built that use the counter. When the last of them is done
-// the entry goes, so it holds no manager past construction; the counter is
-// unregistered then only if those handlers created it and none of them was
-// accepted, also when several with one tag were built at once
-// (docs/FORK.md).
-var counterClaims = struct {
-	sync.Mutex
-	entries map[counterClaim]*counterClaimEntry
-}{entries: make(map[counterClaim]*counterClaimEntry)}
-
-type counterClaim struct {
-	stats *stats.Instance
-	name  string
-}
-
-type counterClaimEntry struct {
-	building int
-	created  bool // the counter did not exist when the first claim began
-	accepted bool
-}
-
-// getStatCounter returns the handler's traffic counters and a function that
-// the handler calls once it is accepted (true) or rejected (false).
-func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter, func(accepted bool)) {
-	var uplinkCounter stats.Counter
-	var downlinkCounter stats.Counter
-	var claims []counterClaim
-	counterClaims.Lock()
-	counter := func(name string) stats.Counter {
-		existed := statsManager.GetCounter(name) != nil
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			claim := counterClaim{statsManager, name}
-			entry := counterClaims.entries[claim]
-			if entry == nil {
-				entry = &counterClaimEntry{created: !existed}
-				counterClaims.entries[claim] = entry
-			}
-			entry.building++
-			claims = append(claims, claim)
-		}
-		return c
-	}
-
-	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundUplink {
-		if c := counter("outbound>>>" + tag + ">>>traffic>>>uplink"); c != nil {
-			uplinkCounter = c
-		}
-	}
-	if len(tag) > 0 && policyManager.ForSystem().Stats.OutboundDownlink {
-		if c := counter("outbound>>>" + tag + ">>>traffic>>>downlink"); c != nil {
-			downlinkCounter = c
-		}
-	}
-	counterClaims.Unlock()
-
-	return uplinkCounter, downlinkCounter, func(accepted bool) {
-		counterClaims.Lock()
-		defer counterClaims.Unlock()
-		for _, claim := range claims {
-			entry := counterClaims.entries[claim]
-			entry.building--
-			entry.accepted = entry.accepted || accepted
-			if entry.building > 0 {
-				continue
-			}
-			delete(counterClaims.entries, claim)
-			if entry.created && !entry.accepted {
-				_ = claim.stats.UnregisterCounter(claim.name)
-			}
-		}
-	}
-}
-
 type handlerKey struct{}
 
 // ContextWithHandler sets the handler a proxy reads during its construction,
@@ -168,8 +93,9 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm 
 	}
 	h.StreamSettings = mss
 
+	systemStats := pm.ForSystem().Stats
 	var settleCounters func(accepted bool)
-	h.UplinkCounter, h.DownlinkCounter, settleCounters = getStatCounter(pm, sm, config.Tag)
+	h.UplinkCounter, h.DownlinkCounter, settleCounters = sm.ClaimTrafficCounters("outbound", config.Tag, systemStats.OutboundUplink, systemStats.OutboundDownlink)
 	accepted := false
 	defer func() { settleCounters(accepted) }()
 

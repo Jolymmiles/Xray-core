@@ -11,6 +11,7 @@ import (
 type Instance struct {
 	access     sync.RWMutex
 	counters   map[string]*counterImpl
+	claims     map[string]*counterClaim // by counter name, see ClaimTrafficCounters
 	onlineMaps map[string]*ExactOnlineMap
 	channels   map[string]*ChannelImpl
 	running    bool
@@ -20,6 +21,7 @@ type Instance struct {
 func NewManager(ctx context.Context, config *Config) (*Instance, error) {
 	m := &Instance{
 		counters:   make(map[string]*counterImpl),
+		claims:     make(map[string]*counterClaim),
 		onlineMaps: make(map[string]*ExactOnlineMap),
 		channels:   make(map[string]*ChannelImpl),
 	}

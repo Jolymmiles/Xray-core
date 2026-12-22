@@ -39,28 +39,6 @@ func receiverH2MuxOptions(config *proxyman.ReceiverConfig) singmux.H2MuxOptions 
 	return singmux.H2MuxOptions{MaxReadFrameSize: config.SmuxSettings.H2MuxMaxReadFrameSize}
 }
 
-func getStatCounter(policyManager *policy.Instance, statsManager *stats.Instance, tag string) (stats.Counter, stats.Counter) {
-	var uplinkCounter stats.Counter
-	var downlinkCounter stats.Counter
-
-	if len(tag) > 0 && policyManager.ForSystem().Stats.InboundUplink {
-		name := "inbound>>>" + tag + ">>>traffic>>>uplink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			uplinkCounter = c
-		}
-	}
-	if len(tag) > 0 && policyManager.ForSystem().Stats.InboundDownlink {
-		name := "inbound>>>" + tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			downlinkCounter = c
-		}
-	}
-
-	return uplinkCounter, downlinkCounter
-}
-
 type handlerKey struct{}
 
 func ContextWithHandler(ctx context.Context, h *AlwaysOnInboundHandler) context.Context {
@@ -131,7 +109,10 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 		mss.SocketSettings.ReceiveOriginalDestAddress = true
 	}
 
-	uplinkCounter, downlinkCounter := getStatCounter(pm, sm, tag)
+	systemStats := pm.ForSystem().Stats
+	uplinkCounter, downlinkCounter, settleCounters := sm.ClaimTrafficCounters("inbound", tag, systemStats.InboundUplink, systemStats.InboundDownlink)
+	accepted := false
+	defer func() { settleCounters(accepted) }()
 	h := &AlwaysOnInboundHandler{
 		receiverConfig:  receiverConfig,
 		StreamSettings:  mss,
@@ -220,6 +201,7 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 
 	h.closeOnce = sync.OnceValue(h.closeResources)
 	context.AfterFunc(h.Ctx, func() { _ = h.Close() })
+	accepted = true
 	return h, nil
 }
 

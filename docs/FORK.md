@@ -522,15 +522,21 @@ guard it.
   upstream takes it and admits sessions until the IDs run out. A negative
   value fails in both. A handler that `NewHandler` rejects this way, or for
   any other reason after it registered its traffic counters, unregisters the
-  counters it registered (`getStatCounter` in
-  `app/proxyman/outbound/handler.go`), as the fork's handler did before the
+  counters it registered (`ClaimTrafficCounters`,
+  `app/stats/traffic_claims.go`), as the fork's handler did before the
   check moved into the outbounds, unless a handler built with the same tag
   meanwhile took them and was accepted, and closes the proxy it built; the
   claims that track this end with construction
-  (`TestCounterClaimsEndWithConstruction`); upstream leaves the
-  counters, and a failed SMUX client left the proxy open
-  (`TestNewHandlerRejectedRegistersNoCounters`,
+  (`TestTrafficCounterClaimsEndWithConstruction`). An inbound that
+  `NewAlwaysOnInboundHandler` rejects leaves no counters either
+  (`TestRejectedInboundLeavesNoCounters`,
+  `app/proxyman/inbound/always_counters_test.go`); one that is built but
+  cannot start, for a port in use, still does, as upstream's. Upstream
+  leaves the counters of every rejected handler, and a failed SMUX client
+  left the proxy open (`TestNewHandlerRejectedRegistersNoCounters`,
   `app/proxyman/outbound/handler_counters_test.go`;
+  `TestNewHandlersRejectedTogetherRegisterNoCounters`,
+  `app/proxyman/outbound/handler_claims_test.go`;
   `TestNewHandlerRejectedKeepsACounterAnotherHandlerTook`,
   `TestNewHandlerClosesTheProxyItRejects` and
   `TestNewHandlerRefusesSMuxNextToTheXDrivePool`,
