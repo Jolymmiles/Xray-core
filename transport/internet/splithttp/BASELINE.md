@@ -223,10 +223,10 @@ with the default limit; "never" is not within 3000:
 | An event stream turns into a download | Chromium, 5 s timer | 96 | 61 |
 
 Every other pair of scenario and reader is within 7 rounds of #97 or faster,
-and the Go rows are the same. Firefox gains because its downloads are held to
-the limit at last: it raises each stream to 12 MiB before any DATA, which
-counted as data read, so one stopped reader took all of the connection's
-12 MiB window from the others.
+and no Go row moves by more than one. Firefox gains because its downloads
+are held to the limit at last: it raises each stream to 12 MiB before any
+DATA, which counted as data read, so one stopped reader took all of the
+connection's 12 MiB window from the others.
 
 Two properties hold after every step of the matrix and of a random walk over
 opens, sends, credits, raises, resets and SETTINGS (`TestFlowGuardRandomWalk`,
