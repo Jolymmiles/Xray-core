@@ -302,19 +302,16 @@ guard it.
   client dialed once per waiting request while a TLS handshake hung, which
   defeated XHTTP `xmux.maxConnections` and made the connection burst a
   censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
-  again, and `go.mod` requires v0.65.0. XHTTP no longer depends on that
-  floor; it holds for the x/net HTTP/2 clients that remain and dial through
-  its pool, which wrap net/http: DoH, geodata downloads, REALITY's spider
-  and ECH config fetches. H2MUX and the HTTP proxy client pass x/net a
-  connection they dialed (`NewClientConn`), so the pool never dials for
-  them. No behavioral test covers a dial burst behind a hung handshake on
-  the pooled clients; `TestXNetCoalescesHTTP2Dials` checks the
-  floor. What changes without the tag:
-  - The first SETTINGS frame of every HTTP/2 client that leaves the frame
-    size at its default advertises `MAX_FRAME_SIZE` 1048576 instead of
-    16384: H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH config
-    fetches and REALITY's HTTP/2 client; the XHTTP client on `common/http2`
-    advertises the same. The HTTP/2 peer sees it,
+  again, and `go.mod` requires v0.65.0. Since 0d9a2f51 no client dials
+  through that pool: XHTTP, DoH, geodata downloads, REALITY's spider, ECH
+  config fetches and the HTTP proxy client run on `common/http2`, and H2MUX
+  passes x/net a connection it dialed (`NewClientConn`). The floor stays for
+  a later pooled x/net client; `TestXNetCoalescesHTTP2Dials` checks it.
+  What changes without the tag:
+  - The first SETTINGS frame of H2MUX's client, when it leaves the frame
+    size at its default, advertises `MAX_FRAME_SIZE` 1048576 instead of
+    16384. The clients on `common/http2` send Chromium's SETTINGS since
+    0d9a2f51, without `MAX_FRAME_SIZE` (next entry). The HTTP/2 peer sees it,
     a TLS terminator such as a CDN for XHTTP, even under a uTLS handshake;
     an observer outside the encryption does not. It is what upstream's
     builds send.
@@ -375,8 +372,9 @@ guard it.
   when an upstream sync rewrites `dialContext`. Covered by
   `Test_DialBlackholedHandshake` (one case per branch).
 - The XHTTP client runs on upstream's `common/http2` (58d5fcd6), a copy of
-  x/net's own HTTP/2 client that holds at most 8 KiB of a streamed request
-  body per stream. In TLS auto mode the first connection selects HTTP/2
+  x/net's own HTTP/2 client that holds at most 16375 bytes of a streamed
+  request body per stream, one DATA frame that fills a TLS record (8 KiB
+  before 0d9a2f51). In TLS auto mode the first connection selects HTTP/2
   or HTTP/1.1 by ALPN. Only negotiated h2 connections get HTTP/2 wrappers
   in this mode. REALITY forces HTTP/2 even without ALPN and applies its
   browser startup shaping when configured. Both HTTP/2 paths use the
@@ -384,10 +382,16 @@ guard it.
   needed for negotiation and closes transport sockets with the client.
   Explicit HTTP/1.1 packet uploads use `pooledUploadConn` directly.
   A receive window set in `h2Flow` overrides the client's `h2Params`
-  (`clientHTTP2Config`), as on the server. By default, the first connection
-  WINDOW_UPDATE adds 1073676289 to 65535 for a total of 1 GiB. Previously
-  net/http added 1 GiB. A configured connection window also specifies the
-  total. The default SETTINGS match the previous defaults. Explicit
+  (`clientHTTP2Config`), as on the server. Since 0d9a2f51 the client imitates
+  Chromium, as upstream's does: its SETTINGS are Chromium's, in Chromium's
+  order (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`
+  6 MiB, `MAX_HEADER_LIST_SIZE` 256 KiB, no `MAX_FRAME_SIZE`), the first
+  connection WINDOW_UPDATE raises 65535 to 15 MiB, and requests carry
+  Chromium's priority and header order. Before, the client sent Go's
+  defaults and a 1 GiB window. Upstream applies it whatever the uTLS
+  fingerprint, so a Firefox or Safari handshake comes with Chromium's
+  HTTP/2, as it came with Go's before. A configured connection window
+  also specifies the total. Explicit
   `h2Params` can now change SETTINGS, including `MAX_FRAME_SIZE`. The
   HTTP/2 peer, such as a terminating CDN, sees these frames inside TLS.
   Covered by `TestHTTP2ClientPrefaceSettings`,

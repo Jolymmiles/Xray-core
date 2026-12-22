@@ -26,11 +26,11 @@ import (
 	"github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/common/version"
 	"github.com/xtls/xray-core/transport/internet/tls"
-	"golang.org/x/net/http2"
 )
 
 type Conn struct {
@@ -362,6 +362,7 @@ func (uConn *UConn) spider(raw net.Conn, localAddr string, lease time.Duration) 
 	var dialed atomic.Bool
 	client := &http.Client{
 		Transport: &http2.Transport{
+			Browser: http2.Chromium,
 			DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
 				if config.Show {
 					fmt.Printf("REALITY localAddr: %v\tDialTLSContext\n", localAddr)
