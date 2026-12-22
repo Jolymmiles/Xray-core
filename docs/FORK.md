@@ -1391,6 +1391,15 @@ guard it.
   `TestListenerCloseEndsServedConnections`
   (`transport/internet/splithttp`) and
   `TestRemovedInboundConnectionsProcess` (`common/singmux`).
+- An instance that is closed or closing refuses a new handler
+  (`AddInboundHandler`, `AddOutboundHandler`, HandlerService `AddInbound`
+  and `AddOutbound`) with an error and registers neither the handler nor
+  its counters. Upstream returns success and keeps a handler that never
+  serves. The inbound and outbound managers refuse a handler too once the
+  context it is added with has ended. Covered by
+  `TestAddHandlerRefusedByAClosedInstance` and
+  `TestManagersRefuseAHandlerAfterTheInstanceClosed`
+  (`core/add_handler_closed_test.go`).
 - A server connection with the `http` TCP header
   (`transport/internet/headers/http`) orders its first `Write` against
   `Close`, which removing a user now calls from another goroutine: the peer

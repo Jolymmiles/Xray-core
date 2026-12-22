@@ -45,6 +45,15 @@ func (m *Manager) AddHandler(ctx context.Context, handler *AlwaysOnInboundHandle
 	}
 	defer m.access.Unlock()
 
+	// The instance that owns the manager cancels ctx before it closes the
+	// manager, so no handler joins a closed one.
+	if err := ctx.Err(); err != nil {
+		if err := handler.Close(); err != nil {
+			errors.LogWarningInner(ctx, err, "failed to close handler ", tag)
+		}
+		return errors.New("failed to add handler ", tag).Base(err)
+	}
+
 	if len(tag) > 0 {
 		m.taggedHandlers[tag] = handler
 	} else {

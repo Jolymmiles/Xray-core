@@ -43,6 +43,9 @@ type Server interface {
 type Instance = xruntime.Instance
 
 func AddInboundHandler(server *Instance, config *InboundHandlerConfig) error {
+	if err := server.Ctx.Err(); err != nil {
+		return errors.New("failed to add an inbound handler to a closed instance").Base(err)
+	}
 	if server.Dispatcher == nil {
 		return errors.New("inbound handler requires a dispatcher")
 	}
@@ -54,6 +57,9 @@ func AddInboundHandler(server *Instance, config *InboundHandlerConfig) error {
 }
 
 func AddOutboundHandler(server *Instance, config *OutboundHandlerConfig) error {
+	if err := server.Ctx.Err(); err != nil {
+		return errors.New("failed to add an outbound handler to a closed instance").Base(err)
+	}
 	handler, err := outbound.NewHandler(server.Ctx, config, server.Policy, server.Stats, NewOutboundProxy)
 	if err != nil {
 		return err

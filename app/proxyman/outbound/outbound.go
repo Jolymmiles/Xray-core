@@ -114,6 +114,11 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 	if tag != "" && m.taggedHandler[tag] != nil {
 		return errors.New("existing tag found: " + tag)
 	}
+	// The instance that owns the manager cancels ctx before it closes the
+	// manager, so no handler joins a closed one.
+	if err := ctx.Err(); err != nil {
+		return errors.New("failed to add handler ", tag).Base(err)
+	}
 	if m.running {
 		if err := handler.Start(); err != nil {
 			return err
