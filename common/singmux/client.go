@@ -470,7 +470,9 @@ func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (ses
 	_ = connection.SetDeadline(deadline)
 	var carrierPadding []byte
 	if c.padding {
-		carrierPadding = make([]byte, 32)
+		// Drawn as the frame padding is: this request is the carrier's first
+		// record inside TLS or REALITY, which a constant length would mark.
+		carrierPadding = make([]byte, randomPaddingLength())
 		if _, err := rand.Read(carrierPadding); err != nil {
 			_ = connection.Close()
 			return nil, err

@@ -42,6 +42,8 @@ padding length from 256 through 767 and fills the bytes from `crypto/rand`: the
 header already announces the length, so a constant filler would contribute a
 recognisable pattern rather than hide one. A peer that emits another valid
 length or constant padding stays interoperable.
+The client draws the padding of its carrier request the same way: that
+request is the carrier's first record inside TLS or REALITY.
 
 After the carrier request, protocol 0 starts the embedded SMUX v1 engine.
 Protocol 2 starts HTTP/2 prior knowledge directly on the authenticated carrier,
