@@ -298,7 +298,7 @@ func (s *Stream) Close() error {
 	}
 	s.session.releaseReceive(queuedBytes)
 
-	err := s.session.submitResult(frameClose, s.id, nil, deadline, s.writeResult)
+	err := s.session.submitClose(s.id, deadline, s.writeResult)
 	s.session.removeStream(s.id)
 	if s.session.IsClosed() {
 		return nil
@@ -413,14 +413,7 @@ func (s *Stream) Abort() error {
 		return nil
 	}
 	s.session.removeStream(s.id)
-	if s.session.IsClosed() {
-		return nil
-	}
-	if s.session.trySubmitControl(frameClose, s.id) || s.session.queueClose(s.id) {
-		return nil
-	}
-	s.session.fail(ErrControlQueueFull)
-	return ErrControlQueueFull
+	return s.session.scheduleClose(s.id)
 }
 
 func (s *Stream) remoteWriteStopped() {

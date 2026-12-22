@@ -359,7 +359,44 @@ func (s *Session) writePendingCloses() error {
 	return s.writeFrame(encoded)
 }
 
+// submitClose writes the close frame of a stream before the deadline. A frame
+// the full write queue did not take by then goes out with scheduleClose: the
+// peer has to learn that the stream ended, or it keeps the stream until the
+// carrier ends.
+func (s *Session) submitClose(streamID uint32, deadline time.Time, result chan error) error {
+	state := func() (time.Time, <-chan struct{}, error) { return deadline, nil, nil }
+	request, err := s.enqueue(frameClose, streamID, nil, state, result)
+	if err == ErrTimeout {
+		return s.scheduleClose(streamID)
+	}
+	if err != nil {
+		return err
+	}
+	return s.awaitWrite(request, state)
+}
+
+// scheduleClose hands a close frame to the writer without waiting: it takes a
+// free queue slot, or else joins the backlog. Only a full backlog fails the
+// session.
+func (s *Session) scheduleClose(streamID uint32) error {
+	if s.IsClosed() || s.trySubmitControl(frameClose, streamID) || s.queueClose(streamID) {
+		return nil
+	}
+	s.fail(ErrControlQueueFull)
+	return ErrControlQueueFull
+}
+
 func (s *Session) submitWithStateResult(command frameCommand, streamID uint32, payload []byte, state func() (time.Time, <-chan struct{}, error), result chan error) error {
+	request, err := s.enqueue(command, streamID, payload, state, result)
+	if err != nil {
+		return err
+	}
+	return s.awaitWrite(request, state)
+}
+
+// enqueue puts one frame into the write queue. After an error the frame is
+// not queued.
+func (s *Session) enqueue(command frameCommand, streamID uint32, payload []byte, state func() (time.Time, <-chan struct{}, error), result chan error) (outboundFrame, error) {
 	// A timed-out or failed submit may return while the writer is still finishing
 	// the queued frame. Give the writer private storage so callers may immediately
 	// reuse their buffer without racing the carrier write.
@@ -371,11 +408,11 @@ func (s *Session) submitWithStateResult(command frameCommand, streamID uint32, p
 		deadline, changed, err := state()
 		if err != nil {
 			releaseFrameBuffer(encoded)
-			return err
+			return outboundFrame{}, err
 		}
 		if deadlineExpired(deadline) {
 			releaseFrameBuffer(encoded)
-			return ErrTimeout
+			return outboundFrame{}, ErrTimeout
 		}
 		deadlineChannel, stopTimer := deadlineSignal(deadline)
 		s.submitMu.Lock()
@@ -383,18 +420,18 @@ func (s *Session) submitWithStateResult(command frameCommand, streamID uint32, p
 			s.submitMu.Unlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
-			return s.terminalError()
+			return outboundFrame{}, s.terminalError()
 		}
 		select {
 		case s.writeQueue <- request:
 			s.submitMu.Unlock()
 			stopTimer()
-			goto queued
+			return request, nil
 		case <-deadlineChannel:
 			s.submitMu.Unlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
-			return ErrTimeout
+			return outboundFrame{}, ErrTimeout
 		case <-changed:
 			s.submitMu.Unlock()
 			stopTimer()
@@ -402,11 +439,13 @@ func (s *Session) submitWithStateResult(command frameCommand, streamID uint32, p
 			s.submitMu.Unlock()
 			stopTimer()
 			releaseFrameBuffer(encoded)
-			return s.terminalError()
+			return outboundFrame{}, s.terminalError()
 		}
 	}
+}
 
-queued:
+// awaitWrite waits for the carrier write of a queued frame.
+func (s *Session) awaitWrite(request outboundFrame, state func() (time.Time, <-chan struct{}, error)) error {
 	for {
 		// Once a frame is queued, its carrier write decides whether those bytes
 		// were accepted. Prefer a concurrently completed write over the terminal

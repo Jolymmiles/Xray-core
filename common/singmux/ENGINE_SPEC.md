@@ -58,6 +58,12 @@ sends, in one carrier write, after the frame it is writing. Only a full backlog,
 which a peer reaches by opening streams while it stops reading the carrier,
 fails the session.
 
+`Close` queues its close frame behind the accepted data and waits for the
+carrier write, at most until the stream's write deadline or 30 seconds. A close
+frame that is not queued by then, or whose deadline passed before `Close`, goes
+out as an aborted stream's does. The peer therefore learns of every close on a
+carrier that works.
+
 The Xray server bounds the streams that wait for their stream request, not
 the active ones. Each carrier holds at most 512 such pending handshakes, as
 many as the whole inbound held before, since a client that opens many streams
