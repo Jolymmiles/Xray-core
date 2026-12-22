@@ -75,7 +75,12 @@ func mxRun(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (too
 // comes, and the client answers its PING then, see answerGuard.
 func (h *flowHarness) passRound(t *testing.T) {
 	t.Helper()
-	for end := time.Now().Add(mxRound); time.Now().Before(end); {
+	h.pass(t, mxRound)
+}
+
+func (h *flowHarness) pass(t *testing.T, d time.Duration) {
+	t.Helper()
+	for end := time.Now().Add(d); time.Now().Before(end); {
 		next := end
 		h.locked(func(c *flowConn) {
 			if c.guardArmed && c.guardAt.Before(next) {
@@ -87,6 +92,27 @@ func (h *flowHarness) passRound(t *testing.T) {
 		synctest.Wait()
 		h.answerGuard(t, before)
 	}
+	h.nobodyForgotten(t)
+}
+
+// nobodyForgotten checks that somebody will look again at every download that
+// is out of window while the client's window is not used up: it stopped, and
+// its own credit brings it back, or it waits and the guard comes.
+func (h *flowHarness) nobodyForgotten(t *testing.T) {
+	t.Helper()
+	h.locked(func(c *flowConn) {
+		for id, s := range c.streams {
+			if s.serverDone || c.downUnsent(s) > 0 || c.downOwed(s) <= 0 {
+				continue
+			}
+			if s.down.waiting.IsZero() && !s.down.stopped {
+				t.Fatalf("stream %d is out of window and does not wait", id)
+			}
+			if !s.down.waiting.IsZero() && !c.guardArmed && !c.guardProbe {
+				t.Fatalf("stream %d waits for a guard that does not come", id)
+			}
+		}
+	})
 }
 
 func mxRounds(t *testing.T, kind mxKind, dls []mxDl, rounds int, budget int64) (int, error) {

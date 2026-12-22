@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"testing"
@@ -267,4 +268,128 @@ func TestFlowIdleRoundsDoNotUseUpTheTrickles(t *testing.T) {
 	if after == before {
 		t.Fatal("a download that was an idle stream for 300 rounds gets nothing once it is stuck")
 	}
+}
+
+// Downloads opened, sent, credited in steps and in bulk, raised, ended and
+// reset at random, under SETTINGS that move the window, with the guard's own
+// timer: whatever happens, no download is left that nobody looks at again,
+// and a PING goes if and only if its ACK carries credit.
+func TestFlowGuardRandomWalk(t *testing.T) {
+	seeds := uint64(300)
+	if testing.Short() {
+		seeds = 60
+	}
+	var steps, given int
+	for seed := range seeds {
+		for _, sendWindow := range []int64{flowServerSendWindow, 1 << 20, 0} {
+			inBubble(t, func(t *testing.T) {
+				defer func() {
+					if t.Failed() {
+						t.Logf("seed %d, send window %d", seed, sendWindow)
+					}
+				}()
+				n, g := guardRandomWalk(t, rand.New(rand.NewPCG(seed, uint64(sendWindow))), sendWindow)
+				steps, given = steps+n, given+g
+			})
+			if t.Failed() {
+				return
+			}
+		}
+	}
+	t.Logf("%d steps, %d of them with credit from the guard", steps, given)
+	if given == 0 {
+		t.Fatal("the guard never had anything to do")
+	}
+}
+
+func guardRandomWalk(t *testing.T, r *rand.Rand, sendWindow int64) (steps, given int) {
+	windows := []uint32{32 << 10, 128 << 10, 1 << 20, 4 << 20, 6 << 20, 16 << 20}
+	h := newFlowHarnessWindow(t, sendWindow)
+	t.Cleanup(func() { h.c.Close() })
+	h.track()
+	h.fromClient(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: windows[r.IntN(len(windows))]})
+		if n := r.IntN(6); n > 0 {
+			fr.WriteWindowUpdate(0, uint32(n)*(6<<20))
+		}
+	})
+	receiveAndAck(t, h, h.fromServer(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
+	}), 0)
+	next := uint32(1)
+	var open []uint32
+	forget := func(i int) { open = slices.Delete(open, i, i+1) }
+	for steps = range 150 {
+		if len(open) == 0 || len(open) < 24 && r.IntN(6) == 0 {
+			// Its request goes on, as a stream-up POST: the stream outlives
+			// the response.
+			h.fromClient(func(fr *http2.Framer) {
+				fr.WriteHeaders(http2.HeadersFrameParam{StreamID: next, BlockFragment: []byte{0x82}, EndHeaders: true, EndStream: r.IntN(2) == 0})
+			})
+			open = append(open, next)
+			next += 2
+		}
+		i := r.IntN(len(open))
+		id := open[i]
+		var unread, conn int64
+		h.locked(func(c *flowConn) {
+			if s := c.streams[id]; s != nil {
+				unread = s.downSent - s.down.returned
+			}
+			conn = h2InitWindow + c.downConnWindow
+		})
+		switch r.IntN(14) {
+		case 0, 1, 2, 3:
+			// The server sends, most often all it may.
+			n := min(h.toServer.streams[id], conn)
+			if r.IntN(4) == 0 {
+				n = min(n, r.Int64N(64<<10))
+			}
+			sendOn(t, h, id, n)
+		case 4, 5:
+			for range 1 + r.IntN(6) {
+				if n := min(unread, 4<<10); n > 0 {
+					creditOn(h, id, n)
+					creditOn(h, 0, n)
+					unread -= n
+				}
+			}
+		case 6:
+			if unread > 0 {
+				n := 1 + r.Int64N(unread)
+				creditOn(h, id, n)
+				creditOn(h, 0, n)
+			}
+		case 7:
+			creditOn(h, id, unread+1+r.Int64N(2<<20))
+		case 8:
+			if r.IntN(3) == 0 {
+				h.fromClient(func(fr *http2.Framer) {
+					fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: windows[r.IntN(len(windows))]})
+				})
+				if h.c.isBroken() {
+					return // lowered under what the server was forwarded
+				}
+			}
+		case 9:
+			if r.IntN(3) == 0 {
+				h.fromServer(func(fr *http2.Framer) { fr.WriteData(id, true, nil) })
+				creditOn(h, id, max(unread, 1))
+				forget(i)
+			}
+		case 10:
+			if r.IntN(3) == 0 {
+				h.fromClient(func(fr *http2.Framer) { fr.WriteRSTStream(id, http2.ErrCodeCancel) })
+				forget(i)
+			}
+		default:
+			before := h.forwarded()
+			h.pass(t, time.Duration(r.Int64N(int64(8*time.Second))))
+			if h.forwarded() > before {
+				given++
+			}
+		}
+		h.nobodyForgotten(t)
+	}
+	return steps, given
 }

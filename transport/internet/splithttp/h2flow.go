@@ -2314,10 +2314,12 @@ func (c *flowConn) raiseStuck(now time.Time, out []byte) []byte {
 			raisedNew = raisedNew || raise && short
 			room, back = room-rel, back-rel
 			s.down.waiting, s.down.stuckSince = time.Time{}, time.Time{}
+			s.down.stopped = false
 			s.down.cap = cap
 			c.forwardDown(s, rel)
 			out = appendWindowUpdate(out, id, rel)
-		case raise && own <= 0:
+			c.armGuard(s) // for a window it left closed, see appendDownRelease
+		case s.down.parked && own <= 0:
 			// Raised as far as it goes and nothing came back, or its reader
 			// credits as it reads and stopped.
 			s.down.stopped = true
@@ -2416,6 +2418,19 @@ func (c *flowConn) downRelease(s *flowStream) int64 {
 		return rel
 	}
 	return c.withinBudget(s, rel)
+}
+
+// appendDownRelease hands the server what s may be given now. Credit the
+// budget holds back leaves a download out of window, and so does credit after
+// the client lowered its initial window under what the server had sent: the
+// guard comes back for it.
+func (c *flowConn) appendDownRelease(out []byte, id uint32, s *flowStream) []byte {
+	if rel := c.downRelease(s); rel > 0 {
+		c.forwardDown(s, rel)
+		out = appendWindowUpdate(out, id, rel)
+	}
+	c.armGuard(s)
+	return out
 }
 
 // withinBudget is what the budget and the limit leave of rel for s.
@@ -2636,10 +2651,9 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 					if s.serverDone {
 						continue
 					}
-					if rel := c.downRelease(s); rel > 0 {
-						c.forwardDown(s, rel)
-						out = appendWindowUpdate(out, id, rel)
-					}
+					// One that had sent all of a narrower window had nothing
+					// to wait for, see armGuard: now it may have.
+					out = c.appendDownRelease(out, id, s)
 				}
 			}
 			return out
@@ -2663,12 +2677,7 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 		now := c.fedNow()
 		if inc = c.splitCredit(s, inc); inc == 0 {
 			// All of it raised the window: no word of its reader.
-			rel := c.downRelease(s)
-			if rel <= 0 {
-				return out
-			}
-			c.forwardDown(s, rel)
-			return appendWindowUpdate(out, f.stream, rel)
+			return c.appendDownRelease(out, f.stream, s)
 		}
 		// Its reader goes on: back into the budget.
 		c.unpark(s)
@@ -2700,15 +2709,7 @@ func (r *flowReader) control(f h2Frame, header, payload, out []byte) []byte {
 			c.governDown(now, s)
 		}
 		c.downLearned.note(now, c.down.init, s.down.cap)
-		rel := c.downRelease(s)
-		if rel <= 0 {
-			// Credit the budget holds back leaves a download out of window:
-			// the guard comes back for it.
-			c.armGuard(s)
-			return out
-		}
-		c.forwardDown(s, rel)
-		return appendWindowUpdate(out, f.stream, rel)
+		return c.appendDownRelease(out, f.stream, s)
 	}
 	out = append(out, header...)
 	return append(out, payload...)

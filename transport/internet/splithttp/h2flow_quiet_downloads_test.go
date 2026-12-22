@@ -551,6 +551,56 @@ func TestFlowGuardRoundStaysWithinTheLimit(t *testing.T) {
 	}
 }
 
+// A download that sent all of the client's window waits for its reader alone,
+// and no guard comes back for it. SETTINGS that widen the window change that:
+// a reader that credits at half of the new one has read all it was sent and
+// returns nothing.
+func TestFlowWidenedWindowBringsTheGuardBack(t *testing.T) {
+	h := openStreams(t, flowServerSendWindow, 128<<10, 2)
+	h.manualGuard()
+	creditOn(h, 0, 15<<20)
+	sendOn(t, h, 1, 16<<10)
+	creditOn(h, 1, 16<<10) // small steps on another stream: the limit stays
+	for {
+		n := h.toServer.streams[3]
+		if n <= 0 {
+			break
+		}
+		sendOn(t, h, 3, n)
+		fireAndAck(t, h)
+	}
+	h.locked(func(c *flowConn) {
+		if s := c.streams[3]; s.downSent != 128<<10 {
+			t.Fatalf("fixture: %d sent", s.downSent)
+		}
+	})
+	for round := 1; round <= 3; round++ { // of other downloads
+		guardRoundAt(t, h, round)
+	}
+	if !slices.Contains(parkedIDs(h), 3) {
+		t.Fatal("fixture: not parked")
+	}
+	h.locked(func(c *flowConn) { c.guardArmed = false }) // and it went
+	h.fromClient(func(fr *http2.Framer) {
+		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
+	})
+	for round := range 4 {
+		sendOn(t, h, 3, h.toServer.streams[3])
+		h.locked(func(c *flowConn) {
+			if s := c.streams[3]; !c.guardArmed && c.downUnsent(s) <= 0 && s.downSent < 3<<20 {
+				t.Fatalf("round %d: %d sent on a window of 6 MiB, and no guard to come", round, s.downSent)
+			}
+		})
+		fireAndAck(t, h)
+	}
+	h.locked(func(c *flowConn) {
+		if s := c.streams[3]; s.downSent < 3<<20 {
+			t.Fatalf("%d sent on a window of 6 MiB: parked %v, stopped %v, waiting %v, guard armed %v",
+				s.downSent, s.down.parked, s.down.stopped, !s.down.waiting.IsZero(), c.guardArmed)
+		}
+	})
+}
+
 // The guard lifts the limit of a client that has returned nothing in small
 // steps. Downloads it had parked by then are no longer: one that stopped
 // waits again, or nothing would look at it any more.
