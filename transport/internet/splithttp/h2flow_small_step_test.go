@@ -264,8 +264,9 @@ func TestFlowSmallStepReaderPaceByWhatStoppedOnesHold(t *testing.T) {
 // a browser does: the client is not one that credits as it reads after
 // all, and a stop without raises would hold its reader for good.
 func TestFlowBulkCreditBringsBackDownloadsStoppedInSmallSteps(t *testing.T) {
-	h := openStreams(t, flowServerSendWindow, 4<<20, 1)
+	h := openStreams(t, flowServerSendWindow, 6<<20, 1)
 	h.manualGuard()
+	creditOn(h, 0, 15<<20-h2InitWindow)
 	sendAll(t, h)
 	readInSteps(h, 1, flowStepRun)
 	sendAll(t, h)
@@ -292,6 +293,15 @@ func TestFlowBulkCreditBringsBackDownloadsStoppedInSmallSteps(t *testing.T) {
 		}
 		if s.down.waiting.IsZero() {
 			t.Fatal("not back to the guard")
+		}
+	})
+	// And the guard raises it to where a reader credits that does so at half
+	// its window, not to what it held at the small credits.
+	guardRoundAt(t, h, 4)
+	sendAll(t, h)
+	h.locked(func(c *flowConn) {
+		if s := c.streams[1]; s.downSent-s.down.returned < 3<<20 {
+			t.Fatalf("%d unread after a round, short of 3 MiB", s.downSent-s.down.returned)
 		}
 	})
 }

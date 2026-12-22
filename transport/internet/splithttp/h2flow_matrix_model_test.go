@@ -97,7 +97,8 @@ func (h *flowHarness) pass(t *testing.T, d time.Duration) {
 
 // nobodyForgotten checks that somebody will look again at every download that
 // is out of window while the client's window is not used up: it stopped, and
-// its own credit brings it back, or it waits and the guard comes.
+// its own credit brings it back once its trickles went, or it waits and the
+// guard comes.
 func (h *flowHarness) nobodyForgotten(t *testing.T) {
 	t.Helper()
 	h.locked(func(c *flowConn) {
@@ -108,8 +109,8 @@ func (h *flowHarness) nobodyForgotten(t *testing.T) {
 			if s.down.waiting.IsZero() && !s.down.stopped {
 				t.Fatalf("stream %d is out of window and does not wait", id)
 			}
-			if !s.down.waiting.IsZero() && !c.guardArmed && !c.guardProbe {
-				t.Fatalf("stream %d waits for a guard that does not come", id)
+			if (!s.down.stopped || s.down.tricklesLeft()) && !c.guardArmed && !c.guardProbe {
+				t.Fatalf("stream %d needs a guard that does not come, stopped %v", id, s.down.stopped)
 			}
 		}
 	})

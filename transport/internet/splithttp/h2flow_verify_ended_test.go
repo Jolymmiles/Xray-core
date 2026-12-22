@@ -100,6 +100,7 @@ func TestFlowGuardProbesOnlyWaitingStreams(t *testing.T) {
 	h := newFlowHarness(t)
 	h.openStream(4 << 20)
 	h.conn.take()
+	h.pingsAnswered()
 	h.c.mu.Lock()
 	h.c.incremental = false
 	h.c.mu.Unlock()

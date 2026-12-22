@@ -133,12 +133,12 @@ func TestFlowPingPayloadIsUnpredictable(t *testing.T) {
 	}
 }
 
-// TestFlowRecognisesEveryOutstandingPing keeps a periodic PING and a guard
-// probe in flight together: the ACK of each is the governor's own.
+// TestFlowRecognisesEveryOutstandingPing keeps a guard probe and a periodic
+// PING in flight together: the ACK of each is the governor's own.
 func TestFlowRecognisesEveryOutstandingPing(t *testing.T) {
 	h := newFlowHarness(t)
 	h.openStream(4 << 20)
-	periodic := governorPing(t, h)
+	h.pingsAnswered()
 	// The guard probes only for a stream that waited out its delay.
 	h.waitedOut(1)
 	h.c.fireGuard()
@@ -147,11 +147,32 @@ func TestFlowRecognisesEveryOutstandingPing(t *testing.T) {
 	if len(probes) != 1 {
 		t.Fatalf("guard sent %d PINGs, want 1", len(probes))
 	}
-	for _, p := range [][8]byte{periodic, probes[0]} {
+	for _, p := range [][8]byte{probes[0], governorPing(t, h)} {
 		ack := frames(func(fr *http2.Framer) { fr.WritePing(true, p) })
 		if got := h.fromClientRaw(ack); bytes.Contains(got, ack) {
 			t.Fatalf("the governor did not recognise the ACK of its PING %x", p)
 		}
+	}
+}
+
+// TestFlowGuardUsesThePingOnItsWay has the guard fire with a periodic PING in
+// flight. The ACK of that one serves the guard's round; it sent a second,
+// whose ACK had nothing to carry.
+func TestFlowGuardUsesThePingOnItsWay(t *testing.T) {
+	h := newFlowHarness(t)
+	h.openStream(4 << 20)
+	h.pingsAnswered()
+	periodic := governorPing(t, h)
+	h.waitedOut(1)
+	h.c.fireGuard()
+	h.sync()
+	if got := len(pings(t, h.conn.take())); got != 0 {
+		t.Fatalf("the guard sent %d PINGs with one in flight", got)
+	}
+	before := h.forwarded()
+	h.fromClient(func(fr *http2.Framer) { fr.WritePing(true, periodic) })
+	if h.forwarded() == before {
+		t.Fatal("the ACK of the PING in flight gave the stuck download nothing")
 	}
 }
 
@@ -242,6 +263,7 @@ func TestFlowGuardProbeQueuedOnce(t *testing.T) {
 	h := newFlowHarness(t)
 	h.openStream(4 << 20)
 	h.conn.take()
+	h.pingsAnswered()
 	h.waitedOut(1)
 	h.c.wmu.Lock()
 	h.c.fireGuard()

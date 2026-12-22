@@ -2,7 +2,10 @@ package splithttp
 
 import (
 	"fmt"
+	"net"
+	"net/http"
 	"testing"
+	"time"
 
 	"golang.org/x/net/http2"
 )
@@ -321,6 +324,107 @@ func TestFlowRaisedStreamWindowIsTheReadersWindow(t *testing.T) {
 	if sent > firefoxWindow {
 		t.Fatalf("the server sent %d on a window of %d", sent, firefoxWindow)
 	}
+}
+
+// TestFlowRaiseAfterTheFirstDataIsNoCredit: the server answers before a
+// Firefox client's raise arrives. The raise returns none of that data. Its
+// 16 KiB taken for data read made the client one that credits in small steps,
+// and the download one whose reader returned credit holding 128 KiB: it
+// stopped short of the 4 MiB Firefox reads before it returns any.
+func TestFlowRaiseAfterTheFirstDataIsNoCredit(t *testing.T) {
+	h := firefoxClient(t)
+	ids := []uint32{1, 3}
+	for _, id := range ids {
+		openResponse(t, h, id)
+		sendOn(t, h, id, 16<<10)
+		creditOn(h, id, firefoxWindow-128<<10)
+	}
+	h.locked(func(c *flowConn) {
+		if s := c.streams[1]; c.incremental || s.down.creditLevel != 0 || s.down.returned != 0 {
+			t.Fatalf("small steps %v, credit level %d, returned %d", c.incremental, s.down.creditLevel, s.down.returned)
+		}
+	})
+	for round := 1; round <= 20; round++ {
+		sendAll(t, h)
+		guardRoundAt(t, h, round)
+	}
+	h.locked(func(c *flowConn) {
+		for _, id := range ids {
+			if sent := c.streams[id].downSent; sent < 4<<20 {
+				t.Errorf("stream %d stands at %d, short of 4 MiB", id, sent)
+			}
+		}
+	})
+}
+
+// TestFlowStreamWindowPastTheMostIsAStreamError: credit that takes a stream's
+// window past 2^31-1 gets what a stock server answers, FLOW_CONTROL_ERROR on
+// that stream alone. The governor passed on what it had room for, so the
+// stack never saw it, and two such frames had it count a window of 4 GiB.
+func TestFlowStreamWindowPastTheMostIsAStreamError(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	answer := func(addr string) string {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		conn.Write(append([]byte(h2Preface), frames(func(fr *http2.Framer) {
+			fr.WriteSettings()
+			for id := uint32(1); id <= 3; id += 2 {
+				fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: rawPostHeaders, EndHeaders: true})
+			}
+			fr.WriteWindowUpdate(3, h2MaxWindow-h2InitWindow) // the most there is
+			fr.WriteWindowUpdate(1, h2MaxWindow-h2InitWindow+1)
+			fr.WriteRSTStream(3, http2.ErrCodeCancel)
+			fr.WritePing(false, [8]byte{'e', 'n', 'd'})
+		})...))
+		fr := http2.NewFramer(nil, conn)
+		var got []string
+		reset, ended := false, false
+		for !reset || !ended {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				return fmt.Sprint(got, err)
+			}
+			switch f := f.(type) {
+			case *http2.RSTStreamFrame:
+				got = append(got, fmt.Sprintf("RST_STREAM %d %v", f.StreamID, f.ErrCode))
+				reset = true
+			case *http2.GoAwayFrame:
+				return fmt.Sprint(got, "GOAWAY ", f.ErrCode)
+			case *http2.PingFrame:
+				ended = ended || f.IsAck()
+			}
+		}
+		return fmt.Sprint(got)
+	}
+	_, stock := startFlowServer(t, flowLimit{}, flowLimit{}, false, handler)
+	_, governed := startFlowServer(t, testUp, testDown, false, handler)
+	want, got := answer(stock), answer(governed)
+	if got != want || want != "[RST_STREAM 1 FLOW_CONTROL_ERROR]" {
+		t.Fatalf("governed server: %s; stock: %s", got, want)
+	}
+
+	h := openStreams(t, flowServerSendWindow, 4<<20, 1)
+	h.manualGuard()
+	creditOn(h, 1, h2MaxWindow-4<<20)
+	h.locked(func(c *flowConn) {
+		if c.streams[1] == nil || c.clientWindow() != h2MaxWindow {
+			t.Fatalf("the widest window there is: %d", c.clientWindow())
+		}
+	})
+	creditOn(h, 1, 1)
+	h.locked(func(c *flowConn) {
+		if c.streams[1] != nil || c.clientWindow() != h2MaxWindow {
+			t.Fatalf("one past it: stream kept %v, window %d", c.streams[1] != nil, c.clientWindow())
+		}
+	})
 }
 
 // TestFlowLoweredWindowCountsTheRaise: a SETTINGS that lowers the initial

@@ -166,6 +166,9 @@ func downCountersAgree(c *flowConn) error {
 		if s.down.returned > s.downSent {
 			return fmt.Errorf("a stream returned %d of the %d it was sent", s.down.returned, s.downSent)
 		}
+		if s.down.stopped && !s.down.waiting.IsZero() {
+			return errors.New("a stream that stopped waits")
+		}
 		if !s.serverDone {
 			open++
 			forwarded += s.downForwarded

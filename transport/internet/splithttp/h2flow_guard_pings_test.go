@@ -142,13 +142,48 @@ func TestFlowStoppedReaderDrawsAPingPerTrickle(t *testing.T) {
 		defer body.Close()
 		time.Sleep(20 * time.Minute)
 		early := pings.count.Load()
+		t.Logf("%d guard PINGs in 20 minutes", early)
 		// Rounds 2, 4 ... 128 of its silence, and one for Chromium's timer.
-		if early > 8 {
-			t.Errorf("%d guard PINGs to a stopped reader in 20 minutes, want at most 8", early)
+		if early < 1 || early > 8 {
+			t.Errorf("%d guard PINGs to a stopped reader in 20 minutes, want 1 to 8", early)
 		}
 		time.Sleep(20 * time.Minute)
 		if later := pings.count.Load() - early; later != 0 {
 			t.Errorf("%d guard PINGs in the 20 minutes after", later)
+		}
+	})
+}
+
+// The guard's first PING may be the first to learn the round trip, and with
+// it that the guard's delay was short: its ACK gives the download it was sent
+// for what it needs all the same.
+func TestFlowGuardPingThatLearnsTheRoundTripGives(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		s, pings, stop := guardPingsStand(t, 300*time.Millisecond)
+		defer stop()
+		s.server.mu.Lock()
+		s.server.lastPing = time.Now().AddDate(1, 0, 0) // no PING before it
+		s.server.mu.Unlock()
+		resp, err := s.client.Get("http://x/down")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		forwarded := func() (n int64) {
+			s.server.mu.Lock()
+			defer s.server.mu.Unlock()
+			for _, st := range s.server.streams {
+				n += st.downForwarded
+			}
+			return
+		}
+		before := forwarded()
+		for pings.count.Load() == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(310 * time.Millisecond)
+		if after := forwarded(); after <= before {
+			t.Fatalf("the ACK of the guard's PING gave %d", after-before)
 		}
 	})
 }

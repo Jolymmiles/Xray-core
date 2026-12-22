@@ -26,6 +26,7 @@ func openStreams(t *testing.T, sendWindow int64, clientWindow uint32, n int) *fl
 	h.fromServer(func(fr *http2.Framer) {
 		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
 	})
+	h.pingsAnswered()
 	for i := 0; i < n; i++ {
 		h.fromClient(func(fr *http2.Framer) {
 			fr.WriteHeaders(http2.HeadersFrameParam{StreamID: uint32(2*i + 1), BlockFragment: []byte{0x82}, EndHeaders: true})

@@ -40,7 +40,10 @@ func (h *flowHarness) manualGuard() {
 func unstickAt(t *testing.T, h *flowHarness, now time.Time) {
 	t.Helper()
 	var out []byte
-	h.locked(func(c *flowConn) { out = c.unstick(now, nil) })
+	h.locked(func(c *flowConn) {
+		c.guardArmed = false // it went off
+		out = c.unstick(now, nil)
+	})
 	h.toServer.receive(t, out)
 }
 
@@ -350,6 +353,12 @@ func (h *flowHarness) fireGuardOnce(t *testing.T) {
 	h.answerGuard(t, before)
 }
 
+// pingsAnswered has the client have answered every PING so far, leaving the
+// round trip unknown: over the harness it would be none.
+func (h *flowHarness) pingsAnswered() {
+	h.locked(func(c *flowConn) { c.pings, c.pingSentAt = nil, time.Time{} })
+}
+
 // answerGuard has the client answer what the guard sent since before was
 // forwarded.
 func (h *flowHarness) answerGuard(t *testing.T, before int64) {
@@ -539,6 +548,7 @@ func TestFlowGuardRoundStaysWithinTheLimit(t *testing.T) {
 	})
 	var out []byte
 	h.locked(func(c *flowConn) {
+		c.guardDue = time.Now()
 		out = c.raiseStuck(time.Now(), nil)
 		holds = c.totalHolds()
 	})
@@ -552,10 +562,21 @@ func TestFlowGuardRoundStaysWithinTheLimit(t *testing.T) {
 }
 
 // A download that sent all of the client's window waits for its reader alone,
-// and no guard comes back for it. SETTINGS that widen the window change that:
-// a reader that credits at half of the new one has read all it was sent and
-// returns nothing.
+// and no guard comes back for it. A wider window, by SETTINGS or for the stream
+// alone, changes that: a reader that credits at half of the new one has read
+// all it was sent and returns nothing.
 func TestFlowWidenedWindowBringsTheGuardBack(t *testing.T) {
+	for name, widen := range map[string]func(fr *http2.Framer){
+		"SETTINGS": func(fr *http2.Framer) {
+			fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
+		},
+		"WINDOW_UPDATE": func(fr *http2.Framer) { fr.WriteWindowUpdate(3, 6<<20-128<<10) },
+	} {
+		t.Run(name, func(t *testing.T) { widenedWindowGoesOn(t, widen) })
+	}
+}
+
+func widenedWindowGoesOn(t *testing.T, widen func(fr *http2.Framer)) {
 	h := openStreams(t, flowServerSendWindow, 128<<10, 2)
 	h.manualGuard()
 	creditOn(h, 0, 15<<20)
@@ -581,9 +602,7 @@ func TestFlowWidenedWindowBringsTheGuardBack(t *testing.T) {
 		t.Fatal("fixture: not parked")
 	}
 	h.locked(func(c *flowConn) { c.guardArmed = false }) // and it went
-	h.fromClient(func(fr *http2.Framer) {
-		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
-	})
+	h.fromClient(widen)
 	for round := range 4 {
 		sendOn(t, h, 3, h.toServer.streams[3])
 		h.locked(func(c *flowConn) {
