@@ -118,32 +118,21 @@ func (o *Outbound) Process(ctx context.Context, link *buf.Link) error {
 			var initialPayload []byte
 			var firstBuf *buf.Buffer
 			var remainingMB buf.MultiBuffer
-			// A request may end with its first payload (ended), or its first
-			// read may fail after it returned data (readErr): the data is
-			// sent, and the request ends without another read (docs/FORK.md).
-			ended := false
+			// A first read may return the request's last payload with EOF,
+			// which is sent. One that fails otherwise (readErr) sends the
+			// header without the data that came with it, as upstream's, and
+			// readErr then ends the request (docs/FORK.md).
 			var readErr error
 			if timeoutReader, ok := link.Reader.(buf.TimeoutReader); ok {
 				mb, err := timeoutReader.ReadMultiBufferTimeout(0)
-				if err != nil && err != buf.ErrReadTimeout {
-					if errors.Cause(err) == io.EOF {
-						ended = true
-					} else {
-						readErr = err
-					}
-				}
-				if mb.IsEmpty() {
+				if err != nil && err != buf.ErrReadTimeout && errors.Cause(err) != io.EOF {
+					readErr = err
+					buf.ReleaseMulti(mb)
+				} else if mb.IsEmpty() {
 					buf.ReleaseMulti(mb)
 				} else {
 					remainingMB, firstBuf = buf.SplitFirst(mb)
-					if firstBuf.Len() <= buf.Size {
-						initialPayload = firstBuf.Bytes()
-					} else {
-						// The header's length field cannot hold a larger
-						// buffer: it goes as body data instead.
-						remainingMB = append(buf.MultiBuffer{firstBuf}, remainingMB...)
-						firstBuf = nil
-					}
+					initialPayload = firstBuf.Bytes()
 				}
 			}
 
@@ -163,9 +152,6 @@ func (o *Outbound) Process(ctx context.Context, link *buf.Link) error {
 			}
 			if readErr != nil {
 				return readErr
-			}
-			if ended {
-				return nil
 			}
 
 			return buf.Copy(link.Reader, bodyWriter, buf.UpdateActivity(timer))

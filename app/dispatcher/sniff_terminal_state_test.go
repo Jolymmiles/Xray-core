@@ -2,7 +2,6 @@ package dispatcher
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -10,18 +9,19 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 )
 
-// terminalSource returns its payload with err once and fails a read past it.
+// terminalSource returns its payload with err once, and EOF from a read
+// after that, as a TCP connection does after a reset or its end.
 type terminalSource struct {
-	read    int
+	read    bool
 	payload string
 	err     error
 }
 
 func (s *terminalSource) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	s.read++
-	if s.read > 1 {
-		return nil, fmt.Errorf("read past terminal batch")
+	if s.read {
+		return nil, io.EOF
 	}
+	s.read = true
 	return buf.MultiBuffer{buf.FromBytes([]byte(s.payload))}, s.err
 }
 
@@ -35,9 +35,9 @@ func (s *collectSink) WriteMultiBuffer(m buf.MultiBuffer) error {
 }
 
 // The error that ended the input during sniffing reaches the outbound after
-// the cached bytes, and the outbound does not read the input past it
-// (docs/FORK.md): the copy read the input again, and a reset was lost.
-// Sniffers still judge only what came before the error.
+// the cached bytes (docs/FORK.md): the copy read the input again, and a
+// reset became the clean end that a connection reports after it. Sniffers
+// still judge only what came before the error.
 func TestSniffCacheKeepsTheErrorThatEndedTheInput(t *testing.T) {
 	for _, tc := range []string{"first", "copy", "reset", "empty"} {
 		t.Run(tc, func(t *testing.T) {
@@ -56,17 +56,17 @@ func TestSniffCacheKeepsTheErrorThatEndedTheInput(t *testing.T) {
 			out := new(collectSink)
 			if tc == "first" || tc == "empty" {
 				// The cached bytes come first, the end on the next read.
-				ended, err := buf.CopyFirstTimeout(r, out, time.Second)
-				if err == nil && !ended {
+				err := buf.CopyFirstTimeout(r, out, time.Second)
+				if err == nil {
 					err = buf.Copy(r, out)
 				}
-				if err != nil || out.payload != s.payload || s.read != 1 {
-					t.Errorf("ended=%v payload=%q reads=%d err=%v", ended, out.payload, s.read, err)
+				if err != nil || out.payload != s.payload {
+					t.Errorf("payload=%q err=%v", out.payload, err)
 				}
 			} else {
 				err := buf.Copy(r, out)
-				if (tc == "copy" && err != nil) || (tc == "reset" && !errors.Is(err, s.err)) || s.read != 1 || out.payload != s.payload {
-					t.Errorf("payload=%q reads=%d err=%v", out.payload, s.read, err)
+				if (tc == "copy" && err != nil) || (tc == "reset" && !errors.Is(err, s.err)) || out.payload != s.payload {
+					t.Errorf("payload=%q err=%v", out.payload, err)
 				}
 			}
 		})

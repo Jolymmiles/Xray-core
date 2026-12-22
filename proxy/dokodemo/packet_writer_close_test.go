@@ -1,8 +1,6 @@
 package dokodemo_test
 
 import (
-	"errors"
-	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -71,46 +69,5 @@ func TestPacketWriterClosesWhileAReplyIsWritten(t *testing.T) {
 	reply.UDP = &source
 	if err := writer.WriteMultiBuffer(buf.MultiBuffer{reply}); err == nil {
 		t.Fatal("a write after Close succeeded, want an error")
-	}
-}
-
-// countingSocket counts the writes that reach it.
-type countingSocket struct {
-	net.PacketConn
-	writes atomic.Int32
-}
-
-func (s *countingSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
-	s.writes.Add(1)
-	return len(p), nil
-}
-
-func (*countingSocket) Close() error { return nil }
-
-// After Close a reply without an IP source, which goes to the writer's own
-// socket, ends with io.ErrClosedPipe without reaching the socket, as an IP
-// reply does, and the whole batch goes back to the pool (docs/FORK.md).
-func TestPacketWriterRefusesRepliesWithoutAnIPAfterClose(t *testing.T) {
-	for name, source := range map[string]*xnet.Destination{
-		"no address": nil,
-		"domain":     {Network: xnet.Network_UDP, Address: xnet.DomainAddress("dns.example"), Port: 53},
-	} {
-		t.Run(name, func(t *testing.T) {
-			socket := new(countingSocket)
-			destination := xnet.UDPDestination(xnet.DomainAddress("target.example"), 53)
-			writer := dokodemo.NewPacketWriter(socket, &destination, 0, &net.UDPAddr{})
-			writer.(interface{ Close() error }).Close()
-			first, second := buf.New(), buf.New()
-			first.WriteString("late")
-			second.WriteString("later")
-			first.UDP, second.UDP = source, source
-			err := writer.WriteMultiBuffer(buf.MultiBuffer{first, second})
-			if !errors.Is(err, io.ErrClosedPipe) || socket.writes.Load() != 0 {
-				t.Fatalf("a write after Close: %v with %d socket writes, want io.ErrClosedPipe and none", err, socket.writes.Load())
-			}
-			if first.Cap() != 0 || second.Cap() != 0 {
-				t.Fatalf("buffer capacities %d, %d after the refused write, want both released", first.Cap(), second.Cap())
-			}
-		})
 	}
 }

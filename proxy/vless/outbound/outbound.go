@@ -474,12 +474,13 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		}
 		multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
 		// A client that half-closes before any payload still sends the
-		// header, and the upload then ends without another read. Data that
-		// comes with a read error is sent before the error ends the request,
-		// as buf.Copy does.
-		readErr := err1 != nil && err1 != buf.ErrReadTimeout && errors.Cause(err1) != io.EOF
-		if readErr && multiBuffer.IsEmpty() {
+		// header, and a payload read with EOF goes with it. A read that
+		// fails otherwise writes nothing: the data that came with it is
+		// released, the buffered header goes back to the pool and the error
+		// ends the request (docs/FORK.md).
+		if err1 != nil && err1 != buf.ErrReadTimeout && errors.Cause(err1) != io.EOF {
 			buf.ReleaseMulti(multiBuffer)
+			bufferWriter.Discard()
 			return err1
 		}
 		// The timeout comes as buf.ErrReadTimeout with no payload; Vision
@@ -501,14 +502,6 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		// Flush; bufferWriter.WriteMultiBuffer now is bufferWriter.writer.WriteMultiBuffer
 		if err := bufferWriter.SetBuffered(false); err != nil {
 			return errors.New("failed to write A request payload").Base(err)
-		}
-		if readErr {
-			return err1
-		}
-		if errors.Cause(err1) == io.EOF {
-			// The request ended with its first payload, sent above; it ends
-			// without another read (docs/FORK.md).
-			return nil
 		}
 
 		err := buf.Copy(clientReader, serverWriter, buf.UpdateActivity(timer))

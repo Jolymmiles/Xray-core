@@ -202,30 +202,21 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		if singleXUDP {
 			stream = xudp.NewPacketWriter(bodyWriter, target, xudp.GetGlobalID(ctx))
 		}
-		// A request may end with its first payload: it is flushed and
-		// terminated below, without another read (docs/FORK.md).
-		var readErr error
-		ended, err := buf.CopyFirstTimeout(link.Reader, stream, time.Millisecond*100)
-		if err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
-			// A read that fails after it returned data: the data is flushed
-			// below, and the request ends with the read error.
-			if !buf.IsReadError(err) {
-				return errors.New("failed to write first payload").Base(err)
+		// A first payload read with EOF is sent below (docs/FORK.md).
+		if err := buf.CopyFirstTimeout(link.Reader, stream, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
+			if buf.IsReadError(err) {
+				// A request whose first read failed sends nothing
+				// (docs/FORK.md).
+				writer.Discard()
 			}
-			readErr = err
+			return errors.New("failed to write first payload").Base(err)
 		}
 
 		if err := writer.SetBuffered(false); err != nil {
 			return err
 		}
 
-		if readErr != nil {
-			return readErr
-		}
-		err = nil // a first read that timed out is not an error
-		if !ended {
-			err = buf.Copy(link.Reader, stream, buf.UpdateActivity(timer))
-		}
+		err := buf.Copy(link.Reader, stream, buf.UpdateActivity(timer))
 		if err != nil || account.NoTerminationSignal {
 			return err
 		}

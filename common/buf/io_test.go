@@ -373,3 +373,114 @@ func (r *blockingOnce) ReadMultiBuffer() (MultiBuffer, error) {
 	<-r.gate
 	return MultiBuffer{r.b}, nil
 }
+
+// A read already waiting on the pending one when Abandon runs, timed or
+// not, ends at once with the end of the input instead of waiting for the
+// source (docs/FORK.md): the stop channel wakes it.
+func TestTimeoutWrapperEndsAWaitingReadOnAbandon(t *testing.T) {
+	for _, timed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "untimed", true: "timed"}[timed], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				source := &gatedReader{gate: make(chan struct{})}
+				defer close(source.gate)
+				wrapper := &TimeoutWrapperReader{Reader: source}
+				if _, err := wrapper.ReadMultiBufferTimeout(time.Millisecond); err != ErrReadTimeout {
+					t.Fatalf("first read: %v, want a timeout", err)
+				}
+				ended := make(chan error, 1)
+				go func() {
+					var mb MultiBuffer
+					var err error
+					if timed {
+						mb, err = wrapper.ReadMultiBufferTimeout(time.Hour)
+					} else {
+						mb, err = wrapper.ReadMultiBuffer()
+					}
+					ReleaseMulti(mb)
+					ended <- err
+				}()
+				synctest.Wait() // the read now waits on the pending one
+				wrapper.Abandon()
+				synctest.Wait()
+				select {
+				case err := <-ended:
+					if !errors.Is(err, io.ErrClosedPipe) {
+						t.Fatalf("the waiting read: %v, want the end", err)
+					}
+				default:
+					t.Fatal("a read waiting on the pending one still waits on the source after Abandon")
+				}
+			})
+		})
+	}
+}
+
+// A read that passed its abandon check just before Abandon can find the
+// pending read done and the stop channel closed at once, and its select may
+// take the pending read: that read was released by its producer, so take
+// reports the end instead of an empty success that would let the next batch
+// follow with this one missing (docs/FORK.md).
+func TestTimeoutWrapperTakesNoReleasedReadAfterAbandon(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := &gatedReader{gate: make(chan struct{})}
+		wrapper := &TimeoutWrapperReader{Reader: source}
+		if _, err := wrapper.ReadMultiBufferTimeout(time.Millisecond); err != ErrReadTimeout {
+			t.Fatalf("first read: %v, want a timeout", err)
+		}
+		wrapper.Abandon()
+		close(source.gate)
+		synctest.Wait() // the pending read has ended and released its batch
+		mb, err := wrapper.TakeForTest()
+		ReleaseMulti(mb)
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("taking the released read: %d bytes and %v, want the end", mb.Len(), err)
+		}
+	})
+}
+
+// countingSource counts its reads and blocks each until gate is closed.
+type countingSource struct {
+	gate  chan struct{}
+	reads atomic.Int32
+}
+
+func (r *countingSource) ReadMultiBuffer() (MultiBuffer, error) {
+	r.reads.Add(1)
+	<-r.gate
+	return nil, io.EOF
+}
+
+// After an Abandon that found no read pending, a read ends at once with the
+// end of the input and does not read the source (docs/FORK.md): an untimed
+// read waited on the source, and a timed one left a read of it running.
+func TestTimeoutWrapperReadsAfterAnIdleAbandonEndAtOnce(t *testing.T) {
+	for _, timed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "untimed", true: "timed"}[timed], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				source := &countingSource{gate: make(chan struct{})}
+				defer close(source.gate)
+				wrapper := &TimeoutWrapperReader{Reader: source}
+				wrapper.Abandon()
+				ended := make(chan error, 1)
+				go func() {
+					var err error
+					if timed {
+						_, err = wrapper.ReadMultiBufferTimeout(time.Hour)
+					} else {
+						_, err = wrapper.ReadMultiBuffer()
+					}
+					ended <- err
+				}()
+				synctest.Wait()
+				select {
+				case err := <-ended:
+					if !errors.Is(err, io.ErrClosedPipe) || source.reads.Load() != 0 {
+						t.Fatalf("a read after an idle Abandon: %v after %d source reads, want the end without a read", err, source.reads.Load())
+					}
+				default:
+					t.Fatal("a read after an idle Abandon waits on the source")
+				}
+			})
+		})
+	}
+}

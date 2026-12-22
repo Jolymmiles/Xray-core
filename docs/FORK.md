@@ -814,10 +814,8 @@ guard it.
   client ends the link when one copy is done while the other may still
   write a reply, so `Close` ranged over the map as a failed write changed
   it, and closed that socket twice. Each socket is closed once, and a write
-  after `Close` ends with `io.ErrClosedPipe`, also of a reply without an IP
-  source, which goes to the writer's own socket; upstream has the same race
-  (`TestPacketWriterClosesWhileAReplyIsWritten` and
-  `TestPacketWriterRefusesRepliesWithoutAnIPAfterClose`,
+  after `Close` ends with `io.ErrClosedPipe`; upstream has the same race
+  (`TestPacketWriterClosesWhileAReplyIsWritten`,
   `proxy/dokodemo/packet_writer_close_test.go`).
 - Packet buffers keep a UDP packet's address in their own pooled slab
   (`buf.SetManagedUDPIPv4`, `SetManagedUDPIPv6`, `SetManagedUDPDomain`; since
@@ -1166,8 +1164,11 @@ guard it.
   every new stream (`TestRemoveUserClosesTheUsersQUICConnection`,
   `proxy/hysteria/remove_user_quic_test.go`). A Shadowsocks UDP session
   checks its user's context at each packet and ends at the first one after
-  the removal, which it does not forward; upstream's decodes the session's
-  later packets with a validator of its own and kept forwarding them. The
+  the removal; upstream's session context ends with the user's since
+  b813aa5f, but that cancel reaches the outbound asynchronously, so a
+  packet after the removal can still be forwarded (in repeated runs of
+  the test with the check removed), and the session keeps reading and
+  decoding packets until its connection ends. The
   Shadowsocks validator accepts an email twice, as upstream's does, and
   `RemoveUser` removes and cancels every entry with it, where upstream's
   took the first only (`TestRemoveUserEndsTheUsersTraffic`,
@@ -1398,45 +1399,94 @@ guard it.
   `TestForkClientSendsTheLastBatchAndMarksAFailedUpload` and
   `TestForkClientEndsItsSessionsPastAFullUplink`
   (`proxy/vless/multiplex/fork_client_lifecycle_test.go`). The first,
-  timed read keeps that guarantee: `buf.CopyOnceTimeout` writes a batch
-  that a read returns with an error before it returns the error, and
-  releases a batch of empty buffers, where upstream's drops either
-  unreleased; `buf.Copy` releases such an empty batch too
-  (`TestCopyReleasesAnEmptyBatchReadWithAnError`). A first read that ends with EOF ends the request normally
-  without another read, its last batch sent: in the Mux.Cool client (a
-  clean END) and in the Trojan, Shadowsocks and VMess clients, which flush
-  their header and that batch, where upstream's return the EOF as an error
-  before flushing. `buf.CopyFirstTimeout`, which these clients use, reports
-  the end of input apart from its error, so a first write that fails, also
-  with an error wrapping EOF, still fails the request, and marks another
-  read error as one (`buf.IsReadError`): the clients then flush the request
-  and the data read with the error before they return it, where they left
-  both in the buffer; a buffered writer releases an empty buffer when it
-  flushes (`TestCopyFirstTimeoutMarksAReadError` and
-  `TestBufferedWriterReleasesAnEmptyBufferOnFlush`)
+  timed read keeps that guarantee at the end of input: `buf.CopyFirstTimeout`,
+  which the Mux.Cool, Trojan, Shadowsocks and VMess clients use instead of
+  upstream's `buf.CopyOnceTimeout`, writes a batch that a read returns with
+  EOF, and releases a batch of empty buffers, where upstream's drops either
+  unreleased; a batch read with another error is released unwritten (see
+  below). `buf.Copy` releases an empty batch read with an error too
+  (`TestCopyReleasesAnEmptyBatchReadWithAnError`). A first read that ends
+  with EOF ends the request normally, its last batch sent: in the Mux.Cool
+  client (a clean END) and in the Trojan, Shadowsocks and VMess clients,
+  which flush their header and that batch, where upstream's return the EOF
+  as an error before flushing; the copy that follows meets the end again,
+  as upstream's does. `buf.CopyFirstTimeout`, which these clients use,
+  returns nil at the end of input and a write error as it is, so a first
+  write that fails, also with an error wrapping EOF, still fails the
+  request
   (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/trojan`,
-  `proxy/shadowsocks` and `proxy/vmess/outbound`). The Shadowsocks 2022
-  and direct VLESS clients read their first payload themselves and end the
-  same way, without another read
-  (`TestClientEndsWithAFirstPayloadReadWithEOF` in `proxy/shadowsocks_2022`;
-  the Shadowsocks 2022 client also ends on an empty EOF,
-  sends data that a failing first read returned before the error, releases
-  an empty remainder and sends a first buffer longer than `buf.Size` as
-  body data, where upstream's put it in the header, whose 16-bit length
-  wrapped: `TestClientFirstReadEndsTheRequest` and
-  `TestClientSendsALongFirstPayload`; the HTTP client sends a batch its
+  `proxy/shadowsocks` and `proxy/vmess/outbound`). A first read that fails
+  with another error writes nothing, as in upstream and sing-box
+  (`../sing-box/route/conn.go`, `kickWriteHandshake`), when the link's
+  reader takes a timeout, as the dispatcher gives one where it sniffs or
+  counts user stats; behind a plain reader these clients, as upstream's,
+  send the header and then what the copy reads before its error:
+  `buf.CopyFirstTimeout` releases the batch read with it and returns the
+  error as a read error (`buf.IsReadError`), the Trojan, Shadowsocks and
+  VMess clients return it
+  after `BufferedWriter.Discard` gives their buffered header back to the
+  pool, where upstream's leave that buffer to the garbage collector, and
+  Mux.Cool sends only the failed END, as upstream's does; a buffered
+  writer also releases an empty buffer when it flushes
+  (`TestCopyFirstTimeoutWritesNothingOnAReadError`,
+  `TestBufferedWriterDiscardsWhatItHolds`,
+  `TestBufferedWriterReleasesAnEmptyBufferOnFlush`,
+  `TestClientWritesNothingWhenTheFirstReadFails` in the three client
+  packages, `TestForkClientSendsNothingOfAFailedFirstRead` in
+  `proxy/vless/multiplex`). Wire shape, for a censor that watches record
+  sizes, timing and the connection's lifecycle after the handshake
+  (passive classification; an active probe does not reach these client
+  paths): a request whose input ends empty within the first 100 ms, the
+  common case of a pipe closed without data, sends its header alone right
+  after the handshake, then half-closes (Trojan and Shadowsocks
+  `CloseWrite`, VMess its termination chunk) and waits for the reply,
+  where upstream's sent nothing and dropped the reply of a server-first
+  flow; a batch that came with the EOF shares the header's write. sing-box
+  writes the header alone and half-closes on the same source EOF
+  (`../sing-box/route/conn.go`, `kickWriteHandshake`), Mihomo writes the
+  Trojan header at dial (`../mihomo/adapter/outbound/trojan.go`), and
+  upstream Xray sends the header alone once the 100 ms pass without data,
+  so common clients already send this shape; no classifier was run against
+  it. A request whose first read fails otherwise, as when the inbound's
+  client resets, sends no application data: the connection carries the
+  handshake and then the close, as with upstream and sing-box, and the
+  server dials no target for it
+  (`TestClientSendsTheHeaderAloneWhenTheInputEndsEmpty` and
+  `TestClientWritesNothingWhenTheFirstReadFails/interrupt` in the three
+  client packages, both on a real pipe). The direct VLESS client reads its
+  first payload itself and ends the same way: a batch read with EOF goes
+  with the header (`TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
+  `proxy/vless/outbound`), and a read that fails otherwise writes nothing
+  and releases its data, behind either reader, since the client wraps a
+  plain one in a timeout wrapper (`TestFirstReadErrorWritesNothing`); its
+  buffered header goes back to the pool, as in the Trojan, Shadowsocks and
+  VMess clients (`TestBufferedWriterDiscardsWhatItHolds` in `common/buf`).
+  The Shadowsocks 2022 and HTTP clients also read their first payload
+  themselves and end the same way at EOF, but a failed first read still
+  sends, as upstream's do, the Shadowsocks 2022 request header without
+  the data that came with the error
+  (`TestClientFirstReadEndsTheRequest/reset`) or the HTTP CONNECT
+  request with that data, before the error ends the request. The
+  Shadowsocks 2022 client also releases an empty remainder
+  (`TestClientFirstReadEndsTheRequest`) and puts a first buffer in the
+  request header as early data only up to what the header's 16-bit length
+  leaves after the address and padding length, about 65 KB, sending the
+  rest as body data, where upstream's put it all in the header and the
+  length wrapped past 65535 bytes, so the server refused the request;
+  sing-shadowsocks splits a long first buffer the same way, at a bound a
+  few dozen bytes lower. A first buffer that fits still goes whole in the
+  header, so the first flight keeps upstream's size
+  (`TestClientSendsALongFirstPayload`). The HTTP client sends a batch its
   first read returns with EOF with the request header and then reads EOF
   again, as upstream's (`TestClientEndsWithAFirstPayloadReadWithEOF` in
-  `proxy/http`), likewise returns a failing first read's error after
-  sending its data, and abandons its
-  timeout wrapper when Process returns, not before its copy starts: the
-  read the timeout left pending goes to the copy, a request that fails
-  before its copy releases that read, and a copy still waiting on it when
-  Process returns ends then:
-  `TestClientSettlesItsFirstRead`,
+  `proxy/http`), and abandons its timeout wrapper when Process returns,
+  not before its copy starts: the read the timeout left pending goes to the
+  copy, a request that fails before its copy releases that read, and a copy
+  still waiting on it when Process returns ends then
+  (`TestClientSettlesItsFirstRead`,
   `TestClientHandsTheTimeoutWrapperToItsCopy`,
-  `TestClientProcessReturnEndsTheCopyOfAPendingRead`; `TestDirectRequestEndsWithAFirstPayloadReadWithEOF` in
-  `proxy/vless/outbound`), and the dispatcher's sniffing keeps a batch it
+  `TestClientProcessReturnEndsTheCopyOfAPendingRead`). The dispatcher's
+  sniffing keeps a batch it
   reads with EOF for the outbound instead of dropping it, then the error
   that ended the input, which a read returns once the cached bytes are read
   instead of reading past it (not with them: the DNS proxy's reader and the
@@ -1449,9 +1499,7 @@ guard it.
   `app/dispatcher/sniff_terminal_state_test.go`;
   `TestSniffCacheHandsOverADatagramBeforeTheEnd`,
   `app/dispatcher/sniff_terminal_udp_test.go`) (also
-  `TestCopyOnceTimeoutDeliversTheBatchReadWithAnError`
-  and `TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError`,
-  `common/buf/copy_once_timeout_test.go`;
+  `TestCopyFirstTimeoutOutcomes`, `common/buf/copy_once_timeout_test.go`;
   `TestForkClientSendsAFirstBatchReadWithEOF`,
   `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
 - Data read for a link and left unread returns to the buffer pool when the
@@ -1465,7 +1513,10 @@ guard it.
   `app/dispatcher/sniff_pending_interrupt_test.go`;
   `TestTimeoutWrapperAbandonsWhileItIsRead`,
   `TestTimeoutWrapperEndsTheReadsAfterAbandon`,
-  `TestTimeoutWrapperReadsStartedAfterAbandonEndAtOnce` and
+  `TestTimeoutWrapperReadsStartedAfterAbandonEndAtOnce`,
+  `TestTimeoutWrapperEndsAWaitingReadOnAbandon`,
+  `TestTimeoutWrapperTakesNoReleasedReadAfterAbandon`,
+  `TestTimeoutWrapperReadsAfterAnIdleAbandonEndAtOnce` and
   `TestTimeoutWrapperInterruptAbandonsAPendingRead`, `common/buf/io_test.go`). After
   SMUX, the outbound handler ends the reader and writer it was given, not
   the UDP endpoint override wrappers it put on them, which pass neither
@@ -1489,13 +1540,17 @@ guard it.
   `common/singmux/clean_end_replies_test.go`). A DNS proxy request that ends on
   a refused reply or a failed write releases the queries it had read and not
   answered, and its response the replies read with the last one; a TCP DNS
-  message shorter than its length releases its buffer, and a TCP writer an
-  empty message it skips (`TestRequestReleasesQueriesReadWithAFailedOne`,
+  message shorter than its length releases its buffer, a TCP writer an
+  empty message it skips, and a UDP reader a batch it reads with an error,
+  which no reader the proxy has today returns
+  (`TestRequestReleasesQueriesReadWithAFailedOne`,
   `proxy/dns/unread_release_test.go`;
   `TestRelayRepliesReleasesTheRepliesReadAhead`,
   `proxy/dns/relay_replies_test.go`; `TestTCPReaderReleasesAShortMessage`
   and `TestTCPWriterReleasesAnEmptyMessage`,
-  `common/protocol/dns/short_message_test.go`).
+  `common/protocol/dns/short_message_test.go`;
+  `TestUDPReaderReleasesABatchReadWithAnError`,
+  `common/protocol/dns/udp_reader_release_test.go`).
 - SMUX carriers reach an inbound as a dispatch to singmux's destination.
   Upstream dropped the inbound-level mux server that intercepted Mux.Cool
   and SMUX this way, so the fork wraps every always-on inbound's dispatcher
@@ -1748,11 +1803,11 @@ guard it.
   `TestHTTP2ClientCloseClosesEveryConnectionItDialed`). A Hysteria dial also
   ends with its dialer's context, so the dialer's `Close` does not wait for a
   dial whose caller never gives up
-  (`TestDialerCloseEndsADialItsCallerNeverCancels`). The Windows readv reader
-  returns `WSARecv`'s errors other than `WSAEWOULDBLOCK`, as 88227214 made the
-  POSIX reader do (`TestReadVReaderReturnsTheReadError`, run on Linux; the
-  Windows build only compiled). The raw `ListenTCP` closes its listener in
-  one deferred call (`TestListenTCPClosesTheListenerOnceOnABadHeader`).
+  (`TestDialerCloseEndsADialItsCallerNeverCancels`). A failed readv ends the
+  read with its error instead of another readiness wait, as upstream's
+  88227214 made the POSIX reader do (`TestReadVReaderReturnsTheReadError`;
+  the Windows reader stays upstream's). The raw `ListenTCP` closes its
+  listener in one deferred call (`TestListenTCPClosesTheListenerOnceOnABadHeader`).
   Tests that upstream deleted with the old TCP and UDP transport packages
   stay next to the moved code:
   `TestGetOriginalDestination`

@@ -223,15 +223,13 @@ func (c *ClientWorker) TotalConnections() uint32 {
 }
 
 // writeFirstPayload sends the NEW frame with what the input has within
-// 100 ms. ended reports an input that ended with that read: CopyFirstTimeout
-// has sent its last batch, and the session ends normally without another
-// read (docs/FORK.md).
-func writeFirstPayload(s *Session) (ended bool, err error) {
-	ended, err = buf.CopyFirstTimeout(s.input, s, time.Millisecond*100)
+// 100 ms, also a last batch read with EOF (docs/FORK.md).
+func writeFirstPayload(s *Session) error {
+	err := buf.CopyFirstTimeout(s.input, s, time.Millisecond*100)
 	if err == buf.ErrNotTimeoutReader || err == buf.ErrReadTimeout {
-		return false, s.WriteMultiBuffer(nil)
+		return s.WriteMultiBuffer(nil)
 	}
-	return ended, err
+	return err
 }
 
 func fetchInput(ctx context.Context, s *Session) {
@@ -246,8 +244,7 @@ func fetchInput(ctx context.Context, s *Session) {
 		}
 	}()
 	errors.LogInfo(ctx, "dispatching request to ", s.target)
-	var ended bool
-	if ended, err = writeFirstPayload(s); err != nil || ended {
+	if err = writeFirstPayload(s); err != nil {
 		failure = "failed to write first payload"
 		return
 	}

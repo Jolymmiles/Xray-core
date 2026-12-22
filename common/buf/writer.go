@@ -316,6 +316,15 @@ func (w *BufferedWriter) SetBuffered(f bool) error {
 	return nil
 }
 
+// Discard returns what w holds to the pool without writing it, for a request
+// that ends before its first write (docs/FORK.md). w stays usable.
+func (w *BufferedWriter) Discard() {
+	w.Lock()
+	defer w.Unlock()
+	w.buffer.Release()
+	w.buffer = nil
+}
+
 // SetFlushNext will wait the next WriteMultiBuffer to flush and set buffered = false
 func (w *BufferedWriter) SetFlushNext() {
 	w.Lock()

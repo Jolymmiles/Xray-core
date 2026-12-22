@@ -1,4 +1,4 @@
-//go:build !openbsd
+//go:build !windows && !openbsd
 
 package buf
 
@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// badSocket is fd -1 on POSIX and INVALID_HANDLE_VALUE on Windows.
+// badSocket is fd -1.
 const badSocket = ^uintptr(0)
 
 var errKeptWaiting = errors.New("the reader kept waiting for readiness on a bad socket")
@@ -18,7 +18,6 @@ var errKeptWaiting = errors.New("the reader kept waiting for readiness on a bad 
 type badSocketRawConn struct{}
 
 func (badSocketRawConn) Read(f func(uintptr) bool) error {
-	// The Windows reader asks for one wait before its first WSARecv.
 	for range 3 {
 		if f(badSocket) {
 			return nil
@@ -30,8 +29,10 @@ func (badSocketRawConn) Read(f func(uintptr) bool) error {
 func (badSocketRawConn) Control(func(uintptr)) error    { panic("unused") }
 func (badSocketRawConn) Write(func(uintptr) bool) error { panic("unused") }
 
-// A failed readv or WSARecv ends the read with its error (upstream
-// 88227214); only "not ready" asks for another readiness wait.
+// A failed readv ends the read with its error (upstream 88227214); only "not
+// ready" asks for another readiness wait. The Windows reader is upstream's:
+// its RawConn reports a failed socket from the zero-byte WSARecv it waits
+// with.
 func TestReadVReaderReturnsTheReadError(t *testing.T) {
 	reader := NewReadVReader(nil, badSocketRawConn{}, nil)
 	// A reader reads one buffer at a time until a read fills one; two take readv.

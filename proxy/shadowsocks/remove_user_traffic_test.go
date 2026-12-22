@@ -112,9 +112,11 @@ func (c *ssPacketStreamConn) SetWriteDeadline(time.Time) error { return nil }
 
 // RemoveUser ends a removed user's Shadowsocks traffic (docs/FORK.md): an
 // open UDP session stops at its next packet, which is not forwarded, and
-// every entry of an email added twice is removed. The UDP session used to
-// keep forwarding with a validator of its own, and Del removed only the
-// first entry.
+// every entry of an email added twice is removed. Upstream's UDP session,
+// whose context ends with the user's since b813aa5f, could still forward a
+// packet after the removal, since that cancel reaches the outbound
+// asynchronously, and decoded packets until its connection ended; its Del
+// removed only the first entry.
 func TestRemoveUserEndsTheUsersTraffic(t *testing.T) {
 	t.Run("removing an email removes and cancels every account with it", func(t *testing.T) {
 		v := NewValidator(t.Context())
@@ -148,7 +150,7 @@ func TestRemoveUserEndsTheUsersTraffic(t *testing.T) {
 		}
 	})
 
-	t.Run("open UDP session keeps forwarding packets after RemoveUser", func(t *testing.T) {
+	t.Run("open UDP session ends at its next packet after RemoveUser", func(t *testing.T) {
 		udpTarget, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)

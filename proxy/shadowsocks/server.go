@@ -149,8 +149,10 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 
 		for i, payload := range mpayload {
 			if inbound.User != nil && inbound.User.Account.(*MemoryAccount).Ctx.Err() != nil {
-				// RemoveUser cancelled the session's user: the session ends
-				// and its later packets are not forwarded (docs/FORK.md).
+				// RemoveUser cancelled the session's user. That cancel reaches
+				// the outbound asynchronously, so without this check the packet
+				// could still be forwarded, and the session would decode packets
+				// until its connection ends (docs/FORK.md).
 				buf.ReleaseMulti(mpayload[i:])
 				return nil
 			}

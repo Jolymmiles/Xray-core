@@ -334,6 +334,10 @@ func WriteTCPRequest(w io.Writer, method *CipherMethod, pskList [][]byte, dest n
 		paddingLen = mrand.IntN(MaxPaddingLength) + 1
 	}
 	addrPortLen := AddrPortLength(dest)
+	// Early data fills what the header's 16-bit length leaves; the rest
+	// follows as body data, as sing-shadowsocks sends it (docs/FORK.md).
+	payloadLen = min(payloadLen, MaxPacketSize-addrPortLen-2-paddingLen)
+	payload, rest := payload[:payloadLen], payload[payloadLen:]
 	varHeaderLen := addrPortLen + 2 + paddingLen + payloadLen
 
 	totalHandshakeLen := int32(method.KeySaltLength + (len(pskList)-1)*AESBlockSize + RequestHeaderFixedChunkLength + AEADTagSize + varHeaderLen + AEADTagSize)
@@ -389,6 +393,11 @@ func WriteTCPRequest(w io.Writer, method *CipherMethod, pskList [][]byte, dest n
 
 	if _, err := w.Write(handshakeBuf.Bytes()); err != nil {
 		return nil, err
+	}
+	if len(rest) > 0 {
+		if _, err := writer.Write(rest); err != nil {
+			return nil, err
+		}
 	}
 
 	return writer, nil

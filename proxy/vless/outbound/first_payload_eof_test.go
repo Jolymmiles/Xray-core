@@ -2,9 +2,7 @@ package outbound
 
 import (
 	"bytes"
-	"fmt"
 	"io"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -12,21 +10,20 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 )
 
-type eofDirectEOF struct{ again atomic.Bool }
+// eofDirectEOF returns its last payload with EOF from the timed first read,
+// and EOF again from a read after that, as a pipe or a connection does.
+type eofDirectEOF struct{}
 
 func (r *eofDirectEOF) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
 	return buf.MultiBuffer{buf.FromBytes([]byte("last"))}, io.EOF
 }
 
-func (r *eofDirectEOF) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	r.again.Store(true)
-	return nil, fmt.Errorf("read past EOF")
-}
+func (r *eofDirectEOF) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, io.EOF }
 
 // A direct VLESS request whose first read returns its last payload with EOF
-// sends the header and that payload, ends its upload without another read,
-// and still waits for the response (docs/FORK.md): an upload error instead
-// of the clean end would have ended Process at once.
+// sends the header and that payload, ends its upload, and still waits for
+// the response (docs/FORK.md): an upload error instead of the clean end
+// would have ended Process at once.
 func TestDirectRequestEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	v := newTestpreInstance(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -44,9 +41,6 @@ func TestDirectRequestEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 			f.processed <- err // for the deferred cleanup
 			t.Fatalf("Process returned %v before the response, want it to wait for one", err)
 		default:
-		}
-		if r.again.Load() {
-			t.Fatal("the request read its input again after EOF")
 		}
 		got := f.peer.bytes()
 		if len(got) < 17 || !bytes.Equal(got[1:17], id.Bytes()) || !bytes.HasSuffix(got, []byte("last")) {

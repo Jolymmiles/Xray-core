@@ -414,31 +414,45 @@ func (r *failingPayloadReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	return mb, io.ErrUnexpectedEOF
 }
 
-// A first payload that comes with a read error is still sent after the
-// header, as buf.Copy sends the data of a failed read, and the request then
-// ends with that error.
-func TestFirstPayloadWithReadErrorArrives(t *testing.T) {
+// A first read that fails with an error other than io.EOF writes nothing,
+// as sing-box's client and, behind a timeout reader, upstream's and the
+// Trojan, Shadowsocks and VMess clients here: the data that came with the
+// error is released, the header is not sent, and the request ends with that
+// error. Direct VLESS wraps a plain reader in a timeout wrapper, so this
+// holds behind either (docs/FORK.md).
+func TestFirstReadErrorWritesNothing(t *testing.T) {
 	payload := []byte("payload before a read error")
-	v := newTestpreInstance(t)
-	synctest.Test(t, func(t *testing.T) {
-		f, id := startFirstPayloadRequest(t, v, "", false, func(buf.Reader) buf.Reader {
+	for _, test := range []struct {
+		name string
+		wrap func(buf.Reader) buf.Reader
+	}{
+		{name: "plain reader", wrap: func(buf.Reader) buf.Reader {
 			return &failingPayloadReader{payload: append([]byte(nil), payload...)}
-		})
-		defer f.finish(t)
+		}},
+		{name: "timeout reader", wrap: func(buf.Reader) buf.Reader {
+			return wrappedReader(&failingPayloadReader{payload: append([]byte(nil), payload...)})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			v := newTestpreInstance(t)
+			synctest.Test(t, func(t *testing.T) {
+				f, _ := startFirstPayloadRequest(t, v, "", false, test.wrap)
+				defer f.finish(t)
 
-		synctest.Wait()
-		got := f.peer.bytes()
-		if len(got) < 17 || !bytes.Equal(got[1:17], id.Bytes()) || !bytes.HasSuffix(got, payload) {
-			t.Fatalf("the peer got %x, want the VLESS header followed by %x", got, payload)
-		}
-		select {
-		case err := <-f.processed:
-			f.processed <- err
-			if errors.Cause(err) != io.ErrUnexpectedEOF {
-				t.Fatalf("Process returned %v, want the read error", err)
-			}
-		default:
-			t.Fatal("Process did not end with the read error")
-		}
-	})
+				synctest.Wait()
+				select {
+				case err := <-f.processed:
+					f.processed <- err
+					if errors.Cause(err) != io.ErrUnexpectedEOF {
+						t.Fatalf("Process returned %v, want the read error", err)
+					}
+				default:
+					t.Fatal("Process did not end with the read error")
+				}
+				if got := f.peer.bytes(); len(got) != 0 {
+					t.Fatalf("the peer got %x, want nothing for a request whose first read failed", got)
+				}
+			})
+		})
+	}
 }

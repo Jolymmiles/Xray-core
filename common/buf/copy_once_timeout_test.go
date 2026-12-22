@@ -28,31 +28,6 @@ func (w *collectWriter) WriteMultiBuffer(mb MultiBuffer) error {
 	return nil
 }
 
-// A read that returns its last batch with EOF delivers the batch before the
-// error (docs/FORK.md): CopyOnceTimeout used to return the error and drop
-// the batch, unreleased.
-func TestCopyOnceTimeoutDeliversTheBatchReadWithAnError(t *testing.T) {
-	writer := &collectWriter{}
-	err := CopyOnceTimeout(&lastBatchReader{mb: MultiBuffer{FromBytes([]byte("last"))}}, writer, time.Second)
-	if err != io.EOF {
-		t.Fatalf("CopyOnceTimeout() = %v, want io.EOF", err)
-	}
-	if writer.got != "last" {
-		t.Fatalf("delivered %q, want the last batch", writer.got)
-	}
-}
-
-// A batch of empty buffers read with an error goes back to the pool: no
-// writer takes it.
-func TestCopyOnceTimeoutReleasesAnEmptyBatchReadWithAnError(t *testing.T) {
-	b := New()
-	defer b.Release()
-	err := CopyOnceTimeout(&lastBatchReader{mb: MultiBuffer{b}}, &collectWriter{}, time.Second)
-	if err != io.EOF || b.Cap() != 0 {
-		t.Fatalf("CopyOnceTimeout() = %v and kept a buffer of capacity %d, want io.EOF and the buffer released", err, b.Cap())
-	}
-}
-
 type emptyLastBatchReader struct{ mb MultiBuffer }
 
 func (r *emptyLastBatchReader) ReadMultiBuffer() (MultiBuffer, error) {
@@ -95,14 +70,48 @@ func TestBufferedWriterReleasesAnEmptyBufferOnFlush(t *testing.T) {
 	}
 }
 
-// A read error other than EOF comes as a read error, after its batch was
-// written, so that a client tells it from a failed write (docs/FORK.md).
-func TestCopyFirstTimeoutMarksAReadError(t *testing.T) {
+// Discard returns what a buffered writer holds to the pool without writing
+// it, for a request that ends before its first write (docs/FORK.md); the
+// writer stays usable.
+func TestBufferedWriterDiscardsWhatItHolds(t *testing.T) {
+	writer := &collectWriter{}
+	w := NewBufferedWriter(writer)
+	if _, err := w.Write([]byte("header")); err != nil {
+		t.Fatal(err)
+	}
+	b := w.BufferForTest()
+	w.Discard()
+	if w.BufferForTest() != nil || b.Cap() != 0 || writer.got != "" {
+		t.Fatalf("after Discard the writer holds %p, the buffer has capacity %d and %q was written, want none, a released buffer and nothing", w.BufferForTest(), b.Cap(), writer.got)
+	}
+	w.Discard() // nothing held
+	if _, err := w.Write([]byte("next")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetBuffered(false); err != nil {
+		t.Fatal(err)
+	}
+	if writer.got != "next" {
+		t.Fatalf("wrote %q after Discard, want %q", writer.got, "next")
+	}
+}
+
+// A read error other than EOF writes nothing: the batch read with it goes
+// back to the pool, and the error comes as a read error, so that a client
+// tells it from a failed write and sends nothing either (docs/FORK.md).
+// Upstream and sing-box send nothing for a request whose first read failed;
+// the fork wrote the batch first.
+func TestCopyFirstTimeoutWritesNothingOnAReadError(t *testing.T) {
+	b := New()
+	defer b.Release()
+	if _, err := b.WriteString("last"); err != nil {
+		t.Fatal(err)
+	}
 	writer := &collectWriter{}
 	reset := errors.New("reset")
-	ended, err := CopyFirstTimeout(&lastBatchReaderErr{mb: MultiBuffer{FromBytes([]byte("last"))}, err: reset}, writer, time.Second)
-	if ended || !IsReadError(err) || !errors.Is(err, reset) || writer.got != "last" {
-		t.Fatalf("ended=%v err=%v (read error %v) wrote %q", ended, err, IsReadError(err), writer.got)
+	err := CopyFirstTimeout(&lastBatchReaderErr{mb: MultiBuffer{b}, err: reset}, writer, time.Second)
+	if !IsReadError(err) || !errors.Is(err, reset) || writer.got != "" || b.Cap() != 0 {
+		t.Fatalf("err=%v (read error %v) wrote %q kept capacity %d", err, IsReadError(err), writer.got, b.Cap())
 	}
 }
 
@@ -135,30 +144,36 @@ func (timeoutReader) ReadMultiBufferTimeout(time.Duration) (MultiBuffer, error) 
 }
 
 // CopyFirstTimeout, the first read of the Trojan, Shadowsocks, VMess and
-// Mux.Cool clients, releases an empty batch read with EOF and reports the
-// end, passes a timeout on, and returns a write error that comes with EOF as
-// the write error it is (docs/FORK.md).
+// Mux.Cool clients, writes the last batch read with EOF and releases an empty
+// one, both without an error, passes a timeout on, and returns a write error
+// that comes with EOF as the write error it is (docs/FORK.md).
 func TestCopyFirstTimeoutOutcomes(t *testing.T) {
+	t.Run("batch with EOF", func(t *testing.T) {
+		writer := &collectWriter{}
+		err := CopyFirstTimeout(&lastBatchReader{mb: MultiBuffer{FromBytes([]byte("last"))}}, writer, time.Second)
+		if err != nil || writer.got != "last" {
+			t.Fatalf("err=%v wrote %q, want the last batch and no error", err, writer.got)
+		}
+	})
 	t.Run("empty EOF", func(t *testing.T) {
 		b := New()
 		defer b.Release()
 		writer := &collectWriter{}
-		ended, err := CopyFirstTimeout(&lastBatchReader{mb: MultiBuffer{b}}, writer, time.Second)
-		if !ended || err != nil || writer.got != "" || b.Cap() != 0 {
-			t.Fatalf("ended=%v err=%v wrote %q kept capacity %d", ended, err, writer.got, b.Cap())
+		err := CopyFirstTimeout(&lastBatchReader{mb: MultiBuffer{b}}, writer, time.Second)
+		if err != nil || writer.got != "" || b.Cap() != 0 {
+			t.Fatalf("err=%v wrote %q kept capacity %d", err, writer.got, b.Cap())
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {
-		ended, err := CopyFirstTimeout(timeoutReader{}, &collectWriter{}, time.Millisecond)
-		if ended || err != ErrReadTimeout {
-			t.Fatalf("ended=%v err=%v, want ErrReadTimeout", ended, err)
+		if err := CopyFirstTimeout(timeoutReader{}, &collectWriter{}, time.Millisecond); err != ErrReadTimeout {
+			t.Fatalf("err=%v, want ErrReadTimeout", err)
 		}
 	})
 	t.Run("write error with EOF", func(t *testing.T) {
 		rejected := fmt.Errorf("upload rejected: %w", io.EOF)
-		ended, err := CopyFirstTimeout(&lastBatchReader{mb: MultiBuffer{FromBytes([]byte("last"))}}, failingWriter{rejected}, time.Second)
-		if ended || err != rejected || IsReadError(err) {
-			t.Fatalf("ended=%v err=%v, want the write error", ended, err)
+		err := CopyFirstTimeout(&lastBatchReader{mb: MultiBuffer{FromBytes([]byte("last"))}}, failingWriter{rejected}, time.Second)
+		if err != rejected || IsReadError(err) {
+			t.Fatalf("err=%v, want the write error", err)
 		}
 	})
 }

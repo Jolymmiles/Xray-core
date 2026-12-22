@@ -7,7 +7,6 @@ import (
 	n "net"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,28 +15,32 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-// firstReadInput returns mb with err from its timed read and reports a read
-// after that.
+// firstReadInput returns mb with err from its timed read, and err again from
+// a read after that, as a pipe does.
 type firstReadInput struct {
-	mb    buf.MultiBuffer
-	err   error
-	again atomic.Bool
+	mb  buf.MultiBuffer
+	err error
 }
 
 func (r *firstReadInput) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
 	return r.mb, r.err
 }
 
-func (r *firstReadInput) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	r.again.Store(true)
-	return nil, fmt.Errorf("read past first")
-}
+func (r *firstReadInput) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, r.err }
+
+type connDialer struct{ c stat.Connection }
+
+func (d connDialer) Dial(context.Context, net.Destination) (stat.Connection, error) { return d.c, nil }
+func (d connDialer) DestIpAddress() net.IP                                          { return nil }
+func (d connDialer) SetOutboundGateway(context.Context, *session.Outbound)          {}
 
 // A first read that ends the input sends what it returned and ends the
-// request without another read; one that fails sends its data and returns
-// the error; an empty remainder goes back to the pool (docs/FORK.md).
+// request; one that fails sends the request header without the data that
+// came with it, which goes back to the pool, and returns the error, as
+// upstream's; an empty remainder goes back to the pool (docs/FORK.md).
 func TestClientFirstReadEndsTheRequest(t *testing.T) {
 	for _, tc := range []string{"normal", "empty", "empty-slice", "trailing", "reset"} {
 		t.Run(tc, func(t *testing.T) {
@@ -58,12 +61,16 @@ func TestClientFirstReadEndsTheRequest(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want := "last"
+			payload := "last"
 			if tc == "empty" || tc == "empty-slice" {
+				payload = ""
+			}
+			want := payload
+			if tc == "reset" {
 				want = ""
 			}
 			first := buf.New()
-			if _, err := first.WriteString(want); err != nil {
+			if _, err := first.WriteString(payload); err != nil {
 				t.Fatal(err)
 			}
 			// first and tail belong to Process once it reads them; the test
@@ -123,8 +130,8 @@ func TestClientFirstReadEndsTheRequest(t *testing.T) {
 				if tc == "reset" {
 					bad = err == nil || !strings.Contains(err.Error(), "reset on input")
 				}
-				if bad || string(h.EarlyData) != want || r.again.Load() || tc == "trailing" && tail.Cap() != 0 {
-					t.Errorf("early=%q reread=%t tailCapacity=%d Process=%v", h.EarlyData, r.again.Load(), tail.Cap(), err)
+				if bad || string(h.EarlyData) != want || tc == "trailing" && tail.Cap() != 0 || tc == "reset" && first.Cap() != 0 {
+					t.Errorf("early=%q tailCapacity=%d firstCapacity=%d Process=%v", h.EarlyData, tail.Cap(), first.Cap(), err)
 				}
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
@@ -133,15 +140,18 @@ func TestClientFirstReadEndsTheRequest(t *testing.T) {
 	}
 }
 
-// A first buffer of up to buf.Size bytes goes in the request header as
-// early data; a longer one goes as body data, since early data, address and
-// padding share the header's 16-bit length (docs/FORK.md). Checked at the
-// boundary with a domain target, whose address takes the most room; the
-// payload arrives whole either way.
+// A first buffer goes in the request header as early data up to what the
+// header's 16-bit length leaves after the address and the padding length,
+// and the rest follows as body data (docs/FORK.md), as sing-shadowsocks
+// sends it: the whole buffer in the header wrapped that length past 65535
+// bytes. Checked at that boundary with a domain target, whose address
+// takes the most room; the payload arrives whole either way.
 func TestClientSendsALongFirstPayload(t *testing.T) {
-	for _, size := range []int{buf.Size, buf.Size + 1, 65535} {
+	domain := strings.Repeat("d", 200) + ".example"
+	maxEarly := MaxPacketSize - (1 + 1 + len(domain) + 2) - 2
+	for _, size := range []int{buf.Size, buf.Size + 1, maxEarly, maxEarly + 1, MaxPacketSize} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
-			dest := net.TCPDestination(net.DomainAddress(strings.Repeat("d", 200)+".example"), 80)
+			dest := net.TCPDestination(net.DomainAddress(domain), 80)
 			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
 			defer cancel()
 			m, err := GetCipherMethod(MethodAES128GCM)
@@ -196,10 +206,7 @@ func TestClientSendsALongFirstPayload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantEarly := size
-			if size > buf.Size {
-				wantEarly = 0
-			}
+			wantEarly := min(size, maxEarly)
 			if len(h.EarlyData) != wantEarly {
 				t.Fatalf("the header carries %d bytes of early data, want %d", len(h.EarlyData), wantEarly)
 			}
@@ -219,8 +226,8 @@ func TestClientSendsALongFirstPayload(t *testing.T) {
 			b.Close()
 			select {
 			case err := <-done:
-				if err != nil || got != want || r.again.Load() {
-					t.Errorf("got %d bytes, want %d; reread=%t Process=%v", len(got), len(want), r.again.Load(), err)
+				if err != nil || got != want {
+					t.Errorf("got %d bytes, want %d; Process=%v", len(got), len(want), err)
 				}
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
