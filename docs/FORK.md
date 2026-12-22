@@ -490,7 +490,10 @@ guard it.
   `RemoveUser`, left the carrier open for as long as the client kept it. The
   gRPC handler runs in a goroutine of its own now, and the RPC returns as soon
   as the connection is closed. An XHTTP `Close` wakes the read with a read
-  deadline instead, and `ServeHTTP` still returns only after the handler:
+  deadline instead (over HTTP/1.1 it then closes the connection after the end
+  of the response, since net/http cancels the later requests on it), and
+  `ServeHTTP`
+  still returns only after the handler:
   net/http and quic-go count their streams, stop a client that resets them
   quickly (CVE-2023-44487) and recover a panic by that call. The client sees
   the stream end as that of any finished connection, over HTTP/2 with a
@@ -500,7 +503,8 @@ guard it.
   `TestStreamOneCloseEndsAReadThatWaitsForTheClient`,
   `TestStreamOneReadAfterCloseEnds`,
   `TestStreamOneHoldsItsRequestUntilTheHandlerReturns`,
-  `TestStreamOneRapidResetStaysWithinTheStreamLimit`
+  `TestStreamOneRapidResetStaysWithinTheStreamLimit`,
+  `TestWokenHTTP1ConnectionCarriesNoOtherRequest`
   (`transport/internet/splithttp/hub_request_close_test.go`) and the smux
   cells of `TestRemovedUserConnectionsTransportProcess` (`common/singmux`,
   integration). The XHTTP handler runs `addConn` itself, so the call returns

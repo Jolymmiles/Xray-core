@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/testing/servers/udp"
 	"github.com/xtls/xray-core/transport/internet"
@@ -347,5 +348,74 @@ func TestStreamOneRapidResetStaysWithinTheStreamLimit(t *testing.T) {
 	}
 	if got := most.Load(); got == 0 || got > limit {
 		t.Errorf("%d handlers ran at once, want 1 to %d", got, limit)
+	}
+}
+
+// Over HTTP/1.1 the deadline that wakes the read is the connection's. If the
+// body ends at that moment, net/http already waits for the next request there:
+// it cancels the context of every later request on the connection and still
+// takes them, also those of a reverse proxy's other clients. So the connection
+// ends with the response, whose end the client still gets.
+func TestWokenHTTP1ConnectionCarriesNoOtherRequest(t *testing.T) {
+	var canceled, served atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/next" {
+			served.Add(1)
+			if r.Context().Err() != nil {
+				canceled.Add(1)
+			}
+			return
+		}
+		conn := &httpServerConn{Instance: done.New(), body: r.Body, ResponseWriter: w, wakes: true}
+		defer conn.endHTTP1(true)
+		_, _ = io.Copy(io.Discard, conn)
+		_, _ = conn.Write([]byte("response"))
+		conn.reading.Store(true) // as if Close met the read that found the end
+		_ = conn.Close()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1}}
+	for range 3 {
+		response, err := client.Post(server.URL, "", strings.NewReader("body"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body, err := io.ReadAll(response.Body); err != nil || string(body) != "response" {
+			t.Fatalf("the client read %q, %v, want the whole response", body, err)
+		}
+		response, err = client.Post(server.URL+"/next", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+	}
+	if served.Load() != 3 || canceled.Load() != 0 {
+		t.Fatalf("%d of %d later requests came with a context that had ended", canceled.Load(), served.Load())
+	}
+}
+
+type deadlineRecorder struct {
+	http.ResponseWriter
+	deadlines int
+}
+
+func (r *deadlineRecorder) SetReadDeadline(time.Time) error { r.deadlines++; return nil }
+
+// Close leaves the deadline alone when no read waits for this request's body:
+// the connection can carry the next request then.
+func TestCloseSetsNoDeadlineWithoutAWaitingRead(t *testing.T) {
+	for name, body := range map[string]io.Reader{"no body": http.NoBody, "a body that ended": strings.NewReader("x"), "a body not read": nil} {
+		t.Run(name, func(t *testing.T) {
+			writer := &deadlineRecorder{ResponseWriter: httptest.NewRecorder()}
+			conn := &httpServerConn{Instance: done.New(), body: body, ResponseWriter: writer, wakes: true}
+			if body != nil {
+				_, _ = io.Copy(io.Discard, conn)
+			}
+			_ = conn.Close()
+			if writer.deadlines != 0 {
+				t.Fatal("Close set the connection's read deadline")
+			}
+		})
 	}
 }

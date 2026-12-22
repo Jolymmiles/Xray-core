@@ -37,7 +37,7 @@ type physicalPeerContextValue struct {
 func ContextWithPhysicalPeer(ctx context.Context, conn net.Conn) context.Context {
 	conn = net.CapturePhysicalPeer(conn)
 	peer, ok := net.PhysicalPeer(conn)
-	if !ok {
+	if !ok && !net.ReadsProxyHeader(conn) {
 		return ctx
 	}
 	return context.WithValue(ctx, physicalPeerContextKey{}, physicalPeerContextValue{peer: peer, conn: conn})

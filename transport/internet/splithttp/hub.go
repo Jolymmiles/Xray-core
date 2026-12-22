@@ -387,6 +387,8 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 			Instance:       done.New(),
 			body:           request.Body,
 			ResponseWriter: writer,
+			wakes:          sessionId == "", // stream-one reads this request
+			ended:          request.Body == http.NoBody,
 		}
 		localAddr := h.localAddr
 		if la, ok := request.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
@@ -425,6 +427,9 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		defer stopCloseOnDone()
 		// "A ResponseWriter may not be used after [Handler.ServeHTTP] has returned."
 		defer conn.Close()
+		if httpSC.wakes && request.ProtoMajor == 1 {
+			defer httpSC.endHTTP1(request.ProtoAtLeast(1, 1))
+		}
 		h.ln.addConn(connCtx, stat.Connection(virtualConn))
 
 		select {
@@ -440,18 +445,31 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 type httpServerConn struct {
 	sync.Mutex
 	*done.Instance
-	body    io.Reader // no need to Close request.Body
-	reading atomic.Bool
+	body io.Reader // no need to Close request.Body
 	http.ResponseWriter
+
+	// wakes lets Close end a read that waits for the client; woke tells that
+	// it did so.
+	wakes, woke bool
+	reading     atomic.Bool
+	readAccess  sync.Mutex // held while the body is read
+	ended       bool       // the body was read to its end; guarded by readAccess
 }
 
 func (c *httpServerConn) Read(b []byte) (int, error) {
+	c.readAccess.Lock()
+	defer c.readAccess.Unlock()
+	if c.ended {
+		return 0, io.EOF
+	}
 	c.reading.Store(true) // before Done, so that this read or Close sees the other
 	defer c.reading.Store(false)
 	if c.Done() {
 		return 0, io.ErrClosedPipe
 	}
-	return c.body.Read(b)
+	n, err := c.body.Read(b)
+	c.ended = err == io.EOF
+	return n, err
 }
 
 func (c *httpServerConn) Write(b []byte) (int, error) {
@@ -467,10 +485,10 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// Close also ends a read that waits for the client. Without that only the
-// return of ServeHTTP would, which waits for the reader's handler in turn. It
-// touches the deadline for such a read only: over HTTP/1.1 the deadline is the
-// connection's, which can carry another request after this one.
+// Close also ends a read that waits for the client if wakes is set. Without
+// that only the return of ServeHTTP would, which waits for the reader's
+// handler in turn. It touches the deadline for such a read only: over HTTP/1.1
+// the deadline is the connection's (endHTTP1).
 func (c *httpServerConn) Close() error {
 	c.Lock()
 	defer c.Unlock()
@@ -478,10 +496,40 @@ func (c *httpServerConn) Close() error {
 		return nil
 	}
 	err := c.Instance.Close()
-	if c.reading.Load() {
+	if c.wakes && c.reading.Load() {
+		c.woke = true
 		_ = http.NewResponseController(c.ResponseWriter).SetReadDeadline(time.Unix(1, 0))
 	}
 	return err
+}
+
+// endHTTP1 ends the HTTP/1.1 connection of a request whose reader Close woke.
+// The deadline failed a read of the connection itself, for which net/http
+// cancels the context of every later request on it, and still reuses it. So
+// the response is ended here, and the connection closed as net/http closes one
+// with an unread body: the write side first, the rest a moment later, so that
+// the client gets the end of the response before a reset.
+func (c *httpServerConn) endHTTP1(chunked bool) {
+	c.Lock()
+	woke := c.woke
+	c.Unlock()
+	if !woke {
+		return
+	}
+	c.readAccess.Lock() // The deadline has ended the read.
+	defer c.readAccess.Unlock()
+	conn, buffered, err := http.NewResponseController(c.ResponseWriter).Hijack()
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	if chunked {
+		_, _ = buffered.WriteString("0\r\n\r\n")
+	}
+	_ = buffered.Flush()
+	if closer, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = closer.CloseWrite()
+	}
+	time.AfterFunc(500*time.Millisecond, func() { _ = conn.Close() })
 }
 
 type Listener struct {

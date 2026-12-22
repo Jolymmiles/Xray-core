@@ -65,6 +65,12 @@ func TestListenerServesPastASilentProxiedConnection(t *testing.T) {
 			dial() // silent
 			client := dial()
 			emptySettings := "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+			if tc.unix {
+				// A health check of the reverse proxy names no source, and the
+				// socket has no address either.
+				check := dial()
+				_, _ = io.WriteString(check, "PROXY UNKNOWN\r\n")
+			}
 			if _, err := io.WriteString(client, "PROXY TCP4 198.51.100.7 203.0.113.1 1234 443\r\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"+emptySettings); err != nil {
 				t.Fatal(err)
 			}

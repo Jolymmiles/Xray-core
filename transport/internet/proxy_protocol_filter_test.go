@@ -224,6 +224,31 @@ func TestProxiedAbstractUnixSocketServesPastASilentConnection(t *testing.T) {
 			if peer, _ := net.AcceptedProxyPeer(conn); peer.String() != "198.51.100.7" {
 				t.Errorf("AcceptedProxyPeer = %v", peer)
 			}
+			// As the HTTP transports carry it to their requests.
+			if peer, _ := internet.AcceptedProxyPeerFromContext(internet.ContextWithPhysicalPeer(t.Context(), conn)); peer.String() != "198.51.100.7" {
+				t.Errorf("the request's AcceptedProxyPeer = %v", peer)
+			}
 		})
+	}
+}
+
+// A header without a source leaves the address of the socket, and that of an
+// abstract Unix socket is no host's. It must reach the inbound all the same,
+// also through the address that gRPC carries.
+func TestAbstractUnixSocketKeepsItsAddressWithoutASource(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("abstract Unix sockets are Linux only")
+	}
+	address := fmt.Sprintf("@xray-test-%d-unknown", os.Getpid())
+	_, accepted := acceptOn(t, internet.NewFinalMask(nil, nil, &internet.SocketConfig{AcceptProxyProtocol: true}), &stdnet.UnixAddr{Name: address, Net: "unix"})
+	if _, err := io.WriteString(dialNetwork(t, "unix", address), "PROXY UNKNOWN\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	remote := net.EffectiveAddress(net.CarryPhysicalPeerInRemoteAddr(nextAccepted(t, accepted)).RemoteAddr())
+	if remote == nil {
+		t.Fatal("the connection has no address")
+	}
+	if source := net.DestinationFromAddr(remote); source.Network != net.Network_UNIX {
+		t.Fatalf("the source is %v, want the Unix socket", source)
 	}
 }
