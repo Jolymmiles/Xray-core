@@ -396,7 +396,7 @@ func (c *Client) createSession(ctx context.Context) (clientSession, error) {
 	return legacy, nil
 }
 
-func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (_ clientSession, attemptErr error) {
+func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (session clientSession, attemptErr error) {
 	connection, err := c.dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress(magicDomain), magicPort))
 	if err != nil {
 		return nil, err
@@ -424,9 +424,15 @@ func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (_ c
 	defer func() {
 		close(completed)
 		<-watcherDone
-		if attemptErr != nil && timedOut.Load() {
-			attemptErr = carrierHandshakeTimeout(attemptErr)
+		if !timedOut.Load() {
+			return
 		}
+		// The deadline can close the carrier while the last step succeeds.
+		if session != nil {
+			_ = session.Close()
+			session = nil
+		}
+		attemptErr = carrierHandshakeTimeout(attemptErr)
 	}()
 	_ = connection.SetDeadline(deadline)
 	var carrierPadding []byte
@@ -474,7 +480,6 @@ func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (_ c
 		connection = newPaddingConn(connection)
 	}
 	_ = connection.SetDeadline(time.Time{})
-	var session clientSession
 	if c.protocol == "h2mux" {
 		var h2Session *h2ClientSession
 		h2Session, err = newH2ClientSession(connection)
