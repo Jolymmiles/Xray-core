@@ -10,7 +10,7 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
-	github.com/huin/goupnp v1.3.1
+	github.com/huin/goupnp v1.2.0
 	github.com/jackpal/go-nat-pmp v1.1.1
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/libp2p/go-netroute v0.4.0
@@ -39,7 +39,7 @@ require (
 	google.golang.org/protobuf v1.36.12
 	h12.io/socks v1.0.3
 	layeh.com/gopher-luar v1.0.11
-	lukechampine.com/blake3 v1.5.3
+	lukechampine.com/blake3 v1.4.1
 	mvdan.cc/gofumpt v0.12.0
 )
 
