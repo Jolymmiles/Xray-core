@@ -26,9 +26,12 @@ const (
 	// reserved slots.
 	defaultMaxPendingHandshakes = 512
 	// defaultCarrierPendingHandshakes bounds the streams one carrier may keep
-	// waiting for their request, so that it cannot take the shared pool
-	// alone.
-	defaultCarrierPendingHandshakes = 128
+	// waiting for their request. It is as large as the shared pool, as the
+	// one inbound-wide limit was before carriers had slots of their own: a
+	// client that opens many streams at once sends their open frames ahead of
+	// their requests, and a lower cap refused such a burst. The reserved
+	// slots, not this cap, keep other carriers admitted.
+	defaultCarrierPendingHandshakes = defaultMaxPendingHandshakes
 	// defaultCarrierReservedHandshakes is the number of pending handshakes
 	// every carrier holds outside the shared pool, so that a carrier makes
 	// progress while others hold the whole pool.
