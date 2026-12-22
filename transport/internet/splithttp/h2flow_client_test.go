@@ -176,65 +176,20 @@ func TestFlowClientIntegrityDuplex(t *testing.T) {
 	}
 }
 
-func clientDownloadRate(t *testing.T, sc struct {
-	name     string
-	up, down flowLimit
-}, governed bool, rtt time.Duration,
-) (float64, time.Duration) {
-	const size = 64 << 20
-	_, addr := startFlowServer(t, sc.up, sc.down, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		buf := make([]byte, 32<<10)
-		for sent := 0; sent < size; sent += len(buf) {
-			if _, err := w.Write(buf); err != nil {
-				return
-			}
-		}
-	}))
-	client := newFlowTestClient(t, lagProxy(t, addr, rtt/2), governed)
-	if resp, err := client.Get("http://x/warm"); err == nil {
-		resp.Body.Read(make([]byte, 1))
-		resp.Body.Close()
-	}
-	start := time.Now()
-	resp, err := client.Get("http://x/down")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	buf := make([]byte, 32<<10)
-	var got int
-	var first4, half time.Time
-	for {
-		n, err := resp.Body.Read(buf)
-		got += n
-		if got >= 4<<20 && first4.IsZero() {
-			first4 = time.Now()
-		}
-		if got >= size/2 && half.IsZero() {
-			half = time.Now()
-		}
-		if err != nil {
-			break
-		}
-	}
-	if got != size {
-		t.Fatalf("downloaded %d of %d", got, size)
-	}
-	return float64(size/2) / time.Since(half).Seconds() / (1 << 20), first4.Sub(start)
-}
-
+// A governed client reads as fast as a stock one, from a stock server and
+// from a governed one, see TestFlowFastReaderKeepsThroughput.
 func TestFlowClientKeepsThroughput(t *testing.T) {
-	if testing.Short() || raceEnabled {
-		t.Skip("timing-sensitive")
-	}
-	rtt := 40 * time.Millisecond
-	for _, sc := range clientCases {
-		base, baseRamp := clientDownloadRate(t, sc, false, rtt)
-		gov, govRamp := clientDownloadRate(t, sc, true, rtt)
-		t.Logf("%s rtt=%v: steady stock client %.1f MiB/s, governed client %.1f MiB/s; first 4 MiB %v / %v",
-			sc.name, rtt, base, gov, baseRamp.Round(time.Millisecond), govRamp.Round(time.Millisecond))
-		if gov < base*0.85 {
-			t.Fatalf("%s: governed client steady %.1f is below 85%% of %.1f", sc.name, gov, base)
+	for _, rtt := range []time.Duration{40 * time.Millisecond, 150 * time.Millisecond} {
+		for _, sc := range clientCases {
+			setup := lagSetup{rtt: rtt, up: sc.up, down: sc.down}
+			base, baseRamp := steadyRate(t, setup, false)
+			setup.governed = true
+			gov, govRamp := steadyRate(t, setup, false)
+			t.Logf("%s rtt=%v: steady stock client %.1f MiB/s, governed client %.1f MiB/s; first 4 MiB %v / %v",
+				sc.name, rtt, base, gov, baseRamp, govRamp)
+			if !keepsRate(gov, base) {
+				t.Errorf("%s rtt=%v: governed client steady %.1f MiB/s of a stock one's %.1f", sc.name, rtt, gov, base)
+			}
 		}
 	}
 }

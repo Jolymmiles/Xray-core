@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ func openStreams(t *testing.T, sendWindow int64, clientWindow uint32, n int) *fl
 	h.fromServer(func(fr *http2.Framer) {
 		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 6 << 20})
 	})
+	h.pingsAnswered()
 	for i := 0; i < n; i++ {
 		h.fromClient(func(fr *http2.Framer) {
 			fr.WriteHeaders(http2.HeadersFrameParam{StreamID: uint32(2*i + 1), BlockFragment: []byte{0x82}, EndHeaders: true})
@@ -478,7 +480,8 @@ func TestFlowSendWindowServerFreesRoom(t *testing.T) {
 func stuckAtLimit(t *testing.T, creditFirst bool) *flowHarness {
 	t.Helper()
 	h := openStreams(t, flowServerSendWindow, 4<<20, 20)
-	t.Cleanup(func() { h.c.Close() })
+	h.manualGuard()
+	creditOn(h, 0, 1<<30-h2InitWindow) // a Go client's connection window
 	for id := uint32(1); id < 40; id += 2 {
 		n := h.toServer.streams[id]
 		h.fromServer(func(fr *http2.Framer) { writeDataSplit(fr, id, int(n)) })
@@ -487,13 +490,8 @@ func stuckAtLimit(t *testing.T, creditFirst bool) *flowHarness {
 	if creditFirst {
 		h.fromClient(func(fr *http2.Framer) { fr.WriteWindowUpdate(1, 4<<10) })
 	}
-	h.c.mu.Lock()
-	if h.c.guard != nil {
-		h.c.guard.Stop()
-	}
-	out := h.c.unstick(time.Now().Add(time.Hour), nil)
-	h.c.mu.Unlock()
-	h.toServer.receive(t, out)
+	h.locked(func(c *flowConn) { c.guardArmed = false })
+	guardRoundAt(t, h, 1)
 	return h
 }
 
@@ -514,19 +512,120 @@ func TestFlowGuardLiftsSendWindow(t *testing.T) {
 }
 
 // TestFlowGuardKeepsSendWindow is the same connection once the client has
-// returned 4 KiB: it credits as it reads, so it cannot be stuck for want of
-// its half, and the limit stays.
+// returned 4 KiB: it credits as it reads, so the limit stays. Downloads
+// stuck on it all the same (a reader that credits a bulk stream only at
+// half its window) leave the budget once a whole guard round went by
+// without their credit, and are raised, the one stuck longest first, each
+// to half the client's window and all within the limit.
 func TestFlowGuardKeepsSendWindow(t *testing.T) {
 	h := stuckAtLimit(t, true)
 	if h.c.sendWindow != flowServerSendWindow {
 		t.Fatalf("the limit is %d after the guard, want %d", h.c.sendWindow, flowServerSendWindow)
 	}
-	total := int64(0)
-	for _, w := range h.toServer.streams {
-		total += w
+	given := func() (ids []uint32) {
+		for id, w := range h.toServer.streams {
+			if w > 8<<10 {
+				ids = append(ids, id)
+			}
+		}
+		return
 	}
-	if total > 8<<10 {
-		t.Fatalf("the guard handed out %d on a connection at its limit", total)
+	if g := given(); len(g) != 0 {
+		t.Fatalf("raised %v before a round went by whole", g)
+	}
+	guardRoundAt(t, h, 2)
+	raised := given()
+	if len(raised) == 0 {
+		t.Fatal("nothing raised")
+	}
+	h.locked(func(c *flowConn) {
+		if c.sendWindow != flowServerSendWindow {
+			t.Fatalf("the limit is %d", c.sendWindow)
+		}
+		point := int64(c.clientInit)/2 + flowSmallCredit
+		for _, id := range raised {
+			if id == 1 {
+				continue
+			}
+			if !c.streams[id].down.parked {
+				t.Fatalf("stream %d raised within the budget", id)
+			}
+			if held := heldOf(c, id); held > point {
+				t.Fatalf("stream %d raised to %d, past %d", id, held, point)
+			}
+		}
+		if c.totalHolds() > c.clientLimit() {
+			t.Fatalf("the client holds %d, past the limit %d", c.totalHolds(), c.clientLimit())
+		}
+		// The one that returned credit, and holds what it held then, gets no
+		// more than its trickle, as a Chromium reader's 5 s timer comes due.
+		s := c.streams[1]
+		trickle := max(s.down.creditLevel/8, h2MinMaxFrameSize)
+		if !s.down.stopped || heldOf(c, 1) > s.down.creditLevel+trickle {
+			t.Fatalf("stream 1: stopped %v, holds %d at a level of %d", s.down.stopped, heldOf(c, 1), s.down.creditLevel)
+		}
+	})
+}
+
+// TestFlowStuckDownloadsPastASpentBudgetAllGetThrough: with the budget
+// spent, stuck downloads on a connection that also credits in small steps
+// all get through: raised in turn within the limit, each reads half its
+// window, credits it, and its response ends. The rest of a body is read
+// after it ended and returned on the connection only, as Go returns it; one
+// left unread counts against the limit: h2flow_ended_bodies_test.go.
+func TestFlowStuckDownloadsPastASpentBudgetAllGetThrough(t *testing.T) {
+	h := stuckAtLimit(t, true)
+	floors := int64(20 * h2InitWindow)
+	var ended []uint32
+	for round := 0; round < 20; round++ {
+		guardRoundAt(t, h, round+2)
+		h.locked(func(c *flowConn) {
+			if c.totalHolds() > c.clientLimit()+floors {
+				t.Fatalf("round %d: the client holds %d", round, c.totalHolds())
+			}
+		})
+		for id, n := range h.toServer.streams {
+			if slices.Contains(ended, id) {
+				continue
+			}
+			var conn int64
+			h.locked(func(c *flowConn) { conn = h2InitWindow + c.downConnWindow })
+			sendOn(t, h, id, min(n, conn))
+			var sent int64
+			done := false
+			h.locked(func(c *flowConn) {
+				s := c.streams[id]
+				done = s == nil || s.serverDone
+				if s != nil {
+					sent = s.downSent
+				}
+			})
+			if done || sent < 2<<20 {
+				continue
+			}
+			creditOn(h, id, 2<<20)
+			h.fromServer(func(fr *http2.Framer) { fr.WriteData(id, true, nil) })
+			sent = 2 << 20
+			h.locked(func(c *flowConn) {
+				if s := c.streams[id]; s != nil {
+					sent = s.downSent
+				}
+			})
+			creditOn(h, 0, sent)
+			ended = append(ended, id)
+		}
+	}
+	slices.Sort(ended)
+	// All but the one whose reader returned credit and then nothing more.
+	var want []uint32
+	for id := uint32(3); id < 40; id += 2 {
+		want = append(want, id)
+	}
+	if !slices.Equal(ended, want) {
+		t.Fatalf("ended %v, want %v", ended, want)
+	}
+	if h.c.sendWindow != flowServerSendWindow {
+		t.Fatalf("the limit is %d, want it held for the rest", h.c.sendWindow)
 	}
 }
 
@@ -586,14 +685,30 @@ func feedFrames(tb testing.TB, h *flowHarness, frame []byte, n int) {
 //
 // The number of frames is found first: doubled until two hundred streams
 // take long enough for the clock to tell, which on Windows is milliseconds.
+//
+// Nor does one parked download make each look a walk, with SETTINGS that
+// change the window each time: what parked ones hold was summed over all the
+// streams for every stream looked at.
 func TestFlowSendWindowSettingsCost(t *testing.T) {
+	for _, parked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "none parked", true: "one parked"}[parked], func(t *testing.T) { settingsCost(t, parked) })
+	}
+}
+
+func settingsCost(t *testing.T, parked bool) {
 	const enough, mostFrames = 2 * time.Millisecond, 1 << 16
 	settings := frames(func(fr *http2.Framer) {
 		fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20})
+		if parked {
+			fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4<<20 + 1})
+		}
 	})
 	connection := func(streams int) *flowHarness {
 		h := openStreams(t, flowServerSendWindow, 4<<20, streams)
 		t.Cleanup(func() { h.c.Close() })
+		if parked {
+			h.locked(func(c *flowConn) { c.park(c.streams[1]) })
+		}
 		return h
 	}
 	cost := func(h *flowHarness, n int) time.Duration {
@@ -708,7 +823,7 @@ func BenchmarkFlowConnectionCredit(b *testing.B) {
 // BenchmarkFlowClientFrame is the cost of one frame from the client on a
 // server connection with many streams open, with and without the limit.
 func BenchmarkFlowClientFrame(b *testing.B) {
-	for _, kind := range []string{"settings", "windowupdate"} {
+	for _, kind := range []string{"settings", "windowupdate", "windowupdate, one parked"} {
 		for _, n := range []int{100, 1000} {
 			for _, sendWindow := range []int64{0, flowServerSendWindow} {
 				b.Run(fmt.Sprintf("%s/streams=%d/sendWindow=%d", kind, n, sendWindow), func(b *testing.B) {
@@ -724,6 +839,12 @@ func BenchmarkFlowClientFrame(b *testing.B) {
 							fr.WriteHeaders(http2.HeadersFrameParam{StreamID: uint32(2*i + 1), BlockFragment: []byte{0x82}, EndHeaders: true})
 						})
 					}
+					if kind == "windowupdate, one parked" {
+						h.locked(func(c *flowConn) { c.park(c.streams[1]) })
+					}
+					// A reader's credit is for data it was sent.
+					h.c.streams[uint32(2*n-1)].downSent += 1 << 50
+					h.c.downOpenSent += 1 << 50
 					frame := frames(func(fr *http2.Framer) {
 						if kind == "settings" {
 							fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 4 << 20})

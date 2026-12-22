@@ -182,6 +182,119 @@ Limits:
 - One link, one client implementation, no loss or jitter; peak RSS is the
   whole process, not the governor alone.
 
+### Quiet and stopped downloads
+
+The guard (`armGuard`, `fireGuard`) looks after downloads that used their
+window and get no credit. #97 made it look at each stream, for every client,
+and parks quiet downloads out of the budget; the change that landed it
+(`bbff63cb`) decides when the guard may be seen on the wire. The numbers are
+from the XHTTP client's HTTP/2 stack and net/http's server over a connection in
+memory in a synctest bubble, so they repeat to the byte. The client was
+x/net's for `a53a2adc` and #97 and is `common/http2` since the upstream sync;
+`bbff63cb` gives the same numbers with either:
+
+```sh
+go test ./transport/internet/splithttp -v \
+  -run 'TestFlowReaderPaced|TestFlowStoppedReaderDraws|KeepsThroughput'
+FLOW_MATRIX=1 go test ./transport/internet/splithttp -v \
+  -run 'TestFlowMatrixRounds'
+```
+
+One download from a Go client, the PINGs that sample the round trip kept
+off, as where the kernel vouches for it. `a53a2adc` is main before #97, the
+#97 column is its head `8dd4ad50`:
+
+| Reader | | `a53a2adc` | #97 | `bbff63cb` |
+| --- | --- | --- | --- | --- |
+| 1 MiB/s, RTT 20 ms | guard PINGs in 30 s | 0 | 132 | 0 |
+| 100 KiB/s, RTT 20 ms | guard PINGs in 30 s | 0 | 78 | 0 |
+| 2 KiB/s, RTT 20 ms | most the client held | 256 KiB | 4096 KiB | 256 KiB |
+| 10 KiB/s, RTT 20 ms | most the client held | 256 KiB | 4096 KiB | 256 KiB |
+| Stops for good, RTT 50 ms | guard PINGs in 20 min | 0 | 130 | 6 |
+
+The matrix model, rounds of 200 ms until every download that can finish has,
+with the default limit; "never" is not within 3000:
+
+| Scenario | Reader | #97 | `bbff63cb` |
+| --- | --- | --- | --- |
+| One of four readers stops for good | Firefox | never | 37 |
+| One of three stops early | Firefox | never | 23 |
+| A stop, a long pause and a pause | Firefox | never | 98 |
+| Three slow readers and a fast one | Firefox | 318 | 163 |
+| Twelve downloads of 8 MiB | Firefox | 49 | 41 |
+| An event stream turns into a download | Firefox | 53 | 61 |
+| An event stream turns into a download | Chromium, 5 s timer | 96 | 61 |
+
+Every other pair of scenario and reader is within 4 rounds of #97 or faster,
+and no Go row moves by more than one. Firefox gains because its downloads
+are held to the limit at last: it raises each stream to 12 MiB before any
+DATA, which counted as data read, so one stopped reader took all of the
+connection's 12 MiB window from the others.
+
+Two properties hold after every step of the matrix and of a random walk over
+opens, sends, credits, raises, resets and SETTINGS
+(`TestFlowGuardRandomWalk`, 45,000 steps at most as committed, more with
+other seeds in longer runs), where the client answers at once: a PING goes
+if and only if its ACK carries credit, and a download out of window has
+stopped or waits for a guard that comes. On a path, credit or a new stream
+that arrives between the PING and its ACK can leave the ACK nothing to
+carry.
+
+Cost, linux/amd64, AMD Ryzen 9 9950X, Go 1.27.5, `bench-run`, medians of six
+runs (`BenchmarkFlowRead`, `BenchmarkFlowWrite`,
+`BenchmarkFlowClientFrame/windowupdate`), `bbff63cb`:
+
+| | `a53a2adc` | #97 | `bbff63cb` |
+| --- | --- | --- | --- |
+| Read 1 MiB of client frames | 20.7 µs | 20.8 µs | 20.6 µs |
+| Write 1 MiB of server frames | 13.6 µs | 13.5 µs | 13.6 µs |
+| One stream credit, 1000 streams, one parked | - | 5.76 µs | 0.18 µs |
+| The same with 100 streams | - | 0.59 µs | 0.18 µs |
+
+`a53a2adc` and #97 ran interleaved, `bbff63cb` later on the same host. Reads
+and writes differ by less than their spread of 3 to 8 %. #97 summed what
+parked downloads hold over all streams for each credit. The benchmark's
+download is out of window after every credit, which arms the guard: that is
+0.04 µs of the 0.18. Allocations are unchanged.
+
+Camouflage, for an observer who sees record sizes and times on a REALITY
+connection and cannot read frames:
+
+- A guard PING is a record of 17 bytes of plaintext from the server,
+  answered by one of the same size a round trip later. It goes when there is
+  credit for its ACK to carry and no other PING of the governor on its way
+  will do, so DATA follows it on a download that had stood still for a guard
+  delay (four round trips, 200 ms at least). A download that goes on, at
+  whatever pace, and an idle connection draw none.
+- What is left to see: that pair before a stalled download goes on, and up to
+  8 of them, each with a frame of DATA or an eighth of what the download
+  held, at growing distances over ten minutes on a reader that stopped. main
+  sent none to a client that had returned one small credit, and left such
+  downloads stalled.
+- Where the kernel does not vouch for the round trip (a TCP proxy in front),
+  the governor still sends one PING a second while streams are open, as
+  before (`appendPing`).
+- TLS handshake, lifecycle and answers to probes are not touched, but for
+  those that are now stock's: credit that takes a stream's window past 2^31-1
+  resets that stream, and SETTINGS that do so end the connection, both with
+  FLOW_CONTROL_ERROR, where the governor kept silent; and the stream's reset
+  is the stack's own frame, where one of the governor's could come ahead of
+  DATA of that stream (`h2flow_overflow_test.go`). A prober that cannot
+  authenticate never reaches the governor under REALITY.
+- Not measured: a trace against a classifier, or a real path.
+
+Limits:
+
+- What the client holds in all is bounded by `clientLimit` and, on top, what
+  each stream may hold whatever the limit, a frame or what the stack is
+  shown: 1025 responses of 16 KiB nobody reads pass 16 MiB.
+- Firefox and Chromium lose the budget at the first guard round, as before,
+  see the last points of this file: their first download past 208 KiB waits
+  for one guard round, then for no budget. For Firefox that round is new.
+- A reader that has returned one to three small credits and goes on slower
+  than a credit per guard delay cannot be told from Chromium after its timer
+  credit, and gets half the client's window once.
+
 ### Credit quanta and the connection send window
 
 Measured for two changes: credit was handed on in quanta of 16 to 32 KiB
@@ -370,8 +483,9 @@ Limits:
   download the server has ended and the client has not read
   (`TestFlowSendWindowCountsFinishedDownloads`). It is used only once the
   client has returned connection credit in small steps; until then, and for
-  a client that never does, ended downloads are outside the limit
-  (`TestFlowSendWindowWithoutConnectionCredit`).
+  a client that never does, ended downloads are outside the budget
+  (`TestFlowSendWindowWithoutConnectionCredit`). They count against what the
+  client may hold in all, see "Quiet and stopped downloads".
 - A connection WINDOW_UPDATE that takes the window above where it has been
   is taken for a raise, and what the client had not returned by then drops
   out of the connection's count (`TestFlowSendWindowRaiseDropsUnread`). A

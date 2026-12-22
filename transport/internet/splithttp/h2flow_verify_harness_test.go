@@ -156,8 +156,19 @@ func (h *flowHarness) checkHolds() {
 func downCountersAgree(c *flowConn) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var open, forwarded, sent, returned int64
+	var open, forwarded, sent, returned, parkedHolds int64
+	parked := 0
 	for _, s := range c.streams {
+		if s.down.parked {
+			parked++
+			parkedHolds += c.downHeld(s)
+		}
+		if s.down.returned > s.downSent {
+			return fmt.Errorf("a stream returned %d of the %d it was sent", s.down.returned, s.downSent)
+		}
+		if s.down.stopped && !s.down.waiting.IsZero() {
+			return errors.New("a stream that stopped waits")
+		}
 		if !s.serverDone {
 			open++
 			forwarded += s.downForwarded
@@ -168,6 +179,9 @@ func downCountersAgree(c *flowConn) error {
 	if open != c.downOpen || forwarded != c.downOpenForwarded || sent != c.downOpenSent || returned != c.downOpenReturned {
 		return fmt.Errorf("unfinished streams: %d forwarded %d sent %d returned %d, the connection counts %d forwarded %d sent %d returned %d",
 			open, forwarded, sent, returned, c.downOpen, c.downOpenForwarded, c.downOpenSent, c.downOpenReturned)
+	}
+	if parked != c.downParked || parkedHolds != c.parkedHolds() {
+		return fmt.Errorf("%d streams parked holding %d, the connection counts %d holding %d", parked, parkedHolds, c.downParked, c.parkedHolds())
 	}
 	return nil
 }

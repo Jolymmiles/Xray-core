@@ -30,7 +30,10 @@ func (c *replayConn) Read(b []byte) (int, error) {
 func (c *replayConn) Write(b []byte) (int, error) { return len(b), nil }
 func (c *replayConn) Close() error                { return nil }
 
-const benchChunk = 1 << 20
+const (
+	benchChunk = 1 << 20
+	benchSent  = 1 << 50
+)
 
 // uploadFrames is 1 MiB of client DATA on stream 1 in default-size frames,
 // followed by the credit a client hands back for a download.
@@ -54,7 +57,7 @@ func downloadFrames() []byte {
 
 // benchFlowConn returns a server-side governor whose connection already has
 // SETTINGS exchanged and stream 1 open, reading from inner. Its client hands
-// back credit in small steps, as Go clients do, so no guard probe runs.
+// back credit in small steps, as Go clients do.
 func benchFlowConn(tb testing.TB, inner *replayConn) *flowConn {
 	tb.Helper()
 	setup := &scriptConn{}
@@ -72,6 +75,9 @@ func benchFlowConn(tb testing.TB, inner *replayConn) *flowConn {
 	// windows it never runs out of.
 	c.upConnForwarded += 1 << 50
 	c.streams[1].upForwarded += 1 << 50
+	// And returns the same credit again and again: for a download it was sent.
+	c.streams[1].downSent += benchSent
+	c.downOpenSent += benchSent
 	c.mu.Unlock()
 	c.Conn = inner
 	return c
@@ -160,7 +166,7 @@ func TestFlowBenchStreamsAreGoverned(t *testing.T) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.streams[1]
-	if s == nil || s.upSent != benchChunk || s.downSent != benchChunk || !bytes.Equal(c.rpending, nil) {
+	if s == nil || s.upSent != benchChunk || s.downSent != benchSent+benchChunk || !bytes.Equal(c.rpending, nil) {
 		t.Fatalf("governor did not account the replayed frames: %+v", s)
 	}
 }

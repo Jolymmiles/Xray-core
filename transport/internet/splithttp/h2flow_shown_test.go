@@ -11,9 +11,9 @@ import (
 // TestFlowClientPastShownWindow sends upload data up to the windows the
 // client was shown, which the server takes, and then a byte more, which a
 // stack shown those windows answers as the stock one does: past the stream's
-// window the stream is reset with FLOW_CONTROL_ERROR, to the stack and to the
-// client, and another stream goes on; past the connection's the connection
-// ends. The server's stack is given larger windows than the client is shown,
+// window the stack is made to reset the stream with FLOW_CONTROL_ERROR, see
+// TestFlowStreamErrorsAreTheStacksOwn, and another stream goes on; past the
+// connection's the connection ends. The server's stack is given larger windows than the client is shown,
 // so without the governor's check a client could leave it several times as
 // much unread.
 func TestFlowClientPastShownWindow(t *testing.T) {
@@ -75,8 +75,8 @@ func TestFlowClientPastShownWindow(t *testing.T) {
 			if h.readErr != nil || h.c.isBroken() {
 				t.Fatalf("a byte past stream 1's %d shown ended the connection: %v", shown, h.readErr)
 			}
-			if !hasReset(t, got, 1) {
-				t.Fatal("the stack was not told stream 1 was reset")
+			if !overflows(t, got, 1) {
+				t.Fatal("the stack was not made to reset stream 1")
 			}
 			// Of the frame past the window the stack takes nothing into the
 			// body, and the connection counts it returned, as a stack that
@@ -90,9 +90,10 @@ func TestFlowClientPastShownWindow(t *testing.T) {
 			if after != unread {
 				t.Fatalf("the refused frame left %d bytes unread on the connection", after-unread)
 			}
+			// The reset the client gets is the stack's own.
 			h.sync()
-			if !hasReset(t, h.conn.take(), 1) {
-				t.Fatal("the client was not told stream 1 was reset")
+			if got := h.conn.take(); len(got) != 0 {
+				t.Fatalf("the governor wrote %x to the client ahead of the stack", got)
 			}
 			// Another stream is still usable.
 			got = h.fromClient(func(fr *http2.Framer) {
@@ -133,11 +134,11 @@ func TestFlowWindowHugeCredit(t *testing.T) {
 	}
 }
 
-// hasReset reports whether b carries an RST_STREAM with FLOW_CONTROL_ERROR
-// for id.
-func hasReset(t *testing.T, b []byte, id uint32) bool {
+// overflows reports whether b has the stack overflow its window on id, see
+// appendResets.
+func overflows(t *testing.T, b []byte, id uint32) bool {
 	for _, f := range rawFrames(t, b) {
-		if f.typ == h2RSTStream && f.stream == id && len(f.payload) == 4 && binary.BigEndian.Uint32(f.payload) == h2ErrFlowControl {
+		if f.typ == h2WindowUpdate && f.stream == id && binary.BigEndian.Uint32(f.payload) == h2MaxWindow {
 			return true
 		}
 	}
