@@ -990,6 +990,15 @@ guard it.
   `TestTCPResolverRedialPublishesAddressSafely` and
   `TestTCPResolverFramesMessagesWithLength` in
   `transport/internet/finalmask/xdns/hardening_test.go`.
+- The XDNS resolvers (TCP, UDP and DoH) and `udphop` dial their sockets
+  themselves, and close them when their outbound is removed or the instance
+  closes, as `Close` does; a blocked read then returns. Upstream (b813aa5f)
+  only ends their context, so the DoH resolver kept its reader and the socket
+  of an idle h3 connection, and udphop its sockets, until the connection
+  above closed them. Covered by `TestDOHResolverClosesWithItsOwner`
+  (`transport/internet/finalmask/xdns/resolver_doh_test.go`) and
+  `TestUDPHopConnClosesWithItsOwner`
+  (`transport/internet/finalmask/udphop/conn_test.go`).
 - The XDNS server reassembles upload fragments by client ID, fragment ID
   and the 3-byte nonce the client repeats in every fragment of one packet;
   upstream keys by client ID and fragment ID only. That one-byte ID repeats

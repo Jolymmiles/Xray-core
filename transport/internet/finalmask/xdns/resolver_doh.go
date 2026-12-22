@@ -174,6 +174,8 @@ func NewDOHResolver(ctx context.Context, config *ResolverProto, dialer *internet
 		go r.worker()
 	}
 	setaddr = r.setaddr
+	// The owner ending closes the resolver as Close does.
+	context.AfterFunc(ctx, r.Close)
 	return r, nil
 }
 

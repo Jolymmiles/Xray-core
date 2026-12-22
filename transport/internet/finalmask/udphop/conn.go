@@ -98,6 +98,8 @@ func NewUDPHopConn(ctx context.Context, c *Config, dest *net.Destination, dialer
 	go client.run()
 	client.wg.Add(1)
 	go client.recv(client.cur)
+	// The owner ending closes the conn as Close does.
+	context.AfterFunc(connCtx, func() { _ = client.Close() })
 	return client, nil
 }
 

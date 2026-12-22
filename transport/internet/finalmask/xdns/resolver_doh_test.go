@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -214,6 +215,110 @@ func TestDOHResolverH3PinnedCAWithoutServerName(t *testing.T) {
 	if answer, err := io.ReadAll(response.Body); err != nil || string(answer) != "answer" {
 		t.Fatalf("answer %q, error %v", answer, err)
 	}
+}
+
+// The resolver ends with its owner, the outbound, as with Close: over h3 the
+// socket of its idle connection stayed open, and a reader stayed blocked.
+func TestDOHResolverClosesWithItsOwner(t *testing.T) {
+	ca, caHash := cert.MustGenerate(nil, cert.Authority(true), cert.KeyUsage(x509.KeyUsageDigitalSignature|x509.KeyUsageCertSign))
+	issued, _ := cert.MustGenerate(ca, cert.DNSNames("dns.example"))
+	certPEM, keyPEM := issued.ToPEM()
+	caPEM, _ := ca.ToPEM()
+	leaf, err := gotls.X509KeyPair(append(certPEM, caPEM...), keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http3.Server{
+		TLSConfig: &gotls.Config{Certificates: []gotls.Certificate{leaf}},
+		Handler:   http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("answer")) }),
+	}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Close()
+		listener.Close()
+		select {
+		case <-served:
+		case <-time.After(5 * time.Second):
+			t.Error("the h3 server did not stop")
+		}
+	})
+
+	owner, endOwner := context.WithCancel(context.Background())
+	defer endOwner()
+	dialed := make(chan *closeRecorder, 1)
+	resolver, err := NewDOHResolver(context.Background(), &ResolverProto{
+		Type:       "https",
+		Addr:       "https://dns.example/dns-query",
+		Worker:     1,
+		TlsConfig:  &tls.Config{NextProtocol: []string{"h3"}, PinnedPeerCertSha256: [][]byte{caHash[:]}},
+		QuicConfig: &internet.QuicParams{DisableChromeParrot: true},
+	}, &internet.MaskDialer{
+		OwnerCtx: owner,
+		DialUDP: func(context.Context, net.Destination) (net.PacketConn, net.Addr, error) {
+			local, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				return nil, nil, err
+			}
+			socket := &closeRecorder{PacketConn: local, closed: make(chan struct{})}
+			dialed <- socket
+			return socket, listener.LocalAddr(), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(resolver.Close)
+
+	read := make(chan error)
+	go func() {
+		for {
+			_, err := resolver.Read(make([]byte, 64))
+			read <- err
+			if err != nil {
+				return
+			}
+		}
+	}()
+	resolver.Send([]byte("query"))
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer")
+	}
+
+	endOwner()
+	select {
+	case <-(<-dialed).closed:
+	case <-time.After(5 * time.Second):
+		t.Error("the connection's socket stayed open after the owner ended")
+	}
+	select {
+	case err := <-read:
+		if err != io.ErrClosedPipe {
+			t.Errorf("Read after the owner ended = %v, want %v", err, io.ErrClosedPipe)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Read stayed blocked after the owner ended")
+	}
+}
+
+type closeRecorder struct {
+	stdnet.PacketConn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *closeRecorder) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.PacketConn.Close()
 }
 
 // A resolver refused for its congestion control builds no TLS config, and one
