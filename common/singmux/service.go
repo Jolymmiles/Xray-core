@@ -423,7 +423,11 @@ func (s *Service) handshakeStream(ctx context.Context, stream net.Conn) (uint16,
 	if err != nil {
 		return 0, X.Destination{}, err
 	}
-	if err := writeStreamResponse(stream, nil); err != nil {
+	// A peer that closed the stream right after its request no longer reads
+	// the status, so the write fails with io.EOF. The request and the data
+	// sent before the close are buffered: dispatch them, as a connection
+	// without mux delivers them. Replies then fail on the closed stream.
+	if err := writeStreamResponse(stream, nil); err != nil && !errors.Is(err, io.EOF) {
 		return 0, X.Destination{}, err
 	}
 	return flags, destination, nil
