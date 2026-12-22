@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	stdnet "net"
 	"strings"
 	"testing"
@@ -24,31 +25,17 @@ import (
 const (
 	responseUser         = "11111111-1111-1111-1111-111111111111"
 	responseUserNoSignal = "22222222-2222-2222-2222-222222222222"
+	responseUserIdle     = "33333333-3333-3333-3333-333333333333"
 	responseWait         = 10 * time.Second
 	aeadOverhead         = 16
 )
 
-// startResponseServer serves both users through a freedom outbound that waits
-// longer than the test for the other direction once one has ended. A request
-// to one of idlePorts goes through one that gives up after a second without
-// traffic. The user statistics put a counting writer before the inbound's.
-func startResponseServer(t *testing.T, idlePorts ...net.Port) string {
+// startInstance runs an instance in this process. The last one started gives
+// the process its system dialer and the dialer's DNS, so the tests start
+// theirs one after another.
+func startInstance(t *testing.T, format string, args ...any) {
 	t.Helper()
-	port := freeTCPPort(t)
-	config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{
-		"log": {"loglevel": "none"},
-		"stats": {},
-		"policy": {"levels": {
-			"0": {"uplinkOnly": 60, "downlinkOnly": 60, "statsUserDownlink": true},
-			"1": {"connIdle": 1}}},
-		"inbounds": [{"listen": "127.0.0.1", "port": %d, "protocol": "vmess", "settings": {"clients": [
-			{"id": %q, "email": "signal"},
-			{"id": %q, "email": "nosignal", "experiments": "NoTerminationSignal"}]}}],
-		"outbounds": [
-			{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}]}},
-			{"tag": "idle", "protocol": "freedom", "settings": {"userLevel": 1, "firewall": [{"action": "allow"}]}}],
-		"routing": {"rules": [{"port": %q, "outboundTag": "idle"}]}
-	}`, port, responseUser, responseUserNoSignal, strings.Trim(strings.ReplaceAll(fmt.Sprint(idlePorts), " ", ","), "[]"))))
+	config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(format, args...)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,17 +51,59 @@ func startResponseServer(t *testing.T, idlePorts ...net.Port) string {
 	if err := instance.Start(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func loopbackAddress(port net.Port) string {
 	return stdnet.JoinHostPort("127.0.0.1", port.String())
 }
 
+// startResponseServer serves the users through a freedom outbound of level 0,
+// which waits longer than the test for the other direction once one has
+// ended, and requests to idlePort through one of level 1, which gives up
+// after a second without traffic, as the server does for the idle user. The
+// user statistics put a counting writer before the inbound's.
+func startResponseServer(t *testing.T, idlePort net.Port) string {
+	t.Helper()
+	port := freeTCPPort(t)
+	startInstance(t, `{
+		"log": {"loglevel": "none"},
+		"stats": {},
+		"policy": {"levels": {
+			"0": {"uplinkOnly": 60, "downlinkOnly": 60, "statsUserDownlink": true},
+			"1": {"connIdle": 1}}},
+		"inbounds": [{"listen": "127.0.0.1", "port": %d, "protocol": "vmess", "settings": {"clients": [
+			{"id": %q, "email": "signal"},
+			{"id": %q, "email": "idle", "level": 1},
+			{"id": %q, "email": "nosignal", "experiments": "NoTerminationSignal"}]}}],
+		"outbounds": [
+			{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}]}},
+			{"tag": "idle", "protocol": "freedom", "settings": {"userLevel": 1, "firewall": [{"action": "allow"}]}}],
+		"routing": {"rules": [{"port": "%d", "outboundTag": "idle"}]}
+	}`, port, responseUser, responseUserIdle, responseUserNoSignal, idlePort)
+	return loopbackAddress(port)
+}
+
+var takenPorts = make(map[net.Port]bool)
+
+// freeTCPPort picks a port below those that systems give to outgoing
+// connections, one of which could take it before the instance listens.
 func freeTCPPort(t *testing.T) net.Port {
 	t.Helper()
-	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 100 {
+		port := net.Port(20000 + rand.IntN(12000))
+		if takenPorts[port] {
+			continue
+		}
+		listener, err := stdnet.Listen("tcp", loopbackAddress(port))
+		if err != nil {
+			continue
+		}
+		takenPorts[port] = true
+		_ = listener.Close()
+		return port
 	}
-	defer listener.Close()
-	return net.DestinationFromAddr(listener.Addr()).Port
+	t.Fatal("no free port")
+	return 0
 }
 
 func startTarget(t *testing.T, serve func(*stdnet.TCPConn)) net.Destination {
@@ -233,27 +262,31 @@ func TestResponseEnd(t *testing.T) {
 		_, _ = io.ReadFull(conn, make([]byte, 1)) // the client has the data
 		_ = conn.SetLinger(0)
 	})
-	silent := startTarget(t, drain)
-	paused := startTarget(t, func(conn *stdnet.TCPConn) {
+	pause := func(conn *stdnet.TCPConn) {
 		_, _ = conn.Write([]byte("hello"))
-		drain(conn)
-	})
+		<-t.Context().Done()
+	}
+	paused, pausedIdle := startTarget(t, pause), startTarget(t, pause)
 	refused := net.TCPDestination(net.LocalHostIP, freeTCPPort(t))
-	server := startResponseServer(t, silent.Port, paused.Port)
+	server := startResponseServer(t, pausedIdle.Port)
 	const tcp, muxCool = protocol.RequestCommandTCP, protocol.RequestCommandMux
 
 	t.Run("empty while uploading", func(t *testing.T) {
+		t.Parallel()
 		dialResponse(t, server, responseUser, tcp, empty, true).expect(t, "header", "close")
 	})
 	t.Run("empty after the upload", func(t *testing.T) {
+		t.Parallel()
 		client := dialResponse(t, server, responseUser, tcp, closing, true)
 		client.endUpload(t)
 		client.expect(t, "header", "close")
 	})
 	t.Run("empty without chunks", func(t *testing.T) {
+		t.Parallel()
 		dialResponse(t, server, responseUser, tcp, empty, false).expect(t, "header", "close")
 	})
 	t.Run("finished while uploading", func(t *testing.T) {
+		t.Parallel()
 		client := dialResponse(t, server, responseUser, tcp, uploading, true)
 		client.expect(t, "header", "data", "end")
 		client.send(t, []byte("late"))
@@ -264,27 +297,51 @@ func TestResponseEnd(t *testing.T) {
 		}
 	})
 	t.Run("finished without the termination signal", func(t *testing.T) {
+		t.Parallel()
 		client := dialResponse(t, server, responseUserNoSignal, tcp, finished, true)
 		client.expect(t, "header", "data")
 		client.endUpload(t)
 		client.expect(t, "close")
 	})
 	t.Run("reset", func(t *testing.T) {
+		t.Parallel()
 		client := dialResponse(t, server, responseUser, tcp, reset, true)
 		client.expect(t, "header", "data")
 		client.send(t, []byte{0})
 		client.expect(t, "close")
 	})
-	t.Run("idle", func(t *testing.T) {
-		dialResponse(t, server, responseUser, tcp, paused, true).expect(t, "header", "data", "close")
-	})
+	// The server's own idle timeout, that of the user's level, cuts the
+	// response, also when the outbound's ends with it.
+	for name, target := range map[string]net.Destination{"idle": paused, "idle with the outbound": pausedIdle} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dialResponse(t, server, responseUserIdle, tcp, target, true).expect(t, "header", "data", "close")
+		})
+		// Most UDP sessions end like this, at downlinkOnly.
+		t.Run(name+" after the upload", func(t *testing.T) {
+			t.Parallel()
+			client := dialResponse(t, server, responseUserIdle, tcp, target, true)
+			client.expect(t, "header", "data")
+			client.endUpload(t)
+			client.expect(t, "close")
+		})
+	}
 	t.Run("idle without data", func(t *testing.T) {
-		dialResponse(t, server, responseUser, tcp, silent, true).expect(t, "close")
+		t.Parallel()
+		dialResponse(t, server, responseUserIdle, tcp, closing, true).expect(t, "close")
+	})
+	// An outbound whose shorter timeout ends the request closes the response
+	// like a finished one.
+	t.Run("idle outbound", func(t *testing.T) {
+		t.Parallel()
+		dialResponse(t, server, responseUser, tcp, pausedIdle, true).expect(t, "header", "data", "end", "close")
 	})
 	t.Run("refused", func(t *testing.T) {
+		t.Parallel()
 		dialResponse(t, server, responseUser, tcp, refused, true).expect(t, "header", "close")
 	})
 	t.Run("Mux.Cool", func(t *testing.T) {
+		t.Parallel()
 		client := dialResponse(t, server, responseUser, muxCool, net.TCPDestination(net.DomainAddress("v1.mux.cool"), 9527), true)
 		client.send(t, muxFrame(t, finished))
 		client.expect(t, "header", "data") // the target's "hello"
@@ -296,11 +353,13 @@ func TestResponseEnd(t *testing.T) {
 		}
 	})
 	t.Run("Mux.Cool without a session", func(t *testing.T) {
+		t.Parallel()
 		client := dialResponse(t, server, responseUser, muxCool, net.TCPDestination(net.DomainAddress("v1.mux.cool"), 9527), true)
 		client.endUpload(t)
 		client.expect(t, "header", "close")
 	})
 	t.Run("SMUX", func(t *testing.T) {
+		t.Parallel()
 		client := dialResponse(t, server, responseUser, tcp, net.TCPDestination(net.DomainAddress("sp.mux.sing-box.arpa"), 444), true)
 		negotiation := append([]byte{2, 0, 0, 0, 0, 0, 0, 1}, make([]byte, 18)...)
 		client.send(t, negotiation)

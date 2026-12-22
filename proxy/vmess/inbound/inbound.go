@@ -269,22 +269,32 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	writer.SetFlushNext()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	timeouts := h.policyManager.ForLevel(request.User.Level).Timeouts
 	account := request.User.Account.(*vmess.MemoryAccount)
 	downlink := &responseWriter{
-		conn: connection, header: writer, body: bodyWriter, endRequest: cancel,
-		signal: request.Option.Has(protocol.RequestOptionChunkStream) && !account.NoTerminationSignal,
+		conn: connection, header: writer, body: bodyWriter,
+		signal:     request.Option.Has(protocol.RequestOptionChunkStream) && !account.NoTerminationSignal,
+		uplinkOnly: timeouts.UplinkOnly, endRequest: cancel, over: make(chan struct{}),
 	}
-	defer downlink.release()
-	link := &buf.Link{Reader: bodyReader, Writer: downlink}
+	downlink.idle = newIdleTimer(timeouts.ConnectionIdle, downlink.cut)
+	defer downlink.idle.stop()
+	link := &buf.Link{
+		Reader: &requestReader{Reader: bodyReader, idle: downlink.idle, downlinkOnly: timeouts.DownlinkOnly},
+		Writer: downlink,
+	}
 
 	if request.Command == protocol.RequestCommandMux {
 		worker := multiplex.NewServerWorkerWithPresence(ctx, dispatcher.DispatchLink, link, session.SnapshotPresenceOf(ctx, dispatcher))
 		<-worker.WaitClosed()
+		downlink.wait(ctx)
 		return worker.Err()
 	}
 	if err := dispatcher.DispatchLink(ctx, request.Destination(), link); err != nil {
+		downlink.Interrupt()
+		downlink.wait(ctx)
 		return errors.New("failed to dispatch request").Base(err)
 	}
+	downlink.wait(ctx)
 	return nil
 }
 

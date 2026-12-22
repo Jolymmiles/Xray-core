@@ -278,8 +278,6 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 			common.Interrupt(writer)
 		} else if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
 			common.Interrupt(writer)
-		} else if errC != nil && goerrors.Is(errC, context.Canceled) {
-			buf.CancelWriter(writer)
 		} else {
 			common.Close(writer)
 		}
@@ -313,8 +311,6 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
 			common.Interrupt(writer)
-		} else if errC != nil && goerrors.Is(errC, context.Canceled) {
-			buf.CancelWriter(writer)
 		} else {
 			common.Close(writer)
 		}

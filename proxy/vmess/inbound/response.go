@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"context"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -10,35 +11,38 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-// responseEndTimeout bounds the write that ends a response, like the one of
-// crypto/tls for a close_notify: whoever closes the writer is cleaning up and
-// must not wait for a client that stopped reading.
-const responseEndTimeout = 5 * time.Second
-
 const (
 	responseOpen int32 = iota
 	responseFinished
 	responseBroken
-	responseCanceled
+	responseIdle
 )
 
-// responseWriter writes the response of a request and ends it as the outbound
-// did (docs/FORK.md): Close is a finished response, Interrupt a broken one
-// and Cancel one that the outbound gave up, as at its idle timeout. The first
-// of them decides.
+// responseWriter writes the response of a request and ends it on the wire as
+// it ended (docs/FORK.md): the outbound finishes it with Close or breaks it
+// off with Interrupt, or the idle timer cuts it. The first of them decides.
+//
+// Whoever ends the response does not wait for the client: the write that is
+// under way ends it, or a goroutine does. The inbound waits for that (wait)
+// before it gives the connection back, which closes it.
 type responseWriter struct {
 	conn   net.Conn
 	header *buf.BufferedWriter // holds the response header until the first write
 	body   buf.Writer          // encrypts into header
 	signal bool                // a finished response ends with a termination chunk
-	// endRequest ends a request whose finished response is empty: the client
-	// learns that from the end of the connection, not from a chunk.
-	endRequest func()
+
+	idle       *idleTimer
+	uplinkOnly time.Duration
+	// endRequest ends the whole request: with a response that is not
+	// finished, and with a finished one that is empty, whose end the client
+	// learns from the end of the connection, not from a chunk.
+	endRequest context.CancelFunc
 
 	state   atomic.Int32
 	access  sync.Mutex // held while writing to the connection
 	started bool
 	ended   bool
+	over    chan struct{} // closed with ended: nothing more is written
 }
 
 // WriteMultiBuffer implements buf.Writer.
@@ -52,7 +56,7 @@ func (w *responseWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	err := w.writeLocked(mb)
 	w.access.Unlock()
 	if w.state.Load() != responseOpen {
-		_ = w.end()
+		w.end()
 	}
 	return err
 }
@@ -62,66 +66,84 @@ func (w *responseWriter) writeLocked(mb buf.MultiBuffer) error {
 		buf.ReleaseMulti(mb)
 		return io.ErrClosedPipe
 	}
+	w.idle.update()
 	w.started = true
 	err := w.body.WriteMultiBuffer(mb)
 	if err != nil {
-		w.ended = true
 		w.header.Discard()
+		w.endLocked()
 	}
 	return err
 }
 
 // Close implements common.Closable.
 func (w *responseWriter) Close() error {
-	w.state.CompareAndSwap(responseOpen, responseFinished)
-	return w.end()
+	w.decide(responseFinished)
+	return nil
 }
 
-// Interrupt implements common.Interruptible. It writes nothing: the request
-// ends with it, and release sends what is left to send.
+// Interrupt implements common.Interruptible.
 func (w *responseWriter) Interrupt() {
-	w.state.CompareAndSwap(responseOpen, responseBroken)
+	w.decide(responseBroken)
 }
 
-// Cancel implements the writer side of buf.CancelWriter.
-func (w *responseWriter) Cancel() {
-	w.state.CompareAndSwap(responseOpen, responseCanceled)
+func (w *responseWriter) decide(state int32) {
+	w.idle.check()
+	if w.state.CompareAndSwap(responseOpen, state) {
+		go w.end()
+	}
 }
 
-// release ends a response that the outbound left open, once the request is
-// over.
-func (w *responseWriter) release() {
-	w.Interrupt()
-	_ = w.end()
+// cut ends the request at its idle timeout. It closes the connection itself:
+// a write to a client that stopped reading ends only with it.
+func (w *responseWriter) cut() {
+	if w.state.CompareAndSwap(responseOpen, responseIdle) {
+		w.end() // writes nothing
+	}
+	w.endRequest()
+	go w.conn.Close()
 }
 
-// end writes what ends the response, once. It does not wait for a write in
-// flight, which may be stuck on a client that does not read: that write ends
-// the response itself when it is done.
-func (w *responseWriter) end() error {
+// end writes what ends the response, once it is decided how. It leaves that
+// to the write under way if there is one.
+func (w *responseWriter) end() {
 	if !w.access.TryLock() {
-		return nil
+		return
 	}
 	defer w.access.Unlock()
 	if w.ended {
-		return nil
+		return
 	}
-	w.ended = true
-	state := w.state.Load()
-	if state == responseCanceled {
+	defer w.endLocked()
+	switch state := w.state.Load(); {
+	case state == responseIdle:
 		w.header.Discard()
-		return nil
-	}
-	timeout := time.AfterFunc(responseEndTimeout, func() { _ = w.conn.Close() })
-	defer timeout.Stop()
-	if state == responseFinished && w.started && w.signal {
-		return w.body.WriteMultiBuffer(nil)
-	}
-	// The header is still there if no data went out, also when the chunk
-	// writer dropped what there was.
-	err := w.header.Flush()
-	if state == responseFinished && !w.started {
+	case state == responseFinished && w.started:
+		if w.signal {
+			_ = w.body.WriteMultiBuffer(nil)
+		} else {
+			// Still there if the chunk writer dropped all data.
+			_ = w.header.Flush()
+		}
+		w.idle.reset(w.uplinkOnly)
+	default:
+		_ = w.header.Flush()
 		w.endRequest()
 	}
-	return err
+}
+
+func (w *responseWriter) endLocked() {
+	w.ended = true
+	close(w.over)
+}
+
+// wait returns once the response has ended, or once ctx is done: at the idle
+// timeout and when the user or the inbound is removed, which close the
+// connection. An outbound that returned has ended the response or does so
+// from a goroutine it left behind.
+func (w *responseWriter) wait(ctx context.Context) {
+	select {
+	case <-w.over:
+	case <-ctx.Done():
+	}
 }

@@ -20,8 +20,3 @@ func (w *SizeStatWriter) Close() error {
 func (w *SizeStatWriter) Interrupt() {
 	common.Interrupt(w.Writer)
 }
-
-// Cancel passes CancelWriter on to the writer beneath.
-func (w *SizeStatWriter) Cancel() {
-	CancelWriter(w.Writer)
-}

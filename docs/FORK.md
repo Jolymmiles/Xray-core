@@ -1787,40 +1787,56 @@ guard it.
   `proxy/vless/multiplex/fork_first_batch_eof_test.go`).
 - The VMess server ends a response as it did before upstream's 5e861653 moved
   the inbound to `DispatchLink`, whose chunk writer has nothing to close
-  (`responseWriter`, `proxy/vmess/inbound/response.go`). A finished response
-  ends with the termination chunk as soon as the target ends it, also while
-  the client keeps its upload open, if the request uses chunks and the
-  account does not set `NoTerminationSignal`. Upstream's sends none, so the
-  client learns the end from the connection's: a second later (the outbound's
-  `uplinkOnly`), or not at all while it keeps uploading. A finished response
-  without data is the response header and the end of the connection at once,
-  without a chunk; a broken one, also that of a refused target, ends the
-  connection without a chunk, after the header if no data went before.
-  Upstream's drops the header in both cases, and its client fails with
-  `Unable to Read Header Len`. A response that the outbound gave up, as at
-  its idle or `downlinkOnly` timeout, which ends most UDP sessions, is not a
-  finished one: the connection ends without a chunk, and without the header if
-  no data went before. The outbound handler tells the writer so
-  (`buf.CancelWriter`); every other inbound's writer is closed there, as in
-  upstream. An SMUX connection counts as one response; a
-  Mux.Cool connection, whose worker interrupts it, ends without a chunk. A
-  batch of empty buffers, which the chunk writer would encode as the end, is
-  dropped. Ending a response does not wait for a write in flight, which ends
-  it itself when it is done, and has five seconds before the connection
-  closes. A passive observer sees the sizes the fork always sent: a last
-  record with the empty chunk (18 bytes, 34 with an authenticated length, and
-  the padding), and a header record on a connection without data. One
-  difference to the old inbound stays, as on VLESS, which has always
-  dispatched this way: only the outbound reads the upload, once it has its
-  target, so a connection that ends before that, as for a refused target, is
-  closed with upload bytes unread and the kernel resets it, where the old
-  inbound had read them into its pipe and closed with FIN. Covered by
-  `TestResponseEnd`, `TestResponseWriterClosesPastAWriteInFlight`,
-  `TestResponseWriterGivesUpOnAClientThatDoesNotRead`,
-  `TestResponseWriterTakesOnlyData` and
-  `TestResponseWriterSendsTheHeaderAfterDroppedData`
-  (`proxy/vmess/inbound`) and, with
-  processes, `TestTCPHalfCloseProcessMatrix/vmess` (`common/singmux`).
+  (`responseWriter`, `proxy/vmess/inbound/response.go`):
+  - A finished response, one whose writer the outbound closes, ends with the
+    termination chunk at once, also while the client keeps its upload open, if
+    the request uses chunks and the account does not set
+    `NoTerminationSignal`. Without data it is the response header and the end
+    of the connection. Upstream's sends no chunk, so the client learns the end
+    from the connection's, a second later (the outbound's `uplinkOnly`) or not
+    at all while it keeps uploading, and drops the header of an empty
+    response, so that the client fails with `Unable to Read Header Len`.
+  - A broken response, one whose writer the outbound interrupts, also for a
+    refused target, ends the connection without a chunk, after the header if
+    no data went before. So does the end of a Mux.Cool connection.
+  - The inbound has an idle timer again, with the timeouts of the user's
+    level, on SMUX and Mux.Cool connections too; upstream leaves the timeout
+    to the outbound and its level. At its expiry (`connIdle`, or `downlinkOnly`
+    after the upload, which ends most UDP sessions) the connection ends
+    without a chunk and, without data, without a header. The outbound's timer
+    mostly expires at the same moment and closes the writer, so the writer asks
+    the inbound's first (`idleTimer.check`); before the sync the two raced,
+    and on one CPU the chunk always went out. An outbound of a level with a
+    shorter timeout ends the response like a finished one.
+  - The signals an outbound gives do not tell a response it gave up from a
+    finished one: the DNS outbound cancels its own context after each finished
+    request, and Mux.Cool sessions end the same way in both cases. The inbound
+    therefore judges by its own timer only.
+  - Closing or interrupting the writer does not wait for the client. The write
+    under way, or a goroutine, ends the response, and the inbound keeps the
+    connection until that is done or its idle timer expires. A Mux.Cool
+    session ends with its client's upload and lets its outbound return with a
+    write under way, which cut the chunk in the middle. The VLESS and Trojan
+    inbounds lose the rest of such a write, as they did before the sync.
+  - A batch of empty buffers, which the chunk writer would encode as the end,
+    is dropped.
+
+  A passive observer sees the sizes the fork always sent: a last record with
+  the empty chunk (18 bytes, 34 with an authenticated length, and the
+  padding), and a header record on a connection without data. Two differences
+  to the old inbound stay, as on VLESS, which has always dispatched this way,
+  because only the outbound reads the upload. A connection that ends before
+  the outbound has read it, as for a refused target, is closed with upload
+  bytes unread and the kernel resets it, where the old inbound had read them
+  into its pipe and closed with FIN. And an outbound that returns with a
+  finished response while the client still uploads, as a Mux.Cool session, an
+  SMUX stream without half-close or a DNS server's closed TCP connection
+  makes it, ends the connection right after the chunk, where the old inbound
+  waited `uplinkOnly` for the upload. Covered by `TestResponseEnd`,
+  `TestResponseEndThroughOutbounds`, `TestResponseEndThroughTheDNSOutbound`,
+  `TestResponseEndForASlowClientOfMuxCool` and the tests of
+  `response_test.go` (`proxy/vmess/inbound`) and, with processes,
+  `TestTCPHalfCloseProcessMatrix/vmess` (`common/singmux`).
 - Data read for a link and left unread returns to the buffer pool when the
   link ends early; upstream leaves it to the garbage collector.
   `buf.TimeoutWrapperReader` abandons a read its timeout left pending on
