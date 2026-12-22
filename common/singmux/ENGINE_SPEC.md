@@ -51,8 +51,8 @@ and stream level; pressure stops carrier reads until the application consumes
 data. Size-class pools cover the standard frame sizes without retaining
 arbitrarily large allocations.
 
-An abort (server admission reject or a stalled receive) never blocks the
-reader and never ends unrelated streams: its close frame takes a free queue
+An abort (server admission reject, a failed stream handshake, or a stalled
+receive) never blocks its caller and never ends unrelated streams: its close frame takes a free queue
 slot, or else waits in a backlog of at most 4096 close frames that the writer
 sends, in one carrier write, after the frame it is writing. Only a full backlog,
 which a peer reaches by opening streams while it stops reading the carrier,

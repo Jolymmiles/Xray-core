@@ -438,10 +438,14 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 func (s *Service) handleStream(ctx context.Context, stream net.Conn, slot handshakeSlot, brutal *serverBrutalController, presence session.PresenceScope) {
 	defer stream.Close()
 	flags, destination, err := s.handshakeStream(ctx, stream)
-	slot.release()
 	if err != nil {
+		// Close may wait for the carrier, and once the slot is free nothing
+		// bounds the handlers that do.
+		abortStream(stream)
+		slot.release()
 		return
 	}
+	slot.release()
 	if isBrutalDestination(destination) {
 		if flags&streamFlagUDP != 0 || destination.Network != X.Network_TCP || destination.Port != 0 {
 			_ = writeBrutalResponse(stream, 0, false, "invalid Brutal control destination")
@@ -467,6 +471,14 @@ func (s *Service) handleStream(ctx context.Context, stream net.Conn, slot handsh
 	defer lease.Close()
 	streamCtx := session.ContextWithPresenceMode(streamContext(ctx), session.PresenceModeExternal)
 	_ = s.dispatcher.DispatchLink(streamCtx, destination, &transport.Link{Reader: reader, Writer: writer})
+}
+
+// abortStream ends an SMUX stream without waiting for the carrier. An H2MUX
+// stream has no Abort; its Close does not wait for the carrier.
+func abortStream(stream net.Conn) {
+	if aborter, ok := stream.(interface{ Abort() error }); ok {
+		_ = aborter.Abort()
+	}
 }
 
 func (s *Service) streamDeadline(ctx context.Context) time.Time {
