@@ -126,26 +126,27 @@ func NewDOHResolver(ctx context.Context, config *ResolverProto, dialer *internet
 	default:
 		tr = &http.Transport{
 			ForceAttemptHTTP2: true,
-			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			DialTLSContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
 				dest, err := net.ParseDestination("tcp:" + addr)
 				if err != nil {
 					return nil, err
 				}
-				conn, err := dialer.DialTCP(ctx, dest)
+				rawConn, err := dialer.DialTCP(dialCtx, dest)
 				if err != nil {
 					return nil, err
 				}
+				conn := &dohConn{Conn: rawConn, stop: context.AfterFunc(ctx, func() { _ = rawConn.Close() })}
 				setaddr(conn.RemoteAddr())
 				if fingerprint := tls.GetFingerprint(config.TlsConfig.Fingerprint); fingerprint != nil {
 					// ClientHandshake closes conn on any failure.
-					uConn, err := tls.ClientHandshake(ctx, conn, tlsConfig, fingerprint)
+					uConn, err := tls.ClientHandshake(dialCtx, conn, tlsConfig, fingerprint)
 					if err != nil {
 						return nil, err
 					}
 					return uConn, nil
 				}
 				tlsConn := gotls.Client(conn, tlsConfig)
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
+				if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 					_ = conn.Close()
 					return nil, err
 				}
@@ -174,6 +175,17 @@ func NewDOHResolver(ctx context.Context, config *ResolverProto, dialer *internet
 	}
 	setaddr = r.setaddr
 	return r, nil
+}
+
+// dohConn is closed together with the resolver. CloseIdleConnections skips an h2 connection whose canceled streams are not gone yet.
+type dohConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *dohConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
 }
 
 func (r *DOHResolver) setaddr(addr net.Addr) {
