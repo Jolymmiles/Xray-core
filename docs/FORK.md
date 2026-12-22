@@ -1651,7 +1651,12 @@ guard it.
   without a chunk; a broken one, also that of a refused target, ends the
   connection without a chunk, after the header if no data went before.
   Upstream's drops the header in both cases, and its client fails with
-  `Unable to Read Header Len`. An SMUX connection counts as one response; a
+  `Unable to Read Header Len`. A response that the outbound gave up, as at
+  its idle or `downlinkOnly` timeout, which ends most UDP sessions, is not a
+  finished one: the connection ends without a chunk, and without the header if
+  no data went before. The outbound handler tells the writer so
+  (`buf.CancelWriter`); every other inbound's writer is closed there, as in
+  upstream. An SMUX connection counts as one response; a
   Mux.Cool connection, whose worker interrupts it, ends without a chunk. A
   batch of empty buffers, which the chunk writer would encode as the end, is
   dropped. Ending a response does not wait for a write in flight, which ends

@@ -29,18 +29,26 @@ const (
 )
 
 // startResponseServer serves both users through a freedom outbound that waits
-// longer than the test for the other direction once one has ended.
-func startResponseServer(t *testing.T) string {
+// longer than the test for the other direction once one has ended. A request
+// to one of idlePorts goes through one that gives up after a second without
+// traffic. The user statistics put a counting writer before the inbound's.
+func startResponseServer(t *testing.T, idlePorts ...net.Port) string {
 	t.Helper()
 	port := freeTCPPort(t)
 	config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{
 		"log": {"loglevel": "none"},
-		"policy": {"levels": {"0": {"uplinkOnly": 60, "downlinkOnly": 60}}},
+		"stats": {},
+		"policy": {"levels": {
+			"0": {"uplinkOnly": 60, "downlinkOnly": 60, "statsUserDownlink": true},
+			"1": {"connIdle": 1}}},
 		"inbounds": [{"listen": "127.0.0.1", "port": %d, "protocol": "vmess", "settings": {"clients": [
 			{"id": %q, "email": "signal"},
 			{"id": %q, "email": "nosignal", "experiments": "NoTerminationSignal"}]}}],
-		"outbounds": [{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}]}}]
-	}`, port, responseUser, responseUserNoSignal)))
+		"outbounds": [
+			{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}]}},
+			{"tag": "idle", "protocol": "freedom", "settings": {"userLevel": 1, "firewall": [{"action": "allow"}]}}],
+		"routing": {"rules": [{"port": %q, "outboundTag": "idle"}]}
+	}`, port, responseUser, responseUserNoSignal, strings.Trim(strings.ReplaceAll(fmt.Sprint(idlePorts), " ", ","), "[]"))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,8 +231,13 @@ func TestResponseEnd(t *testing.T) {
 		_, _ = io.ReadFull(conn, make([]byte, 1)) // the client has the data
 		_ = conn.SetLinger(0)
 	})
+	silent := startTarget(t, drain)
+	paused := startTarget(t, func(conn *stdnet.TCPConn) {
+		_, _ = conn.Write([]byte("hello"))
+		drain(conn)
+	})
 	refused := net.TCPDestination(net.LocalHostIP, freeTCPPort(t))
-	server := startResponseServer(t)
+	server := startResponseServer(t, silent.Port, paused.Port)
 	const tcp, muxCool = protocol.RequestCommandTCP, protocol.RequestCommandMux
 
 	t.Run("empty while uploading", func(t *testing.T) {
@@ -259,6 +272,12 @@ func TestResponseEnd(t *testing.T) {
 		client.expect(t, "header", "data")
 		client.send(t, []byte{0})
 		client.expect(t, "close")
+	})
+	t.Run("idle", func(t *testing.T) {
+		dialResponse(t, server, responseUser, tcp, paused, true).expect(t, "header", "data", "close")
+	})
+	t.Run("idle without data", func(t *testing.T) {
+		dialResponse(t, server, responseUser, tcp, silent, true).expect(t, "close")
 	})
 	t.Run("refused", func(t *testing.T) {
 		dialResponse(t, server, responseUser, tcp, refused, true).expect(t, "header", "close")

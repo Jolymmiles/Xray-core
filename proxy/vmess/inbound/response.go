@@ -19,11 +19,13 @@ const (
 	responseOpen int32 = iota
 	responseFinished
 	responseBroken
+	responseCanceled
 )
 
 // responseWriter writes the response of a request and ends it as the outbound
-// did (docs/FORK.md): Close is a finished response, Interrupt a broken one.
-// The first of them decides.
+// did (docs/FORK.md): Close is a finished response, Interrupt a broken one
+// and Cancel one that the outbound gave up, as at its idle timeout. The first
+// of them decides.
 type responseWriter struct {
 	conn   net.Conn
 	header *buf.BufferedWriter // holds the response header until the first write
@@ -80,6 +82,11 @@ func (w *responseWriter) Interrupt() {
 	w.state.CompareAndSwap(responseOpen, responseBroken)
 }
 
+// Cancel implements the writer side of buf.CancelWriter.
+func (w *responseWriter) Cancel() {
+	w.state.CompareAndSwap(responseOpen, responseCanceled)
+}
+
 // release ends a response that the outbound left open, once the request is
 // over.
 func (w *responseWriter) release() {
@@ -95,11 +102,16 @@ func (w *responseWriter) end() error {
 		return nil
 	}
 	defer w.access.Unlock()
-	finished := w.state.Load() == responseFinished
+	state := w.state.Load()
+	finished := state == responseFinished
 	if w.ended || w.started && !(finished && w.signal) {
 		return nil
 	}
 	w.ended = true
+	if state == responseCanceled {
+		w.header.Discard()
+		return nil
+	}
 	timeout := time.AfterFunc(responseEndTimeout, func() { _ = w.conn.Close() })
 	defer timeout.Stop()
 	if w.started {
