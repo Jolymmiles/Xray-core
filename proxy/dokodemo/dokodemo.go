@@ -164,7 +164,7 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 	} else {
 		// if we are in TPROXY mode, use linux's udp forging functionality
 		if !destinationOverridden {
-			writer = &buf.SequentialWriter{Writer: conn}
+			writer = &buf.DatagramWriter{Writer: conn}
 		} else {
 			back := conn.RemoteAddr().(*net.UDPAddr)
 			if !dest.Address.Family().IsIP() {
@@ -220,12 +220,13 @@ func NewPacketWriter(conn net.PacketConn, d *net.Destination, mark int, back *ne
 // PacketWriter sends each reply from a fake UDP socket bound to the reply's
 // source. The sockets are keyed by address value: packet buffers keep reply
 // addresses in their own types, which a net.Destination key would compare by
-// pointer, opening a socket per buffer.
+// pointer and retain past b.Release().
 type PacketWriter struct {
 	conn  net.PacketConn
 	conns map[netip.AddrPort]net.PacketConn
 	mark  int
 	back  *net.UDPAddr
+	drops net.DropLog
 	// unkeyed is set when conn's destination is not an IP, so conns does not
 	// hold conn and Close has to close it itself.
 	unkeyed bool
@@ -274,7 +275,10 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				w.conns[key] = conn
 			}
 			_, err = conn.WriteTo(b.Bytes(), w.back)
-			if err != nil {
+			if net.IsMessageTooLong(err) {
+				// an outbound hands a reply on whole, up to 65535 bytes
+				w.logDrop(b.Len())
+			} else if err != nil {
 				errors.LogInfo(context.Background(), err.Error())
 				w.conns[key] = nil
 				conn.Close()
@@ -282,6 +286,10 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			b.Release()
 		} else {
 			_, err = w.conn.WriteTo(b.Bytes(), w.back)
+			if net.IsMessageTooLong(err) {
+				w.logDrop(b.Len())
+				err = nil
+			}
 			b.Release()
 			if err != nil {
 				buf.ReleaseMulti(mb)
@@ -292,13 +300,20 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
+// logDrop logs a reply of size bytes that the socket refused as too long.
+func (w *PacketWriter) logDrop(size int32) {
+	if w.drops.Due() {
+		errors.LogDebug(context.Background(), "dropped a UDP reply of ", size, " bytes that the socket refuses as too long")
+	}
+}
+
 func (w *PacketWriter) Close() error {
 	for _, conn := range w.conns {
 		if conn != nil {
 			conn.Close()
 		}
 	}
-	if w.unkeyed {
+	if w.unkeyed && w.conn != nil {
 		w.conn.Close()
 	}
 	return nil

@@ -106,23 +106,28 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
 }
 
 func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, payload *buf.Buffer) {
-	// TODO: Add user to destString
+	if err := v.dispatch(ctx, destination, payload); err != nil {
+		errors.LogInfoInner(ctx, err, "failed to dispatch UDP payload")
+	}
+}
+
+func (v *Dispatcher) dispatch(ctx context.Context, destination net.Destination, payload *buf.Buffer) error {
 	destination = ownedDestination(destination)
 	errors.LogDebug(ctx, "dispatch request to: ", destination)
-
 	conn, err := v.getInboundRay(ctx, destination)
 	if err != nil {
-		errors.LogInfoInner(ctx, err, "failed to get inbound")
-		return
+		payload.Release()
+		return err
 	}
-	outputStream := conn.link.Writer
-	if outputStream != nil {
-		if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
-			errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
-			conn.Close()
-			return
-		}
+	if conn.link.Writer == nil {
+		payload.Release()
+		return io.ErrClosedPipe
 	}
+	if err := conn.link.Writer.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
+		conn.Close()
+		return err
+	}
+	return nil
 }
 
 // sameUDPSource reports whether two destinations name the same source.
@@ -214,35 +219,73 @@ func (c *dispatcherConn) callback(ctx context.Context, packet *udp.Packet) {
 	}
 }
 
-func (c *dispatcherConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	var packet *udp.Packet
-s:
-	select {
-	case <-c.done.Wait():
-		select {
-		case packet = <-c.cache:
-			break s
-		default:
-			return 0, nil, io.EOF
-		}
-	case packet = <-c.cache:
-	}
-	return copy(p, packet.Payload.Bytes()), &net.UDPAddr{
-		IP:   packet.Source.Address.IP(),
-		Port: int(packet.Source.Port),
-	}, nil
+type domainUDPAddr struct {
+	dest net.Destination
 }
 
-func (c *dispatcherConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	buffer := buf.New()
-	raw := buffer.Extend(buf.Size)
-	n := copy(raw, p)
-	buffer.Resize(0, int32(n))
+func (domainUDPAddr) Network() string  { return "udp" }
+func (a domainUDPAddr) String() string { return a.dest.NetAddr() }
 
-	destination := net.DestinationFromAddr(addr)
+// ReadFrom reads a reply that p holds. It drops one longer than p and reads
+// the next, where a copy of its start would pass for a whole reply.
+func (c *dispatcherConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if len(p) == 0 {
+		return 0, nil, nil
+	}
+	for {
+		var packet *udp.Packet
+		select {
+		case <-c.done.Wait():
+			select {
+			case packet = <-c.cache:
+			default:
+				return 0, nil, io.EOF
+			}
+		case packet = <-c.cache:
+		}
+		if int(packet.Payload.Len()) > len(p) {
+			packet.Payload.Release()
+			continue
+		}
+		n := copy(p, packet.Payload.Bytes())
+		var source net.Addr
+		if packet.Source.Address != nil {
+			if packet.Source.Address.Family().IsIP() {
+				source = &net.UDPAddr{
+					IP:   packet.Source.Address.IP(),
+					Port: int(packet.Source.Port),
+				}
+			} else if packet.Source.Address.Family().IsDomain() {
+				source = domainUDPAddr{dest: packet.Source}
+			}
+		}
+		packet.Payload.Release()
+		return n, source, nil
+	}
+}
+
+// WriteTo dispatches p as one datagram, in a buffer of its size when a
+// regular one does not hold it.
+func (c *dispatcherConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	var buffer *buf.Buffer
+	if len(p) > buf.Size {
+		buffer = buf.NewWithSize(int32(len(p)))
+	} else {
+		buffer = buf.New()
+	}
+	copy(buffer.Extend(int32(len(p))), p)
+
+	var destination net.Destination
+	if domainAddr, ok := addr.(domainUDPAddr); ok {
+		destination = domainAddr.dest
+	} else {
+		destination = net.DestinationFromAddr(addr)
+	}
 	buffer.UDP = &destination
-	c.dispatcher.Dispatch(c.ctx, destination, buffer)
-	return n, nil
+	if err := c.dispatcher.dispatch(c.ctx, destination, buffer); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (c *dispatcherConn) Close() error {
