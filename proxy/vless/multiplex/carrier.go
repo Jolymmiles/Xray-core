@@ -30,9 +30,11 @@ type carrier struct {
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
 	timer      *time.Timer
-	// done is closed once shutdown has interrupted the link: a caller that
-	// waited for it may release the link's reader (VLESS returns its pooled
-	// body reader to the pool), which an interrupt after that would touch.
+	// done is closed once shutdown has interrupted the link, which it does not
+	// touch again. It does not wait for run, which can still be in a read that
+	// the interrupt does not wake. So a caller that waited for done may release
+	// the link's reader only if the end of the link was what ended the carrier;
+	// the VLESS inbound leaves its pooled body reader to run instead.
 	done chan struct{}
 }
 

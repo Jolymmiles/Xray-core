@@ -33,9 +33,10 @@ func noopDispatch(_ context.Context, _ net.Destination, link *buf.Link) error {
 	return nil
 }
 
-// A caller that waited on WaitClosed releases the reader it gave the worker,
-// as VLESS releases its pooled body reader. The worker must be done with
-// that reader, including the interrupt of its own shutdown, by then.
+// When the end of the link ends the worker, a caller that waited on
+// WaitClosed may release the reader it gave the worker: the worker is done
+// with it, including the interrupt of its own shutdown. A worker that ends
+// before its link can still be reading it (carrier.done).
 func TestForkServerWorkerDoneMeansLinkIsFullyReleased(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		server, client := stdnet.Pipe()

@@ -1457,11 +1457,16 @@ guard it.
   (e17392a9). The fork's Mux.Cool behavior is ported onto that engine; its
   old engine's tests are ported where the property survives and listed below
   where it does not. A worker that ends interrupts its link's reader and
-  writer before `WaitClosed` returns (`carrier.shutdown`), so a caller that
-  waited may release what the link reads; upstream's `WaitClosed` returned on
-  the context while the interrupt ran after it, and a VLESS inbound that
-  returned its pooled body reader then had it read and interrupted after the
-  release. The VLESS inbound leaves that reader to the worker. A NEW frame
+  writer before `WaitClosed` returns (`carrier.shutdown`) and does not touch
+  them afterwards, so when the end of the link was what ended the worker, a
+  caller that waited may release what the link reads; upstream's `WaitClosed` returned on the context
+  while the interrupt ran after it, and a VLESS inbound that returned its
+  pooled body reader then had it interrupted after the release. `WaitClosed`
+  does not wait for the worker's reader: after `Close`, a canceled context
+  or the idle timeout it can still be in a read that the interrupt does not
+  wake, and a join would then last as long as the connection, which closes
+  only after the caller returns. The VLESS inbound leaves the reader to the
+  worker for that reason. A NEW frame
   for a session ID in use neither dispatches nor replaces the session that
   has it, and its payload is skipped; upstream's closes the owner and opens
   the newcomer. A NEW whose dispatch fails ends only its own session,
