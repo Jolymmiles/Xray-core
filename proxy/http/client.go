@@ -407,12 +407,18 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 
 		resp, err := h2clientConn.RoundTrip(req.WithContext(ctx))
 		if err != nil {
+			// The body writer may still copy firstPayload, which the caller
+			// reuses. Closing the pipe ends every other wait of the write.
 			_ = pr.CloseWithError(err)
-			_ = pw.Close()
+			wg.Wait()
 			return nil, err
 		}
 
+		// RoundTrip has returned and watches ctx no longer, and a proxy may
+		// answer without ever taking the payload.
+		stop := context.AfterFunc(ctx, func() { _ = pr.CloseWithError(ctx.Err()) })
 		wg.Wait()
+		stop()
 		// rawConn may carry other tunnels: a failure ends this stream only.
 		// The caller closes a connection it dialed for this request.
 		if pErr != nil {

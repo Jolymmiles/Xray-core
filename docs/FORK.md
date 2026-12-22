@@ -1850,7 +1850,12 @@ guard it.
   context, which the outbound handler cancels before it closes the client,
   as upstream's does, also when the proxy reads nothing after the TLS
   handshake: the HTTP/2 preface, written with no context, fits in the
-  socket's buffers. The client counts the tunnels of each HTTP/2
+  socket's buffers. The same holds when the proxy accepts a CONNECT but
+  never takes the payload that came with it, where upstream waits until the
+  connection ends. A CONNECT that fails returns only once the HTTP/2 body
+  writer has let go of that payload, whose buffer is pooled; upstream's does
+  not wait, and the next user of the buffer could write into the request.
+  The client counts the tunnels of each HTTP/2
   connection, a CONNECT in flight included, and closes one that has had none for
   `net.ConnIdleTimeout` (300 s), as the XHTTP client's connections close, so
   one replaced in the cache does not stay open. Pruning a peer-closed
@@ -1869,6 +1874,8 @@ guard it.
   `TestHTTP2ReplacedConnectionClosesWhenIdle`,
   `TestHTTP2CachedConnectAcrossTheIdleCloseLeavesNoConnection`,
   `TestHTTP2DialEndsWithItsCallerWhenTheProxyReadsNothing`,
+  `TestHTTP2ConnectEndsWithItsCallerWhenTheProxyTakesNoPayload`,
+  `TestHTTP2CanceledConnectLeavesTheFirstPayloadAlone` (with `-race`),
   `TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout`,
   `TestHTTP2IdleCloseSparesAConnectionWithATunnel`,
   `TestHTTPClientClosesASocketOfAnUnsupportedProtocol`,
