@@ -652,8 +652,11 @@ func TestFlowGuardLeavesADownloadAtTheMostACapAllows(t *testing.T) {
 // the cap was still less than that, so it had nothing for the download, and
 // took a parked one for stopped.
 func TestFlowGuardRaisesADownloadWhoseCapFell(t *testing.T) {
-	for _, sendWindow := range []int64{0, flowServerSendWindow} {
-		h := openStreams(t, sendWindow, 16<<20, 2)
+	for _, tc := range []struct {
+		sendWindow int64
+		parked     bool
+	}{{0, false}, {flowServerSendWindow, false}, {flowServerSendWindow, true}} {
+		h := openStreams(t, tc.sendWindow, 16<<20, 2)
 		h.manualGuard()
 		creditOn(h, 0, 1<<30-h2InitWindow)
 		sendOn(t, h, 3, 8<<10)
@@ -665,6 +668,10 @@ func TestFlowGuardRaisesADownloadWhoseCapFell(t *testing.T) {
 			c.forwardDown(s, more)
 			h.toServer.streams[1] += more
 			s.down.cap = h2InitWindow
+			if tc.parked {
+				c.park(s)
+				s.down.quiet = 2
+			}
 		})
 		sendOn(t, h, 1, h.toServer.streams[1])
 		for round := 1; round <= 3; round++ {
@@ -673,7 +680,7 @@ func TestFlowGuardRaisesADownloadWhoseCapFell(t *testing.T) {
 		h.locked(func(c *flowConn) {
 			s := c.streams[1]
 			if got := c.downHeld(s); got <= held || s.down.stopped {
-				t.Fatalf("send window %d: holds %d of a window of 16 MiB after 3 rounds, parked %v, stopped %v", sendWindow, got, s.down.parked, s.down.stopped)
+				t.Fatalf("%+v: holds %d of a window of 16 MiB after 3 rounds, parked %v, stopped %v", tc, got, s.down.parked, s.down.stopped)
 			}
 		})
 	}
@@ -710,6 +717,85 @@ func TestFlowAWiderWindowEndsTheWait(t *testing.T) {
 				t.Fatalf("%s: waits %v, limit %d, with %d of window left", name, !s.waiting.IsZero(), c.sendWindow, c.downUnsent(c.streams[1]))
 			}
 		})
+	}
+}
+
+// A raise from below a reader's point goes to it within the limit, and past it
+// only as far as that leaves the client's connection window a reader's point.
+// All of it went by the limit: a download a little short of its point was
+// raised to its whole window in one round, and took what was left of the
+// connection's from the downloads that read.
+func TestFlowARaisePastThePointLeavesTheConnectionRoom(t *testing.T) {
+	h := openStreams(t, flowServerSendWindow, 6<<20, 4)
+	h.manualGuard()
+	const conn = 15 << 20
+	creditOn(h, 0, conn-h2InitWindow)
+	sendOn(t, h, 1, 16<<10)
+	creditOn(h, 1, 16<<10) // small steps: the limit stays
+	creditOn(h, 0, 16<<10)
+	const point = 3<<20 + flowSmallCredit
+	h.locked(func(c *flowConn) {
+		for id, hold := range map[uint32]int64{1: point, 3: point, 5: point, 7: 3 << 20} {
+			s := c.streams[id]
+			more := hold - c.downHeld(s)
+			c.forwardDown(s, more)
+			h.toServer.streams[id] += more
+			s.down.cap = int32(hold)
+		}
+		// It opened on a connection where a download needed more before.
+		c.streams[7].down.cap = 8 << 20
+	})
+	sendAll(t, h)
+	for round := 1; round <= 6; round++ {
+		guardRoundAt(t, h, round)
+		sendAll(t, h)
+	}
+	h.locked(func(c *flowConn) {
+		if held := c.downHeld(c.streams[7]); held < point {
+			t.Errorf("the download holds %d, short of its reader's point, %d", held, point)
+		}
+		if left := h2InitWindow + c.downConnWindow; left < 2<<20 {
+			t.Errorf("%d of the connection's window left", left)
+		}
+	})
+}
+
+// The same with a Firefox client, whose streams may each hold all of its
+// connection's 12 MiB: one download that stops leaves half of them.
+func TestFlowOneStoppedFirefoxDownloadLeavesTheConnectionRoom(t *testing.T) {
+	h := firefoxClient(t)
+	openFirefox(t, h, 1)
+	sendOn(t, h, 1, 16<<10)
+	creditOn(h, 1, 16<<10)
+	creditOn(h, 0, 16<<10)
+	// An earlier download needed a wide cap: later ones open with it.
+	h.locked(func(c *flowConn) { c.downLearned.note(time.Now(), c.down.init, 24<<20) })
+	openFirefox(t, h, 3)
+	send := func(id uint32) int64 {
+		var conn int64
+		h.locked(func(c *flowConn) { conn = h2InitWindow + c.downConnWindow })
+		n := max(min(h.toServer.streams[id], conn), 0)
+		sendOn(t, h, id, n)
+		return n
+	}
+	for round := 1; round <= 8; round++ {
+		send(3)
+		guardRoundAt(t, h, round)
+	}
+	send(3)
+	h.locked(func(c *flowConn) {
+		if sent := c.streams[3].downSent; sent < 4<<20 {
+			t.Errorf("the stopped download got %d, short of the 4 MiB Firefox credits at", sent)
+		}
+	})
+	openFirefox(t, h, 5)
+	var got int64
+	for round := 9; round <= 12; round++ {
+		got += send(5)
+		guardRoundAt(t, h, round)
+	}
+	if got += send(5); got < 4<<20 {
+		t.Errorf("a new download got %d beside a stopped one, short of 4 MiB", got)
 	}
 }
 

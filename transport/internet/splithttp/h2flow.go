@@ -2320,10 +2320,8 @@ func (c *flowConn) raiseOf(s *flowStream, room, back int64) (rel, own int64, cap
 	if level := s.down.creditLevel; level > 0 {
 		own = min(own, level+flowSmallCredit-held)
 	}
-	if held < max(s.down.creditLevel, point) {
-		room = back
-	}
-	return min(own, room), own, cap
+	short := max(s.down.creditLevel, point) - held
+	return min(own, max(room, min(back, short))), own, cap
 }
 
 // guardRoom is what a round may give parked downloads: back within the limit,

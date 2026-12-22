@@ -214,7 +214,7 @@ with the default limit; "never" is not within 3000:
 
 | Scenario | Reader | #97 | `47cf9cf0` |
 | --- | --- | --- | --- |
-| One of four readers stops for good | Firefox | never | 35 |
+| One of four readers stops for good | Firefox | never | 37 |
 | One of three stops early | Firefox | never | 23 |
 | A stop, a long pause and a pause | Firefox | never | 98 |
 | Three slow readers and a fast one | Firefox | 318 | 163 |
@@ -222,7 +222,7 @@ with the default limit; "never" is not within 3000:
 | An event stream turns into a download | Firefox | 53 | 61 |
 | An event stream turns into a download | Chromium, 5 s timer | 96 | 61 |
 
-Every other pair of scenario and reader is within 3 rounds of #97 or faster,
+Every other pair of scenario and reader is within 4 rounds of #97 or faster,
 and no Go row moves by more than one. Firefox gains because its downloads
 are held to the limit at last: it raises each stream to 12 MiB before any
 DATA, which counted as data read, so one stopped reader took all of the
