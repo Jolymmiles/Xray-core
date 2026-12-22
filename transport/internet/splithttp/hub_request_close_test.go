@@ -324,7 +324,9 @@ func TestStreamOneRapidResetStaysWithinTheStreamLimit(t *testing.T) {
 	var block bytes.Buffer
 	encoder := hpack.NewEncoder(&block)
 	for _, field := range [][2]string{
-		{":method", "POST"}, {":scheme", "https"}, {":authority", "localhost"},
+		{":method", "POST"},
+		{":scheme", "https"},
+		{":authority", "localhost"},
 		{":path", "/sh/?x_padding=" + strings.Repeat("X", 120)},
 	} {
 		if err := encoder.WriteField(hpack.HeaderField{Name: field[0], Value: field[1]}); err != nil {

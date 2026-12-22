@@ -1024,12 +1024,15 @@ guard it.
   `TestTCPResolverRedialPublishesAddressSafely` and
   `TestTCPResolverFramesMessagesWithLength` in
   `transport/internet/finalmask/xdns/hardening_test.go`.
-- The XDNS resolvers (TCP, UDP and DoH) and `udphop` dial their sockets
-  themselves, and close them when their outbound is removed or the instance
+- The XDNS client, its resolvers (TCP, UDP and DoH) and `udphop` dial their
+  sockets themselves, and close them when their outbound is removed or the
+  instance
   closes, as `Close` does; a blocked read then returns. Upstream (b813aa5f)
   only ends their context, so the DoH resolver kept its reader and the socket
   of an idle h3 connection, and udphop its sockets, until the connection
-  above closed them. Covered by `TestDOHResolverClosesWithItsOwner`
+  above closed them. Covered by `TestClientClosesWithItsOwner`
+  (`transport/internet/finalmask/xdns/hardening_test.go`),
+  `TestDOHResolverClosesWithItsOwner`
   (`transport/internet/finalmask/xdns/resolver_doh_test.go`) and
   `TestUDPHopConnClosesWithItsOwner`
   (`transport/internet/finalmask/udphop/conn_test.go`).
@@ -1170,10 +1173,14 @@ guard it.
   server had the same stall without a filter: the fork carries each
   connection's peers in its address (`net.CarryPhysicalPeerInRemoteAddr`) and
   read the address in the accept loop. It now reads it when gRPC asks for it,
-  in the connection's goroutine. Covered by
+  in the connection's goroutine. The peers of an abstract Unix socket have no
+  address, and an accept loop that looked for one asked the PROXY header again;
+  `net.CapturePhysicalPeer` leaves a connection with a header alone now.
+  Covered by
   `TestFilterAboveProxyHeaderServesPastASilentConnection`,
   `TestFilterAboveProxyHeaderJudgesTheHeader` and
-  `TestFilterBelowProxyHeaderJudgesTheSocket`
+  `TestFilterBelowProxyHeaderJudgesTheSocket`,
+  `TestProxiedAbstractUnixSocketServesPastASilentConnection`
   (`transport/internet/proxy_protocol_filter_test.go`), the
   `TestProxiedListener*` tests
   (`transport/internet/finalmask/filter/proxied_test.go`) and
@@ -1206,9 +1213,11 @@ guard it.
   player once the client's connection ends. Upstream (5225121a) asks again
   for 10 s, about 53 requests, for any peer that sent a login and left, which
   takes no account. The login reads ahead while it waits
-  (`transport/internet/finalmask/xmc/read_ahead.go`) and takes what it read
-  as its next packets. A connected client sees no difference; one that only
-  shuts its write side is closed at once, as vanilla's server closes it,
+  (`transport/internet/finalmask/xmc/read_ahead.go`) and takes what it read as
+  its next packets; a peer that sends more than 16 KiB meanwhile is closed,
+  since a client that follows the protocol sends nothing. A connected client
+  sees no difference; one that only shuts its write side is closed at once, as
+  vanilla's server closes it,
   instead of getting a Login Disconnect up to 10 s later. Covered by
   `TestSessionCheckEndsWithTheClient` and
   `TestSessionCheckKeepsWhatTheClientSends` (`login_wait_test.go`).
@@ -1402,7 +1411,9 @@ guard it.
   and `AddOutbound`) with an error and registers neither the handler nor
   its counters. Upstream returns success and keeps a handler that never
   serves. The inbound and outbound managers refuse a handler too once the
-  context it is added with has ended. Covered by
+  context it is added with has ended; the counters of such a handler, built
+  just before the instance closed, stay in the statistics of the closed
+  instance. Covered by
   `TestAddHandlerRefusedByAClosedInstance` and
   `TestManagersRefuseAHandlerAfterTheInstanceClosed`
   (`core/add_handler_closed_test.go`).
