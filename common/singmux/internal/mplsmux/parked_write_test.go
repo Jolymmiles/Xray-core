@@ -49,29 +49,17 @@ func parkWrite(t *testing.T, server *Session, stream *Stream, payload string) <-
 // for the lock the parked write held, for as long as the peer did not read:
 // the reader and the server's accept loop stopped with the first abort.
 func TestParkedWriteHoldsUpNoOtherOperation(t *testing.T) {
-	expire := func(t *testing.T, stream *Stream, after time.Duration) {
-		t.Helper()
-		if err := stream.SetWriteDeadline(time.Now().Add(after)); err != nil {
-			t.Fatal(err)
-		}
-	}
 	for _, test := range []struct {
 		name       string
-		operation  func(t *testing.T, victim *Stream) error
+		deadline   time.Duration
+		operation  func(victim *Stream) error
 		want       error
 		closeFrame bool
 	}{
-		{"Abort", func(_ *testing.T, victim *Stream) error { return victim.Abort() }, nil, true},
-		{"Close past the deadline", func(t *testing.T, victim *Stream) error {
-			expire(t, victim, -time.Second)
-			return victim.Close()
-		}, nil, true},
-		{"Close with a deadline", func(t *testing.T, victim *Stream) error {
-			expire(t, victim, 50*time.Millisecond)
-			return victim.Close()
-		}, nil, true},
-		{"Write with a deadline", func(t *testing.T, victim *Stream) error {
-			expire(t, victim, 50*time.Millisecond)
+		{"Abort", 0, (*Stream).Abort, nil, true},
+		{"Close past the deadline", -time.Second, (*Stream).Close, nil, true},
+		{"Close with a deadline", 50 * time.Millisecond, (*Stream).Close, nil, true},
+		{"Write with a deadline", 50 * time.Millisecond, func(victim *Stream) error {
 			_, err := victim.Write([]byte("x"))
 			return err
 		}, ErrTimeout, false},
@@ -79,7 +67,12 @@ func TestParkedWriteHoldsUpNoOtherOperation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			server, peer, gated, sibling, victim := blockedServer(t)
 			written := parkWrite(t, server, sibling, "reply")
-			if err := result(t, test.name, func() error { return test.operation(t, victim) }); !errors.Is(err, test.want) {
+			if test.deadline != 0 {
+				if err := victim.SetWriteDeadline(time.Now().Add(test.deadline)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := result(t, test.name, func() error { return test.operation(victim) }); !errors.Is(err, test.want) {
 				t.Fatalf("%s = %v, want %v", test.name, err, test.want)
 			}
 			if server.IsClosed() {
