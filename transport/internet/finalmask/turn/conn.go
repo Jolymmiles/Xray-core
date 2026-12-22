@@ -1,12 +1,14 @@
 package turn
 
 import (
+	"context"
 	"net"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
 )
 
@@ -23,6 +25,8 @@ type conn struct {
 	once   sync.Once
 	closed atomic.Bool
 	done   chan struct{}
+
+	drops xnet.DropLog
 }
 
 func (a *allocation) newConn(addr *net.UDPAddr) *conn {
@@ -83,19 +87,26 @@ func (c *conn) ReadFrom(p []byte) (int, net.Addr, error) {
 		defer timer.Stop()
 		timeout = timer.C
 	}
-	select {
-	case b := <-c.q:
-		n := copy(p, b)
-		if n < len(b) {
-			return 0, nil, errShortPacket
+	for {
+		select {
+		case b := <-c.q:
+			if len(b) > len(p) {
+				// Drop it and read the next, as the raw UDP paths of the
+				// fork drop a datagram longer than their read: an error
+				// would end their session (docs/FORK.md).
+				if c.drops.Due() {
+					errors.LogDebug(context.Background(), "[turn] dropped a relayed datagram longer than the ", len(p), " bytes a read takes")
+				}
+				continue
+			}
+			return copy(p, b), c.peer.addr, nil
+		case <-timeout:
+			return 0, nil, readTimeout()
+		case <-c.done:
+			return 0, nil, errClosed
+		case <-c.a.done:
+			return 0, nil, errClosed
 		}
-		return n, c.peer.addr, nil
-	case <-timeout:
-		return 0, nil, readTimeout()
-	case <-c.done:
-		return 0, nil, errClosed
-	case <-c.a.done:
-		return 0, nil, errClosed
 	}
 }
 
