@@ -1272,8 +1272,11 @@ guard it.
   since a client that follows the protocol sends nothing. A connected client
   sees no difference; one that only shuts its write side is closed at once, as
   vanilla's server closes it,
-  instead of getting a Login Disconnect up to 10 s later. Covered by
-  `TestSessionCheckEndsWithTheClient` and
+  instead of getting a Login Disconnect up to 10 s later. The 16 KiB close is
+  visible to an active prober that needs no account, only a login: the
+  connection ends without a Login Disconnect, where it got one after up to
+  10 s before. How vanilla's server answers such a client was not compared.
+  Covered by `TestSessionCheckEndsWithTheClient` and
   `TestSessionCheckKeepsWhatTheClientSends` (`login_wait_test.go`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
@@ -1743,10 +1746,12 @@ guard it.
   VMess and Shadowsocks chunk writers that is the chunk that ends the
   request, so the server dropped the rest of the upload. The client sends its
   header alone then, as after the 100 ms without data, and goes on
-  (`TestClientSendsWhatFollowsAnEmptyFirstRead` in `proxy/trojan`,
-  `proxy/shadowsocks` and `proxy/vmess/outbound`). A first read that ends
-  with EOF ends the request normally, its last batch sent: in the Mux.Cool
-  client (a clean END, after a NEW frame alone if the input was empty:
+  (`TestClientSendsWhatFollowsAnEmptyFirstRead` in `proxy/shadowsocks` and
+  `proxy/vmess/outbound`; the one in `proxy/trojan` guards a client whose
+  writer never took an empty write for the end, and passes either way). A
+  first read that ends with EOF ends the request normally, its last batch
+  sent: in the Mux.Cool client (a clean END, after a NEW frame alone if the
+  input was empty:
   `TestForkClientOpensTheSessionAfterAnEmptyFirstRead`) and in the Trojan,
   Shadowsocks and VMess clients,
   which flush their header and that batch, where upstream's return the EOF

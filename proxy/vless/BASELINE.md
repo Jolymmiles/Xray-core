@@ -597,10 +597,16 @@ and a reverse's public endpoint); a server worker does not take them.
 `common/mux`) reads frames of 8192 bytes from an in-memory link for one or
 eight sessions whose outputs never wait. One op is one frame.
 
-| Sessions | Old engine `ad7d519b` | Before `6b169c45` | With the drain |
+| Sessions | Old engine | Before | With the drain |
 | --- | ---: | ---: | ---: |
 | 1 | 439.1 ns, 11 allocs, 293 B | 374.4 ns, 8 allocs, 250 B | 407.2 ns, 8 allocs, 250 B |
 | 8 | 433.0 ns, 11 allocs, 293 B | 381.5 ns, 8 allocs, 250 B | 401.6 ns, 8 allocs, 250 B |
+
+The old engine is `common/mux` of `main` before the sync (`a53a2adc`, the
+same code since `e4b6136b`), "Before" the parent of the drain, `47157e6d`,
+with the benchmark file of `9a71e333` added, and "With the drain"
+`9a71e333`. The table first named `ad7d519b` and `6b169c45`, which are not
+in the repository, presumably local revisions from before #105 was rebased.
 
 Linux 7.2.12 (Debian 13) x86_64, AMD Ryzen 9 9950X, go1.27.5, the test
 binaries of the three revisions run in turn ten times on reserved cores
