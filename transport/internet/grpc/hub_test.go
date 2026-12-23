@@ -140,7 +140,12 @@ func TestServerCloseEndsAReadThatWaitsForTheClient(t *testing.T) {
 				if _, err := client.Write([]byte{1}); err != nil {
 					t.Fatal(err)
 				}
-				stream := <-accepted
+				var stream serverStream
+				select {
+				case stream = <-accepted:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the server took no stream")
+				}
 				if err := awaitRead(stream); err != nil {
 					t.Fatal(err)
 				}

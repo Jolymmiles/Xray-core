@@ -350,7 +350,12 @@ func TestBrutalSMUXGetsTheSocketBehindDialerProxy(t *testing.T) {
 			if err := carrier.(*smuxCarrierConnection).SetBrutal(1_000_000); err != nil {
 				t.Fatalf("the carrier got no socket to set its rate on: %v", err)
 			}
-			peer := <-accepted
+			var peer net.Conn
+			select {
+			case peer = <-accepted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the listener took no connection")
+			}
 			defer peer.Close()
 			if got, want := physical.LocalAddr().String(), peer.RemoteAddr().String(); got != want {
 				t.Fatalf("the carrier got the connection from %s, want the socket from %s", got, want)
