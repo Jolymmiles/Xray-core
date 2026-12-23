@@ -1711,12 +1711,14 @@ func (c *flowConn) clientWindow() int64 {
 }
 
 // downStart is the cap a download starts with: what the ones before it
-// learned, which fades. Not below where the client credits, though, if it has
-// not shown that it credits in small steps and a download has outgrown the
-// first window: the guard would raise this one there as well, a delay later.
+// learned, which fades. Not below where the client credits, though, if a guard
+// round had to raise one that far, which lifted the connection's limit, and the
+// client has not shown that it credits in small steps: the guard would raise
+// this one there as well, a delay later. While the limit holds, credit alone
+// taught the connection, and downloads that started there would use it up.
 func (c *flowConn) downStart(now time.Time) int32 {
 	start := max(c.downLearned.value(now, c.down.init), flowStartWindow)
-	if !c.client && !c.incremental && c.downLearned.cap > c.down.init {
+	if !c.client && !c.incremental && c.sendWindow == 0 && c.downLearned.cap > c.down.init {
 		start = max(start, int32(min(int64(c.down.max), c.readerPoint())))
 	}
 	return start

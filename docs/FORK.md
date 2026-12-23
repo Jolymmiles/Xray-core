@@ -929,8 +929,12 @@ guard it.
   208 KiB takes a guard delay longer than before the sync. The round that
   raises it also teaches the connection where such a reader credits
   (`downStart`), so the next downloads start there and do not stall, also
-  those that end before the client's first credit at about 3 MiB; a slow
-  reader's may still draw up to two PINGs at its start
+  those that end before the client's first credit at about 3 MiB. A browser
+  (the browser dialer) is an exception: Chrome also returns what was read 5 s
+  after its last credit, and once that was less than 64 KiB, what the
+  connection learned fades within minutes and a later download may stall
+  again, as before the sync. A slow reader's download may still draw up to two
+  PINGs at its start
   (`TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart`,
   `TestFlowShortChromiumDownloadsStallOnlyOnce`,
   `TestFlowIdleResponsesBesideChromiumDownloads`). Keep it so: a PING per round beats

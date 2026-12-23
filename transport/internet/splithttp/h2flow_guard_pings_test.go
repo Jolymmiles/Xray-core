@@ -363,6 +363,25 @@ func TestFlowShortChromiumDownloadsStallOnlyOnce(t *testing.T) {
 	}
 }
 
+// Later downloads start where the reader credits only once a guard round has
+// lifted the connection's limit. While the limit holds, credit alone taught the
+// connection, so the client returns some without a round, and downloads that
+// started at half its window would use the limit up.
+func TestFlowDownStartKeepsTheConnectionLimit(t *testing.T) {
+	c := newFlowConn(&scriptConn{}, flowDefault, flowDefault)
+	c.clientInit, c.sendWindow = 6<<20, 4<<20
+	now := time.Now()
+	c.downLearned.note(now, c.down.init, c.down.init+256<<10)
+	later := now.Add(time.Hour)
+	if got, want := c.downStart(later), max(c.down.init, flowStartWindow); got != want {
+		t.Errorf("with the limit on a download starts at %d, want %d", got, want)
+	}
+	c.liftLimit()
+	if got, want := c.downStart(later), int32(c.readerPoint()); got != want {
+		t.Errorf("with the limit lifted a download starts at %d, want %d", got, want)
+	}
+}
+
 // Idle responses beside downloads of the XHTTP client draw nothing of their
 // own: the connection's first download waits for one guard round to be
 // raised to where its reader credits, and the next starts there.
