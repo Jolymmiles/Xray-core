@@ -3,14 +3,18 @@ package hysteria
 import (
 	"context"
 	gotls "crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	stdnet "net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -109,5 +113,75 @@ func TestMasqueradeProxyServesUnixSocket(t *testing.T) {
 				t.Fatalf("probe got %d %q from site %q, want 200 %q from the unix socket", response.StatusCode, body, response.Header.Get("X-Site"), want)
 			}
 		})
+	}
+}
+
+// A site that breaks off its answer must not look like one that finished it:
+// the visitor sees the stream reset, as a visitor of the site itself sees the
+// connection break. Without Content-Length nothing else tells the two apart.
+// The QUIC connection goes on.
+func TestMasqueradeProxyPassesOnABrokenAnswer(t *testing.T) {
+	const half = "half of the page"
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.WriteString(w, half); err != nil {
+			t.Error(err)
+		}
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+		}
+		if r.URL.Path == "/broken" {
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	defer site.Close()
+
+	settings := hysteriaTestSettings(t)
+	settings.ProtocolSettings = &Config{Auth: "test", MasqType: "proxy", MasqUrl: site.URL}
+	listener, err := Listen(context.Background(), xnet.LocalHostIP, 0, settings, func(context.Context, stat.Connection) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, listener.Addr().String(), &gotls.Config{
+		ServerName:         "localhost",
+		InsecureSkipVerify: true, // #nosec G402 -- generated test certificate
+		NextProtos:         []string{"h3"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "")
+	// One connection for all requests: http3.Transport would dial again.
+	client := (&http3.Transport{}).NewClientConn(conn)
+
+	get := func(path string) (string, error) {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost"+path, nil)
+		if err != nil {
+			return "", err
+		}
+		response, err := client.RoundTrip(request)
+		if err != nil {
+			return "", err
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		return string(body), err
+	}
+	if body, err := get("/whole"); err != nil || body != half {
+		t.Fatalf("a whole answer arrived as %q, %v", body, err)
+	}
+	// The reset may overtake the part that was sent.
+	body, err := get("/broken")
+	var reset *quic.StreamError
+	if !errors.As(err, &reset) || !reset.Remote || reset.ErrorCode != quic.StreamErrorCode(http3.ErrCodeInternalError) {
+		t.Fatalf("a broken answer arrived as %q, %v, want a stream reset with H3_INTERNAL_ERROR", body, err)
+	}
+	if !strings.HasPrefix(half, body) {
+		t.Fatalf("a broken answer arrived as %q", body)
+	}
+	if body, err := get("/whole"); err != nil || body != half {
+		t.Fatalf("after a broken answer a whole one arrived as %q, %v", body, err)
 	}
 }
