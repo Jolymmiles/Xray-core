@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,7 +133,8 @@ func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 		t.Fatal(err)
 	}
 	carrier := &floodCarrier{ended: make(chan struct{})}
-	var ended atomic.Bool
+	var once sync.Once
+	end := func(err error) { once.Do(func() { carrier.end(err) }) }
 	for range streams {
 		body, request := io.Pipe()
 		t.Cleanup(func() { _ = request.Close() })
@@ -150,16 +152,17 @@ func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 			})
 			switch {
 			case err != nil:
-				if ended.CompareAndSwap(false, true) {
-					carrier.end(err)
-				}
+				end(err)
 			case response.StatusCode == http.StatusServiceUnavailable:
 				carrier.refused.Add(1)
 			default:
 				// Admitted streams hold their slot past the check; the server
 				// ends only a refused one before then.
-				if _, err := response.Body.Read(make([]byte, 1)); errors.Is(err, io.EOF) {
+				_, err := response.Body.Read(make([]byte, 1))
+				if errors.Is(err, io.EOF) {
 					carrier.refused.Add(1)
+				} else if err != nil {
+					end(fmt.Errorf("response body: %w", err))
 				}
 			}
 		}()
