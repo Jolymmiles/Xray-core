@@ -1,12 +1,15 @@
 package splithttp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	gotls "crypto/tls"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -357,13 +360,10 @@ func TestStreamOneRapidResetStaysWithinTheStreamLimit(t *testing.T) {
 // takes them, also those of a reverse proxy's other clients. So the connection
 // ends with the response, whose end the client still gets.
 func TestWokenHTTP1ConnectionCarriesNoOtherRequest(t *testing.T) {
-	var canceled, served atomic.Int32
+	var served atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/next" {
 			served.Add(1)
-			if r.Context().Err() != nil {
-				canceled.Add(1)
-			}
 			return
 		}
 		conn := &httpServerConn{Instance: done.New(), body: r.Body, ResponseWriter: w, wakes: true}
@@ -375,23 +375,39 @@ func TestWokenHTTP1ConnectionCarriesNoOtherRequest(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer server.Close()
-	client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1}}
+	// The test writes the next request to the same connection itself: an HTTP
+	// client that has not seen the connection end may reuse it as well, and
+	// then rightly fails the request.
 	for range 3 {
-		response, err := client.Post(server.URL, "", strings.NewReader("body"))
+		conn, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody"); err != nil {
+			t.Fatal(err)
+		}
+		reader := bufio.NewReader(conn)
+		response, err := http.ReadResponse(reader, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if body, err := io.ReadAll(response.Body); err != nil || string(body) != "response" {
 			t.Fatalf("the client read %q, %v, want the whole response", body, err)
 		}
-		response, err = client.Post(server.URL+"/next", "", nil)
-		if err != nil {
-			t.Fatal(err)
+		// The write may meet the closed connection already.
+		_, _ = io.WriteString(conn, "POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+		if response, err := http.ReadResponse(reader, nil); err == nil {
+			t.Fatalf("a later request on the connection got %s, want the connection's end", response.Status)
+		} else if errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal("the connection did not end within 5 s of its response")
 		}
-		_ = response.Body.Close()
 	}
-	if served.Load() != 3 || canceled.Load() != 0 {
-		t.Fatalf("%d of %d later requests came with a context that had ended", canceled.Load(), served.Load())
+	if got := served.Load(); got != 0 {
+		t.Fatalf("%d later requests on the connection were served, want none", got)
 	}
 }
 
