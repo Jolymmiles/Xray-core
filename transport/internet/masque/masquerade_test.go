@@ -694,6 +694,66 @@ func TestServeHTTP1DropsStalledVisitors(t *testing.T) {
 	}
 }
 
+// A visitor who is slow but never stops is served to the end.
+func TestServeHTTP1KeepsSlowVisitors(t *testing.T) {
+	serve := func(handler http.HandlerFunc) (stdnet.Conn, *deadlineConn) {
+		client, server := stdnet.Pipe()
+		conn := &deadlineConn{Conn: server}
+		go serveHTTP1(context.Background(), conn, handler)
+		return client, conn
+	}
+	t.Run("upload", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, _ := serve(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				fmt.Fprintf(w, "%d bytes, %v", len(b), err)
+			})
+			defer client.Close()
+			go func() {
+				io.WriteString(client, "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 10\r\n\r\n")
+				for range 10 {
+					time.Sleep(http1StallTimeout / 2)
+					io.WriteString(client, "x")
+				}
+			}()
+			b, err := io.ReadAll(client)
+			require.NoError(t, err)
+			require.True(t, strings.HasSuffix(string(b), "\r\n\r\n10 bytes, <nil>"), "%q", b)
+		})
+	})
+	t.Run("page", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			page := make([]byte, 1<<20)
+			client, conn := serve(func(w http.ResponseWriter, _ *http.Request) { w.Write(page) })
+			defer client.Close()
+			_, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+			require.NoError(t, err)
+			got, buf := 0, make([]byte, 10<<10)
+			for err == nil {
+				var n int
+				n, err = client.Read(buf)
+				got += n
+				time.Sleep(time.Second)
+			}
+			require.Equal(t, io.EOF, err)
+			require.Greater(t, got, len(page))
+			// A deadline left behind would fail what crypto/tls writes on its own
+			// later, such as the answer to a key update.
+			require.False(t, conn.limited.Load())
+		})
+	})
+}
+
+type deadlineConn struct {
+	stdnet.Conn
+	limited atomic.Bool // by a write deadline
+}
+
+func (c *deadlineConn) SetWriteDeadline(t time.Time) error {
+	c.limited.Store(!t.IsZero())
+	return c.Conn.SetWriteDeadline(t)
+}
+
 func slowPage(w http.ResponseWriter, r *http.Request) {
 	io.Copy(io.Discard, r.Body)
 	r.Body.Read(make([]byte, 1)) // past the end, which must not start the clock again
@@ -701,6 +761,23 @@ func slowPage(w http.ResponseWriter, r *http.Request) {
 	case <-time.After(10 * http1StallTimeout):
 		io.WriteString(w, "page")
 	case <-r.Context().Done():
+	}
+}
+
+// The type of a page does not depend on the HTTP version, on its length or on
+// whether the page itself is asked for.
+func TestMasqueradeStringNamesItsType(t *testing.T) {
+	for name, page := range map[string]string{"short": "<html>", "long": "<html>" + strings.Repeat("a", 3*maxPage)} {
+		addr := listenMasquerade(t, &Masquerade{Type: "string", String_: page})
+		for version, ask := range map[string]func(*testing.T, string, probe) answer{
+			"h1": func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) },
+			"h2": askHTTP2,
+			"h3": askHTTP3,
+		} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				require.Equal(t, "text/html; charset=utf-8", ask(t, addr, probe{method: method, path: "/"}).kind, "%s %s %s", version, method, name)
+			}
+		}
 	}
 }
 

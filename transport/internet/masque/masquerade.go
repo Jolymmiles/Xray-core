@@ -19,6 +19,7 @@ import (
 const (
 	http1IdleTimeout  = 75 * time.Second
 	http1StallTimeout = 60 * time.Second // between two reads of a body or writes of an answer, as nginx
+	http1WriteSize    = 32 << 10         // as httputil.ReverseProxy
 )
 
 // newMasquerade returns the web server that answers everyone but the users, or
@@ -65,7 +66,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !proxied && r.ProtoMajor == 2 {
+		if !proxied && r.ProtoMajor >= 2 {
 			page := &pageWriter{ResponseWriter: w}
 			defer page.finish()
 			w = page
@@ -99,8 +100,9 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	}), nil
 }
 
-// pageWriter gives the answers over HTTP/2 the headers net/http and http3 add:
-// Date, a guessed Content-Type and the length of a short answer.
+// pageWriter gives the answers over HTTP/2 and HTTP/3 the headers net/http
+// adds: Date, a guessed Content-Type and the length of a short answer. http3
+// itself guesses no type for a long answer or one to HEAD.
 type pageWriter struct {
 	http.ResponseWriter
 	status int
@@ -239,9 +241,19 @@ type notifyConn struct {
 	closed chan struct{}
 }
 
-func (c *notifyConn) Write(p []byte) (int, error) {
-	c.SetWriteDeadline(time.Now().Add(http1StallTimeout))
-	return c.Conn.Write(p)
+// Write gives every piece its own time, so that only a visitor who takes nothing
+// runs out of it. No deadline stays behind: crypto/tls also writes on its own,
+// and once such a write fails the connection sends nothing more.
+func (c *notifyConn) Write(p []byte) (written int, err error) {
+	defer c.SetWriteDeadline(time.Time{})
+	for {
+		c.SetWriteDeadline(time.Now().Add(http1StallTimeout))
+		n, err := c.Conn.Write(p[written:min(written+http1WriteSize, len(p))])
+		written += n
+		if err != nil || written == len(p) {
+			return written, err
+		}
+	}
 }
 
 func (c *notifyConn) Close() error {
