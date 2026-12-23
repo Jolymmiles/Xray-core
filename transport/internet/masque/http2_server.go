@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	xerrors "github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/transport/internet/masque/connectip"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -334,7 +336,6 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 		req.ContentLength = 0
 	} else {
 		req.Body = &http2RequestBody{st: st}
-		req.ContentLength = -1
 	}
 
 	c.mu.Lock()
@@ -378,7 +379,23 @@ func newHTTP2Request(f *http2.MetaHeadersFrame) (*http.Request, error) {
 	}
 	header := make(http.Header)
 	for _, hf := range f.RegularFields() {
+		switch hf.Name {
+		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
+			return nil, errHTTP2BadRequest // RFC 9113, 8.2.2
+		case "te":
+			if hf.Value != "trailers" {
+				return nil, errHTTP2BadRequest
+			}
+		}
 		header.Add(hf.Name, hf.Value)
+	}
+	contentLength := int64(-1)
+	if values := header["Content-Length"]; len(values) > 0 {
+		n, err := strconv.ParseUint(values[0], 10, 63)
+		if err != nil || len(values) > 1 {
+			return nil, errHTTP2BadRequest
+		}
+		contentLength = int64(n)
 	}
 	if cookies := header["Cookie"]; len(cookies) > 1 {
 		header.Set("Cookie", strings.Join(cookies, "; "))
@@ -397,6 +414,8 @@ func newHTTP2Request(f *http2.MetaHeadersFrame) (*http.Request, error) {
 		Header:     header,
 		Host:       authority,
 		RequestURI: path,
+
+		ContentLength: contentLength,
 	}, nil
 }
 
@@ -473,8 +492,15 @@ func (c *http2ServerConn) abortStream(id uint32, err error, reset bool) {
 
 func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) {
 	go st.sendLoop()
-	c.handler.ServeHTTP(&http2ResponseWriter{st: st}, req)
-	st.writeHeader(http.StatusOK)
+	aborted := c.runHandler(&http2ResponseWriter{st: st, head: req.Method == http.MethodHead}, req)
+	if aborted {
+		c.mu.Lock()
+		aborted = st.resetErr == nil // or the client ended the stream already
+		c.mu.Unlock()
+		c.abortStream(st.id, errHTTP2StreamClosed, false)
+	} else {
+		st.writeHeader(http.StatusOK)
+	}
 	st.out.Close()
 	<-st.sent
 
@@ -486,10 +512,36 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 		st.resetErr = errHTTP2StreamClosed // ends a read of the body the handler left behind
 	}
 	delete(c.streams, st.id)
+	// What nobody read goes back to the window the other streams share.
+	c.connRecvUnacked += int64(st.recv.Len())
+	st.recv.Reset()
+	var connUpdate int64
+	if c.connRecvUnacked >= http2WindowUpdateSize {
+		connUpdate = c.connRecvUnacked
+		c.connRecvUnacked = 0
+		c.connRecvWindow += connUpdate
+	}
+	failed := c.err != nil
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	st.cancel()
 
+	if !failed && (aborted || connUpdate > 0) {
+		if err := c.write(func(fr *http2.Framer) error {
+			if aborted {
+				if err := fr.WriteRSTStream(st.id, http2.ErrCodeInternal); err != nil {
+					return err
+				}
+			}
+			if connUpdate > 0 {
+				return fr.WriteWindowUpdate(0, uint32(connUpdate))
+			}
+			return nil
+		}); err != nil {
+			c.fail(err)
+			return
+		}
+	}
 	if finish {
 		if err := c.write(func(fr *http2.Framer) error {
 			if err := fr.WriteData(st.id, true, nil); err != nil {
@@ -503,6 +555,21 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 			c.fail(err)
 		}
 	}
+}
+
+// runHandler reports whether the handler gave up its answer. A handler ends it
+// with http.ErrAbortHandler; any other panic is a bug, but only of this stream.
+func (c *http2ServerConn) runHandler(w http.ResponseWriter, req *http.Request) (aborted bool) {
+	defer func() {
+		if p := recover(); p != nil {
+			aborted = true
+			if p != http.ErrAbortHandler {
+				xerrors.LogError(c.ctx, "MASQUE: panic serving ", req.RemoteAddr, ": ", p, "\n", string(debug.Stack()))
+			}
+		}
+	}()
+	c.handler.ServeHTTP(w, req)
+	return false
 }
 
 func (st *http2ServerStream) writeHeader(code int) {
@@ -600,7 +667,8 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 }
 
 type http2ResponseWriter struct {
-	st *http2ServerStream
+	st   *http2ServerStream
+	head bool
 }
 
 func (w *http2ResponseWriter) Header() http.Header { return w.st.header }
@@ -609,6 +677,9 @@ func (w *http2ResponseWriter) WriteHeader(code int) { w.st.writeHeader(code) }
 
 func (w *http2ResponseWriter) Write(p []byte) (int, error) {
 	w.st.writeHeader(http.StatusOK)
+	if w.head {
+		return len(p), nil
+	}
 	return w.st.out.Write(p)
 }
 

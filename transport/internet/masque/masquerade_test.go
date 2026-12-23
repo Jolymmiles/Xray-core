@@ -5,6 +5,7 @@ import (
 	gotls "crypto/tls"
 	"fmt"
 	"io"
+	"log"
 	stdnet "net"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,7 @@ type answer struct {
 	status int
 	server string
 	kind   string
+	length string
 	body   string
 }
 
@@ -40,7 +42,7 @@ func answerOf(t *testing.T, rsp *http.Response) answer {
 	defer rsp.Body.Close()
 	body, err := io.ReadAll(rsp.Body)
 	require.NoError(t, err)
-	return answer{rsp.StatusCode, rsp.Header.Get("Server"), rsp.Header.Get("Content-Type"), string(body)}
+	return answer{rsp.StatusCode, rsp.Header.Get("Server"), rsp.Header.Get("Content-Type"), rsp.Header.Get("Content-Length"), string(body)}
 }
 
 type probe struct {
@@ -205,6 +207,8 @@ func askHTTP2(t *testing.T, addr string, p probe) answer {
 			a.server = f.Value
 		case "content-type":
 			a.kind = f.Value
+		case "content-length":
+			a.length = f.Value
 		}
 	}
 	return a
@@ -215,6 +219,9 @@ func askHTTP1(t *testing.T, addr string, alpn []string, p probe) answer {
 	conn, err := gotls.Dial("tcp", addr, clientTLS(alpn...))
 	require.NoError(t, err)
 	defer conn.Close()
+	if len(alpn) > 0 {
+		require.Equal(t, alpn[0], conn.ConnectionState().NegotiatedProtocol)
+	}
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	return askOver(t, conn, addr, p)
 }
@@ -337,6 +344,7 @@ func TestMasqueradeWithoutASite(t *testing.T) {
 			for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2} {
 				home := ask(t, addr, probe{method: http.MethodGet, path: "/"})
 				require.Equal(t, c.home, home.status, name)
+				require.Equal(t, home, askHTTP1(t, addr, []string{"http/1.1"}, probe{method: http.MethodGet, path: "/"}), name)
 				if c.home == http.StatusOK {
 					require.Equal(t, "page", home.body, name)
 				}
@@ -389,4 +397,48 @@ func TestListenerCloseEndsVisitors(t *testing.T) {
 	require.NoError(t, l.Close())
 	_, err = io.Copy(io.Discard, conn)
 	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+}
+
+// A visitor sees that the site broke off its answer, to a refused tunnel too.
+func TestMasqueradeOfABrokenAnswer(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, "half of")
+		http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	site.Config.ErrorLog = log.New(io.Discard, "", 0)
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+
+	for _, tunnel := range []bool{false, true} {
+		transport := &http3.Transport{TLSClientConfig: clientTLS("h3"), EnableDatagrams: true, QUICConfig: &quic.Config{EnableDatagrams: true}}
+		defer transport.Close()
+		r, err := http.NewRequest(http.MethodGet, "https://"+addr+"/", nil)
+		require.NoError(t, err)
+		p := dialHTTP2Peer(t, addr)
+		if tunnel {
+			r.Method, r.Proto, r.URL.Path = http.MethodConnect, "connect-ip", DefaultPath
+			r.Header.Set("Capsule-Protocol", "?1")
+			p.writeConnect(1)
+		} else {
+			p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
+		}
+		rsp, err := transport.RoundTrip(r)
+		if err == nil {
+			_, err = io.ReadAll(rsp.Body)
+			rsp.Body.Close()
+		}
+		require.Error(t, err, "HTTP/3")
+		for {
+			f := p.readFrame()
+			if f, ok := f.(*http2.RSTStreamFrame); ok {
+				require.Equal(t, http2.ErrCodeInternal, f.ErrCode)
+				break
+			}
+			if f, ok := f.(*http2.DataFrame); ok {
+				require.False(t, f.StreamEnded(), "HTTP/2")
+			}
+		}
+	}
 }

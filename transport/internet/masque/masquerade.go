@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httputil"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,18 +41,35 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	connect := site
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
+		proxy.ErrorLog = log.New(io.Discard, "", 0)
+		siteError := proxy.ErrorHandler
+		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			if r.Context().Err() != nil {
+				return // the visitor has left
+			}
+			siteError(w, r, err)
+		}
 		connect = &httputil.ReverseProxy{
 			Rewrite:      proxy.Rewrite,
 			Transport:    connectTransport{proxy.Transport},
 			BufferPool:   proxy.BufferPool,
+			ErrorLog:     proxy.ErrorLog,
 			ErrorHandler: proxy.ErrorHandler,
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !proxied {
-			w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat)) // the HTTP/2 server adds none
+		if !proxied && r.ProtoMajor == 2 {
+			page := &pageWriter{ResponseWriter: w}
+			defer page.finish()
+			w = page
 		}
-		r = r.Clone(r.Context())
+		ctx := r.Context()
+		if ctx.Value(http.ServerContextKey) == nil {
+			// ReverseProxy passes an answer the site broke off as a whole one
+			// unless it runs in a server, which it knows by this key.
+			ctx = context.WithValue(ctx, http.ServerContextKey, (*http.Server)(nil))
+		}
+		r = r.Clone(ctx)
 		if r.Method != http.MethodConnect {
 			if r.Body != nil {
 				// Closing the body of the HTTP/2 server resets the stream, and the
@@ -72,6 +90,65 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		}
 		connect.ServeHTTP(w, r)
 	}), nil
+}
+
+// pageWriter gives the answers over HTTP/2 the headers net/http and http3 add:
+// Date, a guessed Content-Type and the length of a short answer.
+type pageWriter struct {
+	http.ResponseWriter
+	status int
+	page   []byte
+	sent   bool
+}
+
+const maxPage = 2048 // as net/http
+
+func (w *pageWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+}
+
+func (w *pageWriter) Write(p []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	if !w.sent && len(w.page)+len(p) <= maxPage {
+		w.page = append(w.page, p...)
+		return len(p), nil
+	}
+	if !w.sent {
+		w.send(append(w.page, p[:min(len(p), 512)]...))
+		if len(w.page) > 0 {
+			if _, err := w.ResponseWriter.Write(w.page); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *pageWriter) send(start []byte) {
+	w.sent = true
+	header := w.Header()
+	header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	if _, ok := header["Content-Type"]; !ok && len(start) > 0 {
+		header.Set("Content-Type", http.DetectContentType(start))
+	}
+	w.ResponseWriter.WriteHeader(w.status)
+}
+
+func (w *pageWriter) finish() {
+	if w.sent {
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	header := w.Header()
+	if _, ok := header["Content-Length"]; !ok && w.status != http.StatusNoContent && w.status != http.StatusNotModified {
+		header.Set("Content-Length", strconv.Itoa(len(w.page)))
+	}
+	w.send(w.page)
+	if len(w.page) > 0 {
+		w.ResponseWriter.Write(w.page)
+	}
 }
 
 // connectTransport sends its requests as CONNECT.

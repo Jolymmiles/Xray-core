@@ -183,6 +183,11 @@ func TestHTTP2ServerMalformedRequests(t *testing.T) {
 		{"no method", []string{":scheme", "https", ":path", "/", ":authority", "proxy.example"}},
 		{"no path", []string{":method", "GET", ":scheme", "https", ":authority", "proxy.example"}},
 		{"protocol without CONNECT", []string{":method", "GET", ":protocol", "connect-ip", ":scheme", "https", ":path", "/", ":authority", "proxy.example"}},
+		{"upgrade", []string{":method", "GET", ":scheme", "https", ":path", "/", ":authority", "proxy.example", "connection", "upgrade", "upgrade", "websocket"}},
+		{"connection header", []string{":method", "GET", ":scheme", "https", ":path", "/", ":authority", "proxy.example", "connection", "close"}},
+		{"te", []string{":method", "GET", ":scheme", "https", ":path", "/", ":authority", "proxy.example", "te", "gzip"}},
+		{"bad content length", []string{":method", "GET", ":scheme", "https", ":path", "/", ":authority", "proxy.example", "content-length", "-1"}},
+		{"two content lengths", []string{":method", "GET", ":scheme", "https", ":path", "/", ":authority", "proxy.example", "content-length", "1", "content-length", "2"}},
 		{"plain CONNECT with a path", []string{":method", "CONNECT", ":path", "/", ":authority", "proxy.example"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -355,5 +360,110 @@ func TestHTTP2ServerEndsBodyReadsWithTheStream(t *testing.T) {
 		require.Error(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the read outlived its stream")
+	}
+}
+
+// An upload nobody reads gives its credit back to the connection when its
+// stream ends, or a few of them would stop every later one.
+func TestHTTP2ServerReturnsCreditOfUnreadBodies(t *testing.T) {
+	p, _ := newHTTP2ClientPeer(t, http.NotFoundHandler())
+	credit := int64(http2ConnectionWindow)
+	seen := make(chan struct{})
+	const upload = 1 << 20
+	go func() {
+		defer close(seen)
+		ended := 0
+		for ended < 40 {
+			f, err := p.fr.ReadFrame()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			switch f := f.(type) {
+			case *http2.WindowUpdateFrame:
+				if f.StreamID == 0 {
+					credit += int64(f.Increment)
+				}
+			case *http2.DataFrame:
+				if f.StreamEnded() {
+					ended++
+				}
+			}
+		}
+		// The update of the last streams may follow their ends.
+		p.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for credit < http2ConnectionWindow+40*upload-http2WindowUpdateSize {
+			f, err := p.fr.ReadFrame()
+			if err != nil {
+				t.Errorf("%d bytes of credit came back, want about %d: %v", credit-http2ConnectionWindow, 40*upload, err)
+				return
+			}
+			if f, ok := f.(*http2.WindowUpdateFrame); ok && f.StreamID == 0 {
+				credit += int64(f.Increment)
+			}
+		}
+	}()
+	p.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	for i := range 40 {
+		id := uint32(2*i + 1)
+		p.writeHeaders(id, false, ":method", "POST", ":scheme", "https", ":authority", "proxy.example", ":path", "/")
+		for sent := 0; sent < upload; sent += 16 << 10 {
+			if err := p.fr.WriteData(id, sent+16<<10 >= upload, make([]byte, 16<<10)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	<-seen
+}
+
+func TestHTTP2ServerHeadHasNoBody(t *testing.T) {
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4")
+		n, err := io.WriteString(w, "body")
+		assert.NoError(t, err)
+		assert.Equal(t, 4, n)
+	}))
+	p.writeHeaders(1, true, ":method", "HEAD", ":scheme", "https", ":authority", "proxy.example", ":path", "/")
+	_, headers, body := p.readResponse(1)
+	require.Equal(t, "200", headers.PseudoValue("status"))
+	require.Empty(t, body)
+}
+
+// A handler that aborts resets its stream, and only its stream.
+func TestHTTP2ServerHandlerAbort(t *testing.T) {
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/abort" {
+			io.WriteString(w, "half of")
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "proxy.example", ":path", "/abort")
+	for {
+		f := p.readFrame()
+		if f, ok := f.(*http2.RSTStreamFrame); ok {
+			require.Equal(t, http2.ErrCodeInternal, f.ErrCode)
+			break
+		}
+		if f, ok := f.(*http2.DataFrame); ok {
+			require.False(t, f.StreamEnded(), "the broken answer ended as a whole one")
+		}
+	}
+	p.writeHeaders(3, true, ":method", "GET", ":scheme", "https", ":authority", "proxy.example", ":path", "/")
+	_, headers, _ := p.readResponse(3)
+	require.Equal(t, "200", headers.PseudoValue("status"))
+}
+
+func TestHTTP2ServerContentLength(t *testing.T) {
+	lengths := make(chan int64, 1)
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { lengths <- r.ContentLength }))
+	for i, c := range []struct {
+		header []string
+		want   int64
+	}{{[]string{"content-length", "4"}, 4}, {nil, -1}} {
+		id := uint32(2*i + 1)
+		p.writeHeaders(id, false, append([]string{":method", "POST", ":scheme", "https", ":authority", "proxy.example", ":path", "/"}, c.header...)...)
+		require.Equal(t, c.want, <-lengths)
+		p.readResponse(id)
+		require.IsType(t, &http2.RSTStreamFrame{}, p.readFrame())
 	}
 }

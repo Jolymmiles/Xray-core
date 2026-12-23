@@ -310,6 +310,9 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case <-connCtx.Done():
 		conn.Close()
 	}
+	if conn.aborted {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 type pathMatcher struct {
@@ -337,6 +340,7 @@ type ServerConn struct {
 	local        net.Addr
 	remote       net.Addr
 	answer       sync.Once
+	aborted      bool // the masquerade gave up its answer; set within answer
 	mu           sync.Mutex
 	ipConn       *connectip.Conn
 	done         chan struct{}
@@ -379,7 +383,17 @@ func (c *ServerConn) Masquerade() bool {
 	if c.masquerade == nil {
 		return false
 	}
-	c.answer.Do(func() { c.masquerade.ServeHTTP(c.w, c.request) })
+	c.answer.Do(func() {
+		// The proxy calls this, so the server learns of an abort in ServeHTTP.
+		defer func() {
+			if p := recover(); p == http.ErrAbortHandler {
+				c.aborted = true
+			} else if p != nil {
+				panic(p)
+			}
+		}()
+		c.masquerade.ServeHTTP(c.w, c.request)
+	})
 	return true
 }
 

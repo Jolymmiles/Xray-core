@@ -939,13 +939,18 @@ guard it.
     is the site's own; Hysteria's proxy masquerade answers 502. Only the
     `User-Agent` goes along, so a mistyped password does not reach the site. A
     2xx of the site becomes 405.
-  - For nginx: `real_ip_header X-Forwarded-For` with `xForwarded` gives the
-    visitor's address, and `absolute_redirect off` keeps a plain HTTP port of
-    the site out of its redirects.
+  - For nginx: `set_real_ip_from 127.0.0.1` and `real_ip_header
+    X-Forwarded-For` with `xForwarded` give the visitor's address, and
+    `absolute_redirect off` keeps a plain HTTP port of the site out of its
+    redirects. WebSockets of the site work over HTTP/1.1 only.
   - Camouflage: this is about an active prober that completes TLS and sends
     HTTP requests with no password. It does not hide that the server offers
     tunnels: its SETTINGS carry ENABLE_CONNECT_PROTOCOL and, over HTTP/3,
-    datagrams, before any request. The HTTP/2 and HTTP/3 frames and the answers
+    datagrams, before any request, and stock clients refuse a server without
+    them. Neither is MASQUE's alone: on 2026-12-23 Google, YouTube and Fastly
+    announced both over HTTP/3, Facebook, HAProxy and Wikipedia the first over
+    HTTP/2, and Caddy v2.11.9 the first over HTTP/3. nginx announces neither
+    over HTTP/2, so its `Server` header does not match them. The HTTP/2 and HTTP/3 frames and the answers
     to malformed HTTP are those of Xray and Go, not of the site's server. With
     `alpn` `h3` alone the site's own server can keep TCP 443. Passive
     classification is unchanged.
