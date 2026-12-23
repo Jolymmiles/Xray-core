@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -402,8 +401,9 @@ func TestWokenHTTP1ConnectionCarriesNoOtherRequest(t *testing.T) {
 		_, _ = io.WriteString(conn, "POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
 		if response, err := http.ReadResponse(reader, nil); err == nil {
 			t.Fatalf("a later request on the connection got %s, want the connection's end", response.Status)
-		} else if errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatal("the connection did not end within 5 s of its response")
+		} else if !errors.Is(err, io.ErrUnexpectedEOF) {
+			// A reset would mean that the server took the request in first.
+			t.Fatalf("the connection ended with %v, want its end right after the response", err)
 		}
 	}
 	if got := served.Load(); got != 0 {
