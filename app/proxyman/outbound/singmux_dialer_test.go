@@ -55,7 +55,7 @@ func TestSingMuxDialerIsolatesCarrierPreface(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	link := <-outbound.link
+	link := receiveWithin(t, outbound.link, "link")
 
 	if _, err := connection.Write([]byte("preface")); err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ func TestSingMuxDialerClosesConnectionWhenOutboundReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	<-outbound.returned
+	receiveWithin(t, outbound.returned, "return of the outbound")
 
 	result := make(chan error, 1)
 	go func() {
@@ -126,7 +126,7 @@ func TestSingMuxDialerDoesNotMutateParentOutbound(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	<-outbound.link
+	receiveWithin(t, outbound.link, "link")
 	if metadata.Target != original {
 		t.Fatalf("parent target was mutated to %v", metadata.Target)
 	}
@@ -144,7 +144,7 @@ func TestSingMuxDialerPublishesPhysicalConnectionForBrutal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	carrierCtx := <-outbound.contexts
+	carrierCtx := receiveWithin(t, outbound.contexts, "carrier context")
 	controller := smuxCarrierControllerFromContext(carrierCtx)
 	if controller == nil {
 		t.Fatal("SMUX carrier controller was not installed in the carrier context")
@@ -197,7 +197,7 @@ func TestSingMuxDialerSetBrutalUnblocksOnDialError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	<-outbound.returned
+	receiveWithin(t, outbound.returned, "return of the outbound")
 	result := make(chan error, 1)
 	go func() {
 		result <- connection.(interface{ SetBrutal(uint64) error }).SetBrutal(123456)
@@ -410,7 +410,7 @@ func TestSMUXBrutalCarrierMarkerIsOptIn(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer connection.Close()
-			carrierCtx := <-outbound.contexts
+			carrierCtx := receiveWithin(t, outbound.contexts, "carrier context")
 			if got := IsSMUXBrutalCarrier(carrierCtx); got != brutal {
 				t.Fatalf("IsSMUXBrutalCarrier = %t, want %t", got, brutal)
 			}
@@ -431,5 +431,19 @@ func TestShouldPublishSMUXPhysicalConnectionSkipsDialerProxy(t *testing.T) {
 	}
 	if shouldPublishSMUXPhysicalConnection(settings, physical, nil) {
 		t.Fatal("DialerProxy redirect result must not overwrite physical publication")
+	}
+}
+
+// receiveWithin returns the next value of ch, or fails the test if none comes
+// within 5 s.
+func receiveWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no %s within 5 s", what)
+		var zero T
+		return zero
 	}
 }

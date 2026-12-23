@@ -23,16 +23,18 @@ type probeAnswer struct {
 }
 
 // probe sends payload to addr, half-closes after it if closeWrite is set, and
-// reads until the server ends the connection.
-func probe(t *testing.T, addr string, payload string, closeWrite bool) probeAnswer {
-	t.Helper()
-	var client *stdnet.TCPConn
-	if payload == "" {
-		client = dialAndSend(t, addr)
-	} else {
-		client = dialAndSend(t, addr, payload)
+// reads until the server ends the connection. It runs off the test goroutine
+// too, so it returns its errors instead of failing the test.
+func probe(addr string, payload string, closeWrite bool) (probeAnswer, error) {
+	conn, err := stdnet.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return probeAnswer{}, err
 	}
+	client := conn.(*stdnet.TCPConn)
 	defer client.Close()
+	if _, err := io.WriteString(client, payload); err != nil {
+		return probeAnswer{}, err
+	}
 	if closeWrite {
 		_ = client.CloseWrite()
 	}
@@ -46,7 +48,7 @@ func probe(t *testing.T, addr string, payload string, closeWrite bool) probeAnsw
 	case err != nil:
 		end = err.Error()
 	}
-	return probeAnswer{bytes: n, end: end, after: time.Since(start)}
+	return probeAnswer{bytes: n, end: end, after: time.Since(start)}, nil
 }
 
 // A filter above a PROXY header waits for the header on each connection of
@@ -55,7 +57,8 @@ func probe(t *testing.T, addr string, payload string, closeWrite bool) probeAnsw
 // refuses for their header, the port answers as the same port without the
 // filter, where the transport's first read meets the header's error: the same
 // bytes, none, and the same end at the same time, FIN or RST, at once or
-// after the header's 10 s.
+// after the header's 10 s. The two ends differ by a millisecond or so; a
+// quarter of a second leaves room for a loaded host.
 func TestFilterAboveProxyHeaderAnswersProbesAsWithoutIt(t *testing.T) {
 	probes := []struct {
 		name       string
@@ -85,13 +88,23 @@ func TestFilterAboveProxyHeaderAnswersProbesAsWithoutIt(t *testing.T) {
 						t.Skip("waits for the header's 10 s deadline")
 					}
 					t.Parallel()
-					answers := make(chan probeAnswer, 1)
-					go func() { answers <- probe(t, plainAddr, p.payload, p.closeWrite) }()
-					got := probe(t, filteredAddr, p.payload, p.closeWrite)
-					want := <-answers
-					if got.bytes != want.bytes || got.end != want.end || (got.after-want.after).Abs() > time.Second {
+					type result struct {
+						answer probeAnswer
+						err    error
+					}
+					plain := make(chan result, 1)
+					go func() {
+						answer, err := probe(plainAddr, p.payload, p.closeWrite)
+						plain <- result{answer, err}
+					}()
+					got, err := probe(filteredAddr, p.payload, p.closeWrite)
+					want := <-plain
+					if err != nil || want.err != nil {
+						t.Fatalf("probe with the filter: %v; without it: %v", err, want.err)
+					}
+					if got.bytes != want.answer.bytes || got.end != want.answer.end || (got.after-want.answer.after).Abs() > 250*time.Millisecond {
 						t.Errorf("with the filter %d bytes and %s after %v, without it %d bytes and %s after %v",
-							got.bytes, got.end, got.after.Round(100*time.Millisecond), want.bytes, want.end, want.after.Round(100*time.Millisecond))
+							got.bytes, got.end, got.after.Round(time.Millisecond), want.answer.bytes, want.answer.end, want.answer.after.Round(time.Millisecond))
 					}
 				})
 			}

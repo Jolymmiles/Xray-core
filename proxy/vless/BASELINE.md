@@ -617,6 +617,9 @@ go test ./proxy/vless/multiplex -run '^$' -bench '^BenchmarkClientWorkerDownlink
   -benchtime 400ms -count=1 -timeout 60s
 ```
 
+The old engine's column runs the same benchmark in `./common/mux` at
+`a53a2adc`.
+
 Reading: the lock costs about 20 to 35 ns for 8 KB, with samples that span
 20 to 30%, and the reader stays faster than the old engine's. No socket or
 cipher is involved, so this says nothing by itself about throughput.
