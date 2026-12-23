@@ -147,8 +147,17 @@ func IPv4Address(ip [4]byte) Address {
 	return ipv4Address(ip)
 }
 
+func isIPv4MappedIPv6(ip [16]byte) bool {
+	return ip[0]|ip[1]|ip[2]|ip[3]|ip[4]|ip[5]|ip[6]|ip[7]|ip[8]|ip[9] == 0 &&
+		ip[10] == 0xff && ip[11] == 0xff
+}
+
 // IPv6Address creates an IPv6 address without converting through a byte slice.
+// IPv4-mapped IPv6 addresses are normalized to IPv4, matching IPAddress.
 func IPv6Address(ip [16]byte) Address {
+	if isIPv4MappedIPv6(ip) {
+		return ipv4Address{ip[12], ip[13], ip[14], ip[15]}
+	}
 	return ipv6Address(ip)
 }
 
@@ -159,11 +168,14 @@ func AddressToNetIPAddr(address Address) (netip.Addr, bool) {
 	case ipv4Address:
 		return netip.AddrFrom4([4]byte(address)), true
 	case ipv6Address:
-		return netip.AddrFrom16([16]byte(address)), true
+		return netip.AddrFrom16([16]byte(address)).Unmap(), true
 	default:
 		if provider, ok := address.(interface{ NetIPAddr() netip.Addr }); ok {
 			ip := provider.NetIPAddr()
-			return ip, ip.IsValid()
+			if !ip.IsValid() {
+				return netip.Addr{}, false
+			}
+			return ip.Unmap(), true
 		}
 		return netip.Addr{}, false
 	}

@@ -156,7 +156,16 @@ func newIPv4Request(ip []byte) *protocol.RequestHeader {
 	return &request.header
 }
 
+func isIPv4MappedIPv6(ip []byte) bool {
+	return len(ip) == 16 &&
+		ip[0]|ip[1]|ip[2]|ip[3]|ip[4]|ip[5]|ip[6]|ip[7]|ip[8]|ip[9] == 0 &&
+		ip[10] == 0xff && ip[11] == 0xff
+}
+
 func newIPv6Request(ip []byte) *protocol.RequestHeader {
+	if isIPv4MappedIPv6(ip) {
+		return newIPv4Request(ip[12:16])
+	}
 	request := new(inlineIPv6Request)
 	copy(request.address.bytes[:], ip)
 	request.header.Address = &request.address
@@ -545,12 +554,10 @@ func readInlineRequestAddress(buffer *buf.Buffer, reader io.Reader) *protocol.Re
 		pooled.header.Address = &pooled.address
 		request = &pooled.header
 	case protocol.AddressTypeIPv6:
-		pooled := new(inlineIPv6Request)
-		if _, err := io.ReadFull(reader, pooled.address.bytes[:]); err != nil {
+		if _, err := buffer.ReadFullFrom(reader, 16); err != nil {
 			return nil
 		}
-		pooled.header.Address = &pooled.address
-		request = &pooled.header
+		request = newIPv6Request(buffer.BytesFrom(-16))
 	case protocol.AddressTypeDomain:
 		var domainLength byte
 		domainStart := int32(3)

@@ -92,6 +92,22 @@ func TestManagedUDPIPv6Metadata(t *testing.T) {
 	}
 }
 
+func TestManagedUDPIPv6NormalizesIPv4Mapped(t *testing.T) {
+	buffer := New()
+	defer buffer.Release()
+	mapped := [16]byte{10: 0xff, 11: 0xff, 12: 127, 13: 0, 14: 0, 15: 1}
+	buffer.SetManagedUDPIPv6(mapped, 5353)
+	if buffer.UDP == nil || !buffer.UDP.Address.Family().IsIPv4() {
+		t.Fatalf("SetManagedUDPIPv6(mapped) = %v (family=%v), want IPv4", buffer.UDP, buffer.UDP.Address.Family())
+	}
+	if buffer.UDP.NetAddr() != "127.0.0.1:5353" {
+		t.Fatalf("SetManagedUDPIPv6(mapped).NetAddr() = %q, want 127.0.0.1:5353", buffer.UDP.NetAddr())
+	}
+	if ip, port, ok := buffer.ManagedUDPIPv4(); !ok || ip != [4]byte{127, 0, 0, 1} || port != 5353 {
+		t.Fatalf("ManagedUDPIPv4() = (%v, %d, %v), want (127.0.0.1, 5353, true)", ip, port, ok)
+	}
+}
+
 func BenchmarkSetManagedUDPIPv6(b *testing.B) {
 	buffer := New()
 	defer buffer.Release()

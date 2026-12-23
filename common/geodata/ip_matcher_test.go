@@ -2,6 +2,7 @@ package geodata
 
 import (
 	"net"
+	"net/netip"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -407,6 +408,125 @@ func TestIPMatcher6RU(t *testing.T) {
 
 	if !matcher.Match(xnet.ParseAddress("2a02:6b8::feed:0ff").IP()) {
 		t.Error("expect RU geoip contain 2a02:6b8::feed:0ff, but actually not")
+	}
+}
+
+type strictUnmappedIPv4Matcher struct {
+	target netip.Addr
+}
+
+func (*strictUnmappedIPv4Matcher) Match(net.IP) bool                       { return false }
+func (*strictUnmappedIPv4Matcher) AnyMatch([]net.IP) bool                  { return false }
+func (*strictUnmappedIPv4Matcher) Matches([]net.IP) bool                   { return false }
+func (*strictUnmappedIPv4Matcher) FilterIPs([]net.IP) ([]net.IP, []net.IP) { return nil, nil }
+func (*strictUnmappedIPv4Matcher) ToggleReverse()                          {}
+func (*strictUnmappedIPv4Matcher) SetReverse(bool)                         {}
+
+func (m *strictUnmappedIPv4Matcher) MatchAddr(ip netip.Addr) bool {
+	return ip.IsValid() && ip.Is4() && ip == m.target
+}
+
+func buildRawOptimizedIPMatcher(t *testing.T, rawRules ...string) IPMatcher {
+	t.Helper()
+	rules, err := ParseIPRules(rawRules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matcher, err := buildOptimizedIPMatcher(newIPSetFactory(), rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matcher
+}
+
+func TestIPMatcherMatchAddrIPv4Mapped(t *testing.T) {
+	mappedLoopback := netip.MustParseAddr("::ffff:127.0.0.1")
+	mappedLoopbackWithZone := netip.MustParseAddr("::ffff:127.0.0.1%lo")
+	mappedPrivate10 := netip.MustParseAddr("::ffff:10.1.2.3")
+	mappedPublic := netip.MustParseAddr("::ffff:8.8.8.8")
+	trueIPv6Loopback := netip.MustParseAddr("::1")
+	trueIPv6Public := netip.MustParseAddr("2001:4860:4860::8888")
+	var invalid netip.Addr
+
+	// Unwrapped *HeuristicIPMatcher instances (bypassing DynamicIPMatcher so each
+	// matcher's own unmapping is verified directly).
+	rawSingleCIDR := buildRawOptimizedIPMatcher(t, "127.0.0.0/8")
+	if _, ok := rawSingleCIDR.(*HeuristicIPMatcher); !ok {
+		t.Fatalf("rawSingleCIDR type = %T, want *HeuristicIPMatcher", rawSingleCIDR)
+	}
+	rawSingleHost := buildRawOptimizedIPMatcher(t, "127.0.0.1/32")
+	rawMultiCIDR := buildRawOptimizedIPMatcher(t, "10.0.0.0/8", "127.0.0.0/8", "::1/128")
+	rawReverseCIDR := buildRawOptimizedIPMatcher(t, "!127.0.0.0/8")
+
+	// Unwrapped *HeuristicMultiIPMatcher (mixed positive + negative rules).
+	rawHeuristicMulti := buildRawOptimizedIPMatcher(t, "127.0.0.0/8", "!8.8.8.8/32")
+	if _, ok := rawHeuristicMulti.(*HeuristicMultiIPMatcher); !ok {
+		t.Fatalf("rawHeuristicMulti type = %T, want *HeuristicMultiIPMatcher", rawHeuristicMulti)
+	}
+
+	// Strict stub requiring its caller to unmap and validate before delegating.
+	strictLoopback := &strictUnmappedIPv4Matcher{target: netip.MustParseAddr("127.0.0.1")}
+	generalMultiStrict := &GeneralMultiIPMatcher{matchers: []IPMatcher{strictLoopback}}
+	dynamicStrict := NewDynamicIPMatcher(nil, strictLoopback)
+
+	// Built-in private IP matcher used by freedom defaultBlockPrivateRule.
+	privateMatcher := GetPrivateIPMatcher()
+
+	cases := []struct {
+		name    string
+		matcher IPMatcher
+		addr    netip.Addr
+		want    bool
+	}{
+		{"heuristic-single-cidr/mapped-loopback", rawSingleCIDR, mappedLoopback, true},
+		{"heuristic-single-cidr/mapped-loopback-zone", rawSingleCIDR, mappedLoopbackWithZone, true},
+		{"heuristic-single-cidr/mapped-public", rawSingleCIDR, mappedPublic, false},
+		{"heuristic-single-cidr/true-ipv6", rawSingleCIDR, trueIPv6Loopback, false},
+		{"heuristic-single-cidr/invalid", rawSingleCIDR, invalid, false},
+
+		{"heuristic-single-host/mapped-loopback", rawSingleHost, mappedLoopback, true},
+		{"heuristic-single-host/mapped-public", rawSingleHost, mappedPublic, false},
+
+		{"heuristic-multi-cidr/mapped-loopback", rawMultiCIDR, mappedLoopback, true},
+		{"heuristic-multi-cidr/mapped-private10", rawMultiCIDR, mappedPrivate10, true},
+		{"heuristic-multi-cidr/mapped-public", rawMultiCIDR, mappedPublic, false},
+		{"heuristic-multi-cidr/true-ipv6-loopback", rawMultiCIDR, trueIPv6Loopback, true},
+		{"heuristic-multi-cidr/true-ipv6-public", rawMultiCIDR, trueIPv6Public, false},
+
+		{"heuristic-reverse/mapped-loopback", rawReverseCIDR, mappedLoopback, false},
+		{"heuristic-reverse/mapped-public", rawReverseCIDR, mappedPublic, true},
+		{"heuristic-reverse/true-ipv6", rawReverseCIDR, trueIPv6Public, false},
+
+		{"heuristic-multi/mapped-loopback", rawHeuristicMulti, mappedLoopback, true},
+		{"heuristic-multi/mapped-loopback-zone", rawHeuristicMulti, mappedLoopbackWithZone, true},
+		{"heuristic-multi/mapped-public-excluded-by-reverse", rawHeuristicMulti, mappedPublic, false},
+		{"heuristic-multi/mapped-private10-matched-by-reverse", rawHeuristicMulti, mappedPrivate10, true},
+		{"heuristic-multi/invalid", rawHeuristicMulti, invalid, false},
+
+		{"general-multi-strict/mapped-loopback", generalMultiStrict, mappedLoopback, true},
+		{"general-multi-strict/mapped-loopback-zone", generalMultiStrict, mappedLoopbackWithZone, true},
+		{"general-multi-strict/mapped-public", generalMultiStrict, mappedPublic, false},
+		{"general-multi-strict/invalid", generalMultiStrict, invalid, false},
+
+		{"dynamic-strict/mapped-loopback", dynamicStrict, mappedLoopback, true},
+		{"dynamic-strict/mapped-loopback-zone", dynamicStrict, mappedLoopbackWithZone, true},
+		{"dynamic-strict/mapped-public", dynamicStrict, mappedPublic, false},
+		{"dynamic-strict/invalid", dynamicStrict, invalid, false},
+
+		{"private/mapped-loopback", privateMatcher, mappedLoopback, true},
+		{"private/mapped-loopback-zone", privateMatcher, mappedLoopbackWithZone, true},
+		{"private/mapped-private10", privateMatcher, mappedPrivate10, true},
+		{"private/mapped-public", privateMatcher, mappedPublic, false},
+		{"private/true-ipv6-loopback", privateMatcher, trueIPv6Loopback, true},
+		{"private/true-ipv6-public", privateMatcher, trueIPv6Public, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.matcher.MatchAddr(tc.addr); got != tc.want {
+				t.Fatalf("MatchAddr(%v) = %v, want %v", tc.addr, got, tc.want)
+			}
+		})
 	}
 }
 
