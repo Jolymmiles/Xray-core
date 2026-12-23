@@ -306,7 +306,9 @@ func TestChromiumConnectionWindowIsALimit(t *testing.T) {
 		}
 		defer resp.Body.Close()
 	}
-	time.Sleep(300 * time.Millisecond)
+	// Each of the four may wait in a write of 16 KiB once the window is full.
+	waitUntil(t, "full connection window", func() bool { return sent.Load() >= limit-4*16<<10 })
+	time.Sleep(300 * time.Millisecond) // time to send more, if nothing holds it
 	if n := sent.Load(); n > 2*limit {
 		t.Errorf("%d bytes are held, the window is %d", n, limit)
 	}
