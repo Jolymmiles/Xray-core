@@ -104,6 +104,7 @@ type peer struct {
 // keep bound to that peer until then.
 type freeChannel struct {
 	ch    uint16
+	key   string
 	until time.Time
 }
 
@@ -521,12 +522,18 @@ func (a *allocation) join(addr *net.UDPAddr, c *conn) *peer {
 	return p
 }
 
-func (a *allocation) takeChannel() (uint16, bool) {
+// takeChannel returns a channel number for the peer of key: its own if it is
+// back while the server may still have that bound, which refuses it another.
+func (a *allocation) takeChannel(key string) (uint16, bool) {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
-	if len(a.freeChan) > 0 && !time.Now().Before(a.freeChan[0].until) {
-		ch := a.freeChan[0].ch
-		a.freeChan = a.freeChan[1:]
+	i := slices.IndexFunc(a.freeChan, func(f freeChannel) bool { return f.key == key })
+	if i < 0 && len(a.freeChan) > 0 && !time.Now().Before(a.freeChan[0].until) {
+		i = 0
+	}
+	if i >= 0 {
+		ch := a.freeChan[i].ch
+		a.freeChan = slices.Delete(a.freeChan, i, i+1)
 		return ch, true
 	}
 	if a.nextChan > channelMax {
@@ -587,8 +594,8 @@ func (a *allocation) send(p *peer, payload []byte, closed, expired <-chan struct
 }
 
 // ensurePermission waits until the server lets p's packets through, at most
-// until the conn is closed or its deadline expired. The request goes on past that, for the next packet and the
-// other conns of the peer.
+// until the conn is closed or its deadline expired. The request goes on past
+// that, for the next packet and the other conns of the peer.
 func (a *allocation) ensurePermission(p *peer, closed, expired <-chan struct{}) error {
 	now := time.Now()
 	p.mu.Lock()
@@ -642,7 +649,7 @@ func (a *allocation) bindAsync(p *peer) {
 	p.binding = true
 	p.mu.Unlock()
 	go func() {
-		ch, ok := a.takeChannel()
+		ch, ok := a.takeChannel(p.key)
 		if !ok {
 			p.mu.Lock()
 			p.binding = false
@@ -800,7 +807,7 @@ func (a *allocation) evict(p *peer) {
 	if ch := p.ch; ch != 0 {
 		p.ch = 0
 		delete(a.byChan, ch)
-		a.freeChan = append(a.freeChan, freeChannel{ch: ch, until: p.chUntil.Add(chanReuse)})
+		a.freeChan = append(a.freeChan, freeChannel{ch: ch, key: p.key, until: p.chUntil.Add(chanReuse)})
 	}
 }
 

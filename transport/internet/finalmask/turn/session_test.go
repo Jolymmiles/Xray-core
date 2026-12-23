@@ -290,18 +290,26 @@ func TestEvictedChannelIsNotReusedWhileBound(t *testing.T) {
 		require.Len(t, a.snapshot(), 1, "a peer with a bind in flight")
 		p.binding = false
 
-		ch, ok := a.takeChannel()
+		ch, ok := a.takeChannel(p.key)
 		require.True(t, ok)
 		p.ch, p.chUntil = ch, time.Now().Add(chanLifetime)
 		a.byChan[ch] = p
 		a.evict(p)
 		require.Empty(t, a.snapshot())
-		other, ok := a.takeChannel()
-		require.True(t, ok)
-		require.NotEqual(t, ch, other, "the server still has it bound")
-		time.Sleep(chanLifetime + chanReuse)
-		again, ok := a.takeChannel()
-		require.True(t, ok)
-		require.Equal(t, ch, again, "the binding is over")
+		take := func(key string) uint16 {
+			ch, ok := a.takeChannel(key)
+			require.True(t, ok)
+			return ch
+		}
+		require.NotEqual(t, ch, take("other"), "the server has it bound")
+		require.Equal(t, ch, take(p.key), "the peer is back: the server refuses it any other")
+
+		p = a.peerFor(addr)
+		p.ch, p.chUntil = ch, time.Now().Add(chanLifetime)
+		a.evict(p)
+		time.Sleep(chanLifetime + chanReuse - time.Second)
+		require.NotEqual(t, ch, take("other"), "the server may have it bound")
+		time.Sleep(time.Second)
+		require.Equal(t, ch, take("other"), "the binding is over")
 	})
 }
