@@ -112,6 +112,23 @@ run, the last row from a twelve-round run of both.
 The last row is bimodal for every build, stock included: runs land near
 2.9 s or 4.1–5.1 s (7 of 12 slow for stock, 6 of 12 governed), which is TCP
 on the jittered link rather than the window.
+
+The download rows hold for a client that credits as it reads, as v26.9.30
+does. The XHTTP client credits at half of its 6 MiB window since the upstream
+sync (#7674), and the governor may not hold its downloads under that. A small
+request on the same connection as a download, p50 / p95, one run each, netem
+in a network namespace (the third row over a TCP proxy), "before" being main
+`de1f92ab`:
+
+| Path | governed, before | governed, default client | stock, default client |
+| --- | --- | --- | --- |
+| 100 Mbit/s, RTT 50 ms | 96 / 101 ms | 179 / 261 ms | 186 / 252 ms |
+| 20 Mbit/s, RTT 40 ms | 50 / 56 ms | 421 / 530 ms | 435 / 524 ms |
+| 20 Mbit/s, behind a TCP proxy | 140 / 147 ms | 2669 / 2680 ms | 2677 / 2713 ms |
+| 20 Mbit/s, downloads of 1 MiB in turn | 408 / 438 ms | 509 / 509 ms | 506 / 510 ms |
+
+With h2Flow on at the client as well, the second row is 51 / 53 ms.
+
 Integrity: byte-exact pattern transfers up and down, direct, behind a TCP
 proxy and with jitter, 65 transfers and 125 MB, no bad bytes, short reads or
 errors.
@@ -230,11 +247,15 @@ The first download past the 208 KiB a stream starts with waits for a guard
 round, then is raised to where such a reader credits and, for a slow reader,
 to the client's whole window: the guard and the limit treat it as they treat
 Chromium (see Limits). The connection's next downloads start where such a
-reader credits; that fades by half in a minute. Five downloads in turn on one
-connection (`TestFlowShortChromiumDownloadsStallOnlyOnce`), the first / each
-of the next:
+reader credits, however long it was idle. Downloads in turn on one connection
+(`TestFlowShortChromiumDownloadsStallOnlyOnce`), the first / each of the next.
+The wait is a guard delay and the PING's round trip, and four round trips are
+taken for 800 ms until one is measured, which in memory only a PING does; over
+loopback TCP, where the kernel tells it, the first takes 202 ms. main
+`de1f92ab`, whose client credited as it read, had no such wait: 4 to 6 ms for
+1 MiB over loopback.
 
-| Download | RTT | before the guard taught the connection | with it |
+| Download | RTT | merged, the guard teaching nothing | now |
 | --- | --- | --- | --- |
 | 1 MiB, 2 MiB | 20 ms | 840 ms / 620 ms | 840 ms / 20 ms |
 | 1 MiB, 2 MiB | 100 ms | 1 s / 1.3 s | 1 s / 100 ms |
@@ -298,10 +319,13 @@ connection and cannot read frames:
   will do, so DATA follows it on a download that had stood still for a guard
   delay (four round trips, 200 ms at least). A download that goes on, at
   whatever pace, from a reader that credits as it reads, and an idle
-  connection draw none. A reader that credits at half its window, as
+  connection draw none, but for the XHTTP client under its own governor (see
+  above). A reader that credits at half its window, as
   Chromium does and as the default XHTTP client does since the upstream
   sync (#7674), draws one to three such pairs as a download first outgrows
-  its window, each after a stall of a guard delay, and none after that.
+  its window, each after a stall of a guard delay, and none after that; the
+  connection's next downloads do not stall, and draw up to two only if their
+  reader takes longer than a guard delay for half of the window.
 - What is left to see: that pair before a stalled download goes on, and up to
   8 of them, each with a frame of DATA or an eighth of what the download
   held, at growing distances over ten minutes on a reader that stopped. main

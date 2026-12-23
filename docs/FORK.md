@@ -886,8 +886,13 @@ guard it.
   credits only once half of its window is read, as Chromium does: the first
   guard round lifts it. The XHTTP client's stack credits that way since the
   upstream sync (#7674), so a default XHTTP client holds up to its 6 MiB
-  stream window on each download, as it would from a stock server; turned
-  on at the client as well, h2Flow keeps it within the limit. The limit loses count
+  stream window on each download, as it would from a stock server. For the
+  same reason a governed server does not keep small requests fast beside a
+  default XHTTP client's download, as it did before that sync: it may not
+  hold the download under some 3 MiB, more than most paths need, and the
+  rest waits in the path's queue, as from a stock server ("Network
+  measurements" in the `BASELINE.md` below). Turned on at the client as
+  well, h2Flow brings back both. The limit loses count
   of unread data when a client raises its connection window after the
   start; and a connection whose reader pauses before the client's first
   credit loses the limit for good, even under it.
@@ -920,10 +925,12 @@ guard it.
   since the upstream sync (#7674), draws one to three as a download first
   outgrows its window, each after a stall of a guard delay (the larger of
   200 ms and four round trips), at most one for a download whose reader keeps
-  up, and none after that. The round that raises it also teaches the
-  connection where such a reader credits (`downLearned`, half of it gone in
-  a minute), so the next downloads start there and do not stall, also those
-  that end before the client's first credit at about 3 MiB
+  up, and none after that. So a connection's first download of more than
+  208 KiB takes a guard delay longer than before the sync. The round that
+  raises it also teaches the connection where such a reader credits
+  (`downStart`), so the next downloads start there and do not stall, also
+  those that end before the client's first credit at about 3 MiB; a slow
+  reader's may still draw up to two PINGs at its start
   (`TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart`,
   `TestFlowShortChromiumDownloadsStallOnlyOnce`,
   `TestFlowIdleResponsesBesideChromiumDownloads`). Keep it so: a PING per round beats

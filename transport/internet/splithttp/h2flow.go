@@ -1710,6 +1710,18 @@ func (c *flowConn) clientWindow() int64 {
 	return min(int64(c.clientInit)+c.downRaisedMost, h2MaxWindow)
 }
 
+// downStart is the cap a download starts with: what the ones before it
+// learned, which fades. Not below where the client credits, though, if it has
+// not shown that it credits in small steps and a download has outgrown the
+// first window: the guard would raise this one there as well, a delay later.
+func (c *flowConn) downStart(now time.Time) int32 {
+	start := max(c.downLearned.value(now, c.down.init), flowStartWindow)
+	if !c.client && !c.incremental && c.downLearned.cap > c.down.init {
+		start = max(start, int32(min(int64(c.down.max), c.readerPoint())))
+	}
+	return start
+}
+
 // readerPoint is what a download has to hold for a reader that returns
 // credit only once half of its window is read to return any.
 func (c *flowConn) readerPoint() int64 {
@@ -2687,7 +2699,7 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 			now := c.fedNow()
 			s = &flowStream{}
 			s.up.cap = max(c.upLearned.value(now, c.up.init), flowStartWindow)
-			s.down.cap = max(c.downLearned.value(now, c.down.init), flowStartWindow)
+			s.down.cap = c.downStart(now)
 			if c.client && c.peerGoverned {
 				s.down.cap = c.down.max
 			}

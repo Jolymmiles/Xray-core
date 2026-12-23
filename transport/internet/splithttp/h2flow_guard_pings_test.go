@@ -321,7 +321,8 @@ func TestGovernedXHTTPClientHoldsConnectionCredit(t *testing.T) {
 // A download that ends before the XHTTP client credits it, at about 3 MiB,
 // teaches the server's governor nothing by its credit. The guard round that
 // raised it does: the next downloads start where that round left the first,
-// and none of them stops for a guard delay again.
+// and none of them stops for a guard delay again, however long the connection
+// was idle.
 func TestFlowShortChromiumDownloadsStallOnlyOnce(t *testing.T) {
 	for _, size := range []int64{1 << 20, 2 << 20} {
 		for _, rtt := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond} {
@@ -329,7 +330,8 @@ func TestFlowShortChromiumDownloadsStallOnlyOnce(t *testing.T) {
 				inBubble(t, func(t *testing.T) {
 					s, pings, stop := guardPingsStand(t, rtt, false)
 					defer stop()
-					for i := range 5 {
+					for i, idle := range []time.Duration{0, 0, 0, 65 * time.Second, 5 * time.Minute, time.Hour} {
+						time.Sleep(idle)
 						before, start := pings.count.Load(), time.Now()
 						resp, err := s.client.Get("http://x/down")
 						if err != nil {
