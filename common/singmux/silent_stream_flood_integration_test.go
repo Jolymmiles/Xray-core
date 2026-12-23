@@ -4,6 +4,7 @@ package singmux_test
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -114,8 +115,11 @@ func floodSMUX(t *testing.T, port, streams int, silent bool) *floodCarrier {
 	return carrier
 }
 
-// floodH2MUX opens every stream with a CONNECT whose body stays silent and
-// counts the 503 answers.
+// floodH2MUX opens every stream with a CONNECT whose body sends the first
+// byte of its stream request and no more, and counts the streams the server
+// ends: the server takes a slot at a stream's first data and closes a stream
+// past the slots before its status. A server that admits at the headers
+// answers 503 instead, which counts as well.
 func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 	t.Helper()
 	client, err := (&http2.Transport{}).NewClientConn(dialFloodCarrier(t, port, 2))
@@ -130,8 +134,12 @@ func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 	carrier := &floodCarrier{ended: make(chan struct{})}
 	var ended atomic.Bool
 	for range streams {
-		body, silent := io.Pipe()
-		t.Cleanup(func() { _ = silent.Close() })
+		body, request := io.Pipe()
+		t.Cleanup(func() { _ = request.Close() })
+		go func() {
+			// A TCP request starts with flags 0.
+			_, _ = request.Write([]byte{0})
+		}()
 		go func() {
 			response, err := client.RoundTrip(&http.Request{
 				Method: http.MethodConnect,
@@ -147,6 +155,12 @@ func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 				}
 			case response.StatusCode == http.StatusServiceUnavailable:
 				carrier.refused.Add(1)
+			default:
+				// Admitted streams hold their slot past the check; the server
+				// ends only a refused one before then.
+				if _, err := response.Body.Read(make([]byte, 1)); errors.Is(err, io.EOF) {
+					carrier.refused.Add(1)
+				}
 			}
 		}()
 	}

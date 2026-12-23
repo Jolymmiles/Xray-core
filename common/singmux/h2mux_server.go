@@ -87,18 +87,12 @@ func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Re
 	if request.Context().Err() != nil {
 		return
 	}
-	slot, admitted := s.admitStream(owner)
-	if !admitted {
-		http.Error(writer, "too many pending handshakes", http.StatusServiceUnavailable)
-		return
-	}
-
+	opened := time.Now()
 	controller := http.NewResponseController(writer)
 	_ = controller.SetWriteDeadline(s.streamDeadline(request.Context()))
 	writer.WriteHeader(http.StatusOK)
 	if err := controller.Flush(); err != nil {
 		_ = controller.SetWriteDeadline(time.Time{})
-		slot.release()
 		return
 	}
 	_ = controller.SetWriteDeadline(time.Time{})
@@ -109,6 +103,21 @@ func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Re
 		ctx:        request.Context(),
 		localAddr:  carrier.LocalAddr(),
 		remoteAddr: carrier.RemoteAddr(),
+		opened:     opened,
+	}
+	// Like an SMUX stream at its first data frame, an H2MUX stream takes a
+	// handshake slot when its request starts to arrive, not at its headers:
+	// a burst of new streams reaches the server as their headers and then
+	// their requests (SMB-14). Until then it waits in its handler, at most
+	// 250 per carrier by the HTTP/2 limit, and a stream that brings no data
+	// by the handshake deadline, or ends first, is closed. A stream past the
+	// slots is closed before its status, as an SMUX close frame refuses it.
+	if !stream.awaitFirstData(s.streamOpenDeadline(request.Context(), stream)) {
+		return
+	}
+	slot, admitted := s.admitStream(owner)
+	if !admitted {
+		return
 	}
 	s.handleStream(request.Context(), stream, slot, brutal, presence)
 }
@@ -120,12 +129,40 @@ type h2MuxServerStream struct {
 	ctx        context.Context
 	localAddr  net.Addr
 	remoteAddr net.Addr
-	writeMu    sync.Mutex
-	closeOnce  sync.Once
-	closed     atomic.Bool
+	opened     time.Time
+	// first holds the stream's first byte, read by awaitFirstData, until
+	// Read returns it; unread is set while it waits there.
+	first     [1]byte
+	unread    bool
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+	closed    atomic.Bool
+}
+
+// awaitFirstData waits until the first byte of the stream request arrives,
+// at most until deadline, and keeps it for Read. It reports whether the
+// byte arrived.
+func (s *h2MuxServerStream) awaitFirstData(deadline time.Time) bool {
+	_ = s.controller.SetReadDeadline(deadline)
+	defer s.controller.SetReadDeadline(time.Time{})
+	for {
+		n, err := s.Read(s.first[:])
+		if n == 1 {
+			s.unread = true
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
 }
 
 func (s *h2MuxServerStream) Read(payload []byte) (int, error) {
+	if s.unread && len(payload) > 0 {
+		s.unread = false
+		payload[0] = s.first[0]
+		return 1, nil
+	}
 	select {
 	case <-s.ctx.Done():
 		return 0, s.ctx.Err()
@@ -133,6 +170,10 @@ func (s *h2MuxServerStream) Read(payload []byte) (int, error) {
 		return s.body.Read(payload)
 	}
 }
+
+// OpenedAt is the arrival of the stream's headers, from which its stream
+// handshake deadline counts.
+func (s *h2MuxServerStream) OpenedAt() time.Time { return s.opened }
 
 func (s *h2MuxServerStream) Write(payload []byte) (int, error) {
 	s.writeMu.Lock()

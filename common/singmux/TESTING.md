@@ -142,13 +142,17 @@ go test -tags integration ./common/singmux -run '^TestSMUXProcessInteropMatrix$'
 go test -tags integration ./common/singmux -run '^TestH2MUXProcessInteropMatrix$' -count=1 -v
 ```
 
-The silent-stream flood gate opens streams that never send their stream
-request on authenticated VLESS carriers, 600 and 2000 on one SMUX carrier, 600
-on each of four, and 200 on each of four H2MUX carriers. A sing-box client of
-the same Xray server must then get five of five connections, the flooding
+The silent-stream flood gate opens streams that send the first byte of their
+stream request and no more on authenticated VLESS carriers, 600 and 2000 on
+one SMUX carrier, 600 on each of four, and 200 on each of four H2MUX carriers,
+and 5000 SMUX opens without any data on one carrier. A sing-box client of the
+same Xray server must then get five of five connections, the flooding
 carriers must stay open, and the server must refuse exactly the streams past
-the bounds in `ENGINE_SPEC.md`. `XRAY_E2E_BIN` runs it against another server
-version for comparison.
+the bounds in `ENGINE_SPEC.md`: 4096 waiting opens per SMUX carrier, and 512
+handshakes per carrier and 512 plus 8 per carrier in all. `XRAY_E2E_BIN` runs
+it against another server version for comparison; a server that admits a
+stream at its open, as before #103, refuses the 5000 silent opens past 512
+instead of past 4096 and fails that shape.
 
 ```sh
 go test -tags integration ./common/singmux -run '^TestSilentStreamFloodProcess$' -count=1 -v

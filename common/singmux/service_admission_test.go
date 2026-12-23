@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -280,7 +279,7 @@ func TestServiceReturnsTheAdmissionsOfAClosedCarrier(t *testing.T) {
 }
 
 // The H2MUX path shares the carrier slots and the pool: a carrier holding the
-// whole pool gets 503, another carrier still gets 200.
+// whole pool has the next stream closed, another carrier is still served.
 func TestServiceAdmitsAnotherH2MuxCarrierWhileOneHoldsTheSharedPool(t *testing.T) {
 	service := NewService(&echoDispatcher{target: make(chan X.Destination, 16)})
 	service.maxPendingHandshakes = 1
@@ -289,28 +288,21 @@ func TestServiceAdmitsAnotherH2MuxCarrierWhileOneHoldsTheSharedPool(t *testing.T
 	attacker, closeAttacker := startH2MuxService(t, service, []byte{0, protocolH2MUX})
 	defer closeAttacker()
 	for range defaultCarrierReservedHandshakes + 1 {
-		response, writer := openH2MuxStream(t, attacker)
+		response, writer := openH2MuxHolding(t, attacker, service)
 		defer response.Body.Close()
 		defer writer.Close()
-		if response.StatusCode != http.StatusOK {
-			t.Fatalf("attacker HTTP status = %d, want 200", response.StatusCode)
-		}
 	}
 	refused, refusedWriter := openH2MuxStream(t, attacker)
 	defer refused.Body.Close()
 	defer refusedWriter.Close()
-	if refused.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("attacker HTTP status past its slots and the pool = %d, want 503", refused.StatusCode)
-	}
+	requireH2MuxRefusedAtOnce(t, refused, refusedWriter, "the attacker's stream past its slots and the pool")
 
 	victim, closeVictim := startH2MuxService(t, service, []byte{0, protocolH2MUX})
 	defer closeVictim()
 	response, writer := openH2MuxStream(t, victim)
 	defer response.Body.Close()
 	defer writer.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("another carrier's HTTP status while the pool is full = %d, want 200", response.StatusCode)
-	}
+	requireH2MuxServed(t, response, writer, 0, "another carrier's stream while the pool is full")
 }
 
 // testServiceCarrier is the service's record of a carrier, for tests that

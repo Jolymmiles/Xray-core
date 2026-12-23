@@ -52,6 +52,19 @@ shared pool, was proposed before the report, from black-box runs against a
 sing-box server and an Xray server; no code, structure or identifier was
 taken from sing-mux.
 
+## Client behaviour check (2026-12-23)
+
+With the maintainer's authorization, the implementer read the H2MUX
+client's stream open of `sagernet/sing-mux` (the versions sing-box
+v1.14.10 and v1.15.0-beta.4 use) and `metacubex/sing-mux` v0.3.12 (Mihomo
+v1.19.35): `Open` in `h2mux.go` and the connection's `Read` and `Write` in
+`h2mux_conn.go`, some 60 lines. It confirmed two behaviours that the H2MUX
+first-data admission commit cites: the client writes the stream request
+without waiting for the CONNECT response, and fails a stream on a status
+other than 200 and on an end before the status alike, without a retry.
+That commit's code was written before the read and not changed after it;
+no code, structure or identifier was taken.
+
 ## Verification
 
 The focused verification commands are:
