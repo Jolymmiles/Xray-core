@@ -1164,6 +1164,13 @@ const (
 	flowUnconfirmedDown = 4 << 20
 )
 
+// unconfirmedDown is where a client's stack keeps a download's window without
+// a confirmed floor: its own stream window, Chromium's 6 MiB for the XHTTP
+// client, and never below Go's.
+func (c *flowConn) unconfirmedDown() int32 {
+	return max(flowUnconfirmedDown, c.clientInit)
+}
+
 // pingQueueing is queueing for what the kernel cannot see: the backlog of a
 // client's upload, or of a download towards a client this side dialed from.
 // A PING's ACK waits behind whatever is queued between the peers, so the last
@@ -3118,7 +3125,7 @@ func (c *flowConn) governDown(now time.Time, s *flowStream) {
 			c.queueShrink(&s.down, now, c.down.init)
 		}
 		if !c.floorConfirmed(now) {
-			s.down.cap = min(s.down.cap, flowUnconfirmedDown)
+			s.down.cap = min(s.down.cap, c.unconfirmedDown())
 		}
 	case q == 2 && !c.noQueueCuts && now.Sub(s.down.qAt) >= c.currentRTT():
 		s.down.qAt = now

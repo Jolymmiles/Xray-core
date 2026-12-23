@@ -451,6 +451,21 @@ guard it.
   rejected request closes it once it has no stream, as `forgetStreamID`
   does; x/net v0.65.0 leaves it open with no idle timer
   (`TestRejectedReservationClosesConnThatMustNotBeReused`).
+- `common/http2`'s `Transport.CreditAsRead` (and `ClientConfig`'s) is the
+  fork's: with it a Chromium transport gives its windows back as it reads,
+  as Go does, instead of holding them to half. The XHTTP client sets it
+  under its h2Flow governor, which shows the server windows of its own and
+  hands on only the credit the stack returns: held to half of Chromium's
+  6 MiB, that credit never came for the 65535 bytes the governor showed, and
+  every download from a stock server stopped there. What the server sees of
+  flow control under the governor is the governor's, so the setting changes
+  no byte on the wire of a governed client. Without a confirmed floor the
+  client governor keeps a download where the stack itself would, at the
+  stack's own stream window (Chromium's 6 MiB) where Go's 4 MiB held it
+  before (`unconfirmedDown`). Covered by
+  `TestGovernedXHTTPClientDownloadsFromAStockServer` (the real dialer
+  against a stock TLS server) and `TestFlowClientKeepsThroughput`. Keep both
+  when syncing `common/http2` or the XHTTP dialer.
 - In packet-up and stream-up an XHTTP server can poke an
   idle downlink with a Mux.Cool KeepAlive (`xhttpSettings.muxKeepAliveSecs`
   and `muxKeepAliveBytes`, off by default); stream-one is never poked. Fields

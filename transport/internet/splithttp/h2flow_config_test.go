@@ -116,7 +116,7 @@ func TestH2TransportGrantsWindows(t *testing.T) {
 	common.Must(err)
 	defer ln.Close()
 
-	h2 := newH2Transport(&http.HTTP2Config{MaxReceiveBufferPerStream: 8 << 20, MaxReceiveBufferPerConnection: 16 << 20})
+	h2 := newH2Transport(&http.HTTP2Config{MaxReceiveBufferPerStream: 8 << 20, MaxReceiveBufferPerConnection: 16 << 20}, false)
 	h2.DialTLSContext = func(ctx context.Context, network, _ string, _ *gotls.Config) (gonet.Conn, error) {
 		var d gonet.Dialer
 		return d.DialContext(ctx, network, ln.Addr().String())
@@ -218,7 +218,7 @@ func TestH2WindowsEndToEnd(t *testing.T) {
 		Mode:                       1,
 		MaxStreamReceiveWindow:     8 << 20,
 		MaxConnectionReceiveWindow: 16 << 20,
-	}}).h2ReceiveConfig(false))
+	}}).h2ReceiveConfig(false), true)
 	h2.AllowHTTP = true
 	var mu sync.Mutex
 	var conns []*flowConn

@@ -549,7 +549,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 		cc.fr.WriteWindowUpdate(0, uint32(diff))
 	}
 	cc.inflow.init(conf.MaxUploadBufferPerConnection)
-	if cc.refundOnArrival = conf.refundOnArrival; cc.refundOnArrival {
+	if cc.refundOnArrival = conf.refundOnArrival; cc.refundOnArrival && !t.CreditAsRead {
 		cc.inflow.hold = chromiumHold(conf.MaxUploadBufferPerConnection)
 	}
 	cc.bw.Flush()
@@ -1778,7 +1778,7 @@ type resAndError struct {
 func (cc *ClientConn) addStreamLocked(cs *clientStream) {
 	cs.flow.conn = &cc.flow
 	cs.inflow.init(cc.initialStreamRecvWindowSize)
-	if cc.t.Browser == Chromium {
+	if cc.t.Browser == Chromium && !cc.t.CreditAsRead {
 		cs.inflow.hold = chromiumHold(cc.initialStreamRecvWindowSize)
 	}
 	cs.ID = cc.nextStreamID

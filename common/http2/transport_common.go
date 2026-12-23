@@ -104,6 +104,11 @@ type Transport struct {
 	// the priority of requests and the order of headers. What is set in HTTP2 still applies.
 	Browser Browser
 
+	// CreditAsRead gives the windows back as their data is read, as Go does, whatever Browser. Fork: for a
+	// governor between this transport and the connection that rewrites flow control and hands on the credit
+	// given back, such as XHTTP's h2Flow; held back to half a window, its peer would stop.
+	CreditAsRead bool
+
 	// MaxHeaderListSize is the http2 SETTINGS_MAX_HEADER_LIST_SIZE to
 	// send in the initial settings frame. It is how many bytes
 	// of response headers are allowed. Unlike the http2 spec, zero here

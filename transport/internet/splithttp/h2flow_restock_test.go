@@ -57,7 +57,7 @@ func TestFlowChainedPausedReaderKeepsConnection(t *testing.T) {
 			if tc.window != 0 {
 				conf = &http.HTTP2Config{MaxReceiveBufferPerStream: tc.window}
 			}
-			tr := newH2Transport(conf)
+			tr := newH2Transport(conf, tc.governed)
 			tr.AllowHTTP = true
 			var mu sync.Mutex
 			var gc *flowConn

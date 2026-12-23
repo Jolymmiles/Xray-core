@@ -168,3 +168,70 @@ func readClientPreface(conn *gotls.Conn) clientPreface {
 	preface.connectionWindowIncrement = windowUpdate.Increment
 	return preface
 }
+
+// With h2Flow on, the XHTTP client's governor shows a stock HTTP/2 server a
+// small window and hands on the credit its HTTP/2 stack returns as it reads.
+// The stack imitates Chromium, which returns a stream's window only at half
+// of its 6 MiB: under the governor it returns it as it reads, or the server
+// stops at the first 65535 bytes and the download never ends.
+func TestGovernedXHTTPClientDownloadsFromAStockServer(t *testing.T) {
+	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
+	key, err := x509.ParsePKCS8PrivateKey(certificate.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 8 << 20
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.CopyN(w, zeroReader{}, size)
+		}),
+		TLSConfig: &gotls.Config{
+			Certificates: []gotls.Certificate{{Certificate: [][]byte{certificate.Certificate}, PrivateKey: key}},
+			NextProtos:   []string{"h2"},
+		},
+	}
+	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = server.ServeTLS(listener, "", "")
+	}()
+	t.Cleanup(func() {
+		_ = server.Close()
+		<-served
+	})
+
+	streamSettings := &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: &Config{H2Flow: &H2FlowConfig{Mode: 1}},
+		SecurityType:     "tls",
+		SecuritySettings: &tls.Config{
+			ServerName:           "localhost",
+			Fingerprint:          "chrome",
+			PinnedPeerCertSha256: [][]byte{certificateHash[:]},
+		},
+	}
+	port := listener.Addr().(*stdnet.TCPAddr).Port
+	client := createHTTPClient(context.Background(), net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings, nil).(*DefaultDialerClient)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.ProtoMajor != 2 {
+		t.Fatalf("response over HTTP/%d, want HTTP/2", response.ProtoMajor)
+	}
+	n, err := io.Copy(io.Discard, response.Body)
+	if n != size {
+		t.Fatalf("read %d of %d bytes: %v", n, size, err)
+	}
+}

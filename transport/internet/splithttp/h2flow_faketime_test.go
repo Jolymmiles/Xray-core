@@ -168,7 +168,7 @@ func newLagStand(t *testing.T, setup lagSetup, h http.Handler) (*lagStand, func(
 	protocols.SetUnencryptedHTTP2(true)
 	srv := &http.Server{Handler: h, Protocols: protocols}
 	go srv.Serve(ln)
-	tr := newH2Transport(nil)
+	tr := newH2Transport(nil, setup.governed)
 	tr.AllowHTTP = true
 	tr.DialTLSContext = func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
 		return clientEnd, nil
