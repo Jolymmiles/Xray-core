@@ -9,7 +9,7 @@ const (
 	Major byte = 26
 	Minor byte = 12
 	Patch byte = 23
-	HHMM       = 0
+	HHMM       = 1733
 )
 
 func String() string {
