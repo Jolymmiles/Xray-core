@@ -925,12 +925,17 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
-- When the site behind Hysteria's proxy masquerade breaks off an answer, the
-  visitor's stream is reset with H3_INTERNAL_ERROR. Upstream Xray ends the
-  answer as a whole one, so half a page without `Content-Length` reads as
-  complete and may be cached: `httputil.ReverseProxy` aborts an answer only
-  when the request context names a `net/http` server, which quic-go's does
-  not. Only a prober that asks while the site fails can see the difference
+- When copying the answer of the site behind Hysteria's proxy masquerade
+  fails after its headers, for example because the site broke off a chunked
+  page, the visitor's stream is reset with H3_INTERNAL_ERROR. Upstream Xray
+  ends the answer as a whole one, so half a page without `Content-Length`
+  reads as complete and may be cached: `httputil.ReverseProxy` aborts an
+  answer only when the request context names a `net/http` server, which
+  quic-go's does not. A page that the site ends by closing the connection,
+  with neither a length nor chunks, still passes as whole, since nothing
+  tells it from one. A prober can cause such a failure itself by resetting
+  its own upload while it reads a streamed answer, and so tell the fork from
+  upstream Xray; the reset is the one quic-go sends for any aborted handler
   (`TestMasqueradeProxyPassesOnABrokenAnswer`,
   `transport/internet/hysteria/masquerade_test.go`).
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
