@@ -1870,7 +1870,15 @@ guard it.
     mostly expires at the same moment and closes the writer, so the writer asks
     the inbound's first (`idleTimer.check`); before the sync the two raced,
     and on one CPU the chunk always went out. An outbound of a level with a
-    shorter timeout ends the response like a finished one.
+    shorter timeout ends the response like a finished one. The first write of
+    the response does not count as traffic, as the old inbound wrote it
+    outside its timer. A UDP session with one reply, such as a DNS query,
+    ends `downlinkOnly` after the upload (1 s at the default level), and the
+    connection of a client that sends nothing after its request ends
+    `connIdle` after the request, not up to twice that. Upstream's builds,
+    whose outbound counts the reply, end the first after twice
+    `downlinkOnly` (`TestResponseFirstReplyDoesNotExtendTheIdleTimeout`,
+    `TestResponseGivesUpAtTheIdleTimeout`).
   - The signals an outbound gives do not tell a response it gave up from a
     finished one: Mux.Cool sessions, for one, end the same way in both cases.
     The inbound therefore judges by its own timer only. A response cut for

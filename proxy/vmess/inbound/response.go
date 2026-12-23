@@ -66,7 +66,12 @@ func (w *responseWriter) writeLocked(mb buf.MultiBuffer) error {
 		buf.ReleaseMulti(mb)
 		return io.ErrClosedPipe
 	}
-	w.idle.update()
+	if w.started {
+		// The first write is the reply the timer waits for, not traffic
+		// that keeps it waiting: the inbound before the sync wrote it
+		// outside its timer.
+		w.idle.update()
+	}
 	w.started = true
 	err := w.body.WriteMultiBuffer(mb)
 	if err != nil {

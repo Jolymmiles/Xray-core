@@ -118,7 +118,9 @@ func TestResponseWaitsForTheWriteUnderWay(t *testing.T) {
 }
 
 // A client that does not read keeps the connection no longer than the idle
-// timeout, whether data or the end of the response waits for it.
+// timeout, whether data or the end of the response waits for it. The first
+// write does not count as traffic, as before the sync, whose inbound wrote it
+// outside its timer.
 func TestResponseGivesUpAtTheIdleTimeout(t *testing.T) {
 	for _, data := range []bool{true, false} {
 		synctest.Test(t, func(t *testing.T) {
@@ -135,16 +137,31 @@ func TestResponseGivesUpAtTheIdleTimeout(t *testing.T) {
 			}
 			_ = response.Close()
 			response.serve()
-			// The write counts as traffic for the first look at it.
-			want := testIdle
-			if data {
-				want *= 2
-			}
-			if waited := time.Since(start); waited != want {
-				t.Fatalf("with data %v: the request ended after %v, want %v", data, waited, want)
+			if waited := time.Since(start); waited != testIdle {
+				t.Fatalf("with data %v: the request ended after %v, want %v", data, waited, testIdle)
 			}
 		})
 	}
+}
+
+// Once the upload has ended, a response whose one reply is its last traffic
+// ends downlinkOnly after the upload, as a DNS query over UDP does, and as it
+// did before the sync.
+func TestResponseFirstReplyDoesNotExtendTheIdleTimeout(t *testing.T) {
+	const downlinkOnly = time.Second
+	synctest.Test(t, func(t *testing.T) {
+		response := newTestResponse(t)
+		go func() { _, _ = io.Copy(io.Discard, response.client) }()
+		start := time.Now()
+		response.idle.reset(downlinkOnly) // as the request reader at the end of the upload
+		if err := <-response.write("reply"); err != nil {
+			t.Fatal(err)
+		}
+		<-response.ctx.Done()
+		if waited := time.Since(start); waited != downlinkOnly {
+			t.Fatalf("the request ended after %v, want %v", waited, downlinkOnly)
+		}
+	})
 }
 
 // The idle timeout may come right after the response has finished, before the
