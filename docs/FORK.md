@@ -942,7 +942,9 @@ guard it.
   - For nginx: `set_real_ip_from 127.0.0.1` and `real_ip_header
     X-Forwarded-For` with `xForwarded` give the visitor's address, and
     `absolute_redirect off` keeps a plain HTTP port of the site out of its
-    redirects. WebSockets of the site work over HTTP/1.1 only.
+    redirects. WebSockets of the site work over HTTP/1.1 only. The `url` may
+    name a Unix socket (`unix:///run/site.sock` or `/run/site.sock`); nginx
+    then needs `set_real_ip_from unix:`.
   - Camouflage: this is about an active prober that completes TLS and sends
     HTTP requests with no password. It does not hide that the server offers
     tunnels: its SETTINGS carry ENABLE_CONNECT_PROTOCOL and, over HTTP/3,
@@ -953,19 +955,23 @@ guard it.
     over HTTP/2, so SETTINGS that carry them contradict a `Server: nginx`
     header. The HTTP/2 and HTTP/3 frames, the spelling of HTTP/1.1 header names
     (`Etag`) and the answers to malformed HTTP are those of Xray and Go, not of
-    the site's server. Compared with nginx 1.26.3: it answers a malformed
-    HTTP/2 request (a missing path, a wrong Content-Length, a name in upper
-    case) with an error page, and plain HTTP on the TLS port with a 400 page;
-    here the stream is reset and the connection closed. Go's own 400 text for
+    the site's server, so a prober that sends malformed requests can tell this
+    listener from nginx. Compared with nginx 1.31.11: pages, 404 and refused
+    tunnels are the same, while nginx answers most malformed HTTP/2 and HTTP/3
+    requests with its 400 page and this listener resets the stream; over
+    HTTP/1.1 a request without `Host` gets the text of Go's server. In front of
+    Caddy v2.11.9, which uses quic-go as well, 59 of 68 HTTP/3 and QUIC probes
+    got the same result, against 22 of 68 with nginx. Plain HTTP on the TLS
+    port gets a 400 page from nginx and no answer here: Go's own 400 text for
     plain HTTP is not sent, as it would name Go. With `alpn` `h3` alone the
     site's own server can keep TCP 443. Passive classification was not
     measured; the TCP port accepts the ALPN `http/1.1` and keeps such
     connections open, which it did not before.
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
-    nginx does. It resets a request whose body does not match its
-    Content-Length or whose headers exceed the announced limit; upstream
-    answers those.
+    nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose
+    body does not match its Content-Length or whose headers exceed the
+    announced limit; upstream answers those.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
     takes no data for 60 s, is disconnected, as by nginx.
   - Covered by `transport/internet/masque/masquerade_test.go`,

@@ -639,7 +639,7 @@ func TestHTTP2ServerStatusWithoutABody(t *testing.T) {
 	}
 }
 
-// Headers of HTTP/1.1 connections mean nothing over HTTP/2. As nginx does, the
+// Headers of HTTP/1.1 connections mean nothing over HTTP/2. As nginx 1.26 does, the
 // server answers and forgets them, so none of them reaches a site.
 func TestHTTP2ServerDropsConnectionHeaders(t *testing.T) {
 	got := make(chan http.Header, 1)

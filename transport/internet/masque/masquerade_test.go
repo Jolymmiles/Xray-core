@@ -322,6 +322,34 @@ func TestMasqueradeRequestAtTheSite(t *testing.T) {
 	}
 }
 
+// The site may listen on a Unix socket, written as Hysteria takes it.
+func TestMasqueradeUnixSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "site.sock")
+	l, err := stdnet.Listen("unix", path)
+	require.NoError(t, err)
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+		fmt.Fprintf(w, "%s for %s", r.Host, r.Header.Get("X-Forwarded-For"))
+	}))
+	site.Listener.Close()
+	site.Listener = l
+	site.Start()
+	defer site.Close()
+	for _, url := range []string{"unix://" + path, path} {
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: url, UrlXForwarded: true})
+		for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2} {
+			page := ask(t, addr, probe{method: http.MethodGet, path: "/"})
+			require.Equal(t, http.StatusOK, page.status, name)
+			require.Equal(t, addr+" for 127.0.0.1", page.body, name)
+			refused := ask(t, addr, connectIP(DefaultPath, "authorization", "Basic dTp3cm9uZw=="))
+			require.Equal(t, http.StatusMethodNotAllowed, refused.status, name)
+			require.Equal(t, page.body, refused.body, name)
+		}
+	}
+}
+
 // A site that accepts CONNECT must not make a refused tunnel look open.
 func TestMasqueradeNeverOpensATunnel(t *testing.T) {
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))

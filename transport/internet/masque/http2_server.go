@@ -411,7 +411,7 @@ func newHTTP2Request(f *http2.MetaHeadersFrame) (*http.Request, error) {
 	for _, hf := range f.RegularFields() {
 		switch hf.Name {
 		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
-			continue // malformed by RFC 9113, 8.2.2, but nginx answers it
+			continue // malformed by RFC 9113, 8.2.2, but nginx 1.26 answers it
 		case "te":
 			if hf.Value != "trailers" {
 				continue
