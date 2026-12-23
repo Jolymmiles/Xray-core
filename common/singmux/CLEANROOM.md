@@ -40,9 +40,10 @@ state and switches each direction to the raw carrier after sixteen frames.
 
 ## Behaviour comparison (2026-12-22)
 
-With the authorization of the author of #104 and #103, given in the
-implementer's session and not by the maintainer, a separate agent read the
-server side of `sagernet/sing-mux` (the version sing-box v1.14.10 uses) and
+With the authorization of TaiLerV, the author of #100 (landed as #104) and
+#103, given in the implementer's session and not by the maintainer, a
+separate agent read the server side of `sagernet/sing-mux` (the version
+sing-box v1.14.10 uses) and
 `metacubex/sing-mux` v0.3.12 and reported its stream admission in prose:
 no limit on SMUX streams waiting for their request, no deadline for that
 request, and on H2MUX only the HTTP/2 limit of concurrent streams per
@@ -55,14 +56,17 @@ taken from sing-mux.
 
 ## Client behaviour check (2026-12-23)
 
-With the authorization of the same author, again not the maintainer's, the
+With the authorization of TaiLerV, again not the maintainer's, the
 implementer read the H2MUX client's stream open of `sagernet/sing-mux` (the
-versions sing-box v1.14.10 and v1.15.0-beta.4 use) and `metacubex/sing-mux` v0.3.12 (Mihomo
-v1.19.35): `Open` in `h2mux.go` and the connection's `Read` and `Write` in
+versions sing-box v1.14.10 and v1.15.0-beta.4 use) and `metacubex/sing-mux`
+v0.3.12 (Mihomo v1.19.35): `Open` in `h2mux.go` and the connection's `Read` and `Write` in
 `h2mux_conn.go`, some 60 lines. It confirmed two behaviours that the H2MUX
 first-data admission commit cites: the client writes the stream request
 without waiting for the CONNECT response, and fails a stream on a status
 other than 200 and on an end before the status alike, without a retry.
+The second is incomplete: black-box runs of review round 4, against servers
+that refuse every other stream, show Mihomo v1.19.35 reopening a stream that
+was refused before the client wrote its request (`ENGINE_SPEC.md`).
 That commit's code was written before the read and does not depend on
 either behaviour: its server answers the headers at once, as before #103.
 The Xray client's refusal handling that review rounds 2 and 3 led to was

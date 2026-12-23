@@ -9,10 +9,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	X "github.com/xtls/xray-core/common/net"
@@ -919,8 +921,12 @@ func TestH2ResponseSharesItsFirstReadWithARefusalCheck(t *testing.T) {
 			if checkFirst && !response.endedBeforeStatus(nil, time.Second) {
 				t.Fatal("an empty body did not end before its status byte")
 			}
-			if n, err := response.Read(make([]byte, 8)); n != 0 || err != errH2StreamRefused {
-				t.Fatalf("read (%d, %v), want %v", n, err, errH2StreamRefused)
+			// The refusal stays the stream's error: a later read must not
+			// take it for a clean end.
+			for read := range 2 {
+				if n, err := response.Read(make([]byte, 8)); n != 0 || err != errH2StreamRefused {
+					t.Fatalf("read %d (%d, %v), want %v", read, n, err, errH2StreamRefused)
+				}
 			}
 			if !response.endedBeforeStatus(nil, time.Second) {
 				t.Fatal("an empty body did not end before its status byte")
@@ -928,27 +934,51 @@ func TestH2ResponseSharesItsFirstReadWithARefusalCheck(t *testing.T) {
 		})
 	}
 	t.Run("reader waits first", func(t *testing.T) {
-		bodyReader, bodyWriter := io.Pipe()
-		response := newResponse(bodyReader)
-		read := make(chan error, 1)
-		go func() {
-			_, err := response.Read(make([]byte, 8))
-			read <- err
-		}()
-		for !response.firstStarted.Load() {
-			time.Sleep(time.Millisecond)
-		}
-		// The check waits for the reader's read, within its bound.
-		if response.endedBeforeStatus(nil, 20*time.Millisecond) {
-			t.Fatal("an open body ended before its status byte")
-		}
-		_ = bodyWriter.Close()
-		if !response.endedBeforeStatus(nil, time.Second) {
-			t.Fatal("an empty body did not end before its status byte")
-		}
-		if err := <-read; err != errH2StreamRefused {
-			t.Fatalf("reader got %v, want %v", err, errH2StreamRefused)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			bodyReader, bodyWriter := io.Pipe()
+			response := newResponse(bodyReader)
+			read := make(chan error, 1)
+			go func() {
+				_, err := response.Read(make([]byte, 8))
+				read <- err
+			}()
+			synctest.Wait()
+			// The check waits for the reader's read, within its bound.
+			if response.endedBeforeStatus(nil, time.Second) {
+				t.Error("an open body ended before its status byte")
+			}
+			_ = bodyWriter.Close()
+			if !response.endedBeforeStatus(nil, time.Second) {
+				t.Error("an empty body did not end before its status byte")
+			}
+			if err := <-read; err != errH2StreamRefused {
+				t.Errorf("reader got %v, want %v", err, errH2StreamRefused)
+			}
+		})
+	})
+	t.Run("two readers wait first", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			bodyReader, bodyWriter := io.Pipe()
+			response := newResponse(bodyReader)
+			read := make(chan string, 2)
+			for range 2 {
+				go func() {
+					buffer := make([]byte, 8)
+					n, _ := response.Read(buffer)
+					read <- string(buffer[:n])
+				}()
+			}
+			synctest.Wait()
+			if _, err := bodyWriter.Write([]byte("\x00hello")); err != nil {
+				t.Fatal(err)
+			}
+			got := []string{<-read, <-read}
+			slices.Sort(got)
+			if want := []string{"\x00", "hello"}; !slices.Equal(got, want) {
+				t.Errorf("two reads got %q, want %q", got, want)
+			}
+			_ = bodyWriter.Close()
+		})
 	})
 	t.Run("stop ends the wait", func(t *testing.T) {
 		bodyReader, bodyWriter := io.Pipe()

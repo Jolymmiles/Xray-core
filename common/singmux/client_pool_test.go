@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	X "github.com/xtls/xray-core/common/net"
@@ -141,4 +142,46 @@ func TestClientClosesACarrierDialedAfterClose(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the carrier dialed after Close was not closed within 5 s")
 	}
+}
+
+// Close ends the opens that wait for another open's carrier dial: they fail
+// with net.ErrClosed at once, however long that dial still takes.
+func TestClientCloseReleasesAnOpenThatWaitsForADial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dialer := &gatedDialer{entered: make(chan struct{}), release: make(chan struct{}), peerDone: make(chan struct{})}
+		client, err := NewClient(Options{Dialer: dialer, Protocol: "smux"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		open := func() <-chan error {
+			opened := make(chan error, 1)
+			go func() {
+				_, err := client.openStream(context.Background())
+				opened <- err
+			}()
+			// Every goroutine of the bubble is blocked: the first open in
+			// its dial, a later one behind it.
+			synctest.Wait()
+			return opened
+		}
+		dialed := open()
+		waiting := open()
+		if err := client.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case err := <-waiting:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Errorf("the waiting open: %v, want net.ErrClosed", err)
+			}
+		default:
+			t.Error("the waiting open is still blocked behind the dial after Close")
+		}
+		close(dialer.release)
+		if err := <-dialed; !errors.Is(err, net.ErrClosed) {
+			t.Errorf("the open that dialed: %v, want net.ErrClosed", err)
+		}
+		<-dialer.peerDone
+	})
 }

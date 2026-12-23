@@ -113,6 +113,16 @@ on H2MUX by the HTTP/2 limit of 250 concurrent streams per carrier. Carrier
 and stream handshakes each have a 10-second deadline, and context
 cancellation closes a blocked carrier immediately.
 
+A refusal now comes after the request began, where it came at the open frame
+or the headers before #103. Mihomo v1.19.35 waits 200 ms for the data of an
+application that lets the server speak first, and reopened a stream refused
+within that wait; refused after its request, the stream fails, as its other
+refused streams and those of sing-box v1.14.10 did before and do now. With
+servers that refuse every other stream, 5 of 10 such Mihomo connections are
+served where 10 of 10 were, on H2MUX and SMUX alike. No client dials another
+carrier. Refusals themselves are rarer: a slot is held only from the first
+byte of a request to its status.
+
 Keepalive is configurable and disabled by the Xray SMUX integration. When
 enabled, each side sends a stream-zero keepalive at the configured interval and
 closes the session if no inbound frame arrives before the timeout. A heartbeat

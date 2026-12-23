@@ -144,7 +144,7 @@ type h2Response struct {
 	first        [1]byte
 	firstN       int
 	firstErr     error
-	firstTaken   bool
+	firstTaken   atomic.Bool // the status byte went to a Read
 }
 
 // errH2StreamRefused is a 200 response whose body ended before its status
@@ -211,7 +211,7 @@ func (r *h2Response) Read(payload []byte) (int, error) {
 	if err := r.prepare(); err != nil {
 		return 0, err
 	}
-	if !r.firstTaken {
+	if !r.firstTaken.Load() {
 		if len(payload) == 0 {
 			return 0, nil
 		}
@@ -220,12 +220,13 @@ func (r *h2Response) Read(payload []byte) (int, error) {
 		} else {
 			<-r.firstDone
 		}
-		r.firstTaken = true
-		if r.firstN == 1 {
+		if r.firstN == 0 {
+			return 0, r.firstErr
+		}
+		if r.firstTaken.CompareAndSwap(false, true) {
 			payload[0] = r.first[0]
 			return 1, nil
 		}
-		return 0, r.firstErr
 	}
 	return r.reader.Read(payload)
 }

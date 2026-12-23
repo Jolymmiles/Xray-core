@@ -61,8 +61,8 @@ type Client struct {
 	retired  []clientSession
 	pending  map[clientSession]int
 	closed   bool
-	// dialing is closed when the carrier dial in progress ends, nil while
-	// none is. A client dials one carrier at a time, outside mu: a dial
+	// dialing is closed when the carrier dial in progress ends or the client
+	// closes, nil while no dial is awaited. A client dials one carrier at a time, outside mu: a dial
 	// with its TLS or REALITY handshake may take seconds.
 	dialing chan struct{}
 }
@@ -178,6 +178,11 @@ func (c *Client) Close() error {
 	sessions := append(c.sessions, c.retired...)
 	c.sessions = nil
 	c.retired = nil
+	if c.dialing != nil {
+		// The opens that wait for the dial find the client closed.
+		close(c.dialing)
+		c.dialing = nil
+	}
 	c.mu.Unlock()
 	for _, session := range sessions {
 		_ = session.Close()
@@ -257,8 +262,10 @@ func (c *Client) openStreamWithOwner(ctx context.Context) (net.Conn, clientSessi
 			c.mu.Unlock()
 			session, err := c.createSession(ctx)
 			c.mu.Lock()
-			c.dialing = nil
-			close(dialing)
+			if c.dialing == dialing {
+				c.dialing = nil
+				close(dialing)
+			}
 			if err != nil {
 				c.mu.Unlock()
 				return nil, nil, err

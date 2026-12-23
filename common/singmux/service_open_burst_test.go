@@ -2,6 +2,7 @@ package singmux
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 	"time"
 
@@ -30,16 +31,21 @@ func TestServiceServesABurstOfOpensAheadOfTheirRequests(t *testing.T) {
 	if err := writeStreamRequest(request, 0, destination); err != nil {
 		t.Fatal(err)
 	}
-	for i, stream := range streams {
-		_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
-		if _, err := stream.Write(request.Bytes()); err != nil {
-			t.Fatalf("stream %d of %d: request: %v", i+1, burst, err)
-		}
-	}
+	// The requests come 256 at a time, half the handshake bound: a server
+	// whose handlers are slow to run may hold a slot for every request that
+	// waits, and refuses the 513th by design. The opens still all come first.
 	refused := 0
-	for _, stream := range streams {
-		if err := readStreamResponse(stream); err != nil {
-			refused++
+	for batch := range slices.Chunk(streams, 256) {
+		for _, stream := range batch {
+			_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
+			if _, err := stream.Write(request.Bytes()); err != nil {
+				t.Fatalf("request: %v", err)
+			}
+		}
+		for _, stream := range batch {
+			if err := readStreamResponse(stream); err != nil {
+				refused++
+			}
 		}
 	}
 	if refused != 0 {

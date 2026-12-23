@@ -504,6 +504,12 @@ func writeUntilTheBodyCloses(t *testing.T, session *h2ClientSession, requestByte
 		t.Fatal(err)
 	}
 	defer connection.Close()
+	// A server that holds the stream open fails the caller's check of the
+	// write error instead of hanging the package.
+	deadline, _ := ctx.Deadline()
+	if err := connection.SetWriteDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
 	type readResult struct {
 		n   int
 		err error
@@ -522,7 +528,11 @@ func writeUntilTheBodyCloses(t *testing.T, session *h2ClientSession, requestByte
 		t.Fatalf("stream request: %v", err)
 	}
 	if afterHeaders != nil {
-		<-connection.(*h2ClientStream).reader.(*h2Response).done
+		select {
+		case <-connection.(*h2ClientStream).reader.(*h2Response).done:
+		case <-ctx.Done():
+			t.Fatal("no response headers within 5 s")
+		}
 		afterHeaders()
 	}
 	var writeErr error
