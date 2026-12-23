@@ -532,6 +532,9 @@ func (c *http2ServerConn) returnCredit(st *http2ServerStream, streamUpdate, conn
 		c.mu.Lock()
 		c.connRecvWindow += connUpdate
 		if st != nil {
+			if c.streams[st.id] != st || st.resetErr != nil || st.recvEnd {
+				streamUpdate = 0 // the stream ended while the update waited
+			}
 			st.recvWindow += streamUpdate
 		}
 		c.mu.Unlock()
@@ -550,7 +553,9 @@ func (c *http2ServerConn) returnCredit(st *http2ServerStream, streamUpdate, conn
 func (c *http2ServerConn) resetStream(streamErr http2.StreamError) error {
 	c.mu.Lock()
 	if streamErr.StreamID%2 == 1 && streamErr.StreamID > c.lastStreamID {
+		// Its headers did not get past the framer.
 		c.lastStreamID = streamErr.StreamID
+		c.cut(streamErr.StreamID)
 	}
 	c.mu.Unlock()
 	c.abortStream(streamErr.StreamID, streamErr, false)

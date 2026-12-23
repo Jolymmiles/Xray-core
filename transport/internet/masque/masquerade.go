@@ -199,7 +199,7 @@ func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler) {
 			r.TLS = state
 			if r.Body != http.NoBody {
 				body := &timedBody{ReadCloser: r.Body, conn: http.NewResponseController(w)}
-				body.extend() // also for what the server itself reads of a body left unread
+				body.extend() // also, once, for all the server itself reads of a body left unread
 				r.Body = body
 			}
 			handler.ServeHTTP(w, r)

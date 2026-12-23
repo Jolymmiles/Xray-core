@@ -973,7 +973,8 @@ guard it.
     body does not match its Content-Length or whose headers exceed the
     announced limit; upstream answers those.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
-    takes no data for 60 s, is disconnected, as by nginx.
+    takes no data for 60 s, is disconnected, as by nginx. An upload that the
+    site leaves unread has 60 s in all, after which the connection closes.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in
     `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in

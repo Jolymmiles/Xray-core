@@ -533,19 +533,58 @@ func TestHTTP2ServerContentLengthMismatch(t *testing.T) {
 	}
 }
 
-// Padding is nobody's to read, so its credit must not wait for a reader.
+// Padding is nobody's to read, so its credit must not wait for a reader. The
+// client sends more of it than either window holds, so credit that is announced
+// but not granted ends the connection.
 func TestHTTP2ServerReturnsCreditOfPadding(t *testing.T) {
 	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { io.ReadAll(r.Body) }))
 	p.writeHeaders(1, false, postFields...)
 	padding := make([]byte, 255)
-	for range http2WindowUpdateSize/256 + 1 {
+	const frame = 256 // with the byte that holds the length of the padding
+	window := map[uint32]int64{0: http2ConnectionWindow, 1: http2StreamWindow}
+	for sent := 0; sent <= http2ConnectionWindow+http2WindowUpdateSize; sent += frame {
+		for window[0] < frame || window[1] < frame {
+			if f, ok := p.readFrame().(*http2.WindowUpdateFrame); ok {
+				require.EqualValues(t, http2WindowUpdateSize, f.Increment)
+				window[f.StreamID] += int64(f.Increment)
+			}
+		}
 		require.NoError(t, p.fr.WriteDataPadded(1, false, nil, padding))
+		window[0] -= frame
+		window[1] -= frame
 	}
-	for stream, conn := false, false; !stream || !conn; {
+	p.awaitPong()
+}
+
+// Credit of a stream is of no use after its reset; that of the connection is.
+func TestHTTP2ServerReturnsNoCreditToAStreamItReset(t *testing.T) {
+	resume := make(chan struct{})
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-resume
+		io.Copy(io.Discard, r.Body)
+	}))
+	p.writeHeaders(1, false, append(postFields, "content-length", strconv.Itoa(http2WindowUpdateSize))...)
+	for range http2WindowUpdateSize / http2DefaultFrameSize {
+		require.NoError(t, p.fr.WriteData(1, false, make([]byte, http2DefaultFrameSize)))
+	}
+	require.NoError(t, p.fr.WriteData(1, false, []byte("too much")))
+	require.Equal(t, http2.ErrCodeProtocol, p.awaitReset(1))
+	close(resume)
+	for connection := int64(0); connection < http2WindowUpdateSize; {
 		if f, ok := p.readFrame().(*http2.WindowUpdateFrame); ok {
-			require.GreaterOrEqual(t, f.Increment, uint32(http2WindowUpdateSize))
-			stream = stream || f.StreamID == 1
-			conn = conn || f.StreamID == 0
+			require.Zero(t, f.StreamID)
+			connection += int64(f.Increment)
+		}
+	}
+	p.writeHeaders(3, true, ":method", "GET", ":scheme", "https", ":authority", "proxy.example", ":path", "/")
+	for {
+		f := p.readFrame()
+		if update, ok := f.(*http2.WindowUpdateFrame); ok {
+			require.Zero(t, update.StreamID)
+		}
+		if headers, ok := f.(*http2.MetaHeadersFrame); ok {
+			require.EqualValues(t, 3, headers.StreamID)
+			return
 		}
 	}
 }
@@ -562,6 +601,14 @@ func TestHTTP2ServerIgnoresLateTrailers(t *testing.T) {
 		p.writeHeaders(1, true, "trailer", "a")
 		_, err := p.fr.ReadFrame()
 		require.Error(t, err)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	})
+	t.Run("refused by the framer", func(t *testing.T) {
+		p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		p.writeHeaders(1, false, append(postFields, "Upper", "a")...)
+		require.Equal(t, http2.ErrCodeProtocol, p.awaitReset(1))
+		p.writeHeaders(1, true, "trailer", "a")
+		p.awaitPong()
 	})
 	t.Run("malformed", func(t *testing.T) {
 		p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
