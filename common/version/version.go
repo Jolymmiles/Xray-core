@@ -7,9 +7,9 @@ import "fmt"
 // core.Version() shows (.claude/skills/release/SKILL.md).
 const (
 	Major byte = 26
-	Minor byte = 11
-	Patch byte = 10
-	HHMM       = 1249
+	Minor byte = 12
+	Patch byte = 23
+	HHMM       = 0
 )
 
 func String() string {
