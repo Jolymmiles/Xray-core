@@ -23,12 +23,11 @@ import (
 )
 
 // The XHTTP client's HTTP/2 preface is visible to whoever terminates its TLS,
-// such as a CDN. The client runs on common/http2 since 58d5fcd6, as in upstream
-// builds, and its first SETTINGS frame advertises a 1 MiB MAX_FRAME_SIZE, as
-// net/http's did; x/net's client, which builds kept with -tags http2legacy
-// until docs/FORK.md records its removal, advertised 16 KiB. A change here changes
+// such as a CDN. The client runs on common/http2 since 58d5fcd6 and imitates
+// Chromium since 0d9a2f51, as upstream builds do: Chromium's SETTINGS in its
+// order, without MAX_FRAME_SIZE, and a 15 MiB connection window. Before, it
+// advertised Go's defaults with a 1 MiB MAX_FRAME_SIZE. A change here changes
 // the client's fingerprint and needs a camouflage assessment (docs/FORK.md).
-const wantClientMaxFrameSize = 1 << 20
 
 func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
@@ -106,17 +105,16 @@ func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 		t.Fatalf("read XHTTP client preface: %v", preface.err)
 	}
 	wantSettings := []http2.Setting{
+		{ID: http2.SettingHeaderTableSize, Val: 64 << 10},
 		{ID: http2.SettingEnablePush, Val: 0},
-		{ID: http2.SettingInitialWindowSize, Val: 4 << 20},
-		{ID: http2.SettingMaxFrameSize, Val: wantClientMaxFrameSize},
-		{ID: http2.SettingMaxHeaderListSize, Val: 10 << 20},
+		{ID: http2.SettingInitialWindowSize, Val: 6 << 20},
+		{ID: http2.SettingMaxHeaderListSize, Val: 256 << 10},
 	}
 	if !slices.Equal(preface.settings, wantSettings) {
 		t.Errorf("XHTTP client SETTINGS %v, want %v", preface.settings, wantSettings)
 	}
-	// A connection window of 1 GiB in all: common/http2 raises the initial 65535
-	// to it, as Chrome raises it to 15 MiB; net/http's client added 1 GiB.
-	if want := uint32(1<<30 - 65535); preface.connectionWindowIncrement != want {
+	// A connection window of 15 MiB in all, as Chrome raises the initial 65535.
+	if want := uint32(15<<20 - 65535); preface.connectionWindowIncrement != want {
 		t.Errorf("XHTTP client connection WINDOW_UPDATE increment %d, want %d", preface.connectionWindowIncrement, want)
 	}
 }

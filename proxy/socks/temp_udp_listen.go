@@ -8,6 +8,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 func NewTempUDPConn(ctx context.Context, udpConn net.PacketConn, tcpConn net.Conn, expectedRemote *net.UDPAddr) *TempUDPConn {
@@ -67,7 +68,7 @@ func (c *TempUDPConn) Read(b []byte) (n int, err error) {
 // readFrom reads a datagram into b, and reports whether the read cut it short:
 // Linux, macOS and the BSDs mark such a read, and Windows fails it.
 func (c *TempUDPConn) readFrom(b []byte) (int, net.Addr, bool, error) {
-	socket, ok := c.PacketConn.(*net.UDPConn)
+	socket, ok := internet.SystemUDPConn(c.PacketConn)
 	if !ok {
 		n, remote, err := c.PacketConn.ReadFrom(b)
 		return n, remote, false, err

@@ -302,27 +302,24 @@ guard it.
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
 - Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and, as
   upstream's do, no `http2legacy` tag: x/net's `http2.Transport` and
-  `http2.Server` wrap net/http (H2MUX and DoH among them; MASQUE uses only
-  x/net's framer). The XHTTP client uses neither since 58d5fcd6: it runs on
+  `http2.Server` wrap net/http (H2MUX among them; MASQUE uses only x/net's
+  framer). The XHTTP client uses neither since 58d5fcd6: it runs on
   `common/http2`, upstream's copy of x/net's own HTTP/2 client (below).
   From b98f8a0a until this sync the fork built with the tag, which keeps
   x/net's own HTTP/2 stack: Go 1.27's wrapped
   client dialed once per waiting request while a TLS handshake hung, which
   defeated XHTTP `xmux.maxConnections` and made the connection burst a
   censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
-  again, and `go.mod` requires v0.65.0. XHTTP no longer depends on that
-  floor; it holds for the x/net HTTP/2 clients that remain and dial through
-  its pool, which wrap net/http: DoH, geodata downloads, REALITY's spider
-  and ECH config fetches. H2MUX and the HTTP proxy client pass x/net a
-  connection they dialed (`NewClientConn`), so the pool never dials for
-  them. No behavioral test covers a dial burst behind a hung handshake on
-  the pooled clients; `TestXNetCoalescesHTTP2Dials` checks the
-  floor. What changes without the tag:
-  - The first SETTINGS frame of every HTTP/2 client that leaves the frame
-    size at its default advertises `MAX_FRAME_SIZE` 1048576 instead of
-    16384: H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH config
-    fetches and REALITY's HTTP/2 client; the XHTTP client on `common/http2`
-    advertises the same. The HTTP/2 peer sees it,
+  again, and `go.mod` requires v0.65.0. Since 0d9a2f51 no client dials
+  through that pool: XHTTP, DoH, geodata downloads, REALITY's spider, ECH
+  config fetches and the HTTP proxy client run on `common/http2`, and H2MUX
+  passes x/net a connection it dialed (`NewClientConn`). The floor stays for
+  a later pooled x/net client; `TestXNetCoalescesHTTP2Dials` checks it.
+  What changes without the tag:
+  - The first SETTINGS frame of H2MUX's client, when it leaves the frame
+    size at its default, advertises `MAX_FRAME_SIZE` 1048576 instead of
+    16384. The clients on `common/http2` send Chromium's SETTINGS since
+    0d9a2f51, without `MAX_FRAME_SIZE` (next entry). The HTTP/2 peer sees it,
     a TLS terminator such as a CDN for XHTTP, even under a uTLS handshake;
     an observer outside the encryption does not. It is what upstream's
     builds send.
@@ -335,7 +332,7 @@ guard it.
     path before it is read. The first eligible retry is immediate.
     Further eligible retries wait 1, 2, 4, 8, 16 and 32 seconds unless
     the request context is canceled.
-  - H2MUX and DoH run on net/http's HTTP/2 server and client. The XHTTP
+  - H2MUX runs on net/http's HTTP/2 server and client. The XHTTP
     server always ran on net/http and does not change: it advertises
     `MAX_FRAME_SIZE` 1048576, or 16384 with the h2Flow governor
     (`xhttpSettings.extra.h2Flow`). The H2MUX server advertises
@@ -353,7 +350,7 @@ guard it.
   `testing/release/structural_presence.sh`, AGENTS.md and TESTING.md),
   since an explicit `-tags` replaces the tags in `GOFLAGS`; and turn
   `TestShippedBuildsUseOneHTTP2Stack` around to require the tag.
-  The tag does not reach the XHTTP client. Covered by
+  The tag does not reach the clients on `common/http2`. Covered by
   `transport/internet/splithttp/http2_dial_test.go` (one dial while a
   handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
   (the XHTTP client's SETTINGS) and `testing/release/build_contract_test.go` (Go
@@ -410,8 +407,9 @@ guard it.
   when an upstream sync rewrites `dialContext`. Covered by
   `Test_DialBlackholedHandshake` (one case per branch).
 - The XHTTP client runs on upstream's `common/http2` (58d5fcd6), a copy of
-  x/net's own HTTP/2 client that holds at most 8 KiB of a streamed request
-  body per stream. In TLS auto mode the first connection selects HTTP/2
+  x/net's own HTTP/2 client that holds at most 16375 bytes of a streamed
+  request body per stream, one DATA frame that fills a TLS record (8 KiB
+  before 0d9a2f51). In TLS auto mode the first connection selects HTTP/2
   or HTTP/1.1 by ALPN. Only negotiated h2 connections get HTTP/2 wrappers
   in this mode. REALITY forces HTTP/2 even without ALPN and applies its
   browser startup shaping when configured. Both HTTP/2 paths use the
@@ -419,12 +417,16 @@ guard it.
   needed for negotiation and closes transport sockets with the client.
   Explicit HTTP/1.1 packet uploads use `pooledUploadConn` directly.
   A receive window set in `h2Flow` overrides the client's `h2Params`
-  (`clientHTTP2Config`), as on the server. By default, the first connection
-  WINDOW_UPDATE adds 1073676289 to 65535 for a total of 1 GiB. Previously
-  net/http added 1 GiB. A configured connection window also specifies the
-  total. The default SETTINGS are those of net/http's wrapped client; against
-  the `http2legacy` builds before this sync `MAX_FRAME_SIZE` grew from 16384 to
-  1048576 (above). Explicit
+  (`clientHTTP2Config`), as on the server. Since 0d9a2f51 the client imitates
+  Chromium, as upstream's does: its SETTINGS are Chromium's, in Chromium's
+  order (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`
+  6 MiB, `MAX_HEADER_LIST_SIZE` 256 KiB, no `MAX_FRAME_SIZE`), the first
+  connection WINDOW_UPDATE raises 65535 to 15 MiB, and requests carry
+  Chromium's priority and header order. Before, the client sent Go's
+  defaults and a 1 GiB window. Upstream applies it whatever the uTLS
+  fingerprint, so a Firefox or Safari handshake comes with Chromium's
+  HTTP/2, as it came with Go's before. A configured connection window
+  also specifies the total. Explicit
   `h2Params` can now change SETTINGS, including `MAX_FRAME_SIZE`. The
   HTTP/2 peer, such as a terminating CDN, sees these frames inside TLS.
   Covered by `TestHTTP2ClientPrefaceSettings`,
@@ -727,6 +729,22 @@ guard it.
   dropped, where upstream's readers pass its start on or end the session, and
   the Shadowsocks reader fails the cut packet's authentication and ends the
   session.
+  On Windows `ListenSystemUDP` returns its socket in upstream's
+  `windowsUDPConn` (a9f182b3), which skips a datagram the socket fails with
+  `WSAEMSGSIZE`. It keeps serving the mKCP listener, whose read loop ends on
+  any error, and the xdns server, which reads 512 bytes and backs off after
+  a failed read. The hub, `dropCutDatagrams` and `TempUDPConn` read the
+  socket under it through `internet.SystemUDPConn`, an exact type match, so
+  the hub still takes the source of a read as the physical peer and each
+  keeps its own logged drop. Covered on Linux by
+  `TestDropCutDatagramsReadsTheSocketUnderTheWindowsWrapper`,
+  `TestListenRawPacketKeepsTheSocketUnderTheWindowsWrapper`,
+  `TestSystemUDPConn` and `TestOnlyListedCodeAssertsUDPConn`, which fails
+  when code other than the listed sites asserts `*net.UDPConn`, as the hub
+  and `TempUDPConn` did; upstream's Windows loop runs in no test here. On
+  Windows the xdns server ignores a query longer than 512 bytes, which Linux
+  cuts to 512 bytes and parses: a prober can tell the two systems apart, as
+  with upstream's builds.
   A UDP mask (`finalmask.udp`) hides the socket from the hub and from these
   readers, on every system, and what it takes off a packet hides the cut from
   a spare byte above it: behind Salamander a reply of 9000 bytes comes out as
@@ -737,10 +755,26 @@ guard it.
   whole one. The mKCP listener reads its socket the same way, with masks and
   without (`internet.DropCutDatagrams`), on every system: mKCP has no
   checksum, so upstream's listener takes the segments in the start of a cut
-  datagram, and on Windows it stops serving after one. The QUIC transports and
-  WireGuard, which reject a damaged packet themselves, and mKCP's dialer keep
-  the plain socket (`ListenUDP`, `DialUDP`). The xdns server consumes DNS messages on the hub socket and keeps its
-  native read behavior. The xdns client, xicmp and udphop use their own sockets.
+  datagram, and on Windows it stops serving after one. The QUIC transports
+  and WireGuard, which reject a damaged packet themselves, and mKCP's dialer
+  keep the plain socket (`ListenUDP`, `DialUDP`). The xdns server consumes
+  DNS messages on the hub socket and keeps its native read behavior. The
+  xdns client, xicmp, udphop and turn use their own sockets. A conn of the
+  TURN mask (d936ae39) drops a relayed datagram longer than the read and
+  reads the next, where upstream's fails the read (`errShortPacket`), which
+  ends the session of a raw path such as freedom
+  (`TestConnDropsADatagramLongerThanTheRead`). It reads each datagram with
+  the address of the peer that sent it, where upstream's gives every
+  datagram the address of the conn's first peer, so a reply that freedom's
+  unconnected UDP gets from a second peer carries its real source
+  (`TestConnReportsThePeerADatagramCameFrom`). As upstream, the conns of one
+  TURN mask config share one allocation, and so one relayed address, and
+  each conn dialed to a peer, or that wrote to it, gets a copy of every
+  datagram from it: concurrent sessions to one peer read each other's
+  replies, which behind freedom may belong to different users. TURN cannot
+  tell them apart; an allocation per conn would multiply the allocations a
+  TURN server sees and counts against its quota, so the fork keeps
+  upstream's.
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used
