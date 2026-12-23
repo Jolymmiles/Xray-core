@@ -205,7 +205,8 @@ func inBubble(t *testing.T, f func(t *testing.T)) {
 // bubble's clock the bytes of a round arrive at one instant, so the rate is
 // that of the whole rounds after the one half arrived in and before the last,
 // which is seldom full. A fixed 32 MiB over the time since half would take a
-// round more or less by where the ramp put half, and fail a faster ramp.
+// round more or less by where the ramp put half, and fail a faster ramp. The
+// last gap is in no rate, so one longer than two round trips fails the test.
 func steadyRate(t *testing.T, setup lagSetup, upload bool) (rate float64, first4 time.Duration) {
 	t.Helper()
 	const size = 64 << 20
@@ -236,6 +237,9 @@ func steadyRate(t *testing.T, setup lagSetup, upload bool) (rate float64, first4
 					rate = float64(fullGot-halfGot) / full.Sub(half).Seconds() / (1 << 20)
 					if got != size {
 						t.Errorf("%d of %d bytes arrived: %v", got, size, err)
+					}
+					if gap := last.Sub(full); gap > 2*setup.rtt {
+						t.Errorf("the last bytes came %v after those before them, at a round trip of %v", gap, setup.rtt)
 					}
 					return
 				}
