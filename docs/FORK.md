@@ -1220,7 +1220,10 @@ guard it.
   stands for the socket's address. A filter below the header, or without one,
   is upstream's. A peer that reaches the port past the reverse proxy gets no
   byte: the connection closes after 10 s of silence, and at once after a
-  malformed header or a refused source, as before for the first two. The gRPC
+  malformed header or a refused source, as before for the first two, with the
+  FIN or RST and at the time the same port gives without the filter
+  (`TestFilterAboveProxyHeaderAnswersProbesAsWithoutIt`,
+  `proxy_protocol_filter_probe_test.go`). The gRPC
   server had the same stall without a filter: the fork carries each
   connection's peers in its address (`net.CarryPhysicalPeerInRemoteAddr`) and
   read the address in the accept loop. It now reads it when gRPC asks for it,
@@ -1234,8 +1237,10 @@ guard it.
   `TestProxiedAbstractUnixSocketServesPastASilentConnection`
   (`transport/internet/proxy_protocol_filter_test.go`), the
   `TestProxiedListener*` tests
-  (`transport/internet/finalmask/filter/proxied_test.go`) and
-  `TestListenerServesPastASilentProxiedConnection`
+  (`transport/internet/finalmask/filter/proxied_test.go`),
+  `TestListenerServesPastASilentProxiedConnection` and, for the address of a
+  health check that names no source on an abstract Unix socket,
+  `TestProxyUnknownOnAnAbstractUnixSocketKeepsAnAddress`
   (`transport/internet/grpc/hub_test.go`).
 - The XHTTP server captures each connection's physical peer in its HTTP
   server's `ConnContext` (`internet.ContextWithPhysicalPeer`), which presence
@@ -1269,8 +1274,11 @@ guard it.
   since a client that follows the protocol sends nothing. A connected client
   sees no difference; one that only shuts its write side is closed at once, as
   vanilla's server closes it,
-  instead of getting a Login Disconnect up to 10 s later. Covered by
-  `TestSessionCheckEndsWithTheClient` and
+  instead of getting a Login Disconnect up to 10 s later. The 16 KiB close is
+  visible to an active prober that needs no account, only a login: the
+  connection ends without a Login Disconnect, where it got one after up to
+  10 s before. How vanilla's server answers such a client was not compared.
+  Covered by `TestSessionCheckEndsWithTheClient` and
   `TestSessionCheckKeepsWhatTheClientSends` (`login_wait_test.go`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
@@ -1740,10 +1748,12 @@ guard it.
   VMess and Shadowsocks chunk writers that is the chunk that ends the
   request, so the server dropped the rest of the upload. The client sends its
   header alone then, as after the 100 ms without data, and goes on
-  (`TestClientSendsWhatFollowsAnEmptyFirstRead` in `proxy/trojan`,
-  `proxy/shadowsocks` and `proxy/vmess/outbound`). A first read that ends
-  with EOF ends the request normally, its last batch sent: in the Mux.Cool
-  client (a clean END, after a NEW frame alone if the input was empty:
+  (`TestClientSendsWhatFollowsAnEmptyFirstRead` in `proxy/shadowsocks` and
+  `proxy/vmess/outbound`; the one in `proxy/trojan` guards a client whose
+  writer never took an empty write for the end, and passes either way). A
+  first read that ends with EOF ends the request normally, its last batch
+  sent: in the Mux.Cool client (a clean END, after a NEW frame alone if the
+  input was empty:
   `TestForkClientOpensTheSessionAfterAnEmptyFirstRead`) and in the Trojan,
   Shadowsocks and VMess clients,
   which flush their header and that batch, where upstream's return the EOF
@@ -1862,7 +1872,15 @@ guard it.
     mostly expires at the same moment and closes the writer, so the writer asks
     the inbound's first (`idleTimer.check`); before the sync the two raced,
     and on one CPU the chunk always went out. An outbound of a level with a
-    shorter timeout ends the response like a finished one.
+    shorter timeout ends the response like a finished one. The first write of
+    the response does not count as traffic, as the old inbound wrote it
+    outside its timer. A UDP session with one reply, such as a DNS query,
+    ends `downlinkOnly` after the upload (1 s at the default level), and the
+    connection of a client that sends nothing after its request ends
+    `connIdle` after the request, not up to twice that. Upstream's builds,
+    whose outbound counts the reply, end the first after twice
+    `downlinkOnly` (`TestResponseFirstReplyDoesNotExtendTheIdleTimeout`,
+    `TestResponseGivesUpAtTheIdleTimeout`).
   - The signals an outbound gives do not tell a response it gave up from a
     finished one: Mux.Cool sessions, for one, end the same way in both cases.
     The inbound therefore judges by its own timer only. A response cut for
@@ -1879,7 +1897,15 @@ guard it.
 
   A passive observer sees the sizes the fork always sent: a last record with
   the empty chunk (18 bytes, 34 with an authenticated length, and the
-  padding), and a header record on a connection without data. Two differences
+  padding), and a header record on a connection without data. Each write of
+  the outbound is a chunk of its own, as in upstream's builds, where the old
+  inbound's pipe merged writes that came while it was busy: a Mux.Cool
+  session that ends after data sends its END frame in a chunk and a TLS
+  record of its own. For 5 bytes over TLS 1.3 with AES-128-GCM that is a
+  record of 86 bytes and one of 41 every time, as upstream's server sends
+  them, where the old inbound sent one record of 92 bytes in 15 of 20 runs.
+  Merging them again would take a change to the Mux.Cool engine, which
+  VLESS shares, and is not made. Two other differences
   to the old inbound stay, as on VLESS, which has always dispatched this way,
   because only the outbound reads the upload. A connection that ends before
   the outbound has read it, as for a refused target, is closed with upload
@@ -2143,7 +2169,9 @@ guard it.
   the PINGs off, for a client that would rather lose such a session. A PING
   only while a request waits for its answer would serve both, but net/http
   offers none. Covered by `TestSessionSurvivesASilentlyCutConnection`
-  (`transport/internet/xdrive/silent_cut_test.go`).
+  (`transport/internet/xdrive/silent_cut_test.go`), and the periods, the
+  timeouts and `hKeepAlivePeriod`, also as HTTP/3's keep-alive, by
+  `TestServiceClientPingsAsUpstreamDoes` (`client_test.go`).
 - XDRIVE over HTTP/3 has Chrome's ClientHello and transport parameters and its
   zero-length source connection ID (ChromeParrot) for S3 and template storage,
   unless `quicParams.disableChromeParrot` is set. Upstream (ea4ba94d) turned

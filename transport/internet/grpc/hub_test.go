@@ -16,7 +16,10 @@ import (
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/filter"
+	"github.com/xtls/xray-core/transport/internet/grpc/encoding"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // The gRPC server reads each connection's address in its accept loop, and that
@@ -65,12 +68,6 @@ func TestListenerServesPastASilentProxiedConnection(t *testing.T) {
 			dial() // silent
 			client := dial()
 			emptySettings := "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
-			if tc.unix {
-				// A health check of the reverse proxy names no source, and the
-				// socket has no address either.
-				check := dial()
-				_, _ = io.WriteString(check, "PROXY UNKNOWN\r\n")
-			}
 			if _, err := io.WriteString(client, "PROXY TCP4 198.51.100.7 203.0.113.1 1234 443\r\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"+emptySettings); err != nil {
 				t.Fatal(err)
 			}
@@ -79,6 +76,67 @@ func TestListenerServesPastASilentProxiedConnection(t *testing.T) {
 				t.Fatalf("the server's first frame = %x, %v; want SETTINGS", frame, err)
 			}
 		})
+	}
+}
+
+// A health check of a reverse proxy names no source (PROXY UNKNOWN), and the
+// peer of an abstract Unix socket has no address either. The stream gets the
+// socket's address, not none: an inbound reads its source from it, and
+// DestinationFromAddr ended the process on a nil address.
+func TestProxyUnknownOnAnAbstractUnixSocketKeepsAnAddress(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("abstract Unix sockets are Linux only")
+	}
+	address := net.DomainAddress(fmt.Sprintf("@xray-grpc-unknown-%d", os.Getpid()))
+	remote := make(chan net.Addr, 1)
+	listener, err := Listen(context.Background(), address, 0, &internet.MemoryStreamConfig{
+		ProtocolName:     "grpc",
+		ProtocolSettings: &Config{ServiceName: "service"},
+		FinalMask:        internet.NewFinalMask(nil, nil, &internet.SocketConfig{AcceptProxyProtocol: true}),
+	}, func(_ context.Context, conn stat.Connection) {
+		remote <- conn.RemoteAddr()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	path := listener.Addr().String()
+	client, err := grpc.NewClient("passthrough:///unknown",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (stdnet.Conn, error) {
+			conn, err := (&stdnet.Dialer{}).DialContext(ctx, "unix", path)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := io.WriteString(conn, "PROXY UNKNOWN\r\n"); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tun, err := encoding.NewGRPCServiceClient(client).(encoding.GRPCServiceClientX).TunCustomName(ctx, "service", "Tun")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tun.Send(&encoding.Hunk{Data: []byte{1}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case addr := <-remote:
+		if addr == nil {
+			t.Fatal("the stream has no remote address")
+		}
+		if destination := net.DestinationFromAddr(addr); destination.Network != net.Network_UNIX {
+			t.Fatalf("the stream's source is %v, want the Unix socket", destination)
+		}
+	case <-ctx.Done():
+		t.Fatal("no stream reached the handler")
 	}
 }
 
@@ -140,7 +198,12 @@ func TestServerCloseEndsAReadThatWaitsForTheClient(t *testing.T) {
 				if _, err := client.Write([]byte{1}); err != nil {
 					t.Fatal(err)
 				}
-				stream := <-accepted
+				var stream serverStream
+				select {
+				case stream = <-accepted:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the server took no stream")
+				}
 				if err := awaitRead(stream); err != nil {
 					t.Fatal(err)
 				}
