@@ -1895,7 +1895,15 @@ guard it.
 
   A passive observer sees the sizes the fork always sent: a last record with
   the empty chunk (18 bytes, 34 with an authenticated length, and the
-  padding), and a header record on a connection without data. Two differences
+  padding), and a header record on a connection without data. Each write of
+  the outbound is a chunk of its own, as in upstream's builds, where the old
+  inbound's pipe merged writes that came while it was busy: a Mux.Cool
+  session that ends after data sends its END frame in a chunk and a TLS
+  record of its own. For 5 bytes over TLS 1.3 with AES-128-GCM that is a
+  record of 86 bytes and one of 41 every time, as upstream's server sends
+  them, where the old inbound sent one record of 92 bytes in 15 of 20 runs.
+  Merging them again would take a change to the Mux.Cool engine, which
+  VLESS shares, and is not made. Two other differences
   to the old inbound stay, as on VLESS, which has always dispatched this way,
   because only the outbound reads the upload. A connection that ends before
   the outbound has read it, as for a refused target, is closed with upload
