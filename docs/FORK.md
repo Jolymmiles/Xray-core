@@ -1237,8 +1237,10 @@ guard it.
   `TestProxiedAbstractUnixSocketServesPastASilentConnection`
   (`transport/internet/proxy_protocol_filter_test.go`), the
   `TestProxiedListener*` tests
-  (`transport/internet/finalmask/filter/proxied_test.go`) and
-  `TestListenerServesPastASilentProxiedConnection`
+  (`transport/internet/finalmask/filter/proxied_test.go`),
+  `TestListenerServesPastASilentProxiedConnection` and, for the address of a
+  health check that names no source on an abstract Unix socket,
+  `TestProxyUnknownOnAnAbstractUnixSocketKeepsAnAddress`
   (`transport/internet/grpc/hub_test.go`).
 - The XHTTP server captures each connection's physical peer in its HTTP
   server's `ConnContext` (`internet.ContextWithPhysicalPeer`), which presence
