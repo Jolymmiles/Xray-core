@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/xtls/xray-core/common/http2/httpcommon"
 )
 
 // The XHTTP client's HTTP/2 stack and net/http's server over a connection in
@@ -144,6 +146,10 @@ type lagSetup struct {
 	sendWindow int64
 	// governed governs the client.
 	governed bool
+	// goClient has the client's stack credit as Go's does, every few KiB
+	// read, where the XHTTP client's credits as Chromium does, once about
+	// half of its window is read.
+	goClient bool
 }
 
 // newLagStand starts the stand inside the caller's bubble; the function it
@@ -169,6 +175,9 @@ func newLagStand(t *testing.T, setup lagSetup, h http.Handler) (*lagStand, func(
 	srv := &http.Server{Handler: h, Protocols: protocols}
 	go srv.Serve(ln)
 	tr := newH2Transport(nil, setup.governed)
+	if setup.goClient {
+		tr.Browser = httpcommon.Golang
+	}
 	tr.AllowHTTP = true
 	tr.DialTLSContext = func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
 		return clientEnd, nil

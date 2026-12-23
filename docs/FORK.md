@@ -879,7 +879,12 @@ guard it.
   A governed server lets one connection's client hold 4 MiB of its data,
   unread or as window still open; `h2Flow.maxConnectionSendWindow` sets it
   and `-1` lifts that limit, nothing else. The limit does not hold a client
-  with a governor of its own, which its own governor bounds; it loses count
+  with a governor of its own, which its own governor bounds, nor one that
+  credits only once half of its window is read, as Chromium does: the first
+  guard round lifts it. The XHTTP client's stack credits that way since the
+  upstream sync (#7674), so a default XHTTP client holds up to its 6 MiB
+  stream window on each download, as it would from a stock server; turned
+  on at the client as well, h2Flow keeps it within the limit. The limit loses count
   of unread data when a client raises its connection window after the
   start; and a connection whose reader pauses before the client's first
   credit loses the limit for good, even under it.
@@ -903,8 +908,15 @@ guard it.
   to carry, and none if another of the governor's on its way will do. Rounds
   that count silence and park send nothing and back off to 5s, and a
   download the server has window left on does not bring the guard back: a
-  reader that paces its download, or an idle stream, draws no PING, and one
-  that stopped for good draws 8 at most. Keep it so: a PING per round beats
+  reader that credits as it reads (Go's x/net, the XHTTP client under its
+  own governor) and paces its download, or an idle stream, draws no PING,
+  and one that stopped for good draws 8 at most. A reader that credits at
+  half its window, as Chromium does and as the default XHTTP client does
+  since the upstream sync (#7674), draws one to three as a download first
+  outgrows its window, each after a stall of a guard delay, at most one for
+  a download whose reader keeps up, and none after that
+  (`TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart`,
+  `TestFlowIdleResponsesBesideChromiumDownloads`). Keep it so: a PING per round beats
   beside every slow download, for an observer of a REALITY connection to
   see. Covered by `h2flow_guard_pings_test.go`.
   A client that credits as it reads (four stream credits in a row under

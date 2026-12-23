@@ -48,12 +48,13 @@ func tapPings(l *lagLink) *pingTap {
 }
 
 // guardPingsStand serves "/idle", 64 KiB and then nothing, and "/down",
-// without end, governed and with the default limit. The PINGs that sample the
-// round trip once a second, where the kernel does not vouch for it, are
+// without end, governed and with the default limit, to the XHTTP client, or
+// with goClient to a client that credits as Go's does. The PINGs that sample
+// the round trip once a second, where the kernel does not vouch for it, are
 // kept off: those left are the guard's.
-func guardPingsStand(t *testing.T, rtt time.Duration) (s *lagStand, pings *pingTap, stop func()) {
+func guardPingsStand(t *testing.T, rtt time.Duration, goClient bool) (s *lagStand, pings *pingTap, stop func()) {
 	t.Helper()
-	s, stop = newLagStand(t, lagSetup{rtt: rtt, up: testUp, down: testDown, sendWindow: flowServerSendWindow},
+	s, stop = newLagStand(t, lagSetup{rtt: rtt, up: testUp, down: testDown, sendWindow: flowServerSendWindow, goClient: goClient},
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Write(make([]byte, 64<<10))
 			w.(http.Flusher).Flush()
@@ -92,7 +93,8 @@ func startReading(t *testing.T, s *lagStand, pings *pingTap, path string) io.Rea
 }
 
 // A download its reader paces is out of window most of the time and gets
-// credit all the same. The guard found some stream waiting whenever it fired
+// credit all the same, from a reader that credits as it reads (Go's, and the
+// XHTTP client under its own governor, see newH2Transport). The guard found some stream waiting whenever it fired
 // and sent a PING, 4 a second for as long as the download lasted; and a
 // reader slower than a guard delay per credit was raised to half the client's
 // window and then given the budget, 4 MiB to hold for one that takes 2 KiB/s.
@@ -101,7 +103,7 @@ func TestFlowReaderPacedDownloadDrawsNoGuardPing(t *testing.T) {
 		for _, rtt := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond} {
 			t.Run(fmt.Sprintf("%d KiB per second at %v", rate>>10, rtt), func(t *testing.T) {
 				inBubble(t, func(t *testing.T) {
-					s, pings, stop := guardPingsStand(t, rtt)
+					s, pings, stop := guardPingsStand(t, rtt, true)
 					defer stop()
 					body := startReading(t, s, pings, "/down")
 					defer body.Close()
@@ -136,7 +138,7 @@ func TestFlowReaderPacedDownloadDrawsNoGuardPing(t *testing.T) {
 // PING only with each of its trickles, 8 in ten minutes, and none after that.
 func TestFlowStoppedReaderDrawsAPingPerTrickle(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
-		s, pings, stop := guardPingsStand(t, 50*time.Millisecond)
+		s, pings, stop := guardPingsStand(t, 50*time.Millisecond, false)
 		defer stop()
 		body := startReading(t, s, pings, "/down")
 		defer body.Close()
@@ -159,7 +161,7 @@ func TestFlowStoppedReaderDrawsAPingPerTrickle(t *testing.T) {
 // for what it needs all the same.
 func TestFlowGuardPingThatLearnsTheRoundTripGives(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
-		s, pings, stop := guardPingsStand(t, 300*time.Millisecond)
+		s, pings, stop := guardPingsStand(t, 300*time.Millisecond, false)
 		defer stop()
 		s.server.mu.Lock()
 		s.server.lastPing = time.Now().AddDate(1, 0, 0) // no PING before it
@@ -189,10 +191,11 @@ func TestFlowGuardPingThatLearnsTheRoundTripGives(t *testing.T) {
 }
 
 // Idle responses, whose windows the server has left, and a download beside
-// them that comes and goes: nothing is stuck, so nothing draws a PING.
+// them that comes and goes, from a reader that credits as it reads: nothing is
+// stuck, so nothing draws a PING.
 func TestFlowIdleResponsesDrawNoGuardPing(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
-		s, pings, stop := guardPingsStand(t, 50*time.Millisecond)
+		s, pings, stop := guardPingsStand(t, 50*time.Millisecond, true)
 		defer stop()
 		for range 3 {
 			defer startReading(t, s, pings, "/idle").Close()
@@ -205,6 +208,89 @@ func TestFlowIdleResponsesDrawNoGuardPing(t *testing.T) {
 		time.Sleep(20 * time.Minute)
 		if n := pings.count.Load(); n != 0 {
 			t.Errorf("%d guard PINGs with nothing stuck", n)
+		}
+	})
+}
+
+// The XHTTP client credits a download as Chromium does, only once about half
+// of its 6 MiB window is read, so the guard treats it as it does Chromium:
+// a download past the 208 KiB a stream starts with waits for a guard round,
+// is raised to where such a reader credits, and one whose reader takes less
+// than that in a round is raised to the client's whole window, as much as a
+// stock server would send it. That is two PINGs, three for a reader whose
+// half window takes longer than a guard delay to read, all at the start: then
+// none for as long as the download lasts.
+func TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart(t *testing.T) {
+	for _, rate := range []int{2 << 10, 10 << 10, 100 << 10, 1 << 20, 8 << 20} {
+		for _, rtt := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond} {
+			t.Run(fmt.Sprintf("%d KiB per second at %v", rate>>10, rtt), func(t *testing.T) {
+				inBubble(t, func(t *testing.T) {
+					s, pings, stop := guardPingsStand(t, rtt, false)
+					defer stop()
+					body := startReading(t, s, pings, "/down")
+					defer body.Close()
+					var most, early int64 = 0, -1
+					buf := make([]byte, 8<<10)
+					piece := max(min(rate/100, len(buf)), 4<<10)
+					start := time.Now()
+					for end := start.Add(30 * time.Second); time.Now().Before(end); {
+						if early < 0 && time.Since(start) >= flowCreditTimer {
+							early = pings.count.Load()
+						}
+						if _, err := io.ReadFull(body, buf[:piece]); err != nil {
+							t.Fatal(err)
+						}
+						time.Sleep(time.Duration(piece) * time.Second / time.Duration(rate))
+						s.server.mu.Lock()
+						most = max(most, s.server.clientHolds())
+						s.server.mu.Unlock()
+					}
+					n := pings.count.Load()
+					t.Logf("%d guard PINGs in 30 s, %d of them in the first 5 s, the client held at most %d KiB", n, early, most>>10)
+					if n > 3 || n != early {
+						t.Errorf("%d guard PINGs, %d after the first 5 s, want at most 3 and none after", n, n-early)
+					}
+					if most > flowBrowserWindow {
+						t.Errorf("the client held %d KiB, past its own window of %d", most>>10, flowBrowserWindow>>10)
+					}
+				})
+			})
+		}
+	}
+}
+
+// Idle responses beside downloads of the XHTTP client draw nothing of their
+// own: the connection's first download waits for one guard round to be
+// raised to where its reader credits, and the next starts there.
+func TestFlowIdleResponsesBesideChromiumDownloads(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		s, pings, stop := guardPingsStand(t, 50*time.Millisecond, false)
+		defer stop()
+		for range 3 {
+			defer startReading(t, s, pings, "/idle").Close()
+		}
+		time.Sleep(time.Minute)
+		if n := pings.count.Load(); n != 0 {
+			t.Fatalf("%d guard PINGs from idle responses alone", n)
+		}
+		for i := range 2 {
+			before := pings.count.Load()
+			resp, err := s.client.Get("http://x/down")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.CopyN(io.Discard, resp.Body, 32<<20); err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if n := pings.count.Load() - before; n > 1-int64(i) {
+				t.Errorf("download %d drew %d guard PINGs, want at most %d", i, n, 1-i)
+			}
+		}
+		early := pings.count.Load()
+		time.Sleep(20 * time.Minute)
+		if n := pings.count.Load() - early; n != 0 {
+			t.Errorf("%d guard PINGs once the downloads ended", n)
 		}
 	})
 }

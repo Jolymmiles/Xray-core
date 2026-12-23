@@ -191,7 +191,10 @@ and parks quiet downloads out of the budget; the change that landed it
 from the XHTTP client's HTTP/2 stack and net/http's server over a connection in
 memory in a synctest bubble, so they repeat to the byte. The client was
 x/net's for `a53a2adc` and #97 and is `common/http2` since the upstream sync;
-`bbff63cb` gives the same numbers with either:
+`bbff63cb` gives the same numbers with either, with `common/http2` crediting
+as Go does (`lagSetup.goClient`). Since that sync the XHTTP client credits as
+Chromium does, once about half of its 6 MiB window is read; its rows follow
+the table:
 
 ```sh
 go test ./transport/internet/splithttp -v \
@@ -211,6 +214,23 @@ off, as where the kernel vouches for it. `a53a2adc` is main before #97, the
 | 2 KiB/s, RTT 20 ms | most the client held | 256 KiB | 4096 KiB | 256 KiB |
 | 10 KiB/s, RTT 20 ms | most the client held | 256 KiB | 4096 KiB | 256 KiB |
 | Stops for good, RTT 50 ms | guard PINGs in 20 min | 0 | 130 | 6 |
+
+The XHTTP client in Chromium mode on the same stand, at the sync
+(`TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart`,
+`TestFlowIdleResponsesBesideChromiumDownloads`,
+`TestFlowStoppedReaderDrawsAPingPerTrickle`):
+
+| Reader | guard PINGs | most the client held |
+| --- | --- | --- |
+| 2 KiB/s to 8 MiB/s, RTT 20 ms and 100 ms, 30 s | 2, all in the first 5 s; 3 at 8 MiB/s, RTT 100 ms | 6144 KiB |
+| A fast 32 MiB download, the connection's first / next | 1 / 0 | — |
+| Stops for good, RTT 50 ms, 20 min | 2 | — |
+
+Each download past the 208 KiB a stream starts with waits for a guard round,
+then is raised to where such a reader credits and then to the client's whole
+window: the guard and the limit treat it as they treat Chromium (see Limits).
+With h2Flow on at the client as well, its own governor credits as it reads,
+and the Go rows hold.
 
 The matrix model, rounds of 200 ms until every download that can finish has,
 with the default limit; "never" is not within 3000:
@@ -265,7 +285,11 @@ connection and cannot read frames:
   credit for its ACK to carry and no other PING of the governor on its way
   will do, so DATA follows it on a download that had stood still for a guard
   delay (four round trips, 200 ms at least). A download that goes on, at
-  whatever pace, and an idle connection draw none.
+  whatever pace, from a reader that credits as it reads, and an idle
+  connection draw none. A reader that credits at half its window, as
+  Chromium does and as the default XHTTP client does since the upstream
+  sync (#7674), draws one to three such pairs as a download first outgrows
+  its window, each after a stall of a guard delay, and none after that.
 - What is left to see: that pair before a stalled download goes on, and up to
   8 of them, each with a frame of DATA or an eighth of what the download
   held, at growing distances over ten minutes on a reader that stopped. main
@@ -291,6 +315,12 @@ Limits:
 - Firefox and Chromium lose the budget at the first guard round, as before,
   see the last points of this file: their first download past 208 KiB waits
   for one guard round, then for no budget. For Firefox that round is new.
+  Since the upstream sync (#7674) so does the default XHTTP client, whose
+  stack credits as Chromium does: each of its downloads may hold its whole
+  6 MiB stream window of a governed server's data (6144 KiB in the table
+  above), where a Go client's stay within the budget. A scratch run on the
+  stand, not committed, had eight readers that stop after 64 KiB hold
+  48 MiB against 2.3 MiB.
 - A reader that has returned one to three small credits and goes on slower
   than a credit per guard delay cannot be told from Chromium after its timer
   credit, and gets half the client's window once.
