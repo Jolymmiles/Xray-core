@@ -26,6 +26,7 @@ type cutNetwork struct {
 	cut      chan struct{}
 	cutOnce  sync.Once
 	serving  sync.WaitGroup
+	handlers sync.WaitGroup // the handlers that have started
 	access   sync.Mutex
 	links    []*cutConn
 }
@@ -49,9 +50,14 @@ func (l chanListener) Addr() net.Addr { return placeholderAddr }
 func newCutNetwork(handler http.HandlerFunc) *cutNetwork {
 	n := &cutNetwork{
 		listener: chanListener{conns: make(chan net.Conn), closed: make(chan struct{})},
-		server:   &http.Server{Protocols: new(http.Protocols), Handler: handler},
+		server:   &http.Server{Protocols: new(http.Protocols)},
 		cut:      make(chan struct{}),
 	}
+	n.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n.handlers.Add(1)
+		defer n.handlers.Done()
+		handler(w, r)
+	})
 	n.server.Protocols.SetUnencryptedHTTP2(true)
 	n.serving.Go(func() { _ = n.server.Serve(n.listener) })
 	return n
@@ -68,6 +74,13 @@ func (n *cutNetwork) close() {
 	close(n.listener.closed)
 	_ = n.server.Close()
 	n.serving.Wait()
+	// A handler can outlive its connection, as one that sleeps in
+	// answerAndCut does. The bubble ends with an error if one is left when the
+	// test returns, and its clock stands still from then on. Once every other
+	// goroutine of the bubble is blocked, each handler that will run has
+	// counted itself, and the clock moves on while close waits for them.
+	synctest.Wait()
+	n.handlers.Wait()
 }
 
 // pool returns the connection pool of a storage for service that dials n. Its
