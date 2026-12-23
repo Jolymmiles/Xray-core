@@ -2143,7 +2143,9 @@ guard it.
   the PINGs off, for a client that would rather lose such a session. A PING
   only while a request waits for its answer would serve both, but net/http
   offers none. Covered by `TestSessionSurvivesASilentlyCutConnection`
-  (`transport/internet/xdrive/silent_cut_test.go`).
+  (`transport/internet/xdrive/silent_cut_test.go`), and the periods, the
+  timeouts and `hKeepAlivePeriod`, also as HTTP/3's keep-alive, by
+  `TestServiceClientPingsAsUpstreamDoes` (`client_test.go`).
 - XDRIVE over HTTP/3 has Chrome's ClientHello and transport parameters and its
   zero-length source connection ID (ChromeParrot) for S3 and template storage,
   unless `quicParams.disableChromeParrot` is set. Upstream (ea4ba94d) turned
