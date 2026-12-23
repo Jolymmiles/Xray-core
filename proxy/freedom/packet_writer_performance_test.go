@@ -34,19 +34,24 @@ func (discardUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 // datagram's own address, as a full-cone session has. 64 and 1200 bytes are
 // a DNS and a QUIC datagram, 8192 bytes fill a Buffer, and 9000 bytes are
 // above buf.Size, which an inbound hands on whole. One op is one datagram
-// written and released.
+// written and released. "alternating" sends to two addresses in turn, so that
+// no datagram goes where the one before went.
 //
 // At main NewPacketWriter takes no context and a *FinalRule, and a connected
 // socket gets a buf.SequentialWriter.
 func BenchmarkPacketWriterWrite(b *testing.B) {
 	destination := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 7}), 5353)
 	remote := &net.UDPAddr{IP: net.IP{192, 0, 2, 7}, Port: 5353}
+	other := net.UDPDestination(net.IPAddress([]byte{192, 0, 2, 8}), 5353)
+	unconnected := &net.PacketConnWrapper{PacketConn: discardUDPConn{remote: remote}, Dest: remote}
 	for _, mode := range []struct {
-		name string
-		conn net.Conn
+		name         string
+		conn         net.Conn
+		destinations [2]net.Destination
 	}{
-		{"connected", discardUDPConn{remote: remote}},
-		{"unconnected", &net.PacketConnWrapper{PacketConn: discardUDPConn{remote: remote}, Dest: remote}},
+		{"connected", discardUDPConn{remote: remote}, [2]net.Destination{destination, destination}},
+		{"unconnected", unconnected, [2]net.Destination{destination, destination}},
+		{"alternating", unconnected, [2]net.Destination{destination, other}},
 	} {
 		for _, size := range []int{64, 1200, buf.Size, 9000} {
 			payload := bytes.Repeat([]byte{1}, size)
@@ -54,9 +59,9 @@ func BenchmarkPacketWriterWrite(b *testing.B) {
 				writer := NewPacketWriter(context.Background(), mode.conn, &Handler{}, nil, net.Destination{}, destination, nil)
 				b.SetBytes(int64(size))
 				b.ReportAllocs()
-				for b.Loop() {
+				for i := 0; b.Loop(); i++ {
 					datagram := benchmarkDatagram(payload)
-					udp := destination
+					udp := mode.destinations[i%2]
 					datagram.UDP = &udp
 					if err := writer.WriteMultiBuffer(buf.MultiBuffer{datagram}); err != nil {
 						b.Fatal(err)
