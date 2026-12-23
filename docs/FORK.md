@@ -802,7 +802,10 @@ guard it.
   unless the dialer cannot tell its address; a deadline ends the calls that
   wait already, as quic-go's `Transport.Close` relies on; an open whose
   shared allocation is gone when it wakes builds another, where upstream's
-  panicked; and an idle peer that a conn joins as it is evicted stays.
+  panicked; an idle peer that a conn joins as it is evicted stays, and the
+  channel number of an evicted one goes to no other peer while the server
+  may have it bound; and a peer keeps a copy of its address, which freedom
+  passes inside the datagram's pooled buffer.
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used

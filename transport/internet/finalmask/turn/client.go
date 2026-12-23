@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,10 @@ const (
 	permRenew    = 60 * time.Second
 	chanLifetime = 300 * time.Second
 	chanRenew    = 60 * time.Second
+	// chanReuse is how long after its chanLifetime a channel number stays
+	// with its peer: the server's binding lasts 10 minutes, and 5 more must
+	// pass before another peer gets the number (RFC 8656, section 12).
+	chanReuse = 10 * time.Minute
 
 	maxPermBatch = 8
 	maxChanWork  = 4
@@ -65,7 +70,7 @@ type allocation struct {
 	peers    map[string]*peer
 	byChan   map[uint16]*peer
 	nextChan uint16
-	freeChan []uint16
+	freeChan []freeChannel // the longest free first
 
 	refs        atomic.Int32
 	idleAt      atomic.Int64
@@ -93,6 +98,13 @@ type peer struct {
 	sent      int
 	bindNext  time.Time
 	lastUsed  time.Time
+}
+
+// freeChannel is the channel number of an evicted peer, which the server may
+// keep bound to that peer until then.
+type freeChannel struct {
+	ch    uint16
+	until time.Time
 }
 
 // permRequest is a CreatePermission in flight; err is set before done closes.
@@ -488,7 +500,10 @@ func (a *allocation) peerLocked(addr *net.UDPAddr) *peer {
 	if p, ok := a.peers[key]; ok {
 		return p
 	}
-	p := &peer{a: a, addr: addr, key: key, conns: make(map[*conn]struct{}), lastUsed: time.Now()}
+	// The caller's address may lie in a pooled buffer that the next datagram
+	// reuses (docs/FORK.md); the peer outlives it.
+	own := &net.UDPAddr{IP: slices.Clone(addr.IP), Port: addr.Port, Zone: addr.Zone}
+	p := &peer{a: a, addr: own, key: key, conns: make(map[*conn]struct{}), lastUsed: time.Now()}
 	a.peers[key] = p
 	return p
 }
@@ -509,9 +524,9 @@ func (a *allocation) join(addr *net.UDPAddr, c *conn) *peer {
 func (a *allocation) takeChannel() (uint16, bool) {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
-	if n := len(a.freeChan); n > 0 {
-		ch := a.freeChan[n-1]
-		a.freeChan = a.freeChan[:n-1]
+	if len(a.freeChan) > 0 && !time.Now().Before(a.freeChan[0].until) {
+		ch := a.freeChan[0].ch
+		a.freeChan = a.freeChan[1:]
 		return ch, true
 	}
 	if a.nextChan > channelMax {
@@ -522,7 +537,7 @@ func (a *allocation) takeChannel() (uint16, bool) {
 	return ch, true
 }
 
-func (a *allocation) send(p *peer, payload []byte, expired <-chan struct{}) (int, error) {
+func (a *allocation) send(p *peer, payload []byte, closed, expired <-chan struct{}) (int, error) {
 	if a.closed.Load() {
 		return 0, errClosed
 	}
@@ -549,7 +564,7 @@ func (a *allocation) send(p *peer, payload []byte, expired <-chan struct{}) (int
 		}
 		p.mu.Unlock()
 	}
-	if err := a.ensurePermission(p, expired); err != nil {
+	if err := a.ensurePermission(p, closed, expired); err != nil {
 		return 0, err
 	}
 	if sent >= bindAfter {
@@ -572,9 +587,9 @@ func (a *allocation) send(p *peer, payload []byte, expired <-chan struct{}) (int
 }
 
 // ensurePermission waits until the server lets p's packets through, at most
-// until expired. The request goes on past that, for the next packet and the
+// until the conn is closed or its deadline expired. The request goes on past that, for the next packet and the
 // other conns of the peer.
-func (a *allocation) ensurePermission(p *peer, expired <-chan struct{}) error {
+func (a *allocation) ensurePermission(p *peer, closed, expired <-chan struct{}) error {
 	now := time.Now()
 	p.mu.Lock()
 	if !p.permUntil.IsZero() && now.Add(permRenew).Before(p.permUntil) {
@@ -601,6 +616,8 @@ func (a *allocation) ensurePermission(p *peer, expired <-chan struct{}) error {
 	select {
 	case <-req.done:
 		return req.err
+	case <-closed:
+		return errClosed
 	case <-expired:
 		return errWriteTimeout
 	case <-a.done:
@@ -769,20 +786,21 @@ func (a *allocation) snapshot() []*peer {
 }
 
 // evict removes a peer without conns; one that a conn has joined since it was
-// picked stays.
+// picked stays, and one with a channel bind in flight, which would register
+// the channel on it.
 func (a *allocation) evict(p *peer) {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.conns) > 0 {
+	if len(p.conns) > 0 || p.binding {
 		return
 	}
 	delete(a.peers, p.key)
 	if ch := p.ch; ch != 0 {
 		p.ch = 0
 		delete(a.byChan, ch)
-		a.freeChan = append(a.freeChan, ch)
+		a.freeChan = append(a.freeChan, freeChannel{ch: ch, until: p.chUntil.Add(chanReuse)})
 	}
 }
 

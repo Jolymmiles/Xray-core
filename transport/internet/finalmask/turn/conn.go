@@ -124,7 +124,7 @@ func (c *conn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			}
 		}
 	}
-	return c.a.send(target, p, expired)
+	return c.a.send(target, p, c.done, expired)
 }
 
 func (c *conn) Close() error {

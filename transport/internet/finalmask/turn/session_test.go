@@ -1,10 +1,12 @@
 package turn
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -28,7 +30,10 @@ func (r *stunRecorder) WriteTo(p []byte, addr net.Addr) (int, error) {
 		m := &stun.Message{Raw: append([]byte(nil), p...)}
 		if m.Decode() == nil {
 			r.mu.Lock()
-			r.sent = append(r.sent, m)
+			// A slow host sees requests sent again, with the same ID.
+			if !slices.ContainsFunc(r.sent, func(o *stun.Message) bool { return bytes.Equal(o.Raw, m.Raw) }) {
+				r.sent = append(r.sent, m)
+			}
 			r.mu.Unlock()
 		}
 	}
@@ -233,4 +238,70 @@ func TestEvictKeepsAPeerAConnJoined(t *testing.T) {
 	require.NoError(t, c.Close())
 	a.evict(idle[0])
 	require.Empty(t, a.snapshot(), "an idle peer stays")
+}
+
+// The address of a write may lie in the datagram's pooled buffer, where the
+// next datagram's replaces it. A peer outlives the write and keeps its own.
+func TestPeerKeepsItsAddress(t *testing.T) {
+	a := testAllocation(newScriptedSocket(), nil)
+	first := a.newConn(&net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443})
+	addr := &net.UDPAddr{IP: net.IP{198, 51, 100, 7}, Port: 53}
+	want := addr.String()
+	p, err := first.attach(addr)
+	require.NoError(t, err)
+	copy(addr.IP, []byte{203, 0, 113, 9})
+	addr.Port = 5353
+	require.Equal(t, want, p.addr.String())
+	require.Equal(t, want, p.key)
+}
+
+// Close ends a write that waits for a permission, as it does a read.
+func TestCloseEndsAWaitingWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAllocation(newScriptedSocket(), nil)
+		defer a.stop()
+		c := a.newConn(&net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 443})
+		require.NoError(t, c.SetWriteDeadline(time.Now().Add(time.Second)))
+		result := make(chan error, 1)
+		go func() {
+			_, err := c.WriteTo([]byte("x"), nil)
+			result <- err
+		}()
+		synctest.Wait()
+		start := time.Now()
+		require.NoError(t, c.Close())
+		require.ErrorIs(t, <-result, errClosed)
+		require.Zero(t, time.Since(start))
+	})
+}
+
+// The server keeps a channel bound to its peer for a while after the client
+// drops the peer, so its number goes to no other peer before that is over. A
+// peer with a bind in flight is not dropped: the bind would register the
+// channel on it.
+func TestEvictedChannelIsNotReusedWhileBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAllocation(newScriptedSocket(), nil)
+		addr := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 443}
+		require.NoError(t, a.newConn(addr).Close())
+		p := a.peerFor(addr)
+		p.binding = true
+		a.evict(p)
+		require.Len(t, a.snapshot(), 1, "a peer with a bind in flight")
+		p.binding = false
+
+		ch, ok := a.takeChannel()
+		require.True(t, ok)
+		p.ch, p.chUntil = ch, time.Now().Add(chanLifetime)
+		a.byChan[ch] = p
+		a.evict(p)
+		require.Empty(t, a.snapshot())
+		other, ok := a.takeChannel()
+		require.True(t, ok)
+		require.NotEqual(t, ch, other, "the server still has it bound")
+		time.Sleep(chanLifetime + chanReuse)
+		again, ok := a.takeChannel()
+		require.True(t, ok)
+		require.Equal(t, ch, again, "the binding is over")
+	})
 }
