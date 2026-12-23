@@ -226,11 +226,23 @@ The XHTTP client in Chromium mode on the same stand, at the sync
 | A fast 32 MiB download, the connection's first / next | 1 / 0 | — |
 | Stops for good, RTT 50 ms, 20 min | 2 | — |
 
-Each download past the 208 KiB a stream starts with waits for a guard round,
-then is raised to where such a reader credits and then to the client's whole
-window: the guard and the limit treat it as they treat Chromium (see Limits).
-With h2Flow on at the client as well, its own governor credits as it reads,
-and the Go rows hold.
+The first download past the 208 KiB a stream starts with waits for a guard
+round, then is raised to where such a reader credits and, for a slow reader,
+to the client's whole window: the guard and the limit treat it as they treat
+Chromium (see Limits). The connection's next downloads start where such a
+reader credits; that fades by half in a minute. Five downloads in turn on one
+connection (`TestFlowShortChromiumDownloadsStallOnlyOnce`), the first / each
+of the next:
+
+| Download | RTT | before the guard taught the connection | with it |
+| --- | --- | --- | --- |
+| 1 MiB, 2 MiB | 20 ms | 840 ms / 620 ms | 840 ms / 20 ms |
+| 1 MiB, 2 MiB | 100 ms | 1 s / 1.3 s | 1 s / 100 ms |
+
+With h2Flow on at the client as well, the client holds what the Go rows show
+(196 KiB at 10 to 200 KiB/s), but its download draws a guard PING every 6 s
+at 50 to 200 KiB/s and every 14 s at 10 KiB/s, for as long as it lasts. So it
+did before the sync.
 
 The matrix model, rounds of 200 ms until every download that can finish has,
 with the default limit; "never" is not within 3000:

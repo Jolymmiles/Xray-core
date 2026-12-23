@@ -708,7 +708,9 @@ func (l *flowLearned) value(now time.Time, init int32) int32 {
 	if l.cap <= init {
 		return init
 	}
-	halves := now.Sub(l.at) / flowLearnHalf
+	// The guard notes at its own time, which may be ahead of the time the
+	// bytes being parsed came.
+	halves := max(0, now.Sub(l.at)) / flowLearnHalf
 	if halves >= 31 {
 		return init
 	}
@@ -2417,6 +2419,10 @@ func (c *flowConn) raiseStuck(now time.Time, out []byte) []byte {
 		// a client, so the budget cannot hold for it.
 		if rel > 0 && !c.incremental {
 			c.liftLimit()
+			// The next downloads start where its reader credits: one that
+			// ends before that tells it by no credit of its own, and each
+			// after it would wait for a round of its own.
+			c.downLearned.note(now, c.down.init, int32(min(int64(cap), c.readerPoint())))
 		}
 		raise := s.down.parked && c.sendWindow > 0 && c.incremental
 		// One short of its reader's point a round, or downloads raised part

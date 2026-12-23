@@ -452,14 +452,17 @@ guard it.
   does; x/net v0.65.0 leaves it open with no idle timer
   (`TestRejectedReservationClosesConnThatMustNotBeReused`).
 - `common/http2`'s `Transport.CreditAsRead` (and `ClientConfig`'s) is the
-  fork's: with it a Chromium transport gives its windows back as it reads,
-  as Go does, instead of holding them to half. The XHTTP client sets it
+  fork's: with it a Chromium transport gives its stream windows back as it
+  reads, as Go does, instead of holding them to half; the connection's stays
+  held as Chromium's. The XHTTP client sets it
   under its h2Flow governor, which shows the server windows of its own and
   hands on only the credit the stack returns: held to half of Chromium's
   6 MiB, that credit never came for the 65535 bytes the governor showed, and
-  every download from a stock server stopped there. What the server sees of
-  flow control under the governor is the governor's, so the setting changes
-  no byte on the wire of a governed client. Without a confirmed floor the
+  every download from a stock server stopped there. On the wire a governed
+  client credits a stream for each piece it reads, as it did before the
+  sync; without h2Flow the XHTTP client credits at half its window, some 30
+  writes in a 64 MiB download where the governed one makes some 8200, so an
+  observer of record sizes can tell the two apart. Without a confirmed floor the
   client governor keeps a download where the stack itself would, at the
   stack's own stream window (Chromium's 6 MiB) where Go's 4 MiB held it
   before (`unconfirmedDown`). Covered by
@@ -908,14 +911,21 @@ guard it.
   to carry, and none if another of the governor's on its way will do. Rounds
   that count silence and park send nothing and back off to 5s, and a
   download the server has window left on does not bring the guard back: a
-  reader that credits as it reads (Go's x/net, the XHTTP client under its
-  own governor) and paces its download, or an idle stream, draws no PING,
-  and one that stopped for good draws 8 at most. A reader that credits at
+  reader that credits as it reads (Go's x/net) and paces its download, or an
+  idle stream, draws no PING, and one that stopped for good draws 8 at most.
+  The XHTTP client under its own governor is an exception, and was before
+  the sync: read at 10 to 200 KiB/s, its download draws one every 6 to 14 s
+  for as long as it lasts (known, not fixed). A reader that credits at
   half its window, as Chromium does and as the default XHTTP client does
   since the upstream sync (#7674), draws one to three as a download first
-  outgrows its window, each after a stall of a guard delay, at most one for
-  a download whose reader keeps up, and none after that
+  outgrows its window, each after a stall of a guard delay (the larger of
+  200 ms and four round trips), at most one for a download whose reader keeps
+  up, and none after that. The round that raises it also teaches the
+  connection where such a reader credits (`downLearned`, half of it gone in
+  a minute), so the next downloads start there and do not stall, also those
+  that end before the client's first credit at about 3 MiB
   (`TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart`,
+  `TestFlowShortChromiumDownloadsStallOnlyOnce`,
   `TestFlowIdleResponsesBesideChromiumDownloads`). Keep it so: a PING per round beats
   beside every slow download, for an observer of a REALITY connection to
   see. Covered by `h2flow_guard_pings_test.go`.

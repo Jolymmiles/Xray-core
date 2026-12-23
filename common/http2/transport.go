@@ -549,7 +549,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 		cc.fr.WriteWindowUpdate(0, uint32(diff))
 	}
 	cc.inflow.init(conf.MaxUploadBufferPerConnection)
-	if cc.refundOnArrival = conf.refundOnArrival; cc.refundOnArrival && !t.CreditAsRead {
+	if cc.refundOnArrival = conf.refundOnArrival; cc.refundOnArrival {
 		cc.inflow.hold = chromiumHold(conf.MaxUploadBufferPerConnection)
 	}
 	cc.bw.Flush()
