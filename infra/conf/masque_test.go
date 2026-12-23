@@ -366,3 +366,31 @@ func TestMasqueInboundConfig(t *testing.T) {
 		t.Error("expected an error for the masque transport on a vless inbound")
 	}
 }
+
+func TestMasqueMasqueradeConfig(t *testing.T) {
+	creator := func() Buildable {
+		return new(MasqueConfig)
+	}
+
+	runMultiTestCase(t, []TestCase{
+		{
+			Input: `{"masquerade": {
+				"type": "proxy", "dir": "/www", "url": "http://127.0.0.1:8080", "rewriteHost": true, "xForwarded": true, "insecure": true,
+				"content": "page", "headers": {"Server": "nginx"}, "statusCode": 403
+			}}`,
+			Parser: loadJSON(creator),
+			Output: &masque.Config{
+				Path: masque.DefaultPath,
+				Xmux: defaultMasqueXmux(),
+				Masquerade: &masque.Masquerade{
+					Type: "proxy", File: "/www", Url: "http://127.0.0.1:8080", UrlRewriteHost: true, UrlXForwarded: true, UrlInsecure: true,
+					String_: "page", StringHeaders: map[string]string{"Server": "nginx"}, StringStatusCode: 403,
+				},
+			},
+		},
+	})
+
+	if _, err := loadJSON(creator)(`{"masquerade": {"url": "http://127.0.0.1:8080"}}`); err == nil {
+		t.Error("a masquerade without a type was accepted")
+	}
+}

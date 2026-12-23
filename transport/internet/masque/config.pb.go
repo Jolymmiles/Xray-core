@@ -29,6 +29,7 @@ type Config struct {
 	Headers       map[string]string      `protobuf:"bytes,3,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	Warp          *Warp                  `protobuf:"bytes,4,opt,name=warp,proto3" json:"warp,omitempty"`
 	Xmux          *splithttp.XmuxConfig  `protobuf:"bytes,5,opt,name=xmux,proto3" json:"xmux,omitempty"`
+	Masquerade    *Masquerade            `protobuf:"bytes,6,opt,name=masquerade,proto3" json:"masquerade,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -98,6 +99,13 @@ func (x *Config) GetXmux() *splithttp.XmuxConfig {
 	return nil
 }
 
+func (x *Config) GetMasquerade() *Masquerade {
+	if x != nil {
+		return x.Masquerade
+	}
+	return nil
+}
+
 type Warp struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	PrivateKey    []byte                 `protobuf:"bytes,1,opt,name=private_key,json=privateKey,proto3" json:"private_key,omitempty"`
@@ -158,17 +166,128 @@ func (x *Warp) GetAddress() []string {
 	return nil
 }
 
+type Masquerade struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Type             string                 `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`
+	File             string                 `protobuf:"bytes,2,opt,name=file,proto3" json:"file,omitempty"`
+	Url              string                 `protobuf:"bytes,3,opt,name=url,proto3" json:"url,omitempty"`
+	UrlRewriteHost   bool                   `protobuf:"varint,4,opt,name=url_rewrite_host,json=urlRewriteHost,proto3" json:"url_rewrite_host,omitempty"`
+	UrlXForwarded    bool                   `protobuf:"varint,5,opt,name=url_x_forwarded,json=urlXForwarded,proto3" json:"url_x_forwarded,omitempty"`
+	UrlInsecure      bool                   `protobuf:"varint,6,opt,name=url_insecure,json=urlInsecure,proto3" json:"url_insecure,omitempty"`
+	String_          string                 `protobuf:"bytes,7,opt,name=string,proto3" json:"string,omitempty"`
+	StringHeaders    map[string]string      `protobuf:"bytes,8,rep,name=string_headers,json=stringHeaders,proto3" json:"string_headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	StringStatusCode int32                  `protobuf:"varint,9,opt,name=string_status_code,json=stringStatusCode,proto3" json:"string_status_code,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *Masquerade) Reset() {
+	*x = Masquerade{}
+	mi := &file_transport_internet_masque_config_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Masquerade) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Masquerade) ProtoMessage() {}
+
+func (x *Masquerade) ProtoReflect() protoreflect.Message {
+	mi := &file_transport_internet_masque_config_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Masquerade.ProtoReflect.Descriptor instead.
+func (*Masquerade) Descriptor() ([]byte, []int) {
+	return file_transport_internet_masque_config_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *Masquerade) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *Masquerade) GetFile() string {
+	if x != nil {
+		return x.File
+	}
+	return ""
+}
+
+func (x *Masquerade) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+func (x *Masquerade) GetUrlRewriteHost() bool {
+	if x != nil {
+		return x.UrlRewriteHost
+	}
+	return false
+}
+
+func (x *Masquerade) GetUrlXForwarded() bool {
+	if x != nil {
+		return x.UrlXForwarded
+	}
+	return false
+}
+
+func (x *Masquerade) GetUrlInsecure() bool {
+	if x != nil {
+		return x.UrlInsecure
+	}
+	return false
+}
+
+func (x *Masquerade) GetString_() string {
+	if x != nil {
+		return x.String_
+	}
+	return ""
+}
+
+func (x *Masquerade) GetStringHeaders() map[string]string {
+	if x != nil {
+		return x.StringHeaders
+	}
+	return nil
+}
+
+func (x *Masquerade) GetStringStatusCode() int32 {
+	if x != nil {
+		return x.StringStatusCode
+	}
+	return 0
+}
+
 var File_transport_internet_masque_config_proto protoreflect.FileDescriptor
 
 const file_transport_internet_masque_config_proto_rawDesc = "" +
 	"\n" +
-	"&transport/internet/masque/config.proto\x12\x1exray.transport.internet.masque\x1a)transport/internet/splithttp/config.proto\"\xb8\x02\n" +
+	"&transport/internet/masque/config.proto\x12\x1exray.transport.internet.masque\x1a)transport/internet/splithttp/config.proto\"\x84\x03\n" +
 	"\x06Config\x12\x12\n" +
 	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12M\n" +
 	"\aheaders\x18\x03 \x03(\v23.xray.transport.internet.masque.Config.HeadersEntryR\aheaders\x128\n" +
 	"\x04warp\x18\x04 \x01(\v2$.xray.transport.internet.masque.WarpR\x04warp\x12A\n" +
-	"\x04xmux\x18\x05 \x01(\v2-.xray.transport.internet.splithttp.XmuxConfigR\x04xmux\x1a:\n" +
+	"\x04xmux\x18\x05 \x01(\v2-.xray.transport.internet.splithttp.XmuxConfigR\x04xmux\x12J\n" +
+	"\n" +
+	"masquerade\x18\x06 \x01(\v2*.xray.transport.internet.masque.MasqueradeR\n" +
+	"masquerade\x1a:\n" +
 	"\fHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"`\n" +
@@ -177,7 +296,21 @@ const file_transport_internet_masque_config_proto_rawDesc = "" +
 	"privateKey\x12\x1d\n" +
 	"\n" +
 	"public_key\x18\x02 \x01(\fR\tpublicKey\x12\x18\n" +
-	"\aaddress\x18\x03 \x03(\tR\aaddressB|\n" +
+	"\aaddress\x18\x03 \x03(\tR\aaddress\"\xa9\x03\n" +
+	"\n" +
+	"Masquerade\x12\x12\n" +
+	"\x04type\x18\x01 \x01(\tR\x04type\x12\x12\n" +
+	"\x04file\x18\x02 \x01(\tR\x04file\x12\x10\n" +
+	"\x03url\x18\x03 \x01(\tR\x03url\x12(\n" +
+	"\x10url_rewrite_host\x18\x04 \x01(\bR\x0eurlRewriteHost\x12&\n" +
+	"\x0furl_x_forwarded\x18\x05 \x01(\bR\rurlXForwarded\x12!\n" +
+	"\furl_insecure\x18\x06 \x01(\bR\vurlInsecure\x12\x16\n" +
+	"\x06string\x18\a \x01(\tR\x06string\x12d\n" +
+	"\x0estring_headers\x18\b \x03(\v2=.xray.transport.internet.masque.Masquerade.StringHeadersEntryR\rstringHeaders\x12,\n" +
+	"\x12string_status_code\x18\t \x01(\x05R\x10stringStatusCode\x1a@\n" +
+	"\x12StringHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B|\n" +
 	"\"com.xray.transport.internet.masqueP\x01Z3github.com/xtls/xray-core/transport/internet/masque\xaa\x02\x1eXray.Transport.Internet.Masqueb\x06proto3"
 
 var (
@@ -192,22 +325,26 @@ func file_transport_internet_masque_config_proto_rawDescGZIP() []byte {
 	return file_transport_internet_masque_config_proto_rawDescData
 }
 
-var file_transport_internet_masque_config_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_transport_internet_masque_config_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_transport_internet_masque_config_proto_goTypes = []any{
 	(*Config)(nil),               // 0: xray.transport.internet.masque.Config
 	(*Warp)(nil),                 // 1: xray.transport.internet.masque.Warp
-	nil,                          // 2: xray.transport.internet.masque.Config.HeadersEntry
-	(*splithttp.XmuxConfig)(nil), // 3: xray.transport.internet.splithttp.XmuxConfig
+	(*Masquerade)(nil),           // 2: xray.transport.internet.masque.Masquerade
+	nil,                          // 3: xray.transport.internet.masque.Config.HeadersEntry
+	nil,                          // 4: xray.transport.internet.masque.Masquerade.StringHeadersEntry
+	(*splithttp.XmuxConfig)(nil), // 5: xray.transport.internet.splithttp.XmuxConfig
 }
 var file_transport_internet_masque_config_proto_depIdxs = []int32{
-	2, // 0: xray.transport.internet.masque.Config.headers:type_name -> xray.transport.internet.masque.Config.HeadersEntry
+	3, // 0: xray.transport.internet.masque.Config.headers:type_name -> xray.transport.internet.masque.Config.HeadersEntry
 	1, // 1: xray.transport.internet.masque.Config.warp:type_name -> xray.transport.internet.masque.Warp
-	3, // 2: xray.transport.internet.masque.Config.xmux:type_name -> xray.transport.internet.splithttp.XmuxConfig
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	5, // 2: xray.transport.internet.masque.Config.xmux:type_name -> xray.transport.internet.splithttp.XmuxConfig
+	2, // 3: xray.transport.internet.masque.Config.masquerade:type_name -> xray.transport.internet.masque.Masquerade
+	4, // 4: xray.transport.internet.masque.Masquerade.string_headers:type_name -> xray.transport.internet.masque.Masquerade.StringHeadersEntry
+	5, // [5:5] is the sub-list for method output_type
+	5, // [5:5] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_transport_internet_masque_config_proto_init() }
@@ -221,7 +358,7 @@ func file_transport_internet_masque_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transport_internet_masque_config_proto_rawDesc), len(file_transport_internet_masque_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

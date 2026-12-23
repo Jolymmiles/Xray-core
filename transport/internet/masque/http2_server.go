@@ -328,6 +328,7 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 	}
 	req = req.WithContext(ctx)
 	req.RemoteAddr = c.conn.RemoteAddr().String()
+	req.TLS = connectionState(c.conn)
 	if st.recvEnd {
 		req.Body = http.NoBody
 		req.ContentLength = 0
@@ -378,6 +379,9 @@ func newHTTP2Request(f *http2.MetaHeadersFrame) (*http.Request, error) {
 	header := make(http.Header)
 	for _, hf := range f.RegularFields() {
 		header.Add(hf.Name, hf.Value)
+	}
+	if cookies := header["Cookie"]; len(cookies) > 1 {
+		header.Set("Cookie", strings.Join(cookies, "; "))
 	}
 	if protocol != "" {
 		header.Set(":protocol", protocol)
@@ -478,6 +482,9 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 	finish := st.resetErr == nil && !st.sentEnd && c.err == nil
 	refuse := finish && !st.recvEnd
 	st.sentEnd = true
+	if st.resetErr == nil {
+		st.resetErr = errHTTP2StreamClosed // ends a read of the body the handler left behind
+	}
 	delete(c.streams, st.id)
 	c.cond.Broadcast()
 	c.mu.Unlock()
@@ -505,7 +512,7 @@ func (st *http2ServerStream) writeHeader(code int) {
 		c.mu.Unlock()
 		return
 	}
-	st.wroteHeader = true
+	st.wroteHeader = code >= http.StatusOK
 	header := st.header.Clone()
 	maxFrameSize := int(c.maxFrameSize)
 	c.mu.Unlock()

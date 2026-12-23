@@ -44,7 +44,11 @@ type http2ClientPeer struct {
 
 func newHTTP2ClientPeer(t *testing.T, handler http.Handler) (*http2ClientPeer, []http2.Setting) {
 	t.Helper()
-	conn := serveHTTP2Pipe(t, handler)
+	return newHTTP2ClientPeerOn(t, serveHTTP2Pipe(t, handler))
+}
+
+func newHTTP2ClientPeerOn(t *testing.T, conn net.Conn) (*http2ClientPeer, []http2.Setting) {
+	t.Helper()
 	p := &http2ClientPeer{t: t, conn: conn, fr: http2.NewFramer(conn, conn)}
 	p.henc = hpack.NewEncoder(&p.hbuf)
 	p.fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
@@ -278,4 +282,78 @@ func TestHTTP2ServerBadPreface(t *testing.T) {
 	n, err := io.Copy(io.Discard, conn)
 	require.NoError(t, err)
 	require.Zero(t, n)
+}
+
+// readResponse reads the answer to a stream: its informational statuses, its
+// headers, its body and the reset that may follow the end.
+func (p *http2ClientPeer) readResponse(streamID uint32) (informational []string, headers *http2.MetaHeadersFrame, body []byte) {
+	p.t.Helper()
+	for {
+		switch f := p.readFrame().(type) {
+		case *http2.MetaHeadersFrame:
+			require.Equal(p.t, streamID, f.StreamID)
+			if status := f.PseudoValue("status"); status[0] == '1' {
+				informational = append(informational, status)
+				continue
+			}
+			require.Nil(p.t, headers, "a second header block")
+			headers = f
+			if f.StreamEnded() {
+				return informational, headers, body
+			}
+		case *http2.DataFrame:
+			body = append(body, f.Data()...)
+			if f.StreamEnded() {
+				require.NotNil(p.t, headers, "an answer without headers")
+				return informational, headers, body
+			}
+		case *http2.RSTStreamFrame:
+			p.t.Fatalf("the stream was reset with %v before its answer ended", f.ErrCode)
+		}
+	}
+}
+
+// Browsers split the cookies of a request (RFC 9113, 8.2.3); a handler that
+// passes the request on over HTTP/1.1 needs them in one header.
+func TestHTTP2ServerJoinsCookies(t *testing.T) {
+	cookies := make(chan []string, 1)
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookies <- r.Header["Cookie"]
+	}))
+	p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "proxy.example", ":path", "/", "cookie", "a=1", "cookie", "b=2")
+	require.Equal(t, []string{"a=1; b=2"}, <-cookies)
+}
+
+func TestHTTP2ServerInformationalStatus(t *testing.T) {
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "</a.css>")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusTeapot)
+		io.WriteString(w, "body")
+	}))
+	p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "proxy.example", ":path", "/")
+	informational, headers, body := p.readResponse(1)
+	require.Equal(t, []string{"103"}, informational)
+	require.Equal(t, "418", headers.PseudoValue("status"))
+	require.Equal(t, "body", string(body))
+}
+
+// A handler may leave a reader of the request body behind, as net/http's
+// transport does when the answer comes before the end of the request.
+func TestHTTP2ServerEndsBodyReadsWithTheStream(t *testing.T) {
+	read := make(chan error, 1)
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		go func() {
+			_, err := r.Body.Read(make([]byte, 1))
+			read <- err
+		}()
+	}))
+	p.writeHeaders(1, false, ":method", "POST", ":scheme", "https", ":authority", "proxy.example", ":path", "/")
+	p.readResponse(1)
+	select {
+	case err := <-read:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read outlived its stream")
+	}
 }

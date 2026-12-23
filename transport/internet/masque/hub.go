@@ -30,10 +30,11 @@ import (
 )
 
 type Listener struct {
-	path    pathMatcher
-	addConn internet.ConnHandler
-	ctx     context.Context
-	cancel  context.CancelFunc
+	path       pathMatcher
+	masquerade http.Handler // answers everyone but the users; nil without a masquerade
+	addConn    internet.ConnHandler
+	ctx        context.Context
+	cancel     context.CancelFunc
 
 	quicServer   *http3.Server
 	quicListener *quic.Listener
@@ -65,10 +66,16 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		return nil, err
 	}
 
+	masquerade, err := newMasquerade(ctx, config.Masquerade)
+	if err != nil {
+		return nil, err
+	}
+
 	l := &Listener{
-		path:    path,
-		addConn: handler,
-		conns:   make(map[net.Conn]struct{}),
+		path:       path,
+		masquerade: masquerade,
+		addConn:    handler,
+		conns:      make(map[net.Conn]struct{}),
 	}
 	l.ctx, l.cancel = context.WithCancel(ctx)
 	h2, h3 := serverVersions(tlsConfig)
@@ -168,6 +175,9 @@ func (l *Listener) listenHTTP2(ctx context.Context, address net.Address, port ne
 	}
 	gotlsConfig := tlsConfig.GetTLSConfig()
 	gotlsConfig.NextProtos = []string{http2.NextProtoTLS}
+	if l.masquerade != nil {
+		gotlsConfig.NextProtos = append(gotlsConfig.NextProtos, "http/1.1") // as any web site
+	}
 	go l.acceptHTTP2(gotlsConfig)
 	return nil
 }
@@ -205,6 +215,10 @@ func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 		return
 	}
 	if protocol := tlsConn.NegotiatedProtocol(); protocol != http2.NextProtoTLS {
+		if l.masquerade != nil {
+			serveHTTP1(l.ctx, tlsConn, l.masquerade)
+			return
+		}
 		errors.LogDebug(ctx, "MASQUE: the client negotiated ", protocol, " instead of h2")
 		tlsConn.Close()
 		return
@@ -260,11 +274,16 @@ func (l *Listener) Close() error {
 }
 
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !l.path.match(r.URL) {
+	match := l.path.match(r.URL)
+	if !match && l.masquerade == nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	request, err := connectip.ParseProxyRequest(r)
+	if l.masquerade != nil && (!match || err != nil) {
+		l.masquerade.ServeHTTP(w, r)
+		return
+	}
 	if err != nil {
 		status := http.StatusBadRequest
 		if perr, ok := go_errors.AsType[*connectip.ProxyRequestParseError](err); ok {
@@ -278,6 +297,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w:            w,
 		request:      r,
 		proxyRequest: request,
+		masquerade:   l.masquerade,
 		local:        addrs.local,
 		remote:       addrs.remote,
 		done:         make(chan struct{}),
@@ -313,6 +333,7 @@ type ServerConn struct {
 	w            http.ResponseWriter
 	request      *http.Request
 	proxyRequest *connectip.ProxyRequest
+	masquerade   http.Handler
 	local        net.Addr
 	remote       net.Addr
 	answer       sync.Once
@@ -350,6 +371,16 @@ func (c *ServerConn) Reject(status int, header http.Header) {
 		}
 		c.w.WriteHeader(status)
 	})
+}
+
+// Masquerade answers a request that did not authenticate as the masquerade
+// answers any visitor, and reports whether the listener has a masquerade.
+func (c *ServerConn) Masquerade() bool {
+	if c.masquerade == nil {
+		return false
+	}
+	c.answer.Do(func() { c.masquerade.ServeHTTP(c.w, c.request) })
+	return true
 }
 
 func (c *ServerConn) tunnel() *connectip.Conn {

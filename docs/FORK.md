@@ -925,6 +925,34 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- The MASQUE inbound can answer strangers as a web site: `masqueSettings.masquerade`
+  takes the fields of Hysteria's `masquerade` (`type` is `proxy`, `file`,
+  `string` or `404`). Without it, as in upstream, a stranger gets empty 404,
+  405, 501 and 400 answers, and a 401 with `realm="masque"` for a wrong
+  password. With it every request but a CONNECT-IP with a valid password goes
+  to the masquerade, a wrong password like any other. The TCP port of an
+  inbound with `h2` then also speaks HTTP/1.1.
+  - The site is asked for each request, not handed the connection as a VLESS
+    fallback does: an HTTP/2 client may ask for a tunnel only after the
+    server's SETTINGS allow it, and QUIC has no byte stream to hand on.
+  - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
+    is the site's own; Hysteria's proxy masquerade answers 502. Only the
+    `User-Agent` goes along, so a mistyped password does not reach the site. A
+    2xx of the site becomes 405.
+  - For nginx: `real_ip_header X-Forwarded-For` with `xForwarded` gives the
+    visitor's address, and `absolute_redirect off` keeps a plain HTTP port of
+    the site out of its redirects.
+  - Camouflage: this is about an active prober that completes TLS and sends
+    HTTP requests with no password. It does not hide that the server offers
+    tunnels: its SETTINGS carry ENABLE_CONNECT_PROTOCOL and, over HTTP/3,
+    datagrams, before any request. The HTTP/2 and HTTP/3 frames and the answers
+    to malformed HTTP are those of Xray and Go, not of the site's server. With
+    `alpn` `h3` alone the site's own server can keep TCP 443. Passive
+    classification is unchanged.
+  - Covered by `transport/internet/masque/masquerade_test.go`,
+    `http2_server_test.go` there, `TestMasqueServerMasquerade` in
+    `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in
+    `infra/conf/masque_test.go`.
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
   and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
   (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding
