@@ -19,8 +19,9 @@ type conn struct {
 
 	mu    sync.Mutex
 	peers map[*peer]struct{}
-	rdead time.Time
-	wdead time.Time
+
+	rdead deadline
+	wdead deadline
 
 	once   sync.Once
 	closed atomic.Bool
@@ -37,18 +38,13 @@ type datagram struct {
 }
 
 func (a *allocation) newConn(addr *net.UDPAddr) *conn {
-	p := a.peerFor(addr)
 	c := &conn{
-		a:     a,
-		peer:  p,
-		q:     make(chan datagram, 256),
-		done:  make(chan struct{}),
-		peers: map[*peer]struct{}{p: {}},
+		a:    a,
+		q:    make(chan datagram, 256),
+		done: make(chan struct{}),
 	}
-	p.mu.Lock()
-	p.conns[c] = struct{}{}
-	p.lastUsed = time.Now()
-	p.mu.Unlock()
+	c.peer = a.join(addr, c)
+	c.peers = map[*peer]struct{}{c.peer: {}}
 	return c
 }
 
@@ -64,35 +60,27 @@ func (c *conn) push(from *net.UDPAddr, payload []byte) {
 	}
 }
 
-func (c *conn) attach(p *peer) {
+// attach returns the peer of addr, whose datagrams the conn reads from now on.
+func (c *conn) attach(addr *net.UDPAddr) (*peer, error) {
 	c.mu.Lock()
-	if _, ok := c.peers[p]; ok {
-		c.mu.Unlock()
-		return
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return nil, errClosed // Close has left the peers, or is about to
 	}
+	p := c.a.join(addr, c)
 	c.peers[p] = struct{}{}
-	c.mu.Unlock()
-	p.mu.Lock()
-	p.conns[c] = struct{}{}
-	p.mu.Unlock()
+	return p, nil
 }
 
 func (c *conn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if c.closed.Load() {
 		return 0, nil, errClosed
 	}
-	c.mu.Lock()
-	deadline := c.rdead
-	c.mu.Unlock()
-	var timeout <-chan time.Time
-	if !deadline.IsZero() {
-		d := time.Until(deadline)
-		if d <= 0 {
-			return 0, nil, readTimeout()
-		}
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		timeout = timer.C
+	expired := c.rdead.wait()
+	select {
+	case <-expired:
+		return 0, nil, errReadTimeout
+	default:
 	}
 	for {
 		select {
@@ -107,8 +95,8 @@ func (c *conn) ReadFrom(p []byte) (int, net.Addr, error) {
 				continue
 			}
 			return copy(p, d.payload), d.from, nil
-		case <-timeout:
-			return 0, nil, readTimeout()
+		case <-expired:
+			return 0, nil, errReadTimeout
 		case <-c.done:
 			return 0, nil, errClosed
 		case <-c.a.done:
@@ -121,20 +109,30 @@ func (c *conn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if c.closed.Load() {
 		return 0, errClosed
 	}
+	expired := c.wdead.wait()
+	select {
+	case <-expired:
+		return 0, errWriteTimeout
+	default:
+	}
 	target := c.peer
 	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil && ua.IP != nil && !ua.IP.IsUnspecified() {
 		if ua.Port != target.addr.Port || !ua.IP.Equal(target.addr.IP) {
-			target = c.a.peerFor(ua)
-			c.attach(target)
+			var err error
+			if target, err = c.attach(ua); err != nil {
+				return 0, err
+			}
 		}
 	}
-	return c.a.send(target, p)
+	return c.a.send(target, p, expired)
 }
 
 func (c *conn) Close() error {
 	c.once.Do(func() {
 		c.closed.Store(true)
 		close(c.done)
+		c.rdead.set(time.Time{})
+		c.wdead.set(time.Time{})
 		c.mu.Lock()
 		for p := range c.peers {
 			p.mu.Lock()
@@ -155,29 +153,73 @@ func (c *conn) LocalAddr() net.Addr {
 }
 
 func (c *conn) SetDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.rdead = t
-	c.wdead = t
-	c.mu.Unlock()
+	c.rdead.set(t)
+	c.wdead.set(t)
 	return nil
 }
 
 func (c *conn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.rdead = t
-	c.mu.Unlock()
+	c.rdead.set(t)
 	return nil
 }
 
 func (c *conn) SetWriteDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.wdead = t
-	c.mu.Unlock()
+	c.wdead.set(t)
 	return nil
 }
 
-func readTimeout() error {
-	return &net.OpError{Op: "read", Net: "udp", Err: os.ErrDeadlineExceeded}
+var (
+	errReadTimeout  = &net.OpError{Op: "read", Net: "udp", Err: os.ErrDeadlineExceeded}
+	errWriteTimeout = &net.OpError{Op: "write", Net: "udp", Err: os.ErrDeadlineExceeded}
+)
+
+// deadline is a read or write deadline that also ends the calls waiting when
+// it is set. The zero value is no deadline.
+type deadline struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	expired chan struct{} // closed at the deadline
+}
+
+func (d *deadline) set(t time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer != nil {
+		if !d.timer.Stop() {
+			<-d.expired // the timer has fired and closes it
+		}
+		d.timer = nil
+	}
+	// The calls that wait hold the channel, so only an expired one is replaced.
+	expired := d.waitLocked()
+	select {
+	case <-expired:
+		d.expired = nil
+		expired = d.waitLocked()
+	default:
+	}
+	if t.IsZero() {
+		return
+	}
+	if delay := time.Until(t); delay > 0 {
+		d.timer = time.AfterFunc(delay, func() { close(expired) })
+	} else {
+		close(expired)
+	}
+}
+
+// wait returns the channel that closes at the deadline.
+func (d *deadline) wait() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.waitLocked()
+}
+
+func (d *deadline) waitLocked() chan struct{} {
+	if d.expired == nil {
+		d.expired = make(chan struct{})
+	}
+	return d.expired
 }
 
 var _ xnet.PacketConn = (*conn)(nil)

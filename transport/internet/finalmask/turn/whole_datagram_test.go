@@ -44,7 +44,9 @@ func TestConnReportsThePeerADatagramCameFrom(t *testing.T) {
 	first := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
 	second := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 3478}
 	c := a.newConn(first)
-	c.attach(a.peerFor(second)) // as WriteTo to second does
+	if _, err := c.attach(second); err != nil { // as WriteTo to second does
+		t.Fatal(err)
+	}
 	a.deliver(second, []byte("from second"))
 	a.deliver(first, []byte("from first"))
 	if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {

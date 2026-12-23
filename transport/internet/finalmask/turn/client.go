@@ -86,13 +86,19 @@ type peer struct {
 	mu        sync.Mutex
 	conns     map[*conn]struct{}
 	permUntil time.Time
-	pending   chan struct{}
+	pending   *permRequest
 	ch        uint16
 	chUntil   time.Time
 	binding   bool
 	sent      int
 	bindNext  time.Time
 	lastUsed  time.Time
+}
+
+// permRequest is a CreatePermission in flight; err is set before done closes.
+type permRequest struct {
+	done chan struct{}
+	err  error
 }
 
 type entry struct {
@@ -118,21 +124,24 @@ func entryOf(cfg *Config) *entry {
 
 func (e *entry) acquire(ctx context.Context, dialer *internet.MaskDialer) (*allocation, error) {
 	e.mu.Lock()
-	if a := e.alloc; a != nil && !a.closed.Load() {
-		a.retain()
-		e.mu.Unlock()
-		return a, nil
-	}
-	if wait := e.building; wait != nil {
-		e.mu.Unlock()
-		<-wait
-		e.mu.Lock()
-		defer e.mu.Unlock()
+	for {
 		if a := e.alloc; a != nil && !a.closed.Load() {
 			a.retain()
+			e.mu.Unlock()
 			return a, nil
 		}
-		return nil, e.lastErr
+		building := e.building
+		if building == nil {
+			break
+		}
+		e.mu.Unlock()
+		<-building
+		e.mu.Lock()
+		if e.building == nil && e.lastErr != nil {
+			defer e.mu.Unlock()
+			return nil, e.lastErr
+		}
+		// The allocation may be gone again by now: start over.
 	}
 	wait := make(chan struct{})
 	e.building = wait
@@ -142,8 +151,8 @@ func (e *entry) acquire(ctx context.Context, dialer *internet.MaskDialer) (*allo
 
 	e.mu.Lock()
 	e.building = nil
+	e.lastErr = err
 	if err != nil {
-		e.lastErr = err
 		e.mu.Unlock()
 		close(wait)
 		return nil, err
@@ -255,8 +264,8 @@ func (a *allocation) requestedLifetime() time.Duration {
 }
 
 func (a *allocation) message(method stun.Method, attrs ...stun.Setter) (*stun.Message, error) {
-	setters := make([]stun.Setter, 0, len(attrs)+6)
-	setters = append(setters, stun.NewType(method, stun.ClassRequest))
+	setters := make([]stun.Setter, 0, len(attrs)+7)
+	setters = append(setters, stun.TransactionID, stun.NewType(method, stun.ClassRequest))
 	setters = append(setters, attrs...)
 	a.authMu.Lock()
 	integ, realm, nonce := a.integrity, a.realm, a.nonce
@@ -469,14 +478,31 @@ func (a *allocation) bindChannel(p *peer, ch uint16) error {
 }
 
 func (a *allocation) peerFor(addr *net.UDPAddr) *peer {
-	key := addr.String()
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
+	return a.peerLocked(addr)
+}
+
+func (a *allocation) peerLocked(addr *net.UDPAddr) *peer {
+	key := addr.String()
 	if p, ok := a.peers[key]; ok {
 		return p
 	}
 	p := &peer{a: a, addr: addr, key: key, conns: make(map[*conn]struct{}), lastUsed: time.Now()}
 	a.peers[key] = p
+	return p
+}
+
+// join returns the peer of addr with c among its conns. Both happen under
+// peerMu, as evict's check does, so that no peer is evicted in between.
+func (a *allocation) join(addr *net.UDPAddr, c *conn) *peer {
+	a.peerMu.Lock()
+	defer a.peerMu.Unlock()
+	p := a.peerLocked(addr)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.conns[c] = struct{}{}
+	p.lastUsed = time.Now()
 	return p
 }
 
@@ -496,7 +522,7 @@ func (a *allocation) takeChannel() (uint16, bool) {
 	return ch, true
 }
 
-func (a *allocation) send(p *peer, payload []byte) (int, error) {
+func (a *allocation) send(p *peer, payload []byte, expired <-chan struct{}) (int, error) {
 	if a.closed.Load() {
 		return 0, errClosed
 	}
@@ -523,13 +549,14 @@ func (a *allocation) send(p *peer, payload []byte) (int, error) {
 		}
 		p.mu.Unlock()
 	}
-	if err := a.ensurePermission(p); err != nil {
+	if err := a.ensurePermission(p, expired); err != nil {
 		return 0, err
 	}
 	if sent >= bindAfter {
 		a.bindAsync(p)
 	}
 	m, err := stun.Build(
+		stun.TransactionID,
 		stun.NewType(stun.MethodSend, stun.ClassIndication),
 		dataAttr(payload),
 		peerAttr(p.addr.IP, p.addr.Port),
@@ -544,44 +571,41 @@ func (a *allocation) send(p *peer, payload []byte) (int, error) {
 	return len(payload), nil
 }
 
-func (a *allocation) ensurePermission(p *peer) error {
+// ensurePermission waits until the server lets p's packets through, at most
+// until expired. The request goes on past that, for the next packet and the
+// other conns of the peer.
+func (a *allocation) ensurePermission(p *peer, expired <-chan struct{}) error {
 	now := time.Now()
 	p.mu.Lock()
 	if !p.permUntil.IsZero() && now.Add(permRenew).Before(p.permUntil) {
 		p.mu.Unlock()
 		return nil
 	}
-	if wait := p.pending; wait != nil {
-		p.mu.Unlock()
-		select {
-		case <-wait:
-		case <-time.After(a.timeout()):
-			return errTimeout
-		case <-a.done:
-			return errClosed
-		}
-		p.mu.Lock()
-		ok := time.Now().Before(p.permUntil)
-		p.mu.Unlock()
-		if !ok {
-			return errors.New("turn: permission denied for ", p.addr)
-		}
-		return nil
+	req := p.pending
+	if req == nil {
+		req = &permRequest{done: make(chan struct{})}
+		p.pending = req
+		go func() {
+			err := a.permission(p.addr)
+			p.mu.Lock()
+			if err == nil {
+				p.permUntil = time.Now().Add(permLifetime)
+			}
+			p.pending = nil
+			req.err = err
+			close(req.done)
+			p.mu.Unlock()
+		}()
 	}
-	wait := make(chan struct{})
-	p.pending = wait
 	p.mu.Unlock()
-
-	err := a.permission(p.addr)
-
-	p.mu.Lock()
-	if err == nil {
-		p.permUntil = time.Now().Add(permLifetime)
+	select {
+	case <-req.done:
+		return req.err
+	case <-expired:
+		return errWriteTimeout
+	case <-a.done:
+		return errClosed
 	}
-	p.pending = nil
-	close(wait)
-	p.mu.Unlock()
-	return err
 }
 
 func (a *allocation) writeChannel(ch uint16, payload []byte) error {
@@ -632,12 +656,12 @@ func (a *allocation) bindAsync(p *peer) {
 func (a *allocation) readLoop() {
 	buf := make([]byte, 65536)
 	for {
-		n, _, err := a.sock.ReadFrom(buf)
+		n, from, err := a.sock.ReadFrom(buf)
 		if err != nil {
 			a.stop()
 			return
 		}
-		if n <= 0 {
+		if n <= 0 || !a.fromServer(from) {
 			continue
 		}
 		pkt := buf[:n]
@@ -652,6 +676,19 @@ func (a *allocation) readLoop() {
 			a.handleChannel(pkt)
 		}
 	}
+}
+
+// fromServer reports whether a packet came from the TURN server: the socket is
+// not connected, and others can send to it. A dialer that cannot tell the
+// server's address, as one through another outbound, gives an unspecified one,
+// and its conn reads that peer only.
+func (a *allocation) fromServer(from net.Addr) bool {
+	server, ok := a.server.(*net.UDPAddr)
+	if !ok || server.IP.IsUnspecified() {
+		return true
+	}
+	addr, ok := from.(*net.UDPAddr)
+	return ok && addr.Port == server.Port && addr.IP.Equal(server.IP)
 }
 
 func (a *allocation) handleMessage(m *stun.Message) {
@@ -731,18 +768,22 @@ func (a *allocation) snapshot() []*peer {
 	return ps
 }
 
+// evict removes a peer without conns; one that a conn has joined since it was
+// picked stays.
 func (a *allocation) evict(p *peer) {
-	p.mu.Lock()
-	ch := p.ch
-	p.ch = 0
-	p.mu.Unlock()
 	a.peerMu.Lock()
+	defer a.peerMu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.conns) > 0 {
+		return
+	}
 	delete(a.peers, p.key)
-	if ch != 0 {
+	if ch := p.ch; ch != 0 {
+		p.ch = 0
 		delete(a.byChan, ch)
 		a.freeChan = append(a.freeChan, ch)
 	}
-	a.peerMu.Unlock()
 }
 
 func (a *allocation) refreshLoop() {
