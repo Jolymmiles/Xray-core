@@ -882,13 +882,45 @@ func TestClientH2MUXBrutalExchange(t *testing.T) {
 	}
 }
 
+// wakeOneBody is a response body that wakes one waiting reader for each write,
+// as the pipe of the HTTP/2 transport does.
+type wakeOneBody struct {
+	mu   sync.Mutex
+	cond *sync.Cond
+	data []byte
+}
+
+func newWakeOneBody() *wakeOneBody {
+	body := &wakeOneBody{}
+	body.cond = sync.NewCond(&body.mu)
+	return body
+}
+
+func (b *wakeOneBody) Read(payload []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for len(b.data) == 0 {
+		b.cond.Wait()
+	}
+	n := copy(payload, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+func (b *wakeOneBody) write(data string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data = append(b.data, data...)
+	b.cond.Signal()
+}
+
 // A write that meets the closed request body reads the response's status byte
 // to tell a refusal from a stream that ended after its status. The reader
 // still gets that byte and the rest, and a body that ended before it reads as
 // errH2StreamRefused, whichever of the two reads first.
 func TestH2ResponseSharesItsFirstReadWithARefusalCheck(t *testing.T) {
 	newResponse := func(body io.Reader) *h2Response {
-		response := &h2Response{done: make(chan struct{}), firstDone: make(chan struct{})}
+		response := newH2Response()
 		response.response = &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}
 		close(response.done)
 		return response
@@ -978,6 +1010,37 @@ func TestH2ResponseSharesItsFirstReadWithARefusalCheck(t *testing.T) {
 				t.Errorf("two reads got %q, want %q", got, want)
 			}
 			_ = bodyWriter.Close()
+		})
+	})
+	t.Run("two readers wait after the status byte", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			body := newWakeOneBody()
+			response := newResponse(body)
+			body.write("\x00")
+			if n, err := response.Read(make([]byte, 8)); n != 1 || err != nil {
+				t.Fatalf("status byte read (%d, %v)", n, err)
+			}
+			read := make(chan string, 2)
+			for range 2 {
+				go func() {
+					buffer := make([]byte, 3)
+					n, _ := response.Read(buffer)
+					read <- string(buffer[:n])
+				}()
+			}
+			synctest.Wait()
+			// One write holds the data of both reads.
+			body.write("abcdef")
+			synctest.Wait()
+			if len(read) != 2 {
+				t.Errorf("%d of 2 reads returned with data left in the body", len(read))
+				body.write("")
+			}
+			got := []string{<-read, <-read}
+			slices.Sort(got)
+			if want := []string{"abc", "def"}; !slices.Equal(got, want) {
+				t.Errorf("two reads got %q, want %q", got, want)
+			}
 		})
 	})
 	t.Run("stop ends the wait", func(t *testing.T) {

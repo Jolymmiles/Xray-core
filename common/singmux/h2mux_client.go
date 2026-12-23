@@ -59,7 +59,7 @@ func (s *h2ClientSession) OpenStream(ctx context.Context, accounted func()) (net
 		Header: make(http.Header),
 		Body:   body,
 	}).WithContext(streamContext)
-	response := &h2Response{done: make(chan struct{}), firstDone: make(chan struct{})}
+	response := newH2Response()
 	go func() {
 		response.response, response.err = s.client.RoundTrip(request)
 		close(response.done)
@@ -144,7 +144,20 @@ type h2Response struct {
 	first        [1]byte
 	firstN       int
 	firstErr     error
-	firstTaken   atomic.Bool // the status byte went to a Read
+
+	// readTurn admits one Read at a time: the transport's body wakes a single
+	// reader for its data, and one that takes a part of it would leave another
+	// waiting beside the rest. It guards firstTaken.
+	readTurn   chan struct{}
+	firstTaken bool // the status byte went to a Read
+}
+
+func newH2Response() *h2Response {
+	return &h2Response{
+		done:      make(chan struct{}),
+		firstDone: make(chan struct{}),
+		readTurn:  make(chan struct{}, 1),
+	}
 }
 
 // errH2StreamRefused is a 200 response whose body ended before its status
@@ -211,10 +224,12 @@ func (r *h2Response) Read(payload []byte) (int, error) {
 	if err := r.prepare(); err != nil {
 		return 0, err
 	}
-	if !r.firstTaken.Load() {
-		if len(payload) == 0 {
-			return 0, nil
-		}
+	if len(payload) == 0 {
+		return 0, nil
+	}
+	r.readTurn <- struct{}{}
+	defer func() { <-r.readTurn }()
+	if !r.firstTaken {
 		if r.firstStarted.CompareAndSwap(false, true) {
 			r.readFirst()
 		} else {
@@ -223,10 +238,9 @@ func (r *h2Response) Read(payload []byte) (int, error) {
 		if r.firstN == 0 {
 			return 0, r.firstErr
 		}
-		if r.firstTaken.CompareAndSwap(false, true) {
-			payload[0] = r.first[0]
-			return 1, nil
-		}
+		r.firstTaken = true
+		payload[0] = r.first[0]
+		return 1, nil
 	}
 	return r.reader.Read(payload)
 }
