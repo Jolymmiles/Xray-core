@@ -746,9 +746,11 @@ guard it.
   session.
   On Windows `ListenSystemUDP` returns its socket in upstream's
   `windowsUDPConn` (a9f182b3), which skips a datagram the socket fails with
-  `WSAEMSGSIZE`. It keeps serving the mKCP listener, whose read loop ends on
-  any error, and the xdns server, which reads 512 bytes and backs off after
-  a failed read. The hub, `dropCutDatagrams` and `TempUDPConn` read the
+  `WSAEMSGSIZE`. It keeps serving the xdns server, which reads 512 bytes and
+  backs off after a failed read. The mKCP listener reads through
+  `DropCutDatagrams` and goes on past a datagram too long for its socket
+  (`net.IsMessageTooLong`), so it no longer reads through the wrapper. The
+  hub, `DropCutDatagrams` and `TempUDPConn` read the
   socket under it through `internet.SystemUDPConn`, an exact type match, so
   the hub still takes the source of a read as the physical peer and each
   keeps its own logged drop. Covered on Linux by
@@ -2190,8 +2192,8 @@ guard it.
   missing segment after 30 s and Drive's full slot ring after a minute. A
   positive `xmux.hKeepAlivePeriod` sets another period and a negative one turns
   the PINGs off, for a client that would rather lose such a session. A PING
-  only while a request waits for its answer would serve both, but net/http
-  offers none. Covered by `TestSessionSurvivesASilentlyCutConnection`
+  only while a request waits for its answer would serve both, but the
+  `common/http2` client offers none. Covered by `TestSessionSurvivesASilentlyCutConnection`
   (`transport/internet/xdrive/silent_cut_test.go`).
 - XDRIVE over HTTP/3 has Chrome's ClientHello and transport parameters and its
   zero-length source connection ID (ChromeParrot) for S3 and template storage,
