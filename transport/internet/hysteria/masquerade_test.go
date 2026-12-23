@@ -3,11 +3,14 @@ package hysteria
 import (
 	"context"
 	gotls "crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	stdnet "net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,5 +112,58 @@ func TestMasqueradeProxyServesUnixSocket(t *testing.T) {
 				t.Fatalf("probe got %d %q from site %q, want 200 %q from the unix socket", response.StatusCode, body, response.Header.Get("X-Site"), want)
 			}
 		})
+	}
+}
+
+// A site that breaks off its answer must not look like one that finished it:
+// the visitor sees the stream reset, as a visitor of the site itself sees the
+// connection break. Without Content-Length nothing else tells the two apart.
+func TestMasqueradeProxyPassesOnABrokenAnswer(t *testing.T) {
+	const half = "half of the page"
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, half)
+		_ = http.NewResponseController(w).Flush()
+		if r.URL.Path == "/broken" {
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	defer site.Close()
+
+	settings := hysteriaTestSettings(t)
+	settings.ProtocolSettings = &Config{Auth: "test", MasqType: "proxy", MasqUrl: site.URL}
+	port := reserveHysteriaUDPPort(t)
+	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(context.Context, stat.Connection) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	transport := &http3.Transport{TLSClientConfig: &gotls.Config{
+		ServerName:         "localhost",
+		InsecureSkipVerify: true, // #nosec G402 -- generated test certificate
+		NextProtos:         []string{"h3"},
+	}}
+	defer transport.Close()
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+
+	get := func(path string) (string, error) {
+		response, err := client.Get(fmt.Sprintf("https://127.0.0.1:%d%s", port, path))
+		if err != nil {
+			return "", err
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		return string(body), err
+	}
+	if body, err := get("/whole"); err != nil || body != half {
+		t.Fatalf("a whole answer arrived as %q, %v", body, err)
+	}
+	// The reset may overtake the part that was sent.
+	body, err := get("/broken")
+	var reset *http3.Error
+	if !errors.As(err, &reset) || !reset.Remote || reset.ErrorCode != http3.ErrCodeInternalError {
+		t.Fatalf("a broken answer arrived as %q, %v, want a stream reset with H3_INTERNAL_ERROR", body, err)
+	}
+	if !strings.HasPrefix(half, body) {
+		t.Fatalf("a broken answer arrived as %q", body)
 	}
 }

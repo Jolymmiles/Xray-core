@@ -925,6 +925,14 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- When the site behind Hysteria's proxy masquerade breaks off an answer, the
+  visitor's stream is reset with H3_INTERNAL_ERROR. Upstream Xray ends the
+  answer as a whole one, so half a page without `Content-Length` reads as
+  complete and may be cached: `httputil.ReverseProxy` aborts an answer only
+  when the request context names a `net/http` server, which quic-go's does
+  not. Only a prober that asks while the site fails can see the difference
+  (`TestMasqueradeProxyPassesOnABrokenAnswer`,
+  `transport/internet/hysteria/masquerade_test.go`).
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
   and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
   (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding

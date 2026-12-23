@@ -127,6 +127,17 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// passOnBrokenAnswers makes proxy abort the visitor's stream when the site
+// breaks off its answer. httputil.ReverseProxy does so only when the request
+// context names a net/http server, which quic-go's does not; otherwise it ends
+// the answer as if it were whole.
+func passOnBrokenAnswers(proxy *httputil.ReverseProxy) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), http.ServerContextKey, (*http.Server)(nil))
+		proxy.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.AuthHTTP(w, r) {
 		return
@@ -295,7 +306,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		default:
 			return nil, errors.New("unknown masquerade proxy scheme")
 		}
-		masqHandler = &httputil.ReverseProxy{
+		masqHandler = passOnBrokenAnswers(&httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(u)
 				if !config.MasqUrlRewriteHost {
@@ -311,7 +322,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")
 				w.WriteHeader(http.StatusBadGateway)
 			},
-		}
+		})
 	case "string":
 		masqHandler = rejectConnect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for k, v := range config.MasqStringHeaders {
