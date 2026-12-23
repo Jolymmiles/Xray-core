@@ -16,7 +16,10 @@ import (
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 )
 
-const http1IdleTimeout = 75 * time.Second
+const (
+	http1IdleTimeout  = 75 * time.Second
+	http1StallTimeout = 60 * time.Second // between two reads of a body or writes of an answer, as nginx
+)
 
 // newMasquerade returns the web server that answers everyone but the users, or
 // nil if the config has none.
@@ -45,8 +48,12 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		siteError := proxy.ErrorHandler
 		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
-				return // the visitor has left
+				// The visitor has left or the listener is closing. Returning would
+				// end the answer as an empty 200.
+				panic(http.ErrAbortHandler)
 			}
+			w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
+			w.Header().Set("Content-Length", "0")
 			siteError(w, r, err)
 		}
 		connect = &httputil.ReverseProxy{
@@ -129,8 +136,10 @@ func (w *pageWriter) Write(p []byte) (int, error) {
 func (w *pageWriter) send(start []byte) {
 	w.sent = true
 	header := w.Header()
-	header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
-	if _, ok := header["Content-Type"]; !ok && len(start) > 0 {
+	if _, ok := header["Date"]; !ok {
+		header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	}
+	if _, ok := header["Content-Type"]; !ok && len(start) > 0 && header.Get("Content-Encoding") == "" && bodyAllowed(w.status) {
 		header.Set("Content-Type", http.DetectContentType(start))
 	}
 	w.ResponseWriter.WriteHeader(w.status)
@@ -142,7 +151,7 @@ func (w *pageWriter) finish() {
 	}
 	w.WriteHeader(http.StatusOK)
 	header := w.Header()
-	if _, ok := header["Content-Length"]; !ok && w.status != http.StatusNoContent && w.status != http.StatusNotModified {
+	if _, ok := header["Content-Length"]; !ok && bodyAllowed(w.status) {
 		header.Set("Content-Length", strconv.Itoa(len(w.page)))
 	}
 	w.send(w.page)
@@ -188,6 +197,11 @@ func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler) {
 	server := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.TLS = state
+			if r.Body != http.NoBody {
+				body := &timedBody{ReadCloser: r.Body, conn: http.NewResponseController(w)}
+				body.extend() // also for what the server itself reads of a body left unread
+				r.Body = body
+			}
 			handler.ServeHTTP(w, r)
 		}),
 		ReadHeaderTimeout: http2HandshakeTimeout,
@@ -199,10 +213,35 @@ func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler) {
 	<-l.conn.closed
 }
 
+// timedBody ends the connection of a visitor who stops in the middle of an
+// upload. After the body there is no deadline, not even if it is read past its
+// end: net/http keeps reading to learn that the visitor has left, and the
+// answer may take long.
+type timedBody struct {
+	io.ReadCloser
+	conn *http.ResponseController
+}
+
+func (b *timedBody) extend() { b.conn.SetReadDeadline(time.Now().Add(http1StallTimeout)) }
+
+func (b *timedBody) Read(p []byte) (int, error) {
+	b.extend()
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.conn.SetReadDeadline(time.Time{})
+	}
+	return n, err
+}
+
 type notifyConn struct {
 	net.Conn
 	once   sync.Once
 	closed chan struct{}
+}
+
+func (c *notifyConn) Write(p []byte) (int, error) {
+	c.SetWriteDeadline(time.Now().Add(http1StallTimeout))
+	return c.Conn.Write(p)
 }
 
 func (c *notifyConn) Close() error {

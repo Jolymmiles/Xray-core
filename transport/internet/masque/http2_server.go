@@ -69,6 +69,7 @@ type http2ServerConn struct {
 	connRecvUnacked int64
 	streams         map[uint32]*http2ServerStream
 	lastStreamID    uint32
+	cutShort        []uint32 // streams ended before the client ended them, the latest ones
 }
 
 type http2ServerStream struct {
@@ -85,6 +86,7 @@ type http2ServerStream struct {
 	recvUnacked int64
 	recv        bytes.Buffer
 	recvEnd     bool
+	bodyLeft    int64 // what Content-Length still promises, or -1
 	wroteHeader bool
 	sentEnd     bool
 	resetErr    error
@@ -291,8 +293,19 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 			c.mu.Unlock()
 			return http2.ConnectionError(http2.ErrCodeProtocol)
 		}
+		if st.resetErr == nil && st.bodyLeft > 0 {
+			c.mu.Unlock()
+			return c.resetStream(http2.StreamError{StreamID: st.id, Code: http2.ErrCodeProtocol})
+		}
 		st.recvEnd = true
 		c.cond.Broadcast()
+		c.mu.Unlock()
+		return nil
+	}
+	if i := slices.Index(c.cutShort, f.StreamID); i >= 0 {
+		if f.StreamEnded() {
+			c.cutShort = slices.Delete(c.cutShort, i, i+1)
+		}
 		c.mu.Unlock()
 		return nil
 	}
@@ -301,18 +314,23 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 		return http2.ConnectionError(http2.ErrCodeProtocol)
 	}
 	c.lastStreamID = f.StreamID
+	code := http2.ErrCodeRefusedStream
 	refused := len(c.streams) >= http2MaxConcurrentStreams
+	var req *http.Request
+	if !refused {
+		var err error
+		if req, err = newHTTP2Request(f); err != nil {
+			code, refused = http2.ErrCodeProtocol, true
+		}
+	}
+	if refused && !f.StreamEnded() {
+		c.cut(f.StreamID)
+	}
 	c.mu.Unlock()
 
 	if refused {
 		return c.write(func(fr *http2.Framer) error {
-			return fr.WriteRSTStream(f.StreamID, http2.ErrCodeRefusedStream)
-		})
-	}
-	req, err := newHTTP2Request(f)
-	if err != nil {
-		return c.write(func(fr *http2.Framer) error {
-			return fr.WriteRSTStream(f.StreamID, http2.ErrCodeProtocol)
+			return fr.WriteRSTStream(f.StreamID, code)
 		})
 	}
 
@@ -327,6 +345,7 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 		sent:       make(chan struct{}),
 		recvWindow: http2StreamWindow,
 		recvEnd:    f.StreamEnded(),
+		bodyLeft:   req.ContentLength,
 	}
 	req = req.WithContext(ctx)
 	req.RemoteAddr = c.conn.RemoteAddr().String()
@@ -353,7 +372,18 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 	return nil
 }
 
+// cut notes, with c.mu held, that frames of the stream may still be under way.
+func (c *http2ServerConn) cut(id uint32) {
+	if len(c.cutShort) == http2MaxConcurrentStreams {
+		c.cutShort = slices.Delete(c.cutShort, 0, 1)
+	}
+	c.cutShort = append(c.cutShort, id)
+}
+
 func newHTTP2Request(f *http2.MetaHeadersFrame) (*http.Request, error) {
+	if f.Truncated {
+		return nil, errHTTP2BadRequest
+	}
 	method := f.PseudoValue("method")
 	scheme := f.PseudoValue("scheme")
 	authority := f.PseudoValue("authority")
@@ -381,10 +411,10 @@ func newHTTP2Request(f *http2.MetaHeadersFrame) (*http.Request, error) {
 	for _, hf := range f.RegularFields() {
 		switch hf.Name {
 		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
-			return nil, errHTTP2BadRequest // RFC 9113, 8.2.2
+			continue // malformed by RFC 9113, 8.2.2, but nginx answers it
 		case "te":
 			if hf.Value != "trailers" {
-				return nil, errHTTP2BadRequest
+				continue
 			}
 		}
 		header.Add(hf.Name, hf.Value)
@@ -396,6 +426,9 @@ func newHTTP2Request(f *http2.MetaHeadersFrame) (*http.Request, error) {
 			return nil, errHTTP2BadRequest
 		}
 		contentLength = int64(n)
+		if n > 0 && f.StreamEnded() {
+			return nil, errHTTP2BadRequest // RFC 9113, 8.1.1
+		}
 	}
 	if cookies := header["Cookie"]; len(cookies) > 1 {
 		header.Set("Cookie", strings.Join(cookies, "; "))
@@ -428,12 +461,26 @@ func (c *http2ServerConn) handleData(f *http2.DataFrame) error {
 		return http2.ConnectionError(http2.ErrCodeFlowControl)
 	}
 	st := c.streams[f.StreamID]
-	if st == nil || st.resetErr != nil || st.recvEnd {
+	open := st != nil && st.resetErr == nil && !st.recvEnd
+	malformed := false
+	if open && st.bodyLeft >= 0 {
+		st.bodyLeft -= int64(len(f.Data()))
+		malformed = st.bodyLeft < 0 || f.StreamEnded() && st.bodyLeft > 0
+	}
+	if !open || malformed {
 		idle := st == nil && f.StreamID > c.lastStreamID
+		if i := slices.Index(c.cutShort, f.StreamID); i >= 0 && f.StreamEnded() {
+			c.cutShort = slices.Delete(c.cutShort, i, i+1)
+		}
 		c.connRecvWindow += size
 		c.mu.Unlock()
 		if idle {
 			return http2.ConnectionError(http2.ErrCodeProtocol)
+		}
+		if malformed {
+			if err := c.resetStream(http2.StreamError{StreamID: f.StreamID, Code: http2.ErrCodeProtocol}); err != nil {
+				return err
+			}
 		}
 		if size == 0 {
 			return nil
@@ -454,9 +501,50 @@ func (c *http2ServerConn) handleData(f *http2.DataFrame) error {
 	if f.StreamEnded() {
 		st.recvEnd = true
 	}
+	streamUpdate, connUpdate := c.takeCredit(st) // of padding, which no reader returns
 	c.cond.Broadcast()
 	c.mu.Unlock()
-	return nil
+	return c.returnCredit(st, streamUpdate, connUpdate)
+}
+
+// takeCredit returns, with c.mu held, the updates that are due for what was
+// read. The caller passes them to returnCredit. st is nil for a stream that has
+// ended.
+func (c *http2ServerConn) takeCredit(st *http2ServerStream) (streamUpdate, connUpdate int64) {
+	if st != nil && st.recvUnacked >= http2WindowUpdateSize && !st.recvEnd {
+		streamUpdate = st.recvUnacked
+		st.recvUnacked = 0
+	}
+	if c.connRecvUnacked >= http2WindowUpdateSize {
+		connUpdate = c.connRecvUnacked
+		c.connRecvUnacked = 0
+	}
+	return streamUpdate, connUpdate
+}
+
+// returnCredit writes the updates. The windows open only when it is their turn
+// to be written, or a client that takes no answers could send without end.
+func (c *http2ServerConn) returnCredit(st *http2ServerStream, streamUpdate, connUpdate int64) error {
+	if streamUpdate == 0 && connUpdate == 0 {
+		return nil
+	}
+	return c.write(func(fr *http2.Framer) error {
+		c.mu.Lock()
+		c.connRecvWindow += connUpdate
+		if st != nil {
+			st.recvWindow += streamUpdate
+		}
+		c.mu.Unlock()
+		if connUpdate > 0 {
+			if err := fr.WriteWindowUpdate(0, uint32(connUpdate)); err != nil {
+				return err
+			}
+		}
+		if streamUpdate > 0 {
+			return fr.WriteWindowUpdate(st.id, uint32(streamUpdate))
+		}
+		return nil
+	})
 }
 
 func (c *http2ServerConn) resetStream(streamErr http2.StreamError) error {
@@ -512,35 +600,32 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 		st.resetErr = errHTTP2StreamClosed // ends a read of the body the handler left behind
 	}
 	delete(c.streams, st.id)
+	if !st.recvEnd {
+		c.cut(st.id)
+	}
 	// What nobody read goes back to the window the other streams share.
 	c.connRecvUnacked += int64(st.recv.Len())
-	st.recv.Reset()
-	var connUpdate int64
-	if c.connRecvUnacked >= http2WindowUpdateSize {
-		connUpdate = c.connRecvUnacked
-		c.connRecvUnacked = 0
-		c.connRecvWindow += connUpdate
-	}
+	st.recv = bytes.Buffer{}
+	_, connUpdate := c.takeCredit(nil)
 	failed := c.err != nil
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	st.cancel()
 
-	if !failed && (aborted || connUpdate > 0) {
+	if failed {
+		return
+	}
+	if aborted {
 		if err := c.write(func(fr *http2.Framer) error {
-			if aborted {
-				if err := fr.WriteRSTStream(st.id, http2.ErrCodeInternal); err != nil {
-					return err
-				}
-			}
-			if connUpdate > 0 {
-				return fr.WriteWindowUpdate(0, uint32(connUpdate))
-			}
-			return nil
+			return fr.WriteRSTStream(st.id, http2.ErrCodeInternal)
 		}); err != nil {
 			c.fail(err)
 			return
 		}
+	}
+	if err := c.returnCredit(nil, 0, connUpdate); err != nil {
+		c.fail(err)
+		return
 	}
 	if finish {
 		if err := c.write(func(fr *http2.Framer) error {
@@ -667,23 +752,36 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 }
 
 type http2ResponseWriter struct {
-	st   *http2ServerStream
-	head bool
+	st     *http2ServerStream
+	head   bool
+	status int
+}
+
+func bodyAllowed(status int) bool {
+	return status != http.StatusNoContent && status != http.StatusNotModified
 }
 
 func (w *http2ResponseWriter) Header() http.Header { return w.st.header }
 
-func (w *http2ResponseWriter) WriteHeader(code int) { w.st.writeHeader(code) }
+func (w *http2ResponseWriter) WriteHeader(code int) {
+	if w.status == 0 && code >= http.StatusOK {
+		w.status = code
+	}
+	w.st.writeHeader(code)
+}
 
 func (w *http2ResponseWriter) Write(p []byte) (int, error) {
-	w.st.writeHeader(http.StatusOK)
+	w.WriteHeader(http.StatusOK)
+	if !bodyAllowed(w.status) {
+		return 0, http.ErrBodyNotAllowed
+	}
 	if w.head {
 		return len(p), nil
 	}
 	return w.st.out.Write(p)
 }
 
-func (w *http2ResponseWriter) Flush() { w.st.writeHeader(http.StatusOK) }
+func (w *http2ResponseWriter) Flush() { w.WriteHeader(http.StatusOK) }
 
 func (w *http2ResponseWriter) SetWriteDeadline(t time.Time) error {
 	return w.st.out.SetWriteDeadline(t)
@@ -714,33 +812,11 @@ func (b *http2RequestBody) Read(p []byte) (int, error) {
 	n, _ := st.recv.Read(p)
 	st.recvUnacked += int64(n)
 	c.connRecvUnacked += int64(n)
-	var streamUpdate, connUpdate int64
-	if st.recvUnacked >= http2WindowUpdateSize && !st.recvEnd {
-		streamUpdate = st.recvUnacked
-		st.recvUnacked = 0
-		st.recvWindow += streamUpdate
-	}
-	if c.connRecvUnacked >= http2WindowUpdateSize {
-		connUpdate = c.connRecvUnacked
-		c.connRecvUnacked = 0
-		c.connRecvWindow += connUpdate
-	}
+	streamUpdate, connUpdate := c.takeCredit(st)
 	c.mu.Unlock()
 
-	if streamUpdate > 0 || connUpdate > 0 {
-		if err := c.write(func(fr *http2.Framer) error {
-			if connUpdate > 0 {
-				if err := fr.WriteWindowUpdate(0, uint32(connUpdate)); err != nil {
-					return err
-				}
-			}
-			if streamUpdate > 0 {
-				return fr.WriteWindowUpdate(st.id, uint32(streamUpdate))
-			}
-			return nil
-		}); err != nil {
-			c.fail(err)
-		}
+	if err := c.returnCredit(st, streamUpdate, connUpdate); err != nil {
+		c.fail(err)
 	}
 	return n, nil
 }

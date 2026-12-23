@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	gotls "crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	go_errors "errors"
 	"io"
@@ -31,6 +32,7 @@ import (
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
+	xhttp2 "github.com/xtls/xray-core/common/http2"
 	clog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -682,6 +684,10 @@ func TestMasqueServerMasquerade(t *testing.T) {
 	}))
 	defer site.Close()
 	masquerade := &transmasque.Masquerade{Type: "proxy", Url: site.URL}
+	basic := func(user, password string) string {
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+password))
+	}
+	unknownUser, wrongPassword := basic("nobody", "bad"), basic("u@example.com", "bad")
 
 	for _, h2 := range []bool{false, true} {
 		tcpServer := tcp.Server{MsgProcessor: xor}
@@ -712,19 +718,30 @@ func TestMasqueServerMasquerade(t *testing.T) {
 			defer cancel()
 			r, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://127.0.0.1:"+serverPort.String()+path, nil)
 			common.Must(err)
-			r.Proto = "connect-ip"
 			r.Header.Set("Capsule-Protocol", "?1")
 			r.Header.Set("Authorization", authorization)
-			rsp, err := transport.RoundTrip(r)
+			var visitor http.RoundTripper = transport
+			if h2 {
+				h2Transport := &xhttp2.Transport{TLSClientConfig: &gotls.Config{InsecureSkipVerify: true}} // #nosec G402 -- generated test certificate
+				defer h2Transport.CloseIdleConnections()
+				visitor = h2Transport
+				r.Header.Set(":protocol", "connect-ip")
+			} else {
+				r.Proto = "connect-ip"
+			}
+			rsp, err := visitor.RoundTrip(r)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer rsp.Body.Close()
+			if want := map[bool]int{false: 3, true: 2}[h2]; rsp.ProtoMajor != want {
+				t.Fatalf("asked over HTTP/%d, not HTTP/%d", rsp.ProtoMajor, want)
+			}
 			body, err := io.ReadAll(rsp.Body)
 			common.Must(err)
 			return rsp.StatusCode, rsp.Header.Get("Server") + rsp.Header.Get("WWW-Authenticate"), string(body)
 		}
-		for _, c := range [][2]string{{transmasque.DefaultPath, "Basic dTpiYWQ="}, {transmasque.DefaultPath, ""}, {"/other", masqueAuthorization}} {
+		for _, c := range [][2]string{{transmasque.DefaultPath, unknownUser}, {transmasque.DefaultPath, wrongPassword}, {transmasque.DefaultPath, ""}, {"/other", masqueAuthorization}} {
 			if status, headers, body := ask(c[0], c[1]); status != http.StatusMethodNotAllowed || headers != "site" || body != "the site" {
 				t.Errorf("%q with %q got %d %q %q, not the answer of the site", c[0], c[1], status, headers, body)
 			}

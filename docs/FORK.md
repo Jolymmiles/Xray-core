@@ -950,11 +950,24 @@ guard it.
     them. Neither is MASQUE's alone: on 2026-12-23 Google, YouTube and Fastly
     announced both over HTTP/3, Facebook, HAProxy and Wikipedia the first over
     HTTP/2, and Caddy v2.11.9 the first over HTTP/3. nginx announces neither
-    over HTTP/2, so its `Server` header does not match them. The HTTP/2 and
-    HTTP/3 frames, the spelling of HTTP/1.1 header names (`Etag`) and the
-    answers to malformed HTTP are those of Xray and Go, not of the site's
-    server. With `alpn` `h3` alone the site's own server can keep TCP 443.
-    Passive classification is unchanged.
+    over HTTP/2, so SETTINGS that carry them contradict a `Server: nginx`
+    header. The HTTP/2 and HTTP/3 frames, the spelling of HTTP/1.1 header names
+    (`Etag`) and the answers to malformed HTTP are those of Xray and Go, not of
+    the site's server. Compared with nginx 1.26.3: it answers a malformed
+    HTTP/2 request (a missing path, a wrong Content-Length, a name in upper
+    case) with an error page, and plain HTTP on the TLS port with a 400 page;
+    here the stream is reset and the connection closed. Go's own 400 text for
+    plain HTTP is not sent, as it would name Go. With `alpn` `h3` alone the
+    site's own server can keep TCP 443. Passive classification was not
+    measured; the TCP port accepts the ALPN `http/1.1` and keeps such
+    connections open, which it did not before.
+  - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
+    (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
+    nginx does. It resets a request whose body does not match its
+    Content-Length or whose headers exceed the announced limit; upstream
+    answers those.
+  - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
+    takes no data for 60 s, is disconnected, as by nginx.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in
     `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in

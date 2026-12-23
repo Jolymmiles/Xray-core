@@ -13,13 +13,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/stretchr/testify/require"
+	xlog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
@@ -117,6 +120,12 @@ func freePort(t *testing.T) int {
 // listenMasquerade starts a listener whose proxy refuses everyone.
 func listenMasquerade(t *testing.T, masquerade *Masquerade) string {
 	t.Helper()
+	_, addr := newMasqueradeListener(t, masquerade)
+	return addr
+}
+
+func newMasqueradeListener(t *testing.T, masquerade *Masquerade) (internet.Listener, string) {
+	t.Helper()
 	certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	port := freePort(t)
 	l, err := Listen(context.Background(), net.LocalHostIP, net.Port(port), &internet.MemoryStreamConfig{
@@ -137,7 +146,7 @@ func listenMasquerade(t *testing.T, masquerade *Masquerade) string {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { l.Close() })
-	return "127.0.0.1:" + strconv.Itoa(port)
+	return l, "127.0.0.1:" + strconv.Itoa(port)
 }
 
 func clientTLS(alpn ...string) *gotls.Config {
@@ -240,6 +249,11 @@ func askOver(t *testing.T, conn stdnet.Conn, host string, p probe) answer {
 	}
 	r, err := http.NewRequest(p.method, "http://"+host+path, strings.NewReader(p.body))
 	require.NoError(t, err)
+	for k, v := range p.header {
+		if k != tunnelProtocol {
+			r.Header.Set(k, v)
+		}
+	}
 	rsp, err := transport.RoundTrip(r)
 	require.NoError(t, err)
 	return answerOf(t, rsp)
@@ -289,7 +303,8 @@ func TestMasqueradeAnswersAsTheSite(t *testing.T) {
 func TestMasqueradeRequestAtTheSite(t *testing.T) {
 	site, last := testSite(t)
 	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
-	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2} {
+	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
+	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
 		t.Run(name, func(t *testing.T) {
 			ask(t, addr, connectIP(DefaultPath, "authorization", "Basic dTp3cm9uZw==", "x-forwarded-for", "192.0.2.1"))
 			r := last.Load()
@@ -337,6 +352,9 @@ func TestMasqueradeWithoutASite(t *testing.T) {
 	}{
 		{&Masquerade{Type: "file", File: dir}, http.StatusOK, http.StatusMethodNotAllowed},
 		{&Masquerade{Type: "string", String_: "page"}, http.StatusOK, http.StatusMethodNotAllowed},
+		{&Masquerade{Type: "string", String_: "page", StringHeaders: map[string]string{"Content-Encoding": "identity"}}, http.StatusOK, http.StatusMethodNotAllowed},
+		{&Masquerade{Type: "string", String_: "page", StringStatusCode: http.StatusNoContent}, http.StatusNoContent, http.StatusMethodNotAllowed},
+		{&Masquerade{Type: "string", String_: "page", StringStatusCode: http.StatusNotModified}, http.StatusNotModified, http.StatusMethodNotAllowed},
 		{&Masquerade{Type: "404"}, http.StatusNotFound, http.StatusNotFound},
 	} {
 		t.Run(c.masquerade.Type, func(t *testing.T) {
@@ -414,7 +432,9 @@ func TestMasqueradeOfABrokenAnswer(t *testing.T) {
 	for _, tunnel := range []bool{false, true} {
 		transport := &http3.Transport{TLSClientConfig: clientTLS("h3"), EnableDatagrams: true, QUICConfig: &quic.Config{EnableDatagrams: true}}
 		defer transport.Close()
-		r, err := http.NewRequest(http.MethodGet, "https://"+addr+"/", nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/", nil)
 		require.NoError(t, err)
 		p := dialHTTP2Peer(t, addr)
 		if tunnel {
@@ -425,11 +445,18 @@ func TestMasqueradeOfABrokenAnswer(t *testing.T) {
 			p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
 		}
 		rsp, err := transport.RoundTrip(r)
+		var body []byte
 		if err == nil {
-			_, err = io.ReadAll(rsp.Body)
+			require.Equal(t, http.StatusForbidden, rsp.StatusCode)
+			body, err = io.ReadAll(rsp.Body)
 			rsp.Body.Close()
 		}
-		require.Error(t, err, "HTTP/3")
+		// The reset may overtake what the site has said.
+		var h3Err *http3.Error
+		require.ErrorAs(t, err, &h3Err, "HTTP/3")
+		require.True(t, h3Err.Remote)
+		require.Equal(t, http3.ErrCodeInternalError, h3Err.ErrorCode)
+		require.True(t, strings.HasPrefix("half of", string(body)))
 		for {
 			f := p.readFrame()
 			if f, ok := f.(*http2.RSTStreamFrame); ok {
@@ -441,4 +468,220 @@ func TestMasqueradeOfABrokenAnswer(t *testing.T) {
 			}
 		}
 	}
+}
+
+// logged collects what Xray and the standard library log during a test.
+type logged struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *logged) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(p)
+}
+
+func (l *logged) Handle(m xlog.Message) { io.WriteString(l, m.String()+"\n") }
+
+func (l *logged) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
+}
+
+func captureLogs(t *testing.T) *logged {
+	l := new(logged)
+	xlog.RegisterHandler(l)
+	log.SetOutput(l)
+	t.Cleanup(func() {
+		xlog.RegisterHandler(xlog.NewLogger(xlog.CreateStdoutLogWriter()))
+		log.SetOutput(os.Stderr)
+	})
+	return l
+}
+
+// Any visitor can leave at any time. That is no news, a dead site is.
+func TestMasqueradeLogs(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		t.Run(fmt.Sprintf("visitor leaves, answer started %v", started), func(t *testing.T) {
+			asked, left := make(chan struct{}), make(chan struct{})
+			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if started {
+					io.WriteString(w, "half of")
+					http.NewResponseController(w).Flush()
+				}
+				close(asked)
+				<-r.Context().Done()
+				close(left)
+			}))
+			defer site.Close()
+			logs := captureLogs(t)
+			l, addr := newMasqueradeListener(t, &Masquerade{Type: "proxy", Url: site.URL})
+			p := dialHTTP2Peer(t, addr)
+			p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
+			<-asked
+			require.NoError(t, p.fr.WriteRSTStream(1, http2.ErrCodeCancel))
+			<-left
+			p.awaitPong()
+			require.NoError(t, l.Close())
+			require.NotContains(t, logs.String(), "roxy error")
+			require.NotContains(t, logs.String(), "ReverseProxy")
+		})
+	}
+	// The standard library would log past the log of Xray.
+	t.Run("site breaks off", func(t *testing.T) {
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, "half of")
+			http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}))
+		defer site.Close()
+		logs := captureLogs(t)
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+		p := dialHTTP2Peer(t, addr)
+		p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
+		require.Equal(t, http2.ErrCodeInternal, p.awaitReset(1))
+		require.NotContains(t, logs.String(), "ReverseProxy")
+	})
+	t.Run("dead site", func(t *testing.T) {
+		site := httptest.NewServer(nil)
+		site.Close()
+		logs := captureLogs(t)
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+		p := probe{method: http.MethodGet, path: "/"}
+		want := askHTTP1(t, addr, []string{"http/1.1"}, p)
+		require.Equal(t, answer{status: http.StatusBadGateway, length: "0"}, want)
+		require.Equal(t, want, askHTTP3(t, addr, p))
+		peer := dialHTTP2Peer(t, addr)
+		peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
+		_, headers, _ := peer.readResponse(1)
+		fields := map[string]string{}
+		for _, f := range headers.Fields {
+			fields[f.Name] = f.Value
+		}
+		require.Equal(t, "502", fields[":status"])
+		require.Equal(t, "0", fields["content-length"])
+		require.NotEmpty(t, fields["date"])
+		require.Contains(t, logs.String(), "HTTP reverse proxy error")
+	})
+}
+
+// A request cut off by its visitor or by the end of the listener must not end
+// as an empty page, which a browser would keep.
+func TestMasqueradeNeverMakesUpAPage(t *testing.T) {
+	asked := make(chan struct{}, 2)
+	site := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		asked <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer site.Close()
+
+	t.Run("half-closed", func(t *testing.T) {
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+		conn, err := gotls.Dial("tcp", addr, clientTLS("http/1.1"))
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		require.NoError(t, err)
+		<-asked
+		require.NoError(t, conn.CloseWrite())
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		got, err := io.ReadAll(conn)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Empty(t, got)
+	})
+	t.Run("listener closed", func(t *testing.T) {
+		l, addr := newMasqueradeListener(t, &Masquerade{Type: "proxy", Url: site.URL})
+		h1, err := gotls.Dial("tcp", addr, clientTLS("http/1.1"))
+		require.NoError(t, err)
+		defer h1.Close()
+		_, err = io.WriteString(h1, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		require.NoError(t, err)
+		h2 := dialHTTP2Peer(t, addr)
+		h2.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
+		<-asked
+		<-asked
+		require.NoError(t, l.Close())
+		h1.SetDeadline(time.Now().Add(5 * time.Second))
+		got, err := io.ReadAll(h1)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Empty(t, got)
+		for {
+			f, err := h2.fr.ReadFrame()
+			if err != nil {
+				require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+				break
+			}
+			_, answered := f.(*http2.MetaHeadersFrame)
+			require.False(t, answered)
+		}
+	})
+}
+
+// A visitor over HTTP/1.1 who stops sending or taking data loses the
+// connection; one who only waits for a slow answer does not.
+func TestServeHTTP1DropsStalledVisitors(t *testing.T) {
+	const upload = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nab"
+	for _, tc := range []struct {
+		name    string
+		request string
+		read    bool // the client takes the answer
+		handler http.HandlerFunc
+		page    bool // the client gets the page, however late
+	}{
+		{"upload read by the site", upload, true, func(_ http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) }, false},
+		{"upload left unread", upload, true, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "page") }, false},
+		{"answer not taken", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", false, func(w http.ResponseWriter, _ *http.Request) { w.Write(make([]byte, 1<<20)) }, false},
+		{"slow answer", "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", true, slowPage, true},
+		{"slow answer to an upload", "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 2\r\n\r\nab", true, slowPage, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := stdnet.Pipe()
+				defer client.Close()
+				done := make(chan struct{})
+				start := time.Now()
+				go func() {
+					serveHTTP1(context.Background(), server, tc.handler)
+					close(done)
+				}()
+				_, err := io.WriteString(client, tc.request)
+				require.NoError(t, err)
+				answer := make(chan string, 1)
+				if tc.read {
+					go func() {
+						b, _ := io.ReadAll(client)
+						answer <- string(b)
+					}()
+				}
+				<-done
+				if tc.page {
+					require.True(t, strings.HasSuffix(<-answer, "\r\n\r\npage"))
+					return
+				}
+				require.LessOrEqual(t, time.Since(start), 2*http1StallTimeout)
+			})
+		})
+	}
+}
+
+func slowPage(w http.ResponseWriter, r *http.Request) {
+	io.Copy(io.Discard, r.Body)
+	r.Body.Read(make([]byte, 1)) // past the end, which must not start the clock again
+	select {
+	case <-time.After(10 * http1StallTimeout):
+		io.WriteString(w, "page")
+	case <-r.Context().Done():
+	}
+}
+
+func TestPageWriterKeepsTheDateOfThePage(t *testing.T) {
+	const date = "Tue, 01 Dec 2026 00:00:00 GMT"
+	w := httptest.NewRecorder()
+	page := &pageWriter{ResponseWriter: w}
+	page.Header().Set("Date", date)
+	io.WriteString(page, "page")
+	page.finish()
+	require.Equal(t, date, w.Header().Get("Date"))
 }
