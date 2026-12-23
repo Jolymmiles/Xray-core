@@ -301,13 +301,25 @@ func TestBrutalSMUXGetsTheSocketBehindDialerProxy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = listener.Close() })
-			accepted := make(chan net.Conn, 1)
+			// The test owns the accepted connection only once it receives
+			// it; a connection it did not receive is closed here.
+			accepted := make(chan net.Conn)
+			stop := make(chan struct{})
 			go func() {
-				if conn, err := listener.Accept(); err == nil {
-					accepted <- conn
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				select {
+				case accepted <- conn:
+				case <-stop:
+					_ = conn.Close()
 				}
 			}()
+			t.Cleanup(func() {
+				close(stop)
+				_ = listener.Close()
+			})
 
 			manager, err := New(context.Background(), &proxyman.OutboundConfig{})
 			if err != nil {

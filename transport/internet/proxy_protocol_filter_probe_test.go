@@ -36,10 +36,14 @@ func probe(addr string, payload string, closeWrite bool) (probeAnswer, error) {
 		return probeAnswer{}, err
 	}
 	if closeWrite {
-		_ = client.CloseWrite()
+		if err := client.CloseWrite(); err != nil {
+			return probeAnswer{}, err
+		}
 	}
 	start := time.Now()
-	_ = client.SetDeadline(start.Add(20 * time.Second))
+	if err := client.SetDeadline(start.Add(20 * time.Second)); err != nil {
+		return probeAnswer{}, err
+	}
 	n, err := io.Copy(io.Discard, client)
 	end := "FIN"
 	switch {
