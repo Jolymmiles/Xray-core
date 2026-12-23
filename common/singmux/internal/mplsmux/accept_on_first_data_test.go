@@ -87,6 +87,18 @@ func pendingState(session *Session) (int, bool) {
 	return len(session.pendingOpens), session.pendingTimer != nil
 }
 
+// requireOpensReleased checks that a session with no waiting open holds no
+// map for them: a map keeps its buckets when its entries go, so a burst of
+// 4096 opens would hold about 320 KiB for the carrier's life.
+func requireOpensReleased(t *testing.T, session *Session, what string) {
+	t.Helper()
+	session.streamsMu.Lock()
+	defer session.streamsMu.Unlock()
+	if session.pendingOpens != nil {
+		t.Fatalf("%s: the session keeps the map of %d waiting opens", what, len(session.pendingOpens))
+	}
+}
+
 // A stream reaches AcceptStream when its first data frame arrives, with that
 // data readable, and not at its open frame: streams are accepted in the
 // order of their data.
@@ -107,6 +119,7 @@ func TestAcceptOnFirstDataHandsOverAStreamWithItsData(t *testing.T) {
 	if pending, _ := pendingState(session); pending != 0 {
 		t.Fatalf("pending opens %d after both streams were accepted, want 0", pending)
 	}
+	requireOpensReleased(t, session, "after both streams were accepted")
 }
 
 // An open that brings no data within PendingOpenTimeout is refused with a
@@ -120,6 +133,7 @@ func TestAcceptOnFirstDataRefusesASilentOpenAtItsTimeout(t *testing.T) {
 	if pending, timer := pendingState(session); pending != 0 || timer {
 		t.Fatalf("pending opens %d, timer %v after the refusal; want 0 and no timer", pending, timer)
 	}
+	requireOpensReleased(t, session, "after the refusal at the timeout")
 }
 
 // An open past MaxPendingOpens is refused at once, and the opens before it
@@ -153,6 +167,7 @@ func TestAcceptOnFirstDataRefusesAnOpenEndedBeforeItsData(t *testing.T) {
 	if pending, _ := pendingState(session); pending != 0 {
 		t.Fatalf("pending opens %d, want 0", pending)
 	}
+	requireOpensReleased(t, session, "after the opens ended before their data")
 }
 
 // A session that ends forgets the opens that wait and stops their timer.

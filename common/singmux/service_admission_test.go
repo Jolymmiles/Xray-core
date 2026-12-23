@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	X "github.com/xtls/xray-core/common/net"
@@ -347,11 +348,35 @@ func TestServiceKeepsSilentOpensOutOfTheHandshakeSlots(t *testing.T) {
 		if err := stream.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		_, err := stream.Read(make([]byte, 1))
-		var timeout net.Error
-		if err == nil || errors.As(err, &timeout) && timeout.Timeout() {
-			t.Fatalf("silent stream %d: read (%v), want the server's close after the 300 ms handshake timeout", i, err)
+		if _, err := stream.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("silent stream %d: read (%v), want the server's close (EOF) after the 300 ms handshake timeout", i, err)
 		}
 	}
 	waitAdmissionIdle(t, service, 1)
+}
+
+// A stream that waits silently and then sends the first byte of its request
+// holds its handshake slot only for what is left of the handshake timeout:
+// the deadline counts from the open frame, not from the first data, or a
+// client could hold each slot for twice the timeout (SMB-14).
+func TestServiceCountsTheHandshakeDeadlineFromTheOpenFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 10 * time.Second
+		service := NewService(&echoDispatcher{target: make(chan X.Destination, 4)})
+		service.streamHandshakeTimeout = timeout
+
+		carrier := startAdmissionCarrier(t, service)
+		opened := time.Now()
+		stream := carrier.openSilent(t)
+		time.Sleep(timeout * 2 / 3)
+		if _, err := stream.Write(admissionRequest(t)[:1]); err != nil {
+			t.Fatalf("first byte of the request: %v", err)
+		}
+		if _, err := stream.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("read: %v, want the server's close (EOF)", err)
+		}
+		if elapsed := time.Since(opened); elapsed != timeout {
+			t.Fatalf("the server closed the stream %v after its open frame, want %v", elapsed, timeout)
+		}
+	})
 }

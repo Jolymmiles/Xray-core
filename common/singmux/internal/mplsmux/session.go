@@ -644,7 +644,7 @@ func (s *Session) promotePendingOpen(streamID uint32) *Stream {
 	if !pending {
 		return nil
 	}
-	delete(s.pendingOpens, streamID)
+	s.forgetPendingOpen(streamID)
 	stream := newStream(s, streamID)
 	stream.opened = opened
 	s.streams[streamID] = stream
@@ -666,6 +666,16 @@ func (s *Session) publishRemoteStream(stream *Stream) {
 	}
 }
 
+// forgetPendingOpen deletes a waiting open, under streamsMu, and the map
+// with its last entry: a map keeps its buckets when its entries go, about
+// 80 bytes for each open it held at once.
+func (s *Session) forgetPendingOpen(streamID uint32) {
+	delete(s.pendingOpens, streamID)
+	if len(s.pendingOpens) == 0 {
+		s.pendingOpens = nil
+	}
+}
+
 // dropPendingOpen forgets a waiting open and reports whether it waited.
 func (s *Session) dropPendingOpen(streamID uint32) bool {
 	s.streamsMu.Lock()
@@ -673,7 +683,7 @@ func (s *Session) dropPendingOpen(streamID uint32) bool {
 	if _, pending := s.pendingOpens[streamID]; !pending {
 		return false
 	}
-	delete(s.pendingOpens, streamID)
+	s.forgetPendingOpen(streamID)
 	return true
 }
 
@@ -713,7 +723,9 @@ func (s *Session) expirePendingOpens() {
 			earliest = opened
 		}
 	}
-	if !earliest.IsZero() {
+	if earliest.IsZero() {
+		s.pendingOpens = nil
+	} else {
 		s.pendingTimer = time.AfterFunc(max(earliest.Add(timeout).Sub(now), timeout/8), s.expirePendingOpens)
 	}
 	s.streamsMu.Unlock()

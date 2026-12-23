@@ -38,7 +38,7 @@ const (
 	defaultCarrierReservedHandshakes = 8
 	// defaultCarrierPendingOpens bounds the opens of one SMUX carrier that
 	// wait for their first data frame before they take a handshake slot
-	// (mplsmux.Config.AcceptOnFirstData), an entry of a few dozen bytes each.
+	// (mplsmux.Config.AcceptOnFirstData), a map entry of about 80 bytes each.
 	// It is mplsmux's bound on queued close frames, so that a refused open
 	// can always queue its close.
 	defaultCarrierPendingOpens = 4096

@@ -169,7 +169,8 @@ session without XUDP does. sing-box v1.14.10 and v1.15.0-beta.4 open such a
 stream for a UDP dial of their own through the mux, such as a DNS server
 whose detour is the mux outbound; Mihomo v1.19.35 and Xray set flag bit 1.
 The writer sends a datagram, like a stream request, a carrier request with
-its padding and a Brutal response, in one write: on SMUX one frame, where a
-field written on its own would be a small frame of constant size.
+its padding and a Brutal response, in one write: on SMUX one frame up to the
+session's maximum frame size (32 KiB), where a field written on its own would
+be a small frame of constant size.
 Malformed carrier framing closes the carrier. Malformed stream or packet
 framing closes only that logical stream.

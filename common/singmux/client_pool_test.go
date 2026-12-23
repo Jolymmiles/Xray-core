@@ -3,6 +3,7 @@ package singmux
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -74,5 +75,70 @@ func TestClientOpenDoesNotWaitPastItsContextForAnotherDial(t *testing.T) {
 	case <-closed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close was still waiting 5 s later behind a carrier dial")
+	}
+}
+
+// gatedDialer dials a working carrier once release is closed; its server end
+// reads until the carrier closes and then closes peerDone.
+type gatedDialer struct {
+	entered  chan struct{}
+	release  chan struct{}
+	peerDone chan struct{}
+}
+
+func (d *gatedDialer) DialContext(ctx context.Context, _ X.Destination) (net.Conn, error) {
+	close(d.entered)
+	select {
+	case <-d.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	clientConn, serverConn := net.Pipe()
+	go func() {
+		defer close(d.peerDone)
+		_, _ = io.Copy(io.Discard, serverConn)
+		_ = serverConn.Close()
+	}()
+	return clientConn, nil
+}
+
+// Close does not wait for a carrier dial. A carrier whose dial ends after
+// Close is closed by the open that dialed it, which fails with
+// net.ErrClosed, instead of joining a pool that nothing closes again.
+func TestClientClosesACarrierDialedAfterClose(t *testing.T) {
+	dialer := &gatedDialer{entered: make(chan struct{}), release: make(chan struct{}), peerDone: make(chan struct{})}
+	client, err := NewClient(Options{Dialer: dialer, Protocol: "smux"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan error, 1)
+	go func() {
+		stream, err := client.openStream(context.Background())
+		if stream != nil {
+			_ = stream.Close()
+		}
+		opened <- err
+	}()
+	select {
+	case <-dialer.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no carrier dial started within 5 s")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close(dialer.release)
+	select {
+	case err := <-opened:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("the open that dialed: %v, want net.ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the open that dialed did not return within 5 s of its dial")
+	}
+	select {
+	case <-dialer.peerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the carrier dialed after Close was not closed within 5 s")
 	}
 }
