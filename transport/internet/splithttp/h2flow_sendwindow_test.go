@@ -126,7 +126,9 @@ func TestFlowSendWindowBelowClientWindow(t *testing.T) {
 func TestFlowSendWindowIsReturned(t *testing.T) {
 	const n = 40
 	h := openStreams(t, flowServerSendWindow, 4<<20, n)
-	t.Cleanup(func() { h.c.Close() })
+	// The guard would lift the limit if the feeding took longer than its
+	// delay: this client has not shown yet that it credits in small steps.
+	h.manualGuard()
 	last := uint32(2*n - 1)
 	if got := h.toServer.streams[last]; got != flowShownLimited {
 		t.Fatalf("the last stream opened with %d, want %d once the limit is used up", got, flowShownLimited)
