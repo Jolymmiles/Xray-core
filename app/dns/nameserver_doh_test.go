@@ -200,10 +200,13 @@ func TestDOHNameServerChromium(t *testing.T) {
 	defer s.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
+	common.Must(ln.(interface{ SetDeadline(time.Time) error }).SetDeadline(deadline))
 	go s.QueryIP(ctx, "google.com", dns_feature.IPOption{IPv4Enable: true})
 	conn, err := ln.Accept()
 	common.Must(err)
 	defer conn.Close()
+	common.Must(conn.SetDeadline(deadline))
 	if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
 		t.Fatal(err)
 	}

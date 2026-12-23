@@ -67,15 +67,26 @@ func TestChromiumFirstFrames(t *testing.T) {
 	}
 }
 
+func waitUntil(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s within 10s", what)
+		}
+	}
+}
+
 // Responses that nobody reads fill their own windows, which are more than that of the connection together.
 func TestChromiumStalledStreams(t *testing.T) {
 	const size = 20 << 20
+	var written atomic.Int64
 	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := make([]byte, 64<<10)
 		for n := 0; n < size; n += len(p) {
 			if _, err := w.Write(p); err != nil {
 				return
 			}
+			written.Add(int64(len(p)))
 		}
 	}))
 	s.EnableHTTP2 = true
@@ -96,7 +107,9 @@ func TestChromiumStalledStreams(t *testing.T) {
 	for range 4 {
 		defer get().Body.Close()
 	}
-	time.Sleep(500 * time.Millisecond) // for the four to take all they can
+	// The four have taken all they can once each has filled its window: a
+	// write that fits it returns, the next one waits.
+	waitUntil(t, "four full stream windows", func() bool { return written.Load() >= 4*(chromiumStreamWindow-64<<10) })
 	resp := get()
 	defer resp.Body.Close()
 	if n, err := io.Copy(io.Discard, resp.Body); n != size || err != nil {
@@ -302,12 +315,16 @@ func TestChromiumConnectionWindowIsALimit(t *testing.T) {
 // With a set window a stream that nobody reads must not take what the others give back.
 func TestChromiumSetWindowKeepsMoving(t *testing.T) {
 	const window = 1 << 20
+	var stalled atomic.Bool
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		size := 600 << 10
 		if r.URL.Path == "/read" {
 			size = 8 << 20
 		}
 		w.Write(make([]byte, size))
+		if r.URL.Path == "/stalled" {
+			stalled.Store(true)
+		}
 	}))
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
@@ -324,7 +341,7 @@ func TestChromiumSetWindowKeepsMoving(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		if path == "/stalled" {
-			time.Sleep(100 * time.Millisecond)
+			waitUntil(t, "the stalled response", stalled.Load)
 		} else if n, err := io.Copy(io.Discard, resp.Body); err != nil {
 			t.Fatal(n, err)
 		}

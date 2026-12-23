@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/http2"
@@ -71,10 +72,13 @@ func TestECHDNSQueryChromium(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	common.Must(err)
 	defer ln.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	common.Must(ln.(*net.TCPListener).SetDeadline(deadline))
 	go dnsQuery("h2c://"+ln.Addr().String()+"/dns-query", "example.com", nil) // h2c, so the frames come in the clear
 	conn, err := ln.Accept()
 	common.Must(err)
 	defer conn.Close()
+	common.Must(conn.SetDeadline(deadline))
 	if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
 		t.Fatal(err)
 	}
