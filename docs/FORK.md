@@ -795,6 +795,14 @@ guard it.
   tell them apart; an allocation per conn would multiply the allocations a
   TURN server sees and counts against its quota, so the fork keeps
   upstream's.
+  The fork also fixes in the mask (`session_test.go` there): each STUN
+  message has a transaction ID of its own, where upstream's all have the
+  zero one, which mixes up the responses to requests in flight and marks
+  the mask for a passive observer; only the TURN server's packets are read,
+  unless the dialer cannot tell its address; a deadline ends the calls that
+  wait already, as quic-go's `Transport.Close` relies on; an open whose
+  shared allocation is gone when it wakes builds another, where upstream's
+  panicked; and an idle peer that a conn joins as it is evicted stays.
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used

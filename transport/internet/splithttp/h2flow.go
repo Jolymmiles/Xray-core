@@ -1715,7 +1715,8 @@ func (c *flowConn) clientWindow() int64 {
 // round had to raise one that far, which lifted the connection's limit, and the
 // client has not shown that it credits in small steps: the guard would raise
 // this one there as well, a delay later. While the limit holds, credit alone
-// taught the connection, and downloads that started there would use it up.
+// taught the connection, and downloads that started there would use it up. A
+// server configured without a limit has none to use up.
 func (c *flowConn) downStart(now time.Time) int32 {
 	start := max(c.downLearned.value(now, c.down.init), flowStartWindow)
 	if !c.client && !c.incremental && c.sendWindow == 0 && c.downLearned.cap > c.down.init {
