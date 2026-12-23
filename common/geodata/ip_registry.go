@@ -94,6 +94,10 @@ func (d *DynamicIPMatcher) Match(ip net.IP) bool {
 }
 
 func (d *DynamicIPMatcher) MatchAddr(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
 	state := d.state.Load()
 	if state.heuristic != nil {
 		return state.heuristic.MatchAddr(ip)

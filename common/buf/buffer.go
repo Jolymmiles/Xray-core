@@ -218,11 +218,15 @@ func (b *Buffer) SetManagedUDPIPv4(ip [4]byte, port net.Port) {
 }
 
 // SetManagedUDPIPv6 stores an IPv6 packet destination entirely in the managed
-// slab, including the Address interface target. The caller passes an address
-// that is not IPv4-mapped; net.IPAddress turns those into IPv4 addresses.
+// slab, including the Address interface target. IPv4-mapped IPv6 addresses are
+// normalized to IPv4, matching net.IPAddress.
 func (b *Buffer) SetManagedUDPIPv6(ip [16]byte, port net.Port) {
 	if !b.slab {
 		panic("SetManagedUDPIPv6 called on unmanaged buffer")
+	}
+	if ip[0]|ip[1]|ip[2]|ip[3]|ip[4]|ip[5]|ip[6]|ip[7]|ip[8]|ip[9] == 0 && ip[10] == 0xff && ip[11] == 0xff {
+		b.SetManagedUDPIPv4([4]byte(ip[12:16]), port)
+		return
 	}
 	slab := managedBufferFromStorage(b.v)
 	slab.udpIPv6 = bufferIPv6Address(ip)

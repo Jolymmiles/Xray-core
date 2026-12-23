@@ -71,6 +71,7 @@ func (m *HeuristicIPMatcher) MatchAddr(ip netip.Addr) bool {
 }
 
 func (m *HeuristicIPMatcher) matchAddr(ipx netip.Addr) bool {
+	ipx = ipx.Unmap()
 	if ipx.Is4() {
 		if m.ipset.max4 == 0xff {
 			return false
@@ -353,6 +354,10 @@ func (mm *GeneralMultiIPMatcher) Match(ip net.IP) bool {
 }
 
 func (mm *GeneralMultiIPMatcher) MatchAddr(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
 	for _, matcher := range mm.matchers {
 		if matcher.MatchAddr(ip) {
 			return true
@@ -435,6 +440,7 @@ func (mm *HeuristicMultiIPMatcher) MatchAddr(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
+	ip = ip.Unmap()
 	for _, matcher := range mm.matchers {
 		if matcher.matchAddr(ip) {
 			return true

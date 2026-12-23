@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"io"
+	stdnet "net"
 	"net/http"
+	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -143,5 +145,24 @@ func TestFirewallReply(t *testing.T) {
 				t.Fatalf("reply has %d bytes, want %d", output.Len(), len(test.want))
 			}
 		})
+	}
+}
+
+type rawMappedIPv6Addr [16]byte
+
+func (a rawMappedIPv6Addr) IP() stdnet.IP           { return stdnet.IP(a[:]) }
+func (rawMappedIPv6Addr) Domain() string            { panic("not a domain") }
+func (rawMappedIPv6Addr) Family() net.AddressFamily { return net.AddressFamilyIPv6 }
+func (a rawMappedIPv6Addr) String() string          { return "[" + a.IP().String() + "]" }
+func (a rawMappedIPv6Addr) NetIPAddr() netip.Addr   { return netip.AddrFrom16([16]byte(a)) }
+
+func TestDefaultBlockPrivateRuleBlocksIPv4MappedIPv6(t *testing.T) {
+	mappedLoopback := rawMappedIPv6Addr{10: 0xff, 11: 0xff, 12: 127, 13: 0, 14: 0, 15: 1}
+	mappedPublic := rawMappedIPv6Addr{10: 0xff, 11: 0xff, 12: 8, 13: 8, 14: 8, 15: 8}
+	if !defaultBlockPrivateRule.Apply(net.Network_TCP, mappedLoopback, 443) {
+		t.Fatal("defaultBlockPrivateRule failed to block ::ffff:127.0.0.1")
+	}
+	if defaultBlockPrivateRule.Apply(net.Network_TCP, mappedPublic, 443) {
+		t.Fatal("defaultBlockPrivateRule unexpectedly blocked ::ffff:8.8.8.8")
 	}
 }

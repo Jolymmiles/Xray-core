@@ -10,6 +10,7 @@ import (
 )
 
 func TestAddressToNetIPAddr(t *testing.T) {
+	mapped := [16]byte{10: 0xff, 11: 0xff, 12: 127, 13: 0, 14: 0, 15: 1}
 	tests := []struct {
 		name    string
 		address Address
@@ -18,6 +19,8 @@ func TestAddressToNetIPAddr(t *testing.T) {
 	}{
 		{"IPv4", IPv4Address([4]byte{192, 0, 2, 1}), netip.MustParseAddr("192.0.2.1"), true},
 		{"IPv6", IPv6Address([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), netip.MustParseAddr("2001:db8::1"), true},
+		{"IPv4-mapped via IPv6Address", IPv6Address(mapped), netip.MustParseAddr("127.0.0.1"), true},
+		{"IPv4-mapped via NetIPAddr provider", mappedNetIPAddrProvider(mapped), netip.MustParseAddr("127.0.0.1"), true},
 		{"domain", DomainAddress("example.com"), netip.Addr{}, false},
 		{"nil", nil, netip.Addr{}, false},
 	}
@@ -28,6 +31,28 @@ func TestAddressToNetIPAddr(t *testing.T) {
 				t.Fatalf("AddressToNetIPAddr() = (%v, %v), want (%v, %v)", got, valid, test.want, test.valid)
 			}
 		})
+	}
+}
+
+type mappedNetIPAddrProvider [16]byte
+
+func (a mappedNetIPAddrProvider) IP() net.IP            { return net.IP(a[:]) }
+func (mappedNetIPAddrProvider) Domain() string          { panic("not a domain") }
+func (mappedNetIPAddrProvider) Family() AddressFamily   { return AddressFamilyIPv6 }
+func (a mappedNetIPAddrProvider) String() string        { return "[" + a.IP().String() + "]" }
+func (a mappedNetIPAddrProvider) NetIPAddr() netip.Addr { return netip.AddrFrom16([16]byte(a)) }
+
+func TestIPv6AddressNormalizesIPv4Mapped(t *testing.T) {
+	mapped := [16]byte{10: 0xff, 11: 0xff, 12: 127, 13: 0, 14: 0, 15: 1}
+	addr := IPv6Address(mapped)
+	if addr.Family() != AddressFamilyIPv4 {
+		t.Fatalf("IPv6Address(mapped).Family() = %v, want IPv4", addr.Family())
+	}
+	if addr.String() != "127.0.0.1" {
+		t.Fatalf("IPv6Address(mapped).String() = %q, want 127.0.0.1", addr.String())
+	}
+	if len(addr.IP()) != 4 || !addr.IP().Equal(net.IPv4(127, 0, 0, 1)) {
+		t.Fatalf("IPv6Address(mapped).IP() = %v (len %d), want 127.0.0.1", addr.IP(), len(addr.IP()))
 	}
 }
 
