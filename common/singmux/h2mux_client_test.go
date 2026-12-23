@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -876,4 +878,86 @@ func TestClientH2MUXBrutalExchange(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("negotiated Brutal rate was not applied")
 	}
+}
+
+// A write that meets the closed request body reads the response's status byte
+// to tell a refusal from a stream that ended after its status. The reader
+// still gets that byte and the rest, and a body that ended before it reads as
+// errH2StreamRefused, whichever of the two reads first.
+func TestH2ResponseSharesItsFirstReadWithARefusalCheck(t *testing.T) {
+	newResponse := func(body io.Reader) *h2Response {
+		response := &h2Response{done: make(chan struct{}), firstDone: make(chan struct{})}
+		response.response = &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}
+		close(response.done)
+		return response
+	}
+	for _, checkFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("data, check first %v", checkFirst), func(t *testing.T) {
+			response := newResponse(strings.NewReader("\x00hello"))
+			var got []byte
+			if !checkFirst {
+				first := make([]byte, 3)
+				n, err := response.Read(first)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, first[:n]...)
+			}
+			if response.endedBeforeStatus(nil, time.Second) {
+				t.Fatal("a body with its status byte ended before it")
+			}
+			rest, err := io.ReadAll(response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got = append(got, rest...); string(got) != "\x00hello" {
+				t.Fatalf("read %q, want the status byte and hello", got)
+			}
+		})
+		t.Run(fmt.Sprintf("empty body, check first %v", checkFirst), func(t *testing.T) {
+			response := newResponse(strings.NewReader(""))
+			if checkFirst && !response.endedBeforeStatus(nil, time.Second) {
+				t.Fatal("an empty body did not end before its status byte")
+			}
+			if n, err := response.Read(make([]byte, 8)); n != 0 || err != errH2StreamRefused {
+				t.Fatalf("read (%d, %v), want %v", n, err, errH2StreamRefused)
+			}
+			if !response.endedBeforeStatus(nil, time.Second) {
+				t.Fatal("an empty body did not end before its status byte")
+			}
+		})
+	}
+	t.Run("reader waits first", func(t *testing.T) {
+		bodyReader, bodyWriter := io.Pipe()
+		response := newResponse(bodyReader)
+		read := make(chan error, 1)
+		go func() {
+			_, err := response.Read(make([]byte, 8))
+			read <- err
+		}()
+		for !response.firstStarted.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		// The check waits for the reader's read, within its bound.
+		if response.endedBeforeStatus(nil, 20*time.Millisecond) {
+			t.Fatal("an open body ended before its status byte")
+		}
+		_ = bodyWriter.Close()
+		if !response.endedBeforeStatus(nil, time.Second) {
+			t.Fatal("an empty body did not end before its status byte")
+		}
+		if err := <-read; err != errH2StreamRefused {
+			t.Fatalf("reader got %v, want %v", err, errH2StreamRefused)
+		}
+	})
+	t.Run("stop ends the wait", func(t *testing.T) {
+		bodyReader, bodyWriter := io.Pipe()
+		defer bodyWriter.Close()
+		response := newResponse(bodyReader)
+		stop := make(chan struct{})
+		close(stop)
+		if response.endedBeforeStatus(stop, time.Minute) {
+			t.Fatal("an open body ended before its status byte")
+		}
+	})
 }

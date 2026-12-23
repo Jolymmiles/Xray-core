@@ -3,6 +3,7 @@ package singmux
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	X "github.com/xtls/xray-core/common/net"
 	localsmux "github.com/xtls/xray-core/common/singmux/internal/mplsmux"
@@ -325,5 +327,216 @@ func TestClientReopensAStreamRefusedWhileItOpens(t *testing.T) {
 	case <-dispatchResult:
 	case <-time.After(time.Second):
 		t.Fatal("dispatch did not stop after cancellation")
+	}
+}
+
+// The Xray H2MUX client keeps its carrier when the real Service refuses a
+// stream for want of a handshake slot, also while it uploads: the server's
+// refusal must reach the client's write as a refusal and not as a broken
+// carrier, or every refused stream costs a new TLS or REALITY handshake
+// (SMB-7). A refusal that ended the response after its 200 closed the
+// request body under a write, which the client took for a broken carrier
+// (review R2-2 of #103). With the retry budget spent the refusal is
+// Dispatch's error, at once.
+func TestClientKeepsItsH2MuxCarrierWhenTheServiceRefusesAStream(t *testing.T) {
+	for _, upload := range []int{0, 512 << 10} {
+		t.Run(fmt.Sprintf("%d bytes after the request", upload), func(t *testing.T) {
+			for run := range 10 {
+				requireH2MuxRefusalKeepsTheCarrier(t, run, upload)
+			}
+		})
+	}
+}
+
+func requireH2MuxRefusalKeepsTheCarrier(t *testing.T, run, upload int) {
+	t.Helper()
+	service := NewService(&echoDispatcher{target: make(chan X.Destination, 64)})
+	service.carrierReservedHandshakes = 0
+	service.maxPendingHandshakes = 1
+	// Another carrier holds the only slot.
+	holder, closeHolder := startH2MuxService(t, service, []byte{0, protocolH2MUX})
+	defer closeHolder()
+	holdResponse, holdWriter := openH2MuxHolding(t, holder, service)
+	defer holdResponse.Body.Close()
+	defer holdWriter.Close()
+
+	dialer := &countingServiceDialer{service: service}
+	client := &Client{
+		dialer:                  dialer,
+		protocol:                "h2mux",
+		logicalHalfClose:        "off",
+		maxConnections:          1,
+		streamLimit:             defaultMinStreams,
+		carrierHandshakeTimeout: handshakeTimeout,
+	}
+	defer client.Close()
+
+	clientLink, peerLink := linkPair()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := peerLink.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("hello"))}); err != nil {
+		t.Fatal(err)
+	}
+	uploaded := make(chan struct{})
+	go func() {
+		defer close(uploaded)
+		for sent := 0; sent < upload; sent += buf.Size {
+			if err := peerLink.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(make([]byte, buf.Size))}); err != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		_ = common.Interrupt(peerLink.Writer)
+		<-uploaded
+	}()
+	dispatched := make(chan error, 1)
+	go func() {
+		dispatched <- client.Dispatch(ctx, clientLink, X.TCPDestination(X.DomainAddress("example.com"), 443))
+	}()
+	var err error
+	select {
+	case err = <-dispatched:
+	case <-ctx.Done():
+		t.Fatalf("run %d: Dispatch did not end within 5 s of a refusal", run)
+	}
+	if err == nil {
+		t.Fatalf("run %d: Dispatch of a refused stream returned no error", run)
+	}
+	if dials := dialer.dials.Load(); dials != 1 {
+		t.Fatalf("run %d: carrier dials = %d, want 1: a refused stream retired a healthy carrier (%v)", run, dials, err)
+	}
+}
+
+// The transport closes the request body of a stream that ended in any way, so
+// a write that meets it reads the stream's status byte first. Only a 200 whose
+// body ended before that byte is a refusal; a broken carrier and a stream
+// that ended after its status are not, and keep the byte for the reader.
+func TestH2ClientStreamTellsARefusalFromOtherEnds(t *testing.T) {
+	const runs = 20
+	t.Run("refusal", func(t *testing.T) {
+		service := NewService(&echoDispatcher{target: make(chan X.Destination, 64)})
+		service.carrierReservedHandshakes = 0
+		service.maxPendingHandshakes = 1
+		holder, closeHolder := startH2MuxService(t, service, []byte{0, protocolH2MUX})
+		defer closeHolder()
+		holdResponse, holdWriter := openH2MuxHolding(t, holder, service)
+		defer holdResponse.Body.Close()
+		defer holdWriter.Close()
+		client, closeClient := startH2MuxService(t, service, []byte{0, protocolH2MUX})
+		defer closeClient()
+		// The test's carrier is inside startH2MuxService; the stream takes only
+		// its addresses from the session's connection.
+		addresses, other := net.Pipe()
+		defer addresses.Close()
+		defer other.Close()
+		session := &h2ClientSession{connection: addresses, client: client}
+		for run := range runs {
+			writeErr, n, readErr := writeUntilTheBodyCloses(t, session, len(admissionRequest(t)), nil, run%2 == 1)
+			if writeErr != errH2StreamRefused || n != 0 || readErr != errH2StreamRefused {
+				t.Fatalf("run %d: write %v, read (%d, %v); want %v for both", run, writeErr, n, readErr, errH2StreamRefused)
+			}
+		}
+	})
+	t.Run("broken carrier", func(t *testing.T) {
+		for run := range runs {
+			service := NewService(&echoDispatcher{target: make(chan X.Destination, 4)})
+			clientConnection, serverConnection := net.Pipe()
+			ctx, cancel := context.WithCancel(context.Background())
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				_ = service.NewConnection(ctx, serverConnection)
+			}()
+			if _, err := clientConnection.Write([]byte{0, protocolH2MUX}); err != nil {
+				t.Fatal(err)
+			}
+			client, err := (&http2.Transport{}).NewClientConn(clientConnection)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := &h2ClientSession{connection: clientConnection, client: client}
+			writeErr, n, readErr := writeUntilTheBodyCloses(t, session, 2, func() { _ = serverConnection.Close() }, run%2 == 1)
+			_ = client.Close()
+			cancel()
+			<-served
+			if writeErr != io.ErrClosedPipe || n != 0 || readErr == nil || streamRefused(readErr) {
+				t.Fatalf("run %d: write %v, read (%d, %v); want a closed pipe and a broken stream", run, writeErr, n, readErr)
+			}
+		}
+	})
+	t.Run("end after the status", func(t *testing.T) {
+		clientConnection, serverConnection := net.Pipe()
+		defer serverConnection.Close()
+		go (&http2.Server{}).ServeConn(serverConnection, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.WriteHeader(http.StatusOK)
+			writer.(http.Flusher).Flush()
+			if _, _, err := readStreamRequest(request.Body); err != nil {
+				return
+			}
+			_ = writeStreamResponse(writer, nil)
+		})})
+		client, err := (&http2.Transport{}).NewClientConn(clientConnection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		session := &h2ClientSession{connection: clientConnection, client: client}
+		for run := range runs {
+			writeErr, n, readErr := writeUntilTheBodyCloses(t, session, len(admissionRequest(t)), nil, run%2 == 1)
+			if writeErr != io.ErrClosedPipe || n != 1 || readErr != nil {
+				t.Fatalf("run %d: write %v, read (%d, %v); want a closed pipe and the status byte", run, writeErr, n, readErr)
+			}
+		}
+	})
+}
+
+// writeUntilTheBodyCloses opens a stream, writes the first requestBytes of a
+// stream request, runs afterHeaders once the response headers are in, and
+// writes until a write fails. It returns that error and the stream's first
+// read, which runs beside the writes when readFirst is set.
+func writeUntilTheBodyCloses(t *testing.T, session *h2ClientSession, requestBytes int, afterHeaders func(), readFirst bool) (error, int, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, err := session.OpenStream(ctx, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	type readResult struct {
+		n   int
+		err error
+	}
+	read := make(chan readResult, 1)
+	startRead := func() {
+		go func() {
+			n, err := connection.Read(make([]byte, 64))
+			read <- readResult{n, err}
+		}()
+	}
+	if readFirst {
+		startRead()
+	}
+	if _, err := connection.Write(admissionRequest(t)[:requestBytes]); err != nil {
+		t.Fatalf("stream request: %v", err)
+	}
+	if afterHeaders != nil {
+		<-connection.(*h2ClientStream).reader.(*h2Response).done
+		afterHeaders()
+	}
+	var writeErr error
+	for chunk := make([]byte, 1024); writeErr == nil; {
+		_, writeErr = connection.Write(chunk)
+	}
+	if !readFirst {
+		startRead()
+	}
+	select {
+	case result := <-read:
+		return writeErr, result.n, result.err
+	case <-ctx.Done():
+		t.Fatal("the stream's first read did not end")
+		return nil, 0, nil
 	}
 }

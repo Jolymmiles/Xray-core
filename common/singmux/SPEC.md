@@ -101,10 +101,13 @@ not before forwarding the request. Until that status arrives, it retains at
 most 2 MiB of outbound stream bytes. A pre-response carrier failure closes the
 failed session, removes that session from the selectable pool, opens one
 replacement stream, and replays those bytes. A stream the server refused on a
-carrier that is still open, with an SMUX close frame before the status or an
-H2MUX status other than 200, is replayed the same way but leaves its carrier
-in the pool. A stream refused while it opens, before the client holds it, is
-opened again; a failed carrier dial is not retried. One dispatch reopens its
+carrier that is still open, with an SMUX close frame before the status, an
+H2MUX 200 whose body ends before its first byte, or an H2MUX status other
+than 200, is replayed the same way but leaves its carrier in the pool. Such
+an H2MUX end fails the stream's reads and writes alike, also once no reopen
+is left: it is no clean end. A stream refused while it opens, before the
+client holds it, is opened again; a failed carrier dial is not retried. One
+dispatch reopens its
 stream at most `maxConnections` times, 4 times when that is unlimited, and
 every reopen counts, whichever way the stream before it ended. Recovery may
 reuse a different healthy pooled session and dials a new carrier only when the

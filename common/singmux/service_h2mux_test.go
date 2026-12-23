@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -644,4 +645,38 @@ func requireH2MuxServed(t *testing.T, response *http.Response, writer *io.PipeWr
 	case <-time.After(2 * time.Second):
 		t.Fatalf("%s: no echo within 2 s", what)
 	}
+}
+
+// An H2MUX stream's handshake deadline counts from its CONNECT headers, as an
+// SMUX stream's does from its open frame: a stream that waits in silence and
+// then sends the first byte of its request holds its slot only for what is
+// left of the timeout, not for a whole new one (review R2-1 of #103).
+func TestServiceCountsTheH2MuxHandshakeDeadlineFromTheHeaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 10 * time.Second
+		service := NewService(&echoDispatcher{target: make(chan X.Destination, 4)})
+		service.streamHandshakeTimeout = timeout
+		client, closeCarrier := startH2MuxService(t, service, []byte{0, protocolH2MUX})
+		defer closeCarrier()
+
+		opened := time.Now()
+		response, writer := openH2MuxStream(t, client)
+		defer response.Body.Close()
+		defer writer.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("HTTP status = %d, want 200 at the headers", response.StatusCode)
+		}
+		time.Sleep(timeout * 2 / 3)
+		if _, err := writer.Write(admissionRequest(t)[:1]); err != nil {
+			t.Fatalf("first byte of the request: %v", err)
+		}
+		// The server ends the admitted stream with its END_STREAM, or with
+		// the RST_STREAM of its write deadline, whichever goes first.
+		if n, err := response.Body.Read(make([]byte, 1)); n != 0 || err == nil {
+			t.Fatalf("read (%d, %v), want the server's end of the stream", n, err)
+		}
+		if elapsed := time.Since(opened); elapsed != timeout {
+			t.Fatalf("the server ended the stream %v after its headers, want %v", elapsed, timeout)
+		}
+	})
 }

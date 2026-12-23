@@ -86,7 +86,8 @@ the request in its body. The server answers the headers with 200 at once, as
 before, and the handler waits for the first byte of the body before it takes
 a handshake slot: at most 250 such handlers per carrier, the HTTP/2 stream
 limit. A stream whose body ends, or brings nothing within 10 seconds of its
-headers, is closed; the request deadline counts from the headers as well.
+headers, ends with its empty response; the request deadline counts from the
+headers as well.
 
 The Xray server bounds the streams that wait for the rest of their stream
 request, not the active ones. Each carrier holds at most 512 such pending
@@ -97,7 +98,13 @@ past its slots while the pool is full, is refused at once: it is closed
 before its status, by an SMUX close frame or the end of the H2MUX response
 after its 200. Before #103 an H2MUX stream took its slot at its headers and
 a refused one got HTTP 503, which the Xray client still reopens as a stream
-refused while it opens. The own slots keep every carrier
+refused while it opens. The end of the response closes the request body
+under a write of the client, so the client's write reads the response's
+first byte before it fails: a body that ended before that byte is a refusal,
+and the client reopens the stream on its pool and keeps the carrier, whether
+its read or a write met it. Any other end of the request body is a broken
+stream or carrier. Xray releases before #103 retire the carrier on any
+refusal, a 503 as well. The own slots keep every carrier
 admitting streams while others hold the whole pool, so one client cannot
 refuse every user's new streams; the pending handshakes of an inbound are
 bounded by 512 plus 8 per carrier. A stream returns its slot when its

@@ -112,6 +112,11 @@ func (s *Service) handleH2MuxStream(writer http.ResponseWriter, request *http.Re
 	// 250 per carrier by the HTTP/2 limit, and a stream that brings no data
 	// by the handshake deadline, or ends first, is closed. A stream past the
 	// slots is closed before its status, as an SMUX close frame refuses it.
+	// The 200 still goes at the headers, as before: an admitted stream keeps
+	// its bytes and timing for every client, whenever it writes its request.
+	// The Xray client reads the end before the status as a refusal on a
+	// working carrier, also when a write meets the closed request body
+	// (h2ClientStream.refusal).
 	if !stream.awaitFirstData(s.streamOpenDeadline(request.Context(), stream)) {
 		return
 	}

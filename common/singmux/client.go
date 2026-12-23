@@ -642,10 +642,12 @@ func (c *Client) openTargetStream(ctx context.Context, destination X.Destination
 
 // streamRefused reports a stream the server ended before its status on a
 // carrier that works: an SMUX close frame, which ends the read or write with
-// EOF, or an H2MUX CONNECT answered with a status other than 200.
+// EOF; an H2MUX 200 whose body ends before its status byte, which ends both
+// with errH2StreamRefused; or an H2MUX CONNECT answered with a status other
+// than 200.
 func streamRefused(cause error) bool {
 	var status *h2StatusError
-	return errors.Is(cause, io.EOF) || errors.As(cause, &status)
+	return errors.Is(cause, io.EOF) || errors.Is(cause, errH2StreamRefused) || errors.As(cause, &status)
 }
 
 // refusedStreamError is a stream the server refused while it opened, on a
