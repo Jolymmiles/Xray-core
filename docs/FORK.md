@@ -950,10 +950,11 @@ guard it.
     them. Neither is MASQUE's alone: on 2026-12-23 Google, YouTube and Fastly
     announced both over HTTP/3, Facebook, HAProxy and Wikipedia the first over
     HTTP/2, and Caddy v2.11.9 the first over HTTP/3. nginx announces neither
-    over HTTP/2, so its `Server` header does not match them. The HTTP/2 and HTTP/3 frames and the answers
-    to malformed HTTP are those of Xray and Go, not of the site's server. With
-    `alpn` `h3` alone the site's own server can keep TCP 443. Passive
-    classification is unchanged.
+    over HTTP/2, so its `Server` header does not match them. The HTTP/2 and
+    HTTP/3 frames, the spelling of HTTP/1.1 header names (`Etag`) and the
+    answers to malformed HTTP are those of Xray and Go, not of the site's
+    server. With `alpn` `h3` alone the site's own server can keep TCP 443.
+    Passive classification is unchanged.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in
     `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in

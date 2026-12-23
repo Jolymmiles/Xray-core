@@ -366,54 +366,46 @@ func TestHTTP2ServerEndsBodyReadsWithTheStream(t *testing.T) {
 // An upload nobody reads gives its credit back to the connection when its
 // stream ends, or a few of them would stop every later one.
 func TestHTTP2ServerReturnsCreditOfUnreadBodies(t *testing.T) {
-	p, _ := newHTTP2ClientPeer(t, http.NotFoundHandler())
-	credit := int64(http2ConnectionWindow)
-	seen := make(chan struct{})
+	answer := make(chan struct{})
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-answer }))
+	defer close(answer)
 	const upload = 1 << 20
-	go func() {
-		defer close(seen)
-		ended := 0
-		for ended < 40 {
-			f, err := p.fr.ReadFrame()
-			if err != nil {
-				t.Error(err)
-				return
+	credit := http2ConnectionWindow
+	ended, arrived := uint32(0), false
+	read := func() {
+		switch f := p.readFrame().(type) {
+		case *http2.WindowUpdateFrame:
+			if f.StreamID == 0 {
+				credit += int(f.Increment)
 			}
-			switch f := f.(type) {
-			case *http2.WindowUpdateFrame:
-				if f.StreamID == 0 {
-					credit += int64(f.Increment)
-				}
-			case *http2.DataFrame:
-				if f.StreamEnded() {
-					ended++
-				}
+		case *http2.DataFrame:
+			if f.StreamEnded() {
+				ended = f.StreamID
 			}
+		case *http2.PingFrame:
+			arrived = true
 		}
-		// The update of the last streams may follow their ends.
-		p.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		for credit < http2ConnectionWindow+40*upload-http2WindowUpdateSize {
-			f, err := p.fr.ReadFrame()
-			if err != nil {
-				t.Errorf("%d bytes of credit came back, want about %d: %v", credit-http2ConnectionWindow, 40*upload, err)
-				return
-			}
-			if f, ok := f.(*http2.WindowUpdateFrame); ok && f.StreamID == 0 {
-				credit += int64(f.Increment)
-			}
+	}
+	for i := range 3 * http2ConnectionWindow / upload {
+		for credit < upload {
+			read() // fails when no credit comes
 		}
-	}()
-	p.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	for i := range 40 {
 		id := uint32(2*i + 1)
 		p.writeHeaders(id, false, ":method", "POST", ":scheme", "https", ":authority", "proxy.example", ":path", "/")
 		for sent := 0; sent < upload; sent += 16 << 10 {
-			if err := p.fr.WriteData(id, sent+16<<10 >= upload, make([]byte, 16<<10)); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, p.fr.WriteData(id, sent+16<<10 >= upload, make([]byte, 16<<10)))
+		}
+		credit -= upload
+		// The server answers the ping after it took the upload.
+		require.NoError(t, p.fr.WritePing(false, [8]byte{}))
+		for arrived = false; !arrived; {
+			read()
+		}
+		answer <- struct{}{}
+		for ended != id {
+			read()
 		}
 	}
-	<-seen
 }
 
 func TestHTTP2ServerHeadHasNoBody(t *testing.T) {
