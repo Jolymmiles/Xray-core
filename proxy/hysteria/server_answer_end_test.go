@@ -2,6 +2,7 @@ package hysteria
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -55,9 +56,10 @@ func dialServed(t *testing.T, serve func(*buf.Link) error) stat.Connection {
 // sends reaches the target.
 func TestServerPassesOnTheEndOfTheAnswer(t *testing.T) {
 	received := make(chan string, 1)
+	ended := make(chan error, 1)
 	conn := dialServed(t, func(link *buf.Link) error {
-		link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("answer")))
-		common.Close(link.Writer)
+		err := link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("answer")))
+		ended <- errors.Join(err, common.Close(link.Writer))
 		var got []byte
 		for len(got) < 5 {
 			mb, err := link.Reader.ReadMultiBuffer()
@@ -73,6 +75,9 @@ func TestServerPassesOnTheEndOfTheAnswer(t *testing.T) {
 	answer, err := io.ReadAll(conn)
 	if err != nil || string(answer) != "answer" {
 		t.Fatalf("read %q, %v before the client had sent anything", answer, err)
+	}
+	if err := <-ended; err != nil {
+		t.Fatal(err)
 	}
 	if _, err := conn.Write([]byte("later")); err != nil {
 		t.Fatal(err)
