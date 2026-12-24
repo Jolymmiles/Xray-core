@@ -11,8 +11,8 @@ import (
 )
 
 // spliceChunk is the most that one splice moves before the copy reports it, as
-// much as a readv takes at once. A slow receiver holds up a larger one for so
-// long that the activity timers take the connection for idle.
+// much as a readv takes at once. Larger ones cost less CPU, but a fast stream
+// then often falls to a fraction of its speed (proxy/vless/BASELINE.md).
 const spliceChunk = 64 << 10
 
 // spliceProgress is how often a part that waits for the receiver is looked at.

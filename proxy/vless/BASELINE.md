@@ -701,6 +701,22 @@ Vision through Mihomo 1.19.35, builds of `7e7afd3d` (main), upstream v26.12.22
 Upstream's MiB per call costs less CPU than parts of 64 KiB on this host. The
 absolute numbers are not comparable with those of the other host above.
 
+Other limits for a part (`spliceChunk`), 20 connections over REALITY with a 50
+ms round trip and no limit of speed, ten rounds of a second:
+
+| Part | CPU, ms/GiB | Gbit/s, median | Rounds below 10 Gbit/s |
+| --- | ---: | ---: | ---: |
+| 64 KiB | 284 [224-346] | 13.2 | 0 of 10 |
+| 128 KiB | 235 [188-298] | 13.1 | 3 of 10 |
+| 256 KiB | 221 [169-267] | 9.2 | 6 of 10 |
+
+In five rounds of the same load, 1 MiB reached 3.8 to 6.8 Gbit/s and upstream
+3.3 to 6.2. So the part stays at 64 KiB. The reason for the slow rounds was not
+traced; larger bursts that overrun the emulated queue would explain them, and a
+real path may behave otherwise. With 200 connections at 2 Gbit/s in all the
+size made no difference. PSH came on 1.2 to 2.6% of the segments with 64 KiB,
+0.2 to 1.5% with 128 KiB and 0.2 to 0.9% with 256 KiB.
+
 What the server sends on the wire after the switch to direct copy, captured on
 a veth pair with MTU 1500 and no segmentation offload, three connections each:
 

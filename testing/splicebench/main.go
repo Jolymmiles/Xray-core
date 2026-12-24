@@ -217,7 +217,7 @@ func load(o options) {
 }
 
 // report prints the medians of lines with a name and the five values of load,
-// the CPU with its range.
+// the CPU with its range, and the most connections that failed in a round.
 func report(in io.Reader, out io.Writer) error {
 	rounds := map[string][5][]float64{}
 	var names []string
