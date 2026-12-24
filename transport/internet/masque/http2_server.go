@@ -36,6 +36,7 @@ var (
 	errHTTP2BadPreface        = go_errors.New("http2: invalid connection preface")
 	errHTTP2BadRequest        = go_errors.New("http2: malformed request")
 	errHTTP2StreamClosed      = go_errors.New("http2: stream closed")
+	errHTTP2Stalled           = go_errors.New("http2: the client takes nothing of the answer")
 	errHTTP2RequestBodyClosed = go_errors.New("http2: request body closed")
 )
 
@@ -91,7 +92,9 @@ type http2ServerStream struct {
 	head        bool  // the request was a HEAD
 	wroteHeader bool
 	headersOnly bool // the answer ended with its headers
-	gaveUp      bool // the handler aborted: send what the window takes, no more
+	connect     bool // the request was a CONNECT
+	tunnel      bool // and the answer opened it
+	stalled     bool // the visitor took nothing for stallTimeout
 	sentEnd     bool
 	resetErr    error
 }
@@ -589,21 +592,18 @@ func (c *http2ServerConn) abortStream(id uint32, err error, reset bool) {
 
 func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) {
 	st.head = req.Method == http.MethodHead
+	st.connect = req.Method == http.MethodConnect
 	go st.sendLoop()
 	aborted := c.runHandler(&http2ResponseWriter{st: st}, req)
-	if aborted {
-		c.mu.Lock()
-		st.gaveUp = true
-		c.cond.Broadcast()
-		c.mu.Unlock()
-	} else {
+	if !aborted {
 		st.writeHeader(http.StatusOK)
 	}
 	st.out.Close()
-	<-st.sent
+	<-st.sent // what an aborted handler wrote as well
 
 	c.mu.Lock()
-	aborted = aborted && st.resetErr == nil // or the client ended the stream already
+	// Unless the client ended the stream already, or the headers the answer.
+	aborted = (aborted || st.stalled) && st.resetErr == nil && !st.headersOnly
 	finish := !aborted && st.resetErr == nil && !st.sentEnd && c.err == nil
 	refuse := finish && !st.recvEnd
 	st.sentEnd = true
@@ -626,7 +626,7 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 	if failed {
 		return
 	}
-	if aborted && !st.headersOnly {
+	if aborted {
 		if err := c.write(func(fr *http2.Framer) error {
 			return fr.WriteRSTStream(st.id, http2.ErrCodeInternal)
 		}); err != nil {
@@ -685,6 +685,7 @@ func (st *http2ServerStream) writeHeader(code int) {
 		return
 	}
 	st.wroteHeader = code >= http.StatusOK
+	st.tunnel = st.connect && code >= http.StatusOK && code < http.StatusMultipleChoices
 	st.headersOnly = st.wroteHeader && (st.head || !bodyAllowed(code))
 	header := st.header.Clone()
 	c.mu.Unlock()
@@ -774,6 +775,7 @@ func (st *http2ServerStream) sendLoop() {
 			allowed, err := st.awaitSendWindow(len(data))
 			if err != nil {
 				st.out.CloseWithError(err)
+				st.cancel()
 				return
 			}
 			if err := c.write(func(fr *http2.Framer) error {
@@ -790,10 +792,14 @@ func (st *http2ServerStream) sendLoop() {
 	}
 }
 
+// awaitSendWindow takes up to n bytes of credit. Apart from a tunnel, a stream
+// that gets none for stallTimeout is over, or a visitor who takes nothing but
+// answers PINGs could hold it for ever.
 func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 	c := st.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	var deadline time.Time
 	for {
 		switch {
 		case st.resetErr != nil:
@@ -809,8 +815,19 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 			st.sendWindow -= int64(n)
 			return n, nil
 		}
-		if st.gaveUp {
-			return 0, errHTTP2StreamClosed
+		if !st.tunnel {
+			if deadline.IsZero() {
+				deadline = time.Now().Add(stallTimeout)
+				timer := time.AfterFunc(stallTimeout, func() {
+					c.mu.Lock() // or it could come just before the Wait
+					defer c.mu.Unlock()
+					c.cond.Broadcast()
+				})
+				defer timer.Stop()
+			} else if !time.Now().Before(deadline) {
+				st.stalled = true
+				return 0, errHTTP2Stalled
+			}
 		}
 		c.cond.Wait()
 	}

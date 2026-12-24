@@ -2,14 +2,20 @@ package masque
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	stdnet "net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // rawSite answers a request for /name with answers[name], byte for byte.
@@ -151,23 +157,122 @@ func TestHTTP2ServerAbortAfterTheEndSendsNothing(t *testing.T) {
 	}
 }
 
-// A visitor who grants no more credit does not keep a stream whose handler gave
-// up: it gets what its window takes, and the reset.
-func TestHTTP2ServerAbortDoesNotWaitForCredit(t *testing.T) {
-	const window = 65535
+// What was written before the handler gave up waits for the credit of a visitor
+// who reads, as with nginx and net/http.
+func TestHTTP2ServerAbortWaitsForCredit(t *testing.T) {
+	const window, size = 65535, 70000
 	peer, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Write(make([]byte, window+1000))
+		w.Write(make([]byte, size))
 		panic(http.ErrAbortHandler)
 	}))
 	peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "site.example", ":path", "/")
-	got := 0
-	for {
+	for got := 0; ; {
 		switch f := peer.readFrame().(type) {
 		case *http2.DataFrame:
-			got += len(f.Data())
+			if got += len(f.Data()); got == window {
+				peer.awaitPong() // nothing more comes without credit
+				require.NoError(t, peer.fr.WriteWindowUpdate(0, size))
+				require.NoError(t, peer.fr.WriteWindowUpdate(1, size))
+			}
 		case *http2.RSTStreamFrame:
 			require.Equal(t, http2.ErrCodeInternal, f.ErrCode)
-			require.Equal(t, window, got)
+			require.Equal(t, size, got)
+			return
+		}
+	}
+}
+
+// A visitor who answers PINGs but takes nothing of an answer for a minute loses
+// the stream, whatever the handler does. A tunnel stays.
+func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
+	page := func(size int, end func(http.ResponseWriter)) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Write(make([]byte, size))
+			end(w)
+		}
+	}
+	nothing := func(http.ResponseWriter) {}
+	abort := func(http.ResponseWriter) { panic(http.ErrAbortHandler) }
+	for _, tc := range []struct {
+		name    string
+		method  string
+		handler http.HandlerFunc
+	}{
+		{"whole answer", "GET", page(70000, nothing)},
+		{"broken answer", "GET", page(70000, abort)},
+		{"handler still writing", "GET", page(70000, func(w http.ResponseWriter) {
+			for range 10 {
+				w.Write(make([]byte, 70000)) // the error is ignored, as by http.FileServer
+			}
+		})},
+		{"handler waits for the site", "GET", func(w http.ResponseWriter, r *http.Request) {
+			w.Write(make([]byte, 70000))
+			<-r.Context().Done()
+		}},
+		{"refused tunnel", "CONNECT", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			w.Write(make([]byte, 70000))
+		}},
+		{"tunnel", "CONNECT", func(w http.ResponseWriter, r *http.Request) {
+			w.Write(make([]byte, 70000))
+			<-r.Context().Done()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := stdnet.Pipe()
+				defer client.Close()
+				go serveHTTP2(context.Background(), server, tc.handler)
+				peer := &http2ClientPeer{t: t, conn: client, fr: http2.NewFramer(client, client)}
+				peer.henc = hpack.NewEncoder(&peer.hbuf)
+				start := time.Now()
+				go func() { // a pipe has no buffer: write beside the read below
+					io.WriteString(client, http2.ClientPreface)
+					peer.fr.WriteSettings()
+					if tc.method == "CONNECT" {
+						peer.writeConnect(1)
+					} else {
+						peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "site.example", ":path", "/")
+					}
+				}()
+				const patience = 10 * time.Minute
+				for {
+					client.SetReadDeadline(start.Add(patience))
+					f, err := peer.fr.ReadFrame()
+					if tc.name == "tunnel" && errors.Is(err, os.ErrDeadlineExceeded) {
+						return
+					}
+					require.NoError(t, err)
+					switch f := f.(type) {
+					case *http2.PingFrame:
+						if !f.IsAck() {
+							require.NoError(t, peer.fr.WritePing(true, f.Data))
+						}
+					case *http2.DataFrame:
+						require.False(t, f.StreamEnded(), "a cut answer passed as a whole one")
+					case *http2.RSTStreamFrame:
+						require.NotEqual(t, "tunnel", tc.name)
+						require.Equal(t, http2.ErrCodeInternal, f.ErrCode)
+						require.Equal(t, stallTimeout, time.Since(start))
+						return
+					}
+				}
+			})
+		})
+	}
+}
+
+// An answer without a body has ended with its headers. A handler that then
+// aborts leaves only the upload to stop, as when it returns.
+func TestHTTP2ServerAbortAfterHeadersStopsUpload(t *testing.T) {
+	peer, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+		panic(http.ErrAbortHandler)
+	}))
+	peer.writeHeaders(1, false, ":method", "POST", ":scheme", "https", ":authority", "site.example", ":path", "/")
+	for {
+		if f, ok := peer.readFrame().(*http2.RSTStreamFrame); ok {
+			require.Equal(t, http2.ErrCodeNo, f.ErrCode)
 			return
 		}
 	}

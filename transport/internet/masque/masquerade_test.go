@@ -688,7 +688,7 @@ func TestServeHTTP1DropsStalledVisitors(t *testing.T) {
 					require.True(t, strings.HasSuffix(<-answer, "\r\n\r\npage"))
 					return
 				}
-				require.LessOrEqual(t, time.Since(start), 2*http1StallTimeout)
+				require.LessOrEqual(t, time.Since(start), 2*stallTimeout)
 			})
 		})
 	}
@@ -712,7 +712,7 @@ func TestServeHTTP1KeepsSlowVisitors(t *testing.T) {
 			go func() {
 				io.WriteString(client, "POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 10\r\n\r\n")
 				for range 10 {
-					time.Sleep(http1StallTimeout / 2)
+					time.Sleep(stallTimeout / 2)
 					io.WriteString(client, "x")
 				}
 			}()
@@ -758,7 +758,7 @@ func slowPage(w http.ResponseWriter, r *http.Request) {
 	io.Copy(io.Discard, r.Body)
 	r.Body.Read(make([]byte, 1)) // past the end, which must not start the clock again
 	select {
-	case <-time.After(10 * http1StallTimeout):
+	case <-time.After(10 * stallTimeout):
 		io.WriteString(w, "page")
 	case <-r.Context().Done():
 	}

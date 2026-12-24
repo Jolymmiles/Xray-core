@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	http1IdleTimeout  = 75 * time.Second
-	http1StallTimeout = 60 * time.Second // between two reads of a body or writes of an answer, as nginx
-	http1WriteSize    = 32 << 10         // as httputil.ReverseProxy
+	http1IdleTimeout = 75 * time.Second
+	stallTimeout     = 60 * time.Second // between two reads of a body or writes of an answer, as nginx
+	http1WriteSize   = 32 << 10         // as httputil.ReverseProxy
 )
 
 // newMasquerade returns the web server that answers everyone but the users, or
@@ -224,7 +224,7 @@ type timedBody struct {
 	conn *http.ResponseController
 }
 
-func (b *timedBody) extend() { b.conn.SetReadDeadline(time.Now().Add(http1StallTimeout)) }
+func (b *timedBody) extend() { b.conn.SetReadDeadline(time.Now().Add(stallTimeout)) }
 
 func (b *timedBody) Read(p []byte) (int, error) {
 	b.extend()
@@ -247,7 +247,7 @@ type notifyConn struct {
 func (c *notifyConn) Write(p []byte) (written int, err error) {
 	defer c.SetWriteDeadline(time.Time{})
 	for {
-		c.SetWriteDeadline(time.Now().Add(http1StallTimeout))
+		c.SetWriteDeadline(time.Now().Add(stallTimeout))
 		n, err := c.Conn.Write(p[written:min(written+http1WriteSize, len(p))])
 		written += n
 		if err != nil || written == len(p) {

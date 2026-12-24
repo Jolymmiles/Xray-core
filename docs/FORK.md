@@ -984,7 +984,7 @@ guard it.
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
     nginx's and Go's do, where an empty DATA frame followed before, and what the
-    site sent before it broke off reaches the visitor as far as its window goes.
+    site sent before it broke off reaches the visitor, as with nginx.
     Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
@@ -994,6 +994,9 @@ guard it.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
     takes no data for 60 s, is disconnected, as by nginx. An upload that the
     site leaves unread has 60 s in all, after which the connection closes.
+  - A visitor over HTTP/2 who grants no credit for 60 s while an answer waits
+    loses the stream (RST_STREAM, INTERNAL_ERROR), as with nginx. A tunnel has
+    no such limit.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in
     `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in
