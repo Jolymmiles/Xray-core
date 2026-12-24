@@ -110,6 +110,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 func dropMalformedNames(rsp *http.Response) error {
 	malformed := func(name string, _ []string) bool { return !httpguts.ValidHeaderFieldName(name) }
 	maps.DeleteFunc(rsp.Header, malformed)
+	maps.DeleteFunc(rsp.Trailer, malformed) // so far the announced names
 	if rsp.StatusCode != http.StatusSwitchingProtocols {
 		rsp.Body = &trailedBody{ReadCloser: rsp.Body, ended: func() { maps.DeleteFunc(rsp.Trailer, malformed) }}
 	}
