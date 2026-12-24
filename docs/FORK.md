@@ -895,6 +895,18 @@ guard it.
   `TestCleanerKeepsAndResetsLiveClients`,
   `TestCleanerWaitingForOneClientDoesNotBlockOthers`) and
   `instance_restart_test.go` (no QUIC connection outlives its instance).
+- A Hysteria inbound ends its side of a TCP stream when the outbound's answer
+  ends, and the client may go on sending. Upstream closes the stream only when
+  the request ends too, or `downlinkOnly` or `uplinkOnly` runs out, a second
+  later by default, and drops what the client sends after that. If a client
+  that reads nothing still blocks a write when the outbound gives up, the
+  inbound closes the stream when it returns, as before. The client's side of
+  the stream has the same half-close (`interConn.CloseWrite`), which other
+  outbounds over the Hysteria transport use as they do over TCP. An observer of
+  the encrypted connection sees the short packet that ends an answer earlier.
+  Covered by `TestServerPassesOnTheEndOfTheAnswer` and
+  `TestServerCloseDoesNotWaitForABlockedWrite`
+  (`proxy/hysteria/server_answer_end_test.go`).
 - A Hysteria client dial honors its context as in upstream's
   XTLS/Xray-core#7119 (`7c2e05dc`), with two differences. `client.dial`
   checks the context after it takes the client lock: a done context and a
