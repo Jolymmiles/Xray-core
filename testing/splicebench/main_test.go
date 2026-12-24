@@ -16,7 +16,7 @@ func TestReport(t *testing.T) {
 			t.Errorf("no %q in\n%s", want, out.String())
 		}
 	}
-	for _, bad := range []string{"main NaN 0 1 8 30\n", "main 1 2\n"} {
+	for _, bad := range []string{"main NaN 0 1 8 30\n", "main 1 2\n", ""} {
 		if err := report(strings.NewReader(bad), &out); err == nil {
 			t.Errorf("%q passed for a result", bad)
 		}

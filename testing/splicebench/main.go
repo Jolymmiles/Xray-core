@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -80,11 +81,16 @@ func target(addr string) {
 	}
 }
 
-func dial(socks, addr string) (*tls.Conn, error) {
+func dial(socks, addr string) (_ *tls.Conn, err error) {
 	c, err := net.DialTimeout("tcp", socks, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			_ = c.Close()
+		}
+	}()
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 	h, p, _ := net.SplitHostPort(addr)
 	port, _ := strconv.Atoi(p)
@@ -146,52 +152,68 @@ type options struct {
 	pid           int
 }
 
+type loadState struct {
+	got     atomic.Int64
+	fails   atomic.Int32
+	stopped atomic.Bool
+}
+
+// download reads a stream of rate bytes a second, 0 for no limit, until the
+// load stops. One that ends before is a failure.
+func (l *loadState) download(c net.Conn, rate uint64) {
+	defer c.Close()
+	var q [16]byte
+	binary.BigEndian.PutUint64(q[8:], rate)
+	_, err := c.Write(q[:])
+	for p := make([]byte, 256<<10); err == nil; {
+		var n int
+		n, err = c.Read(p)
+		l.got.Add(int64(n))
+	}
+	if !l.stopped.Load() {
+		l.fails.Add(1)
+	}
+}
+
 // load prints the CPU in ms/GiB, Mbit/s, failed connections, descriptors and
 // RSS in MiB of the server.
 func load(o options) {
-	var got atomic.Int64
-	var fails atomic.Int32
+	var l loadState
 	var ready sync.WaitGroup
+	ready.Add(o.connections)
 	for i := range o.connections {
 		if i%20 == 19 {
 			time.Sleep(20 * time.Millisecond)
 		}
-		ready.Add(1)
 		go func() {
 			c, err := dial(o.socks, o.target)
 			if err == nil && o.pages {
-				err = pages(c)
+				if err = pages(c); err != nil {
+					_ = c.Close()
+				}
 			}
 			ready.Done()
 			if err != nil {
-				fails.Add(1)
+				l.fails.Add(1)
 				return
 			}
 			ready.Wait() // all start together
-			var q [16]byte
-			binary.BigEndian.PutUint64(q[8:], uint64(o.mbit*1e6/8/float64(o.connections)))
-			_, _ = c.Write(q[:])
-			for p := make([]byte, 256<<10); ; {
-				n, err := c.Read(p)
-				got.Add(int64(n))
-				if err != nil {
-					return
-				}
-			}
+			l.download(c, uint64(o.mbit*1e6/8/float64(o.connections)))
 		}()
 	}
 	ready.Wait()
 	time.Sleep(700 * time.Millisecond)
-	bytes, used, start := got.Load(), cpu(o.pid), time.Now()
+	bytes, used, start := l.got.Load(), cpu(o.pid), time.Now()
 	time.Sleep(time.Duration(o.seconds * float64(time.Second)))
-	bytes, used = got.Load()-bytes, cpu(o.pid)-used
+	bytes, used = l.got.Load()-bytes, cpu(o.pid)-used
+	l.stopped.Store(true)
 	files, _ := os.ReadDir(fmt.Sprintf("/proc/%d/fd", o.pid))
 	pages := 0
 	if statm, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", o.pid)); err == nil {
 		_, _ = fmt.Sscan(string(statm), new(int), &pages)
 	}
 	fmt.Printf("%.1f %.0f %d %d %d\n", used/(float64(bytes)/(1<<30)), float64(bytes)*8/1e6/time.Since(start).Seconds(),
-		fails.Load(), len(files), pages*os.Getpagesize()>>20)
+		l.fails.Load(), len(files), pages*os.Getpagesize()>>20)
 }
 
 // report prints the medians of lines with a name and the five values of load,
@@ -216,6 +238,9 @@ func report(in io.Reader, out io.Writer) error {
 			values[i] = append(values[i], value)
 		}
 		rounds[fields[0]] = values
+	}
+	if len(names) == 0 {
+		return errors.New("no results")
 	}
 	for _, name := range names {
 		values := rounds[name]

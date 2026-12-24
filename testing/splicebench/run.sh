@@ -13,7 +13,7 @@
 # Client, server and target run in network namespaces of their own, joined by
 # veth pairs with MTU 1500; the host's network is not touched and root is not
 # needed. Run it on an idle machine.
-set -eu
+set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 : "${WAY:=vision}" "${SECURITY:=tls}" "${NETEM:=}" "${ROUNDS:=5}"
 : "${SERVER_CPUS:=0,1}" "${CLIENT_CPUS:=2-7}" "${LOAD_CPUS:=8-15}"
@@ -110,4 +110,5 @@ for ((wait = 0; ; wait++)); do
 done
 [ "$WAY" = socks ] && socks=10.8.0.2:1081 || socks=127.0.0.1:1080
 # shellcheck disable=SC2086
-echo "$name $(taskset -c "$LOAD_CPUS" "$work/splicebench" -socks $socks -pid "$proxy" $load)"
+result=$(taskset -c "$LOAD_CPUS" "$work/splicebench" -socks $socks -pid "$proxy" $load) # its failure ends the script
+echo "$name $result"
