@@ -604,6 +604,10 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 	c.mu.Lock()
 	// Unless the client ended the stream already, or the headers the answer.
 	aborted = (aborted || st.stalled) && st.resetErr == nil && !st.headersOnly
+	code := http2.ErrCodeInternal
+	if st.stalled {
+		code = http2.ErrCodeProtocol // as nginx
+	}
 	finish := !aborted && st.resetErr == nil && !st.sentEnd && c.err == nil
 	refuse := finish && !st.recvEnd
 	st.sentEnd = true
@@ -628,7 +632,7 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 	}
 	if aborted {
 		if err := c.write(func(fr *http2.Framer) error {
-			return fr.WriteRSTStream(st.id, http2.ErrCodeInternal)
+			return fr.WriteRSTStream(st.id, code)
 		}); err != nil {
 			c.fail(err)
 			return

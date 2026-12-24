@@ -995,7 +995,7 @@ guard it.
     takes no data for 60 s, is disconnected, as by nginx. An upload that the
     site leaves unread has 60 s in all, after which the connection closes.
   - A visitor over HTTP/2 who grants no credit for 60 s while an answer waits
-    loses the stream (RST_STREAM, INTERNAL_ERROR), as with nginx. A tunnel has
+    loses the stream (RST_STREAM, PROTOCOL_ERROR), as with nginx. A tunnel has
     no such limit.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in

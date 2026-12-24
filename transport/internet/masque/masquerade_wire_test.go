@@ -252,7 +252,7 @@ func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
 						require.False(t, f.StreamEnded(), "a cut answer passed as a whole one")
 					case *http2.RSTStreamFrame:
 						require.NotEqual(t, "tunnel", tc.name)
-						require.Equal(t, http2.ErrCodeInternal, f.ErrCode)
+						require.Equal(t, http2.ErrCodeProtocol, f.ErrCode)
 						require.Equal(t, stallTimeout, time.Since(start))
 						return
 					}
