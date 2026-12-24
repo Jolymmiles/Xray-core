@@ -299,6 +299,12 @@ guard it.
   target's bytes in plaintext below the TLS connection; here SMUX streams and
   carriers would do so as well. A wrapper that a link's writer gets on the way
   to the raw copy must be known to `directSocket`, or splice stays off for it.
+  The first write of every copy is a plain one, also when splice could start
+  at once: what refuses a connection does so in its `Write`, such as the
+  reader of a PROXY header that is not valid or a `header-custom` mask whose
+  handshake failed, and a splice would pass it by. Upstream's `dokodemo-door`,
+  which dispatches before it reads, sends the first bytes of a target that
+  speaks first to such a client.
   Vision's direct copy reads through the reader of a PROXY header, which
   upstream passes by: with VLESS encryption and 0-RTT the first bytes after
   the switch can still be in its buffer. Covered by

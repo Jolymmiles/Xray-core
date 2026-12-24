@@ -618,7 +618,7 @@ cipher is involved, so this says nothing by itself about throughput.
 ## Splice of accepted connections (2026-12-24)
 
 Since a961e537 and 69ffb935 no download from an accepted TCP connection was
-spliced (docs/FORK.md). Baseline `698f219e`, candidate `f34c960c`; "upstream's
+spliced (docs/FORK.md). Baseline `698f219e`, candidate `3467d09d`; "upstream's
 loop" is the baseline with only the carriers taken off, so that it splices a
 MiB per call with the timers at 24 h.
 
@@ -635,21 +635,21 @@ with the range in brackets:
 
 | CPU, ms/GiB | Baseline | Upstream's loop | Candidate |
 | --- | ---: | ---: | ---: |
-| SOCKS, 1 connection | 266.5 [260-274] | 42.9 [40-233] | 46.1 [44-242] |
-| SOCKS, 64 connections | 397.5 [391-405] | 287.2 [127-297] | 172.2 [131-224] |
-| SOCKS, 200 connections, 2 Gbit/s in all | 700.0 [663-716] | 460.6 [439-493] | 327.4 [319-371] |
-| Vision, 1 connection | 319.6 [311-325] | 40.0 [40-263] | 41.0 [40-45] |
-| Vision, 64 connections | 392.0 [355-488] | 213.3 [164-273] | 232.7 [180-246] |
-| Vision, 200 connections, 2 Gbit/s in all | 727.5 [703-763] | 525.5 [474-575] | 316.7 [309-386] |
+| SOCKS, 1 connection | 259.8 [254-275] | 42.6 [40-237] | 43.9 [43-49] |
+| SOCKS, 64 connections | 384.9 [382-434] | 287.4 [122-306] | 135.3 [133-204] |
+| SOCKS, 200 connections, 2 Gbit/s in all | 661.3 [567-704] | 479.4 [464-492] | 289.7 [267-354] |
+| Vision, 1 connection | 316.9 [311-328] | 39.4 [37-41] | 39.9 [40-41] |
+| Vision, 64 connections | 379.4 [342-390] | 269.1 [262-277] | 209.5 [176-237] |
+| Vision, 200 connections, 2 Gbit/s in all | 616.5 [611-631] | 441.5 [439-474] | 266.0 [259-331] |
 
 | Other | Baseline | Upstream's loop | Candidate |
 | --- | ---: | ---: | ---: |
-| Gbit/s, SOCKS, 1 / 64 connections | 36.0 / 43.1 | 125.2 / 59.3 | 147.8 / 77.8 |
-| Gbit/s, Vision, 1 / 64 connections | 30.1 / 43.7 | 120.0 / 67.7 | 156.3 / 73.6 |
-| Round trip of 64 bytes, SOCKS, p50 / p99 | 10.4 / 12.1 us | 10.5 / 12.0 us | 10.5 / 12.1 us |
-| Round trip of 64 bytes, Vision, p50 / p99 | 16.3 / 20.5 us | 16.0 / 19.0 us | 16.2 / 20.6 us |
+| Gbit/s, SOCKS, 1 / 64 connections | 36.9 / 44.5 | 127.4 / 59.2 | 159.6 / 126.3 |
+| Gbit/s, Vision, 1 / 64 connections | 30.0 / 44.9 | 119.9 / 63.5 | 163.2 / 81.9 |
+| Round trip of 64 bytes, SOCKS, p50 / p99 | 10.2 / 12.4 us | 10.4 / 12.4 us | 10.4 / 12.5 us |
+| Round trip of 64 bytes, Vision, p50 / p99 | 15.6 / 18.9 us | 15.4 / 18.3 us | 15.7 / 17.6 us |
 | Descriptors per idle Vision connection | 2 | 4 | 2 |
-| RSS with 500 idle Vision connections | 89.3 MB | 71.7 MB | 72.5 MB |
+| RSS with 500 idle Vision connections | 78.7 MiB | 57.2 MiB | 71.8 MiB |
 
 The microbenchmark copies 256 KiB per op between two sockets, medians of five:
 
@@ -660,24 +660,25 @@ go test ./proxy -run '^$' -bench '^BenchmarkCopyRawConn$' -benchmem \
 
 | Copy | Time | Allocations |
 | --- | ---: | ---: |
-| splice | 18.6 us | 0 |
-| readv | 34.9 us | 2610 B, 68 |
+| splice | 17.2 us | 0 |
+| readv | 30.7 us | 2103 B, 52 |
 
 A user without `CAP_SYS_RESOURCE` gets pipes of 8 KiB once the user's pipes
-take 64 MiB (`fs.pipe-user-pages-soft`). With that limit used up (two rounds)
-the candidate still costs less than the baseline: Vision 121.7, 258.2 and
-645.6 ms/GiB against 231.8, 546.0 and 850.2 for 1, 64 and 200 connections,
-SOCKS 235.4, 316.3 and 627.9 against 264.4, 393.1 and 688.9; one Vision
-connection at full speed is slower, 31.5 against 39.9 Gbit/s. The two wide
-ranges above come from samples in this state. Raising the sysctl avoids it.
+take 64 MiB (`fs.pipe-user-pages-soft`). With that limit used up the
+candidate still costs less than the baseline, the higher of two rounds each:
+Vision 121.0, 278.5 and 677.8 ms/GiB against 293.6, 356.1 and 1104.5 for 1, 64
+and 200 connections, SOCKS 217.1, 321.8 and 647.3 against 269.3, 528.6 and
+839.4. One Vision connection at full speed is slower then, 32.6 against 44.3
+Gbit/s. The wide ranges of upstream's loop above, which holds a pipe per
+connection, come from this state. Raising the sysctl avoids it.
 
 What the server sends on the wire after the switch to direct copy, captured on
 a veth pair with MTU 1500 and no segmentation offload, three connections each:
 
 | Segments from the server | Baseline | Candidate | Upstream f964526e |
 | --- | ---: | ---: | ---: |
-| 3 x 8 MiB at once: full size / with PSH | 86.1% / 14.3% | 99.4% / 2.7% | 99.1% / 2.8% |
-| 40 objects of 1 to 120 KiB: full size / with PSH | 82.2% / 17.8% | 96.9% / 3.9% | 96.4% / 4.4% |
+| 3 x 8 MiB at once: full size / with PSH | 86.1% / 14.3% | 99.8% / 2.4% | 99.5% / 2.6% |
+| 40 objects of 1 to 120 KiB: full size / with PSH | 82.2% / 17.8% | 96.1% / 4.4% | 95.8% / 4.7% |
 | 200 messages of 50 to 1400 bytes, 5 ms apart | one segment each | the same | the same |
 
 The baseline's short segments are the 952 bytes at the end of each write of
