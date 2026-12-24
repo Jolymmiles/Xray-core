@@ -925,6 +925,85 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- The MASQUE inbound can answer strangers as a web site: `masqueSettings.masquerade`
+  takes the fields of Hysteria's `masquerade` (`type` is `proxy`, `file`,
+  `string` or `404`). Without it, as in upstream, a stranger gets empty 404,
+  405, 501 and 400 answers, and a 401 with `realm="masque"` for a wrong
+  password. With it every request but a CONNECT-IP with a valid password goes
+  to the masquerade, a wrong password like any other. The TCP port of an
+  inbound with `h2` then also speaks HTTP/1.1.
+  - The site is asked for each request, not handed the connection as a VLESS
+    fallback does: an HTTP/2 client may ask for a tunnel only after the
+    server's SETTINGS allow it, and QUIC has no byte stream to hand on.
+  - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
+    is the site's own; Hysteria's proxy masquerade answers 502. Only the
+    `User-Agent` goes along, so a mistyped password does not reach the site. A
+    2xx of the site becomes 405.
+  - For nginx: `set_real_ip_from 127.0.0.1` and
+    `real_ip_header X-Forwarded-For` with `xForwarded` give the visitor's
+    address, and
+    `absolute_redirect off` keeps a plain HTTP port of the site out of its
+    redirects. WebSockets of the site work over HTTP/1.1 only. The `url` may
+    name a Unix socket (`unix:///run/site.sock` or `/run/site.sock`); nginx
+    then needs `set_real_ip_from unix:`.
+  - Camouflage: this is about an active prober that completes TLS and sends
+    HTTP requests with no password. It does not hide that the server offers
+    tunnels: its SETTINGS carry ENABLE_CONNECT_PROTOCOL and, over HTTP/3,
+    datagrams, before any request, and stock clients refuse a server without
+    them. Neither is MASQUE's alone: on 2026-12-23 Google, YouTube and Fastly
+    announced both over HTTP/3, Facebook, HAProxy and Wikipedia the first over
+    HTTP/2, and Caddy v2.11.9 the first over HTTP/3. nginx announces neither
+    over HTTP/2, so SETTINGS that carry them contradict a `Server: nginx`
+    header. The HTTP/2 and HTTP/3 frames, the spelling of HTTP/1.1 header names
+    (`Etag`) and the answers to malformed HTTP are those of Xray and Go, not of
+    the site's server, so a prober that sends malformed requests can tell this
+    listener from nginx. Compared with nginx 1.31.11: pages, 404 and refused
+    tunnels are the same, while nginx answers most malformed HTTP/2 and HTTP/3
+    requests with its 400 page and this listener resets the stream; over
+    HTTP/1.1 a request without `Host` gets the text of Go's server. In front of
+    Caddy v2.11.9, which uses quic-go as well, 59 of 68 HTTP/3 and QUIC probes
+    got the same result, against 22 of 68 with nginx. Plain HTTP on the TLS
+    port gets a 400 page from nginx and no answer here: Go's own 400 text for
+    plain HTTP is not sent, as it would name Go. With `alpn` `h3` alone the
+    site's own server can keep TCP 443. The TCP port accepts the ALPN
+    `http/1.1` and keeps such connections open, which it did not before.
+  - A passive observer (measured on 2026-12-23 on loopback with 10 ms each way,
+    the same quic-go client for every server, 10 handshakes each) sees neither
+    the path nor the user and password, which TLS encrypts, and the same
+    handshake with and without a masquerade. The ServerHello equals that of
+    nginx 1.31.11 and Caddy v2.11.9. The first flight does not: it starts with
+    an Initial of 1350 bytes, where nginx and Caddy send two of 1200, and the
+    server's connection ID has 4 bytes, as Caddy's, against nginx's 20. The
+    masquerade does not change the traffic of a tunnel, which a classifier of
+    packet sizes can tell from page loads: each packet inside makes one
+    datagram, so during a download 43% of the client's packets had 60 to 199
+    bytes (acknowledgements of the inner TCP), against less than 1% for a page
+    of 3 MB from nginx or Caddy over HTTP/3. An idle tunnel of upstream Xray
+    exchanges a keep-alive every 10 s. No classifier and no real network was
+    tested.
+  - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
+    HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
+    them), an answer without a body (HEAD, 204, 304) ends with its headers, as
+    nginx's and Go's do, where an empty DATA frame followed before, and what the
+    site sent before it broke off reaches the visitor, as with nginx.
+    A header or trailer of the site with a space in its name, which Go's client
+    accepts, is left out: over HTTP/2 and HTTP/3 it would cost the visitor the
+    answer. Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
+  - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
+    (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
+    nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose
+    body does not match its Content-Length or whose headers exceed the
+    announced limit; upstream answers those.
+  - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
+    takes no data for 60 s, is disconnected, as by nginx. An upload that the
+    site leaves unread has 60 s in all, after which the connection closes.
+  - A visitor over HTTP/2 who grants no credit for 60 s while an answer waits
+    loses the stream (RST_STREAM, PROTOCOL_ERROR), as with nginx. A tunnel has
+    no such limit.
+  - Covered by `transport/internet/masque/masquerade_test.go`,
+    `http2_server_test.go` there, `TestMasqueServerMasquerade` in
+    `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in
+    `infra/conf/masque_test.go`.
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
   and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
   (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding
