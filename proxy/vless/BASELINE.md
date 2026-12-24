@@ -685,7 +685,26 @@ The baseline's short segments are the 952 bytes at the end of each write of
 8192. At this speed without a limit the 8 MiB downloads of the candidate and
 of upstream show up to 90 fast retransmits, the baseline none. No link or
 queue dropped a packet, and with all processes on one CPU both have none: the
-veth pair reorders packets when the sender moves to another CPU. Not measured: a real network card, delay and loss, REALITY's shape (its
-direct copy is the same code), kernels other than this one, MPTCP. Vision on
-this baseline can miss the switch to direct copy in a stream whose reads never
-end with a whole TLS record; such a connection gains nothing here.
+veth pair reorders packets when the sender moves to another CPU.
+
+The same with a target that is faster than the client: Vision over TLS, the
+client Mihomo 1.19.35, 10 ms of delay each way and 300 Mbit/s towards it
+(netem), three downloads in each of three rounds, without the first 300 KiB of
+each. Linux 6.18 (WSL2), upstream v26.12.22 (`cb0b20ee`), the range over the
+nine connections:
+
+| Segments from the server | Baseline `7e7afd3d` | Candidate | Upstream |
+| --- | ---: | ---: | ---: |
+| Full size | 93.4-100% | 100% | 99.9-100% |
+| With PSH | 0.3-6.8% | 0.4-2.5% | 0.2-0.3% |
+| Most common distance between two PSH | 8192 B | 65160 B | 854320 B |
+
+Not measured: a real network card, loss, REALITY's shape (its direct copy is
+the same code), MPTCP. The load driver and the capture tool of these tables
+are not in the repository; only the microbenchmark can be repeated from here.
+
+Vision on this baseline misses the switch to direct copy in a stream whose
+reads never end with a whole TLS record. A target that sends one large answer
+at once, with no small record before it, is such a stream: none of 20
+connections switched, over TLS and over REALITY alike, and they gain nothing
+here. After a few small answers all did.

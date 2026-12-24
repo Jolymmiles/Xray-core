@@ -287,9 +287,14 @@ guard it.
   when a MiB has gathered; an urgent mark (`MSG_OOB`) from the target, which
   splice(2) cannot pass, stops the download for good; and a silent connection
   holds a pipe, two descriptors. Here the copy goes on through the process
-  after an urgent mark, and from a source that is no TCP socket. Covered by
+  after an urgent mark, and from a source that is no TCP socket. The counters
+  hold what reached the client's socket: of a part whose write failed, the
+  rest, less than 64 KiB, is in none of them, while a copy through the process
+  has counted it as read. Covered by
   `TestSpliceThroughRealListeners`, `TestSpliceEndsWithItsUser`
-  (`proxy/splice_listener_linux_test.go`) and `TestSpliceMovesWholeSegments`.
+  (`proxy/splice_listener_linux_test.go`), `TestSpliceMovesWholeSegments`,
+  `TestSpliceQueuedMovesTheStreamInParts` and `TestSpliceWaitsOnAfterASignal`
+  (`proxy/splice_stats_linux_test.go`).
 - A copy is spliced only if its writer ends at the client's own TCP socket
   with nothing in between (`directSocket`, `proxy/proxy.go`). Upstream goes by
   `session.Inbound.CanSpliceCopy` and `Conn` alone, which every copy made for
@@ -324,8 +329,12 @@ guard it.
   passive classifier of packet sizes can count. An active prober saw the VMess
   inbound on raw TCP close at once on a bad request instead of draining it, and
   the Shadowsocks 2022 inbound end some bad requests with a FIN instead of a
-  reset (`TestRawInboundsAnswerAProbeOnTheSocket`). Now sizes, PSH and gaps of
-  a direct copy are close to upstream's (`proxy/vless/BASELINE.md`). Limits of
+  reset (`TestRawInboundsAnswerAProbeOnTheSocket`). Now the sizes of a direct
+  copy are those of upstream, and so are PSH and gaps as long as the target is
+  no faster than the client. A faster target leaves a trace of the 64 KiB
+  parts: up to 2.5% of the segments have PSH, most of them 65160 bytes apart,
+  where upstream has it on 0.2 to 0.3%, up to a MiB apart
+  (`proxy/vless/BASELINE.md`). Limits of
   that evidence: one host, a veth pair without delay or loss, Vision over TLS,
   three kinds of downloads; it says nothing about a classifier that tells
   proxies from other TLS servers. The kernel gives a user without
