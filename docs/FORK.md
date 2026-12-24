@@ -1272,6 +1272,26 @@ guard it.
   instead of getting a Login Disconnect up to 10 s later. Covered by
   `TestSessionCheckEndsWithTheClient` and
   `TestSessionCheckKeepsWhatTheClientSends` (`login_wait_test.go`).
+- Behind a single `salamander` or `gecko` mask a Hysteria inbound reaches its
+  UDP socket (`internet.FinalMask.ListenUDPForQUIC`), so QUIC enlarges the
+  socket's buffers and forbids fragmentation, as Hysteria does with its own
+  obfuscation. Upstream's masks hide the socket: its buffers keep the system's
+  default, and its MTU probes go out as IP fragments and arrive, so on a path
+  below 1488 bytes QUIC settles on packets that the network has to fragment,
+  nearly every one of a download. The inbound then starts with packets of 1200
+  bytes instead of 1280 and goes on to larger ones by MTU discovery; with the
+  mask's 8 bytes the first still pass a path of 1280 bytes, which Hysteria
+  itself does not (it needs 1316). A path below 1236 bytes over IPv4 or 1256
+  over IPv6 (with Gecko, the upper end of a `packetSize` above 1208 plus 28 or
+  48), which upstream serves with fragments, is no longer served. Gecko with a
+  `packetSize` above 1232, which may need fragments, several masks, other masks
+  and other transports keep upstream's behavior. Camouflage: an
+  observer of a narrow path no longer sees a flow made of fragmented UDP
+  packets, which is unusual and dropped by some networks; the first packets of
+  the server are 80 bytes shorter. Covered by `TestMasksThatKeepTheUDPSocket`
+  (`transport/internet/finalmask/salamander/udp_socket_test.go`) and
+  `TestMaskedServerReachesNarrowPaths`
+  (`transport/internet/hysteria/masked_mtu_test.go`).
 - Gecko (`transport/internet/finalmask/salamander/conn.go`) quarantines a
   message ID that received chunks of two messages: a repeated index must
   carry the same bytes and chunk lengths must match the split every sender

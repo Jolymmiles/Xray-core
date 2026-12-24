@@ -25,5 +25,17 @@ func (c *GeckoConfig) WrapPacketConnServer(_ context.Context, conn net.PacketCon
 	return NewGeckoConnServer(c, conn)
 }
 
+// maxUnfragmentedPacket is the longest packet that a path of 1280 bytes, the least
+// of IPv6, takes whole without its headers.
+const maxUnfragmentedPacket = 1280 - 40 - 8
+
+// KeepsUDPSocket lets a QUIC server forbid fragmentation; see
+// internet.FinalMask.ListenUDPForQUIC.
+func (c *Config) KeepsUDPSocket() bool { return true }
+
+// KeepsUDPSocket is false where Gecko may pad a handshake packet to a size that
+// needs fragments to arrive.
+func (c *GeckoConfig) KeepsUDPSocket() bool { return c.MaxPacketSize <= maxUnfragmentedPacket }
+
 // MaySpliceDatagrams marks Gecko for finalmask.CheckDatagramIntegrity.
 func (c *GeckoConfig) MaySpliceDatagrams() {}

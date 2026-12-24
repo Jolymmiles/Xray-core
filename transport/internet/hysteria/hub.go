@@ -367,9 +367,12 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		quicConfig.MaxIncomingStreams = 1024
 	}
 
-	pktConn, err := streamSettings.FinalMask.ListenUDP(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
+	pktConn, reached, err := streamSettings.FinalMask.ListenUDPForQUIC(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
 	if err != nil {
 		return nil, err
+	}
+	if reached {
+		quicConfig.InitialPacketSize = 1200
 	}
 
 	var statelessResetKey *quic.StatelessResetKey

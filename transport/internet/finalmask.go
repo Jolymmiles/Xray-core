@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"syscall"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -305,6 +306,47 @@ func (fm FinalMask) ListenRawPacket(ctx context.Context, addr net.Addr) (net.Pac
 		return nil, err
 	}
 	return fm.listenUDPBelowMasks(ctx, addr, true)
+}
+
+type udpSocket interface {
+	SyscallConn() (syscall.RawConn, error)
+	SetReadBuffer(int) error
+	SetWriteBuffer(int) error
+}
+
+type udpSocketConn struct {
+	net.PacketConn
+	udpSocket
+}
+
+// ListenUDPForQUIC is ListenUDP for a QUIC server. Behind a single mask that
+// allows it (KeepsUDPSocket), QUIC reaches the UDP socket, enlarges its buffers
+// and forbids fragmentation; reached is then true, and the server must start
+// with packets of 1200 bytes, which with the 8 bytes of salamander or gecko fit
+// a path of 1236 bytes over IPv4 and 1256 over IPv6. Gecko also pads handshake
+// packets up to its packetSize, so one above 1208 needs up to 24 bytes more.
+func (fm FinalMask) ListenUDPForQUIC(ctx context.Context, addr net.Addr) (conn net.PacketConn, reached bool, err error) {
+	if len(fm.udpMasks) != 1 {
+		conn, err = fm.ListenUDP(ctx, addr)
+		return conn, false, err
+	}
+	if mask, ok := fm.udpMasks[0].(interface{ KeepsUDPSocket() bool }); !ok || !mask.KeepsUDPSocket() {
+		conn, err = fm.ListenUDP(ctx, addr)
+		return conn, false, err
+	}
+	raw, err := fm.listenBaseUDP(ctx, addr)
+	if err != nil {
+		return nil, false, err
+	}
+	conn, err = fm.WrapUDPPacketConn(ctx, raw)
+	if err != nil {
+		return nil, false, err
+	}
+	socket, ok := raw.(udpSocket)
+	if !ok {
+		return conn, false, nil
+	}
+	return &udpSocketConn{conn, socket}, true, nil
 }
 
 func (fm FinalMask) listenUDPBelowMasks(ctx context.Context, addr net.Addr, whole bool) (net.PacketConn, error) {
