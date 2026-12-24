@@ -7,6 +7,7 @@ import (
 	"io"
 	stdnet "net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -870,6 +871,28 @@ type PacketWriter struct {
 	ResolvedUDPAddr *utils.TypedSyncMap[string, net.Address]
 	OutGateway      net.Address
 	drops           udpDrops
+
+	// The destination of the last datagram, see netAddr.
+	lastIP   netip.Addr
+	lastAddr *net.UDPAddr
+}
+
+// netAddr returns the socket address of destination, nil for one without an
+// IP. A session's datagrams mostly go where the one before went, so it keeps
+// that address instead of allocating one for each. It compares by value: an
+// inbound may keep the destination in the datagram's pooled buffer, where the
+// next datagram's replaces it. A new destination gets a new address, as a
+// conn may still hold the last one.
+func (w *PacketWriter) netAddr(destination *net.Destination) net.Addr {
+	ip, ok := net.AddressToNetIPAddr(destination.Address)
+	if !ok || destination.Network != net.Network_UDP {
+		return destination.RawNetAddr()
+	}
+	if w.lastAddr == nil || w.lastIP != ip || w.lastAddr.Port != int(destination.Port) {
+		w.lastIP = ip
+		w.lastAddr = &net.UDPAddr{IP: ip.AsSlice(), Port: int(destination.Port)}
+	}
+	return w.lastAddr
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -924,7 +947,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				b.Release()
 				continue
 			}
-			destAddr := b.UDP.RawNetAddr()
+			destAddr := w.netAddr(b.UDP)
 			if destAddr == nil || w.drops.dropLong(b.Len(), net.MaxUDPPayload(destAddr)) {
 				b.Release()
 				continue

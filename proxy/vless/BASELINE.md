@@ -484,7 +484,7 @@ datagram), 8192 (`buf.Size`) and 9000 (above it).
 | `BenchmarkPacketReader`, `BenchmarkPacketWriter` | `proxy/trojan` | Trojan UDP reader and writer |
 | `BenchmarkReadPacket`, `BenchmarkEncodeBatchPacket` | `proxy/vless/multiplex` | Mux.Cool/XUDP packet block reader, UDP session writer |
 | `BenchmarkPacketReader`, `BenchmarkPacketWriter` | `common/xudp` | XUDP client reader and writer |
-| `BenchmarkPacketWriterWrite` | `proxy/freedom` | connected and unconnected UDP writers |
+| `BenchmarkPacketWriterWrite` | `proxy/freedom` | connected and unconnected UDP writers, the latter also with two destinations in turn |
 | `BenchmarkUDPConnClientRead` | `proxy/wireguard` | WireGuard and MASQUE `UDPConnClient` read path |
 
 Two more isolate fixes of the same branch on these paths:
@@ -567,8 +567,9 @@ benchstat missed them, and its median is taken from all 10 by hand.
 
 Freedom's unconnected writer, which a full-cone session uses, is slower in
 every sample at 64, 1200 and 9000 bytes, by 18 to 24 ns a datagram, while
-main's samples span 2 to 5%. Its new per-datagram size check is on that
-path; no profile has attributed the cost.
+main's samples span 2 to 5%. The size check is about a third of it:
+"Freedom's UDP writer keeps the last address" below has the measurement, the
+profile and the remedy.
 
 The 64-byte VMess reader and writer are slower in both rounds of the run,
 by 2 to 17% from round to round, so the size of that cost is not settled.
@@ -584,6 +585,62 @@ Limitations: one op is one datagram through an in-memory peer, with no
 socket, syscall or cipher, so these nanosecond costs say nothing by
 themselves about a server's throughput; the process gates are the
 regression check. The host is WSL2, not the pinned native release host.
+
+## Freedom's UDP writer keeps the last address (2026-12-23)
+
+A full-cone session writes on an unconnected socket, and freedom's
+`PacketWriter` built a `net.UDPAddr` and its IP slice for each datagram. It now
+keeps the last address and builds one only when the destination changes
+(`PacketWriter.netAddr`).
+
+CPU profiles of the unconnected benchmark put most of the writer's time in
+memory allocation, chiefly in building that address. The size check that came
+with whole datagrams explains about a third of the slowdown measured above:
+without it main's writer takes 122.0 and 130.1 ns at 64 and 1200 bytes, with it
+130.9 and 141.1 ns, and before whole datagrams 101.9 and 108.5 ns (medians of
+14 samples of 0.3 s, the three in turn). Why the rest takes longer since then,
+with the same allocations, is not established.
+
+`BenchmarkPacketWriterWrite`, medians of 10 samples of 0.1 s, the three
+binaries in turn; Linux 6.18 (WSL2) x86_64, AMD Ryzen 7 5700X, go1.27.5, no
+tags, load average about 1. "Before" is `e4b6136b`, before datagrams were kept
+whole; "main" is `de1f92ab`; the change is against main.
+
+| Mode | Size | Before | Main | Kept address |
+| --- | --- | ---: | ---: | ---: |
+| unconnected | 64 | 102.4 ns | 127.8 ns, 5 allocs, 132 B | 83.0 ns (-35%), 3 allocs, 80 B |
+| | 1200 | 108.1 ns | 134.0 ns | 93.4 ns (-30%) |
+| | 8192 | 170.7 ns | 195.4 ns | 142.0 ns (-27%) |
+| | 9000 | 186.2 ns | 207.2 ns | 154.3 ns (-26%) |
+| alternating | 64, 1200 | | 128.9, 135.3 ns, 5 allocs, 132 B | 129.1, 149.2 ns, 5 allocs, 132 B |
+| | 8192, 9000 | | 211.1, 194.3 ns | 201.9, 193.1 ns |
+| connected | 64, 1200 | 66.0, 77.4 ns | 77.2, 87.8 ns, 3 allocs, 80 B | 74.7, 87.2 ns, 3 allocs, 80 B |
+| | 8192, 9000 | 129.0, 146.8 ns | 138.3, 142.9 ns | 141.6, 141.3 ns |
+
+"alternating" sends to two addresses in turn, so the kept address never
+serves: its ranges overlap main's at every size. The connected writer has no
+address to build and does not change. A few samples of every binary are 30 to
+86% above the median; the medians do not follow them.
+
+Process gate: `TestHysteriaUDPPerformanceAgainstBaseline` (command in
+`common/singmux/TESTING.md`) with `XRAY_HYSTERIA_UDP_BASELINE=de1f92ab`, one
+Hysteria client to Xray to an echo, 64-byte packets, medians of nine
+alternating rounds, no packet lost:
+
+| Echoes | Packets per second | Server CPU per packet |
+| --- | ---: | ---: |
+| one IPv4 | 1.079 of main | 0.949 of main |
+| one IPv6 | 1.005 | 0.987 |
+| four IPv6 in turn | 0.977 | 1.006 |
+| sixteen IPv6 in turn | 1.274 | 0.934 |
+
+The rounds of a cell span up to a factor of three in packets per second, and
+the kept address cannot serve echoes taken in turn, so this shows no
+regression and does not prove a gain.
+
+Limitations: the benchmark has no socket; a send costs a syscall on top, so the
+gain of a real relay is a small part of the percentages above. The host is
+WSL2, not the pinned native release host.
 
 ## Mux.Cool client downlink with a drainable reader (2026-12-22)
 
