@@ -1282,9 +1282,10 @@ guard it.
   bytes instead of 1280 and goes on to larger ones by MTU discovery; with the
   mask's 8 bytes the first still pass a path of 1280 bytes, which Hysteria
   itself does not (it needs 1316). A path below 1236 bytes over IPv4 or 1256
-  over IPv6, which upstream serves with fragments, is no longer served. Gecko
-  with a `packetSize` above 1232, which may need fragments, several masks,
-  other masks and other transports keep upstream's behavior. Camouflage: an
+  over IPv6 (with Gecko, the upper end of a `packetSize` above 1208 plus 28 or
+  48), which upstream serves with fragments, is no longer served. Gecko with a
+  `packetSize` above 1232, which may need fragments, several masks, other masks
+  and other transports keep upstream's behavior. Camouflage: an
   observer of a narrow path no longer sees a flow made of fragmented UDP
   packets, which is unusual and dropped by some networks; the first packets of
   the server are 80 bytes shorter. Covered by `TestMasksThatKeepTheUDPSocket`
