@@ -21,6 +21,7 @@ import (
 
 	xerrors "github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/transport/internet/masque/connectip"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -633,8 +634,15 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 		return
 	}
 	if finish {
+		trailers := st.trailers()
 		if err := c.write(func(fr *http2.Framer) error {
-			if err := fr.WriteData(st.id, true, nil); err != nil {
+			var err error
+			if len(trailers) > 0 {
+				err = c.writeHeaderBlock(fr, st.id, 0, trailers, true)
+			} else {
+				err = fr.WriteData(st.id, true, nil)
+			}
+			if err != nil {
 				return err
 			}
 			if refuse {
@@ -671,40 +679,83 @@ func (st *http2ServerStream) writeHeader(code int) {
 	}
 	st.wroteHeader = code >= http.StatusOK
 	header := st.header.Clone()
-	maxFrameSize := int(c.maxFrameSize)
 	c.mu.Unlock()
+	for k := range header {
+		if strings.HasPrefix(k, http.TrailerPrefix) || code >= http.StatusOK && slices.Contains(announcedTrailers(header), k) {
+			delete(header, k) // follows the body
+		}
+	}
 
 	if err := c.write(func(fr *http2.Framer) error {
-		c.hbuf.Reset()
-		c.henc.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(code)})
-		for _, k := range slices.Sorted(maps.Keys(header)) {
-			name := strings.ToLower(k)
-			switch name {
-			case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
-				continue
-			}
-			for _, v := range header[k] {
-				c.henc.WriteField(hpack.HeaderField{Name: name, Value: v})
-			}
-		}
-		block := c.hbuf.Bytes()
-		for first := true; first || len(block) > 0; first = false {
-			chunk := block[:min(len(block), maxFrameSize)]
-			block = block[len(chunk):]
-			var err error
-			if first {
-				err = fr.WriteHeaders(http2.HeadersFrameParam{StreamID: st.id, BlockFragment: chunk, EndHeaders: len(block) == 0})
-			} else {
-				err = fr.WriteContinuation(st.id, len(block) == 0, chunk)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return c.writeHeaderBlock(fr, st.id, code, header, false)
 	}); err != nil {
 		c.fail(err)
 	}
+}
+
+// announcedTrailers returns the names in the Trailer header.
+func announcedTrailers(header http.Header) (names []string) {
+	for _, v := range header["Trailer"] {
+		for name := range strings.SplitSeq(v, ",") {
+			if name = http.CanonicalHeaderKey(strings.TrimSpace(name)); httpguts.ValidTrailerHeader(name) {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+// trailers returns what the handler, which has returned, set to follow the
+// body, in both ways net/http knows.
+func (st *http2ServerStream) trailers() http.Header {
+	trailers := make(http.Header)
+	for _, k := range announcedTrailers(st.header) {
+		if v := st.header[k]; len(v) > 0 {
+			trailers[k] = v
+		}
+	}
+	for k, v := range st.header {
+		if name, ok := strings.CutPrefix(k, http.TrailerPrefix); ok && len(v) > 0 && httpguts.ValidTrailerHeader(name) {
+			trailers[http.CanonicalHeaderKey(name)] = v
+		}
+	}
+	return trailers
+}
+
+// writeHeaderBlock writes a header block, or the trailers if code is 0.
+func (c *http2ServerConn) writeHeaderBlock(fr *http2.Framer, id uint32, code int, header http.Header, endStream bool) error {
+	c.mu.Lock()
+	maxFrameSize := int(c.maxFrameSize)
+	c.mu.Unlock()
+	c.hbuf.Reset()
+	if code != 0 {
+		c.henc.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(code)})
+	}
+	for _, k := range slices.Sorted(maps.Keys(header)) {
+		name := strings.ToLower(k)
+		switch name {
+		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
+			continue
+		}
+		for _, v := range header[k] {
+			c.henc.WriteField(hpack.HeaderField{Name: name, Value: v})
+		}
+	}
+	block := c.hbuf.Bytes()
+	for first := true; first || len(block) > 0; first = false {
+		chunk := block[:min(len(block), maxFrameSize)]
+		block = block[len(chunk):]
+		var err error
+		if first {
+			err = fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, BlockFragment: chunk, EndHeaders: len(block) == 0, EndStream: endStream})
+		} else {
+			err = fr.WriteContinuation(id, len(block) == 0, chunk)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (st *http2ServerStream) sendLoop() {
