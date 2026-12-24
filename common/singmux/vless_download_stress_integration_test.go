@@ -27,6 +27,10 @@ const (
 	vlessDownloadDeadline   = 2 * time.Minute
 )
 
+// serverAtRest is what a server without connections has open: its listener, and
+// the pipes that this harness reads its log from.
+var serverAtRest = descriptors{sockets: 1, pipes: 2}
+
 type vlessDownloadMode struct{ name, security, flow string }
 
 // vlessDownloadModes are the raw TCP carriers of a download. The server
@@ -62,9 +66,9 @@ func TestVLESSDownloadStressAndReconnect(t *testing.T) {
 		t.Run(mode.name, func(t *testing.T) {
 			topology := startVLESSDownloadTopology(t, workDir, xray, xray, certificate, privateKey, mode, target)
 			server := topology.server.command.Process.Pid
-			idle := waitServerSockets(t, server, descriptors{sockets: math.MaxInt})
+			waitServerAtRest(t, server)
 			resources := make([]processResourceSnapshot, 0, cycles)
-			mostPipes := idle.pipes
+			mostPipes := 0
 			for cycle := range cycles {
 				pipes, err := stressDownloads(topology, target)
 				if err != nil {
@@ -78,9 +82,9 @@ func TestVLESSDownloadStressAndReconnect(t *testing.T) {
 				for _, connection := range running {
 					connection.Close()
 				}
-				after := waitServerSockets(t, server, idle)
+				after := waitServerAtRest(t, server)
 				resources = append(resources, captureProcessResources(t, server))
-				t.Logf("cycle %d: server %+v, sockets and pipes %+v, idle %+v", cycle+1, resources[cycle], after, idle)
+				t.Logf("cycle %d: server %+v, sockets and pipes %+v", cycle+1, resources[cycle], after)
 
 				topology.client = startReadyE2EClient(t, "xray", topology.client.command.Path, topology.client.command.Args[1:], topology.socksPort)
 				if err := runDownload(topology.socksPort, target, wholeDownload); err != nil {
@@ -90,10 +94,10 @@ func TestVLESSDownloadStressAndReconnect(t *testing.T) {
 			assertNoLinearResourceGrowth(t, resources, cycles)
 			if runtime.GOOS == "linux" {
 				// Go keeps the pipes of finished splices for the next ones.
-				if limit := idle.pipes + 2*(vlessDownloadStreams+vlessDownloadCutStreams); mostPipes > limit {
+				if limit := serverAtRest.pipes + 2*(vlessDownloadStreams+vlessDownloadCutStreams); mostPipes > limit {
 					t.Errorf("server held %d pipe descriptors, more than one pipe per download (%d)", mostPipes, limit)
 				}
-				if mode.flow != "" && mostPipes == idle.pipes {
+				if mode.flow != "" && mostPipes <= serverAtRest.pipes {
 					t.Error("server never held a pipe: no download was spliced")
 				}
 			}
@@ -271,8 +275,13 @@ const (
 // kind asks for.
 func runDownload(socksPort int, target *net.TCPAddr, kind downloadKind) error {
 	request := downloadRequest{size: vlessDownloadBytes, reset: kind == resetDownload}
-	if kind == pacedDownload || kind == halfClosedDownload {
+	switch kind {
+	case pacedDownload:
 		request.pause = 2 * time.Millisecond
+	case halfClosedDownload:
+		// Three seconds in all. The timeout after a half-close, downlinkOnly, is
+		// one second, so the download lives only if its traffic counts.
+		request.pause = 12 * time.Millisecond
 	}
 	connection, err := openDownload(socksPort, target, request)
 	if err != nil {
@@ -301,7 +310,7 @@ func runDownload(socksPort int, target *net.TCPAddr, kind downloadKind) error {
 		return nil
 	}
 	if err != nil || n != vlessDownloadBytes {
-		return fmt.Errorf("got %d of %d bytes: %w", n, vlessDownloadBytes, err)
+		return fmt.Errorf("got %d of %d bytes: %v", n, vlessDownloadBytes, err)
 	}
 	return nil
 }
@@ -349,6 +358,7 @@ func startDownloads(t *testing.T, topology *stressTopology, target *net.TCPAddr,
 	t.Helper()
 	connections := openDownloads(t, topology.socksPort, target, count, downloadRequest{size: math.MaxInt64})
 	for _, connection := range connections {
+		t.Cleanup(func() { _ = connection.Close() })
 		if _, err := io.CopyN(io.Discard, connection, 1<<20); err != nil {
 			t.Fatalf("start downloads: %v", err)
 		}
@@ -366,6 +376,11 @@ func openDownloads(t *testing.T, socksPort int, target *net.TCPAddr, count int, 
 	}
 	wait.Wait()
 	if err := errors.Join(failures...); err != nil {
+		for _, connection := range connections {
+			if connection != nil {
+				_ = connection.Close()
+			}
+		}
 		t.Fatalf("open %d downloads: %v", count, err)
 	}
 	return connections
@@ -391,21 +406,19 @@ func openDescriptors(pid int) descriptors {
 	return count
 }
 
-// waitServerSockets waits until the server has let go of all connections, that
-// is, has no more sockets than limit and as many at two looks in a row.
-func waitServerSockets(t *testing.T, pid int, limit descriptors) descriptors {
+// waitServerAtRest waits until the server has let go of all connections. The
+// pipes that Go keeps for the next splice may stay.
+func waitServerAtRest(t *testing.T, pid int) descriptors {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
-	previous := openDescriptors(pid)
 	for {
-		time.Sleep(100 * time.Millisecond)
 		current := openDescriptors(pid)
-		if current.sockets <= limit.sockets && current.sockets == previous.sockets {
+		if current.sockets <= serverAtRest.sockets {
 			return current
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("server still has %d sockets, idle %d", current.sockets, limit.sockets)
+			t.Fatalf("server still has %d sockets, at rest it has %d", current.sockets, serverAtRest.sockets)
 		}
-		previous = current
+		time.Sleep(20 * time.Millisecond)
 	}
 }

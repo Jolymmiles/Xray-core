@@ -98,7 +98,7 @@ func TestVLESSDownloadPerformanceAgainstBaseline(t *testing.T) {
 			t.Logf("round trip of 64 bytes, us: p50 %s, candidate %s; p99 %s, candidate %s",
 				medianAndRange(middle[0]), medianAndRange(middle[1]), medianAndRange(slow[0]), medianAndRange(slow[1]))
 			t.Logf("descriptors per idle connection: %.2f, candidate %.2f",
-				descriptorsPerIdleConnection(t, servers[0], target), descriptorsPerIdleConnection(t, servers[1], target))
+				descriptorsPerIdleConnection(t, start(baseline), target), descriptorsPerIdleConnection(t, start(candidate), target))
 		})
 	}
 }
@@ -138,7 +138,11 @@ func startSOCKSDownloadTopology(t *testing.T, workDir, binary string, target *ne
 // clients and the throughput in Gbit/s.
 func sampleDownloads(t *testing.T, topology *stressTopology, target *net.TCPAddr, connections int, pause time.Duration) (float64, float64) {
 	t.Helper()
+	pid := topology.server.command.Process.Pid
+	waitServerAtRest(t, pid)
 	var received atomic.Int64
+	var closing atomic.Bool
+	broken := make(chan error, connections)
 	open := openDownloads(t, topology.socksPort, target, connections, downloadRequest{size: math.MaxInt64, pause: pause})
 	var readers sync.WaitGroup
 	for _, connection := range open {
@@ -148,23 +152,31 @@ func sampleDownloads(t *testing.T, topology *stressTopology, target *net.TCPAddr
 				n, err := connection.Read(buffer)
 				received.Add(int64(n))
 				if err != nil {
+					if !closing.Load() {
+						broken <- err
+					}
 					return
 				}
 			}
 		})
 	}
-	pid := topology.server.command.Process.Pid
 	time.Sleep(vlessDownloadWarmup)
 	bytes, cpu, started := received.Load(), processCPUTime(t, pid), time.Now()
 	time.Sleep(vlessDownloadSample)
 	bytes, cpu = received.Load()-bytes, processCPUTime(t, pid)-cpu
 	elapsed := time.Since(started)
+	closing.Store(true)
 	for _, connection := range open {
 		// A reset drops what is queued, so that the next sample starts clean.
 		_ = connection.NetConn().(*net.TCPConn).SetLinger(0)
 		_ = connection.NetConn().Close()
 	}
 	readers.Wait()
+	select {
+	case err := <-broken:
+		t.Fatalf("a download without an end ended: %v", err)
+	default:
+	}
 	if bytes == 0 || cpu <= 0 {
 		t.Fatalf("empty sample: %d bytes, server CPU %v", bytes, cpu)
 	}
@@ -194,19 +206,25 @@ func sampleRoundTrips(t *testing.T, topology *stressTopology, target *net.TCPAdd
 }
 
 // descriptorsPerIdleConnection counts what a connection holds that waits for
-// more after its first 16 KiB.
+// more after its first 16 KiB. The server has to be a fresh one: a used one has
+// pipes left over, which hide those that the connections hold.
 func descriptorsPerIdleConnection(t *testing.T, topology *stressTopology, target *net.TCPAddr) float64 {
 	t.Helper()
 	pid := topology.server.command.Process.Pid
-	before := captureProcessResources(t, pid).fds
-	idle := openDownloads(t, topology.socksPort, target, vlessIdleConnections, downloadRequest{size: math.MaxInt64, pause: time.Hour})
+	before := waitServerAtRest(t, pid)
+	message := make([]byte, 16<<10)
+	idle := openDownloads(t, topology.socksPort, target, vlessIdleConnections, downloadRequest{size: -1})
 	for _, connection := range idle {
 		defer connection.Close()
-		if _, err := io.CopyN(io.Discard, connection, 16<<10); err != nil {
+		if _, err := connection.Write(message); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(connection, message); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return float64(int64(captureProcessResources(t, pid).fds)-int64(before)) / vlessIdleConnections
+	after := openDescriptors(pid)
+	return float64(after.sockets+after.pipes-before.sockets-before.pipes) / vlessIdleConnections
 }
 
 func medianAndRange(samples []float64) string {

@@ -411,12 +411,13 @@ go test -tags 'integration stress performance' ./common/singmux \
 `TestVLESSDownloadStressAndReconnect` covers downloads over VLESS TCP, which
 the server splices once Vision has turned to direct copy. For each of TLS and
 REALITY with and without Vision, a cycle runs 64 downloads at once: whole,
-paced, half-closed by the client, reset by the target and left by the client.
+paced, half-closed by the client for longer than `downlinkOnly`, reset by the
+target and left by the client.
 Then the client is killed while 16 more run, and connects anew. Every download
 must end as asked, the server must let go of every socket, hold at most one
 pipe per download and, with Vision on Linux, hold one at all. After the last
 cycle the server is restarted under load. `XRAY_SMUX_STRESS_CYCLES` sets the
-cycles (3 by default; one takes about three seconds).
+cycles (3 by default; one takes up to ten seconds).
 
 ```sh
 go test -tags 'integration stress' ./common/singmux \
