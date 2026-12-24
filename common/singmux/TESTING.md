@@ -418,10 +418,12 @@ must end as asked, the server must let go of every socket, hold at most one
 pipe per download and, with Vision on Linux, hold one at all. After the last
 cycle the server is restarted under load. `XRAY_SMUX_STRESS_CYCLES` sets the
 cycles (3 by default; one takes up to ten seconds).
+`TestOpenDescriptorsOfNoProcess` guards the count of descriptors itself.
 
 ```sh
 go test -tags 'integration stress' ./common/singmux \
-  -run '^TestVLESSDownloadStressAndReconnect$' -count=1 -timeout 10m -v
+  -run '^(TestVLESSDownloadStressAndReconnect|TestOpenDescriptorsOfNoProcess)$' \
+  -count=1 -timeout 10m -v
 ```
 
 `TestVLESSDownloadPerformanceAgainstBaseline` compares downloads between a

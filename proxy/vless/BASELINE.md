@@ -619,7 +619,8 @@ cipher is involved, so this says nothing by itself about throughput.
 
 Since a961e537 and 69ffb935 no download from an accepted TCP connection was
 spliced (docs/FORK.md). Baseline `698f219e`; the candidate server has the code
-of `3467d09d`, the last commit of the branch that changed it.
+of `3467d09d`, the last commit of #120 that changed it. The follow-ups to #120
+came later; see the comparison below.
 
 `TestVLESSDownloadPerformanceAgainstBaseline` (`common/singmux`, which also
 writes the configurations) downloads from a TLS 1.3 target through a SOCKS
@@ -678,6 +679,21 @@ candidate costs the same within the spread, except for one Vision connection:
 | TLS Vision, 1 / 64 / 200 connections | 221.8 / 250.0 / 1159.1 | 236.2 / 260.3 / 956.2 |
 
 An idle Vision connection holds 3.99 descriptors there and 2.00 here.
+
+The follow-ups (`e3730901`: polls again after a signal, watches a slow client,
+leaves the first read to the masks) against `105e2750`, the head of #120, in the
+same test. This was another host, Linux 6.18 (WSL2) with 16 CPUs, not isolated,
+so its numbers do not compare with those above. They are equal within the
+spread, as are throughput, round trips and descriptors:
+
+| Server CPU, ms/GiB | #120 | With the follow-ups |
+| --- | ---: | ---: |
+| SOCKS, 1 connection | 633.1 [594-709] | 629.5 [584-757] |
+| SOCKS, 64 connections | 414.0 [234-503] | 405.9 [367-500] |
+| SOCKS, 200 connections, 2 Gbit/s in all | 2637.7 [2342-3303] | 2865.3 [2550-3985] |
+| TLS Vision, 1 connection | 620.1 [585-732] | 651.7 [598-794] |
+| TLS Vision, 64 connections | 663.9 [582-1061] | 704.5 [558-765] |
+| TLS Vision, 200 connections, 2 Gbit/s in all | 3189.4 [2429-3920] | 2836.4 [2406-3673] |
 
 Soak: `TestVLESSDownloadStressAndReconnect` with `XRAY_SMUX_STRESS_CYCLES=580`,
 the four modes side by side for 36 minutes, one server process per mode.

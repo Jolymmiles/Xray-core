@@ -326,7 +326,8 @@ guard it.
   connection too (`maskedStartReader`, `proxy/proxy.go`), and closing a
   `header-custom` client connection ends a read that waits for its handshake,
   without waiting for a `delay` in it. A mask without `servers` reads at once,
-  so a target that speaks first is heard. With `servers` the handshake starts
+  so a target that speaks first is heard; reads fail once its handshake has
+  failed. With `servers` the handshake starts
   with the client's first write, and until then the end of the target's
   connection goes unnoticed, at the longest until `connIdle`.
   Upstream reads the socket below the mask from the start. Behind a freedom
@@ -335,8 +336,9 @@ guard it.
   bytes, and the handshake waits forever. Covered by
   `TestRawCopyLeavesTheHandshakeToTheMask` (`proxy`),
   `TestTCPClientCloseEndsAWaitingRead`,
-  `TestTCPClientCloseDoesNotWaitForADelay` and
-  `TestTCPClientReadsAheadOfAOneSidedHandshake`
+  `TestTCPClientCloseDoesNotWaitForADelay`,
+  `TestTCPClientReadsAheadOfAOneSidedHandshake` and
+  `TestTCPClientReadFailsAfterAFailedOneSidedHandshake`
   (`transport/internet/finalmask/header/custom`).
 - The accepted connection reaches the raw copy inside carriers of its physical
   peer (`common/net/physical_peer.go`), two of them on a plain socket and more
