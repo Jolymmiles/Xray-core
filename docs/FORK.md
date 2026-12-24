@@ -980,6 +980,12 @@ guard it.
     of 3 MB from nginx or Caddy over HTTP/3. An idle tunnel of upstream Xray
     exchanges a keep-alive every 10 s. No classifier and no real network was
     tested.
+  - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
+    HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
+    them), an answer without a body (HEAD, 204, 304) ends with its headers, as
+    nginx's and Go's do, where an empty DATA frame followed before, and what the
+    site sent before it broke off reaches the visitor. Covered by
+    `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
     nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose

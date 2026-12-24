@@ -88,7 +88,9 @@ type http2ServerStream struct {
 	recv        bytes.Buffer
 	recvEnd     bool
 	bodyLeft    int64 // what Content-Length still promises, or -1
+	head        bool  // the request was a HEAD
 	wroteHeader bool
+	headersOnly bool // the answer ended with its headers
 	sentEnd     bool
 	resetErr    error
 }
@@ -585,21 +587,18 @@ func (c *http2ServerConn) abortStream(id uint32, err error, reset bool) {
 }
 
 func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) {
+	st.head = req.Method == http.MethodHead
 	go st.sendLoop()
-	aborted := c.runHandler(&http2ResponseWriter{st: st, head: req.Method == http.MethodHead}, req)
-	if aborted {
-		c.mu.Lock()
-		aborted = st.resetErr == nil // or the client ended the stream already
-		c.mu.Unlock()
-		c.abortStream(st.id, errHTTP2StreamClosed, false)
-	} else {
+	aborted := c.runHandler(&http2ResponseWriter{st: st}, req)
+	if !aborted {
 		st.writeHeader(http.StatusOK)
 	}
 	st.out.Close()
-	<-st.sent
+	<-st.sent // what an aborted handler wrote as well
 
 	c.mu.Lock()
-	finish := st.resetErr == nil && !st.sentEnd && c.err == nil
+	aborted = aborted && st.resetErr == nil // or the client ended the stream already
+	finish := !aborted && st.resetErr == nil && !st.sentEnd && c.err == nil
 	refuse := finish && !st.recvEnd
 	st.sentEnd = true
 	if st.resetErr == nil {
@@ -621,7 +620,7 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 	if failed {
 		return
 	}
-	if aborted {
+	if aborted && !st.headersOnly {
 		if err := c.write(func(fr *http2.Framer) error {
 			return fr.WriteRSTStream(st.id, http2.ErrCodeInternal)
 		}); err != nil {
@@ -637,9 +636,11 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 		trailers := st.trailers()
 		if err := c.write(func(fr *http2.Framer) error {
 			var err error
-			if len(trailers) > 0 {
+			switch {
+			case st.headersOnly:
+			case len(trailers) > 0:
 				err = c.writeHeaderBlock(fr, st.id, 0, trailers, true)
-			} else {
+			default:
 				err = fr.WriteData(st.id, true, nil)
 			}
 			if err != nil {
@@ -678,16 +679,15 @@ func (st *http2ServerStream) writeHeader(code int) {
 		return
 	}
 	st.wroteHeader = code >= http.StatusOK
+	st.headersOnly = st.wroteHeader && (st.head || !bodyAllowed(code))
 	header := st.header.Clone()
 	c.mu.Unlock()
-	for k := range header {
-		if strings.HasPrefix(k, http.TrailerPrefix) || code >= http.StatusOK && slices.Contains(announcedTrailers(header), k) {
-			delete(header, k) // follows the body
-		}
-	}
+	maps.DeleteFunc(header, func(k string, _ []string) bool {
+		return strings.HasPrefix(k, http.TrailerPrefix) // follows the body
+	})
 
 	if err := c.write(func(fr *http2.Framer) error {
-		return c.writeHeaderBlock(fr, st.id, code, header, false)
+		return c.writeHeaderBlock(fr, st.id, code, header, st.headersOnly)
 	}); err != nil {
 		c.fail(err)
 	}
@@ -809,7 +809,6 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 
 type http2ResponseWriter struct {
 	st     *http2ServerStream
-	head   bool
 	status int
 }
 
@@ -831,7 +830,7 @@ func (w *http2ResponseWriter) Write(p []byte) (int, error) {
 	if !bodyAllowed(w.status) {
 		return 0, http.ErrBodyNotAllowed
 	}
-	if w.head {
+	if w.st.head {
 		return len(p), nil
 	}
 	return w.st.out.Write(p)
