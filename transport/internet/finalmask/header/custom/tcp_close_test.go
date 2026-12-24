@@ -1,6 +1,7 @@
 package custom
 
 import (
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -71,5 +72,36 @@ func TestTCPClientCloseDoesNotWaitForADelay(t *testing.T) {
 	}
 	if err := <-written; err == nil {
 		t.Fatal("a closed connection was written to")
+	}
+}
+
+// A mask that expects nothing from the server has nothing to wait for: a server
+// that speaks first, or just closes, is heard before the client writes.
+func TestTCPClientReadsAheadOfAOneSidedHandshake(t *testing.T) {
+	local, remote := net.Pipe()
+	defer local.Close()
+	conn, err := NewConnClientTCP(&TCPConfig{Clients: []*TCPSequence{{Sequence: []*TCPItem{{Packet: []byte("a")}}}}}, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = remote.Write([]byte("banner"))
+		_ = remote.Close()
+	}()
+	read := make(chan string, 1)
+	go func() {
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			got = []byte(err.Error())
+		}
+		read <- string(got)
+	}()
+	select {
+	case got := <-read:
+		if got != "banner" {
+			t.Fatalf("got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read waited for a write")
 	}
 }

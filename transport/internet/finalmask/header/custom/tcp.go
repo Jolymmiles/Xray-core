@@ -71,6 +71,10 @@ func (c *tcpCustomClientConn) Splice() bool {
 }
 
 func (c *tcpCustomClientConn) Read(p []byte) (n int, err error) {
+	if len(c.header.servers) == 0 { // no part of the handshake is to be read
+		return c.Conn.Read(p)
+	}
+
 	select {
 	case <-c.done:
 	case <-c.closed:
