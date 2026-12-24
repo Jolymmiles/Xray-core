@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"strings"
 	"testing"
 )
@@ -16,9 +17,15 @@ func TestReport(t *testing.T) {
 			t.Errorf("no %q in\n%s", want, out.String())
 		}
 	}
-	for _, bad := range []string{"main NaN 0 1 8 30\n", "main 1 2\n", ""} {
+	// The scanner gives up on the last one, after a good line.
+	for _, bad := range []string{"main NaN 0 1 8 30\n", "main 1 2\n", "", "main 300 10 0 8 30\n" + strings.Repeat("x", 1<<17)} {
 		if err := report(strings.NewReader(bad), &out); err == nil {
-			t.Errorf("%q passed for a result", bad)
+			t.Errorf("%.40q passed for a result", bad)
 		}
+	}
+	reader, full := io.Pipe()
+	_ = reader.Close()
+	if err := report(strings.NewReader(in), full); err == nil {
+		t.Error("a report that could not be written passed")
 	}
 }
