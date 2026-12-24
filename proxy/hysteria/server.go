@@ -168,6 +168,12 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	}
 }
 
+// streamWriteSize is what the reader of a TCP outbound hands on at once: eight
+// buffers.
+const streamWriteSize = 64 << 10
+
+var streamWritePool = sync.Pool{New: func() any { return new([streamWriteSize]byte) }}
+
 // serverStreamWriter is the link writer of a Hysteria TCP stream. Mux.Cool
 // session handlers write their frames through it from separate goroutines, so
 // it serializes whole MultiBuffers to keep frames of concurrent sessions from
@@ -175,17 +181,33 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 type serverStreamWriter struct {
 	sync.Mutex
 	writer buf.Writer
+	conn   stat.Connection
 }
 
 func newServerStreamWriter(conn stat.Connection) *serverStreamWriter {
-	return &serverStreamWriter{writer: buf.NewWriter(conn)}
+	return &serverStreamWriter{writer: buf.NewWriter(conn), conn: conn}
 }
 
-// WriteMultiBuffer implements buf.Writer.
+// WriteMultiBuffer implements buf.Writer. A write to a QUIC stream waits until
+// its data is in packets, so several buffers go to the stream as one.
 func (w *serverStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	w.Lock()
 	defer w.Unlock()
-	return w.writer.WriteMultiBuffer(mb)
+	if len(mb) < 2 {
+		return w.writer.WriteMultiBuffer(mb)
+	}
+	joined := streamWritePool.Get().(*[streamWriteSize]byte)
+	defer streamWritePool.Put(joined)
+	for !mb.IsEmpty() {
+		var n int
+		mb, n = buf.SplitBytes(mb, joined[:])
+		if _, err := w.conn.Write(joined[:n]); err != nil {
+			buf.ReleaseMulti(mb)
+			return err
+		}
+	}
+	buf.ReleaseMulti(mb)
+	return nil
 }
 
 func (s *Server) policyForLevel(level uint32) policy.Session {

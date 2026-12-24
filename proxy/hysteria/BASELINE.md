@@ -1,4 +1,4 @@
-# Hysteria UDP reader baseline
+# Hysteria baselines
 
 ## IPv6 literals parsed from the message bytes
 
@@ -189,3 +189,78 @@ allocation counts above, on which the decision rests.
 - The process numbers come from WSL2 on a desktop CPU: a Linux kernel, but a
   virtualized one on a host that is not a server. They show the relative
   change; they are not server capacity figures.
+
+## Buffers joined into one stream write
+
+A TCP outbound reads up to eight buffers of 8 KiB at once. The inbound wrote
+each to the QUIC stream by itself, and `quic.Stream.Write` waits until its data
+is in packets, so eight buffers cost eight waits and wake-ups. The inbound now
+copies the buffers it has in hand into a pooled block of up to 64 KiB and writes
+it once. A single buffer goes out as before, and nothing waits for more data.
+Hysteria 2.14.x itself copies in blocks of 32 KiB.
+
+### Conditions
+
+- Go 1.27.5, linux/amd64, no build tags; base 698f219e.
+- AMD Ryzen 7 5700X, 16 logical CPUs, WSL2 kernel 6.18.58.1. No builds or tests
+  ran during the measurements.
+
+### Microbenchmark
+
+`BenchmarkServerStreamWriter` (its file also builds on the base): 64 KiB in
+eight buffers over a real Hysteria connection on loopback, eight runs of each
+binary in turn, compared by benchstat:
+
+```sh
+go test ./proxy/hysteria -run '^$' -bench '^BenchmarkServerStreamWriter$' \
+  -benchtime 2s -count 8 -timeout 60s
+```
+
+| | before | after | change |
+| --- | --- | --- | --- |
+| time/op | 139.8 us | 100.0 us | -28.5% (p=0.000) |
+| B/op | 24.60 Ki | 22.35 Ki | -9.1% |
+| allocs/op | 546 | 514 | -5.9% |
+
+The numbers include the client and QUIC on both sides.
+
+### Process level
+
+One server and a stock Mihomo v1.19.35 client in two network namespaces joined
+by a veth pair, one download through Mihomo's SOCKS port by a tool that times
+it. The servers ran one at a time, in turn, five times each; medians. CPU is
+the server's user and system time over the run. Before is 698f219e, after is
+that commit with this change alone, both clean builds (`CGO_ENABLED=0
+GOAMD64=v1 -trimpath -ldflags '-s -w -buildid='`). The official Hysteria server
+(2.14.1, apernet/hysteria `9e09913`) ran as a reference. The harness is not in
+the repository.
+
+| | before | after | Hysteria |
+| --- | --- | --- | --- |
+| 300 Mbit/s, 50 ms RTT (`netem delay 25ms rate 300mbit` each way), 4 s: Mbit/s | 263.2 | 263.7 | 263.3 |
+| the same: server CPU, s | 2.61 | 1.35 | 1.65 |
+| no limit, 2 s: Mbit/s | 3218 | 4358 | 4207 |
+
+The ranges of before and after do not overlap in the last two rows.
+
+The size of the block was chosen with builds that also held the fork's other
+pending Hysteria changes: 32 KiB took 1.30 s of server CPU against 1.09 s for
+64 KiB on the 300 Mbit/s link (3 s, the two side by side, five runs, ranges
+apart). With 1000 downloads that the client does not read, the server's memory
+was 101 MB before, 104 MB with 64 KiB and 99 MB with 32 KiB (medians of three
+runs).
+
+### Camouflage
+
+Considered: a passive observer of packet sizes and timing. QUIC cuts the data
+into packets either way. Captured at 300 Mbit/s and 50 ms RTT, five runs each,
+again with the other pending changes, for a download that is cut off after 500
+KB, about 1 MB on the wire: 94.3% of the server's packets had 1200 bytes or
+more, against 95.8% before and 94.2% for the official server; the median gap
+was 1103 us against 967 and 1092. For short connections the share was 4.6% for
+all three and the gap 421, 411 and 469 us. No classifier was tested.
+
+### Limitations
+
+- WSL2 on a desktop CPU: the relative change, not server capacity.
+- One download at a time; many busy streams at once were not measured.
