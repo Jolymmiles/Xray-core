@@ -3,6 +3,7 @@
 package proxy_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	stdnet "net"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -256,7 +258,9 @@ func startSpliceServer(t *testing.T) *spliceServer {
 
 // connect reaches a target that serves one connection with serve, through the
 // SOCKS inbound of that name. Vision copies TLS records directly, so its
-// target speaks TLS 1.3.
+// target speaks TLS 1.3. It turns to direct copy at a write that ends with a
+// whole record, which a stream may never do; the byte exchanged before serve
+// is one.
 func (s *spliceServer) connect(t *testing.T, inbound string, serve func(io.Writer)) (conn, socket stdnet.Conn) {
 	t.Helper()
 	listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
@@ -277,10 +281,17 @@ func (s *spliceServer) connect(t *testing.T, inbound string, serve func(io.Write
 		if secure {
 			target = gotls.Server(target, s.tls)
 		}
-		if _, err := io.ReadFull(target, make([]byte, 1)); err == nil {
-			serve(target)
-			_ = target.Close() // with a close_notify
+		defer target.Close() // of TLS, with a close_notify
+		if _, err := io.ReadFull(target, make([]byte, 1)); err != nil {
+			return
 		}
+		if _, err := target.Write([]byte{1}); err != nil {
+			return
+		}
+		if _, err := io.ReadFull(target, make([]byte, 1)); err != nil {
+			return
+		}
+		serve(target)
 	}()
 	t.Cleanup(func() {
 		_ = listener.Close()
@@ -312,6 +323,12 @@ func (s *spliceServer) connect(t *testing.T, inbound string, serve func(io.Write
 	conn = socket
 	if secure {
 		conn = gotls.Client(socket, &gotls.Config{InsecureSkipVerify: true, ServerName: "example.test"})
+	}
+	if _, err := conn.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := conn.Write([]byte{1}); err != nil {
 		t.Fatal(err)
@@ -364,6 +381,7 @@ func TestSpliceThroughRealListeners(t *testing.T) {
 		names := []string{"inbound>>>vless>>>traffic>>>downlink", "user>>>" + spliceEmail + ">>>traffic>>>downlink", "outbound>>>direct>>>traffic>>>downlink"}
 		send := make(chan struct{})
 		defer close(send)
+		before := server.log.splices.Load()
 		conn, _ := server.connect(t, "vision", func(w io.Writer) {
 			for range send {
 				_, _ = w.Write(make([]byte, 1000))
@@ -375,7 +393,6 @@ func TestSpliceThroughRealListeners(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		before := server.log.splices.Load()
 		waitForSplice(t, "splice", func() bool { read(); return server.log.splices.Load() >= before+2 })
 		var start [3]int64
 		for i, name := range names {
@@ -501,6 +518,82 @@ func TestSpliceThroughRealListeners(t *testing.T) {
 				t.Fatalf("a silent connection ended after %v: %v", elapsed, err)
 			}
 		})
+	}
+}
+
+// One client connection carries a plain HTTP request and then a tunnel. The
+// first site's connection is still open, and what the site adds to its answer
+// belongs to nobody: spliced, it would go into the tunnel of the second.
+func TestSpliceKeepsAPlainRequestOutOfTheNextTunnel(t *testing.T) {
+	server := startSpliceServer(t)
+	listen := func(serve func(stdnet.Conn)) string {
+		listener, err := stdnet.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			serve(conn)
+		}()
+		t.Cleanup(func() {
+			_ = listener.Close()
+			<-done
+		})
+		return listener.Addr().String()
+	}
+	tunnelOpen, intruded := make(chan struct{}), make(chan struct{})
+	open := sync.OnceFunc(func() { close(tunnelOpen) })
+	defer open()
+	first := listen(func(conn stdnet.Conn) {
+		defer close(intruded)
+		if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		<-tunnelOpen
+		for range 5 {
+			_, _ = io.WriteString(conn, "intruder")
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	second := listen(func(conn stdnet.Conn) { _, _ = io.Copy(conn, conn) })
+
+	client, err := stdnet.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", server.ports["socks"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	answers := bufio.NewReader(client)
+	request := func(method, target, host string) {
+		if _, err := fmt.Fprintf(client, "%s %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: keep-alive\r\n\r\n", method, target, host); err != nil {
+			t.Fatal(err)
+		}
+		answer, err := http.ReadResponse(answers, &http.Request{Method: method})
+		if err != nil || answer.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s: %v, %v", method, target, answer, err)
+		}
+		if method != http.MethodConnect {
+			_, _ = io.Copy(io.Discard, answer.Body)
+		}
+	}
+	request(http.MethodGet, "http://"+first+"/", first)
+	request(http.MethodConnect, second, second)
+	open()
+	<-intruded
+	if _, err := io.WriteString(client, "echo"); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(answers, got); err != nil || string(got) != "echo" {
+		t.Fatalf("the tunnel carried %q, %v, want its own echo", got, err)
 	}
 }
 

@@ -243,6 +243,15 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 
 	ctx = session.ContextWithContent(ctx, content)
 
+	// The connection can go on with a CONNECT, which allows splice for its
+	// inbound. This request's site must not get into that tunnel: its answer
+	// passes through the link only (docs/FORK.md).
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		plain := *inbound
+		plain.CanSpliceCopy = 3
+		ctx = session.ContextWithInbound(ctx, &plain)
+	}
+
 	link, err := dispatcher.Dispatch(ctx, dest)
 	if err != nil {
 		return err
