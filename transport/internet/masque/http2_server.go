@@ -91,6 +91,7 @@ type http2ServerStream struct {
 	head        bool  // the request was a HEAD
 	wroteHeader bool
 	headersOnly bool // the answer ended with its headers
+	gaveUp      bool // the handler aborted: send what the window takes, no more
 	sentEnd     bool
 	resetErr    error
 }
@@ -590,11 +591,16 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 	st.head = req.Method == http.MethodHead
 	go st.sendLoop()
 	aborted := c.runHandler(&http2ResponseWriter{st: st}, req)
-	if !aborted {
+	if aborted {
+		c.mu.Lock()
+		st.gaveUp = true
+		c.cond.Broadcast()
+		c.mu.Unlock()
+	} else {
 		st.writeHeader(http.StatusOK)
 	}
 	st.out.Close()
-	<-st.sent // what an aborted handler wrote as well
+	<-st.sent
 
 	c.mu.Lock()
 	aborted = aborted && st.resetErr == nil // or the client ended the stream already
@@ -802,6 +808,9 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 			c.connSendWindow -= int64(n)
 			st.sendWindow -= int64(n)
 			return n, nil
+		}
+		if st.gaveUp {
+			return 0, errHTTP2StreamClosed
 		}
 		c.cond.Wait()
 	}

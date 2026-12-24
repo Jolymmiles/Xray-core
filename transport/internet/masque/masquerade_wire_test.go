@@ -150,3 +150,25 @@ func TestHTTP2ServerAbortAfterTheEndSendsNothing(t *testing.T) {
 		}
 	}
 }
+
+// A visitor who grants no more credit does not keep a stream whose handler gave
+// up: it gets what its window takes, and the reset.
+func TestHTTP2ServerAbortDoesNotWaitForCredit(t *testing.T) {
+	const window = 65535
+	peer, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write(make([]byte, window+1000))
+		panic(http.ErrAbortHandler)
+	}))
+	peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "site.example", ":path", "/")
+	got := 0
+	for {
+		switch f := peer.readFrame().(type) {
+		case *http2.DataFrame:
+			got += len(f.Data())
+		case *http2.RSTStreamFrame:
+			require.Equal(t, http2.ErrCodeInternal, f.ErrCode)
+			require.Equal(t, window, got)
+			return
+		}
+	}
+}
