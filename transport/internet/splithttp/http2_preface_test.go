@@ -23,12 +23,11 @@ import (
 )
 
 // The XHTTP client's HTTP/2 preface is visible to whoever terminates its TLS,
-// such as a CDN. The client runs on common/http2 since 58d5fcd6, as in upstream
-// builds, and its first SETTINGS frame advertises a 1 MiB MAX_FRAME_SIZE, as
-// net/http's did; x/net's client, which builds kept with -tags http2legacy
-// until docs/FORK.md records its removal, advertised 16 KiB. A change here changes
+// such as a CDN. The client runs on common/http2 since 58d5fcd6 and imitates
+// Chromium since 0d9a2f51, as upstream builds do: Chromium's SETTINGS in its
+// order, without MAX_FRAME_SIZE, and a 15 MiB connection window. Before, it
+// advertised Go's defaults with a 1 MiB MAX_FRAME_SIZE. A change here changes
 // the client's fingerprint and needs a camouflage assessment (docs/FORK.md).
-const wantClientMaxFrameSize = 1 << 20
 
 func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
@@ -106,17 +105,16 @@ func TestHTTP2ClientPrefaceSettings(t *testing.T) {
 		t.Fatalf("read XHTTP client preface: %v", preface.err)
 	}
 	wantSettings := []http2.Setting{
+		{ID: http2.SettingHeaderTableSize, Val: 64 << 10},
 		{ID: http2.SettingEnablePush, Val: 0},
-		{ID: http2.SettingInitialWindowSize, Val: 4 << 20},
-		{ID: http2.SettingMaxFrameSize, Val: wantClientMaxFrameSize},
-		{ID: http2.SettingMaxHeaderListSize, Val: 10 << 20},
+		{ID: http2.SettingInitialWindowSize, Val: 6 << 20},
+		{ID: http2.SettingMaxHeaderListSize, Val: 256 << 10},
 	}
 	if !slices.Equal(preface.settings, wantSettings) {
 		t.Errorf("XHTTP client SETTINGS %v, want %v", preface.settings, wantSettings)
 	}
-	// A connection window of 1 GiB in all: common/http2 raises the initial 65535
-	// to it, as Chrome raises it to 15 MiB; net/http's client added 1 GiB.
-	if want := uint32(1<<30 - 65535); preface.connectionWindowIncrement != want {
+	// A connection window of 15 MiB in all, as Chrome raises the initial 65535.
+	if want := uint32(15<<20 - 65535); preface.connectionWindowIncrement != want {
 		t.Errorf("XHTTP client connection WINDOW_UPDATE increment %d, want %d", preface.connectionWindowIncrement, want)
 	}
 }
@@ -169,4 +167,71 @@ func readClientPreface(conn *gotls.Conn) clientPreface {
 	}
 	preface.connectionWindowIncrement = windowUpdate.Increment
 	return preface
+}
+
+// With h2Flow on, the XHTTP client's governor shows a stock HTTP/2 server a
+// small window and hands on the credit its HTTP/2 stack returns as it reads.
+// The stack imitates Chromium, which returns a stream's window only at half
+// of its 6 MiB: under the governor it returns it as it reads, or the server
+// stops at the first 65535 bytes and the download never ends.
+func TestGovernedXHTTPClientDownloadsFromAStockServer(t *testing.T) {
+	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
+	key, err := x509.ParsePKCS8PrivateKey(certificate.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 8 << 20
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.CopyN(w, zeroReader{}, size)
+		}),
+		TLSConfig: &gotls.Config{
+			Certificates: []gotls.Certificate{{Certificate: [][]byte{certificate.Certificate}, PrivateKey: key}},
+			NextProtos:   []string{"h2"},
+		},
+	}
+	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = server.ServeTLS(listener, "", "")
+	}()
+	t.Cleanup(func() {
+		_ = server.Close()
+		<-served
+	})
+
+	streamSettings := &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: &Config{H2Flow: &H2FlowConfig{Mode: 1}},
+		SecurityType:     "tls",
+		SecuritySettings: &tls.Config{
+			ServerName:           "localhost",
+			Fingerprint:          "chrome",
+			PinnedPeerCertSha256: [][]byte{certificateHash[:]},
+		},
+	}
+	port := listener.Addr().(*stdnet.TCPAddr).Port
+	client := createHTTPClient(context.Background(), net.TCPDestination(net.LocalHostIP, net.Port(port)), streamSettings, nil).(*DefaultDialerClient)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.ProtoMajor != 2 {
+		t.Fatalf("response over HTTP/%d, want HTTP/2", response.ProtoMajor)
+	}
+	n, err := io.Copy(io.Discard, response.Body)
+	if n != size {
+		t.Fatalf("read %d of %d bytes: %v", n, size, err)
+	}
 }

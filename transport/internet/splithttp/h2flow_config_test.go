@@ -116,7 +116,7 @@ func TestH2TransportGrantsWindows(t *testing.T) {
 	common.Must(err)
 	defer ln.Close()
 
-	h2 := newH2Transport(&http.HTTP2Config{MaxReceiveBufferPerStream: 6 << 20, MaxReceiveBufferPerConnection: 16 << 20})
+	h2 := newH2Transport(&http.HTTP2Config{MaxReceiveBufferPerStream: 8 << 20, MaxReceiveBufferPerConnection: 16 << 20}, false)
 	h2.DialTLSContext = func(ctx context.Context, network, _ string, _ *gotls.Config) (gonet.Conn, error) {
 		var d gonet.Dialer
 		return d.DialContext(ctx, network, ln.Addr().String())
@@ -139,10 +139,12 @@ func TestH2TransportGrantsWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	stream, connInc := readSettings(t, conn)
+	// Neither configured window is Chromium's own (6 MiB per stream, 15 MiB
+	// per connection), so a Chromium default that replaced either fails here.
 	// The connection window starts at 65535; the client raises it to the
 	// configured window, as Chrome does, where net/http added the window to it.
-	if window := connInc + 65535; stream != 6<<20 || window != 16<<20 {
-		t.Fatalf("client granted %d per stream and %d per connection, want %d and %d", stream, window, 6<<20, 16<<20)
+	if window := connInc + 65535; stream != 8<<20 || window != 16<<20 {
+		t.Fatalf("client granted %d per stream and %d per connection, want %d and %d", stream, window, 8<<20, 16<<20)
 	}
 }
 
@@ -216,7 +218,7 @@ func TestH2WindowsEndToEnd(t *testing.T) {
 		Mode:                       1,
 		MaxStreamReceiveWindow:     8 << 20,
 		MaxConnectionReceiveWindow: 16 << 20,
-	}}).h2ReceiveConfig(false))
+	}}).h2ReceiveConfig(false), true)
 	h2.AllowHTTP = true
 	var mu sync.Mutex
 	var conns []*flowConn

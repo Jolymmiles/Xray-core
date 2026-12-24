@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/xtls/xray-core/common/http2/httpcommon"
 )
 
 // The XHTTP client's HTTP/2 stack and net/http's server over a connection in
@@ -144,6 +146,10 @@ type lagSetup struct {
 	sendWindow int64
 	// governed governs the client.
 	governed bool
+	// goClient has the client's stack credit as Go's does, every few KiB
+	// read, where the XHTTP client's credits as Chromium does, once about
+	// half of its window is read.
+	goClient bool
 }
 
 // newLagStand starts the stand inside the caller's bubble; the function it
@@ -168,7 +174,10 @@ func newLagStand(t *testing.T, setup lagSetup, h http.Handler) (*lagStand, func(
 	protocols.SetUnencryptedHTTP2(true)
 	srv := &http.Server{Handler: h, Protocols: protocols}
 	go srv.Serve(ln)
-	tr := newH2Transport(nil)
+	tr := newH2Transport(nil, setup.governed)
+	if setup.goClient {
+		tr.Browser = httpcommon.Golang
+	}
 	tr.AllowHTTP = true
 	tr.DialTLSContext = func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
 		return clientEnd, nil
@@ -192,7 +201,12 @@ func inBubble(t *testing.T, f func(t *testing.T)) {
 }
 
 // steadyRate transfers 64 MiB, to the server if upload, and returns the rate
-// of the second half in MiB/s and the time the first 4 MiB took.
+// in MiB/s once half has arrived and the time the first 4 MiB took. On the
+// bubble's clock the bytes of a round arrive at one instant, so the rate is
+// that of the whole rounds after the one half arrived in and before the last,
+// which is seldom full. A fixed 32 MiB over the time since half would take a
+// round more or less by where the ramp put half, and fail a faster ramp. The
+// last gap is in no rate, so one longer than two round trips fails the test.
 func steadyRate(t *testing.T, setup lagSetup, upload bool) (rate float64, first4 time.Duration) {
 	t.Helper()
 	const size = 64 << 20
@@ -200,8 +214,15 @@ func steadyRate(t *testing.T, setup lagSetup, upload bool) (rate float64, first4
 		var start, half time.Time
 		read := func(r io.Reader) {
 			buf := make([]byte, 32<<10)
+			// What had arrived by the end of half's instant, and by the end
+			// of the instant before the last one that brought bytes.
+			var halfGot, fullGot int
+			var full, last time.Time
 			for got := 0; ; {
 				n, err := r.Read(buf)
+				if now := time.Now(); n > 0 && !now.Equal(last) {
+					full, fullGot, last = last, got, now
+				}
 				got += n
 				if got >= 4<<20 && first4 == 0 {
 					first4 = time.Since(start)
@@ -209,10 +230,16 @@ func steadyRate(t *testing.T, setup lagSetup, upload bool) (rate float64, first4
 				if got >= size/2 && half.IsZero() {
 					half = time.Now()
 				}
+				if n > 0 && last.Equal(half) {
+					halfGot = got
+				}
 				if err != nil {
-					rate = float64(got-size/2) / time.Since(half).Seconds() / (1 << 20)
+					rate = float64(fullGot-halfGot) / full.Sub(half).Seconds() / (1 << 20)
 					if got != size {
 						t.Errorf("%d of %d bytes arrived: %v", got, size, err)
+					}
+					if gap := last.Sub(full); gap > 2*setup.rtt {
+						t.Errorf("the last bytes came %v after those before them, at a round trip of %v", gap, setup.rtt)
 					}
 					return
 				}

@@ -708,7 +708,9 @@ func (l *flowLearned) value(now time.Time, init int32) int32 {
 	if l.cap <= init {
 		return init
 	}
-	halves := now.Sub(l.at) / flowLearnHalf
+	// The guard notes at its own time, which may be ahead of the time the
+	// bytes being parsed came.
+	halves := max(0, now.Sub(l.at)) / flowLearnHalf
 	if halves >= 31 {
 		return init
 	}
@@ -1163,6 +1165,13 @@ const (
 	flowUnconfirmedUp   = 1 << 20
 	flowUnconfirmedDown = 4 << 20
 )
+
+// unconfirmedDown is where a client's stack keeps a download's window without
+// a confirmed floor: its own stream window, Chromium's 6 MiB for the XHTTP
+// client, and never below Go's.
+func (c *flowConn) unconfirmedDown() int32 {
+	return max(flowUnconfirmedDown, c.clientInit)
+}
 
 // pingQueueing is queueing for what the kernel cannot see: the backlog of a
 // client's upload, or of a download towards a client this side dialed from.
@@ -1699,6 +1708,21 @@ func (c *flowConn) downMore(s *flowStream) int64 {
 // SETTINGS announce and what it raised a stream by on top.
 func (c *flowConn) clientWindow() int64 {
 	return min(int64(c.clientInit)+c.downRaisedMost, h2MaxWindow)
+}
+
+// downStart is the cap a download starts with: what the ones before it
+// learned, which fades. Not below where the client credits, though, if a guard
+// round had to raise one that far, which lifted the connection's limit, and the
+// client has not shown that it credits in small steps: the guard would raise
+// this one there as well, a delay later. While the limit holds, credit alone
+// taught the connection, and downloads that started there would use it up. A
+// server configured without a limit has none to use up.
+func (c *flowConn) downStart(now time.Time) int32 {
+	start := max(c.downLearned.value(now, c.down.init), flowStartWindow)
+	if !c.client && !c.incremental && c.sendWindow == 0 && c.downLearned.cap > c.down.init {
+		start = max(start, int32(min(int64(c.down.max), c.readerPoint())))
+	}
+	return start
 }
 
 // readerPoint is what a download has to hold for a reader that returns
@@ -2410,6 +2434,10 @@ func (c *flowConn) raiseStuck(now time.Time, out []byte) []byte {
 		// a client, so the budget cannot hold for it.
 		if rel > 0 && !c.incremental {
 			c.liftLimit()
+			// The next downloads start where its reader credits: one that
+			// ends before that tells it by no credit of its own, and each
+			// after it would wait for a round of its own.
+			c.downLearned.note(now, c.down.init, int32(min(int64(cap), c.readerPoint())))
 		}
 		raise := s.down.parked && c.sendWindow > 0 && c.incremental
 		// One short of its reader's point a round, or downloads raised part
@@ -2674,7 +2702,7 @@ func (r *flowReader) frame(f h2Frame) (drop bool) {
 			now := c.fedNow()
 			s = &flowStream{}
 			s.up.cap = max(c.upLearned.value(now, c.up.init), flowStartWindow)
-			s.down.cap = max(c.downLearned.value(now, c.down.init), flowStartWindow)
+			s.down.cap = c.downStart(now)
 			if c.client && c.peerGoverned {
 				s.down.cap = c.down.max
 			}
@@ -3118,7 +3146,7 @@ func (c *flowConn) governDown(now time.Time, s *flowStream) {
 			c.queueShrink(&s.down, now, c.down.init)
 		}
 		if !c.floorConfirmed(now) {
-			s.down.cap = min(s.down.cap, flowUnconfirmedDown)
+			s.down.cap = min(s.down.cap, c.unconfirmedDown())
 		}
 	case q == 2 && !c.noQueueCuts && now.Sub(s.down.qAt) >= c.currentRTT():
 		s.down.qAt = now
