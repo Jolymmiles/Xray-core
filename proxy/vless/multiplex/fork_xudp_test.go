@@ -320,6 +320,33 @@ func TestXUDPRebindOfAStartingBindingIsRefusedWithAnEND(t *testing.T) {
 	waitXUDPBindings(t, globalID, "the flow once it has started", sameFlow(openOn(first, 1), flow))
 }
 
+// Neither a session's END nor the end of its connection ends the upload of an
+// XUDP flow, as they do a plain session's: the next session takes it on.
+func TestForkXUDPFlowOutlivesTheEndsOfItsSessions(t *testing.T) {
+	const id = "47474747-4747-4747-4747-474747474747"
+	t.Cleanup(func() { sweepXUDP(time.Now().Add(2 * time.Minute)) })
+	globalID := newGlobalID()
+	dispatched := make(chan xudpDispatch, 4)
+	first, firstLink := xudpServer(t, vlessUser("alice", id), dispatched)
+	common.Must(firstLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "a")))
+	expectDispatch(t, dispatched, "alice", "the flow")
+	waitXUDPBindings(t, globalID, "the flow", openOn(first, 1))
+	flow := flowOf(t, globalID, first)
+
+	common.Must(firstLink.Writer.WriteMultiBuffer(endFrame(1, false)))
+	waitXUDPBindings(t, globalID, "the flow after an END", xudpBinding{flow: flow})
+	common.Must(firstLink.Writer.WriteMultiBuffer(xudpOpening(2, globalID, xudpTarget, "b")))
+	waitXUDPBindings(t, globalID, "the flow in a second session", sameFlow(openOn(first, 2), flow))
+
+	common.Must(common.Close(firstLink.Writer))
+	<-first.WaitClosed()
+	second, secondLink := xudpServer(t, vlessUser("alice", id), dispatched)
+	common.Must(secondLink.Writer.WriteMultiBuffer(xudpOpening(1, globalID, xudpTarget, "c")))
+	waitXUDPBindings(t, globalID, "the flow on a second connection", sameFlow(openOn(second, 1), flow))
+	second.Close()
+	<-second.WaitClosed() // so that the sweep finds the flow unbound
+}
+
 // A flow is dispatched for as long as it lasts, not for as long as the
 // connection that opened it: the end of that connection, as of a removed
 // user's, does not cancel the flow's context. A flow that no session binds

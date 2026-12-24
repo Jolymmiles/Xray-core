@@ -178,8 +178,12 @@ func (c *carrier) wanted() bool {
 
 // endByPeer ends a session that its peer has ended. What a server sent a
 // client before is written already, or is in the session's tail.
-func (c *carrier) endByPeer(s *Session) {
-	if !c.client || !c.downlink.isSorting() {
+func (c *carrier) endByPeer(s *Session, failed bool) {
+	if !c.client {
+		s.endByClient(failed)
+		return
+	}
+	if !c.downlink.isSorting() {
 		s.abort()
 		return
 	}

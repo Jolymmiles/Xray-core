@@ -16,20 +16,43 @@ type ServerWorker struct {
 	dispatch func(context.Context, net.Destination, *buf.Link) error
 	// presence identifies the connection's user and is zero when untracked.
 	presence session.PresenceScope
+	track    TrackFunc
 }
 
+// TrackFunc registers a session that goes on after its connection with the
+// connection's user. The context it returns also ends when the user is
+// removed; it fails if the user is removed already. The session calls release
+// once it is over.
+type TrackFunc func(ctx context.Context) (tracked context.Context, release func(), err error)
+
 func NewServerWorker(ctx context.Context, dispatch func(context.Context, net.Destination, *buf.Link) error, link *buf.Link) *ServerWorker {
-	return NewServerWorkerWithPresence(ctx, dispatch, link, session.PresenceScope{})
+	return NewServerWorkerWithPresence(ctx, dispatch, link, session.PresenceScope{}, nil)
 }
 
 // NewServerWorkerWithPresence serves a connection for the user named by scope.
 // For a tracked user the worker holds one presence lease per plain session
-// and one per XUDP flow while a session is bound to it (docs/FORK.md).
-func NewServerWorkerWithPresence(ctx context.Context, dispatch func(context.Context, net.Destination, *buf.Link) error, link *buf.Link, scope session.PresenceScope) *ServerWorker {
-	w := &ServerWorker{carrier: newCarrier(ctx, *link, 60*time.Second, false), dispatch: dispatch, presence: scope}
+// and one per XUDP flow while a session is bound to it (docs/FORK.md). track,
+// unless nil, is called for each session that outlasts the connection.
+func NewServerWorkerWithPresence(ctx context.Context, dispatch func(context.Context, net.Destination, *buf.Link) error, link *buf.Link, scope session.PresenceScope, track TrackFunc) *ServerWorker {
+	ctx = withOwnAddresses(ctx)
+	w := &ServerWorker{carrier: newCarrier(ctx, *link, 60*time.Second, false), dispatch: dispatch, presence: scope, track: track}
 	w.startKeepAlive(ctx)
 	go w.run(ctx, w.handleStatusNew)
 	return w
+}
+
+// withOwnAddresses gives the sessions of a connection their own copy of its
+// addresses: the inbound takes the ones it lent the connection back into a
+// pool when the connection ends, and a session can go on after that.
+func withOwnAddresses(ctx context.Context) context.Context {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil {
+		return ctx
+	}
+	own := *inbound
+	own.Source.Address = net.OwnedAddress(own.Source.Address)
+	own.Local.Address = net.OwnedAddress(own.Local.Address)
+	return session.ContextWithInbound(ctx, &own)
 }
 
 // A non-nil dispatch return rejects admission of this session only; accepted
@@ -45,6 +68,15 @@ func (w *ServerWorker) dispatchFlow(ctx context.Context, dest net.Destination, f
 		detached, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		defer cancel()
 		ctx = detached
+	} else if !session.IsReverseMuxFromContext(w.carrier.ctx) {
+		// The client may close the connection right behind the session's END.
+		detached, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		defer context.AfterFunc(w.carrier.ctx, func() {
+			defer cancel()
+			w.finishUpload(detached, flow)
+		})()
+		ctx = detached
 	}
 	if err := w.dispatch(ctx, dest, &buf.Link{Reader: flow, Writer: output}); err != nil {
 		if flow.GlobalID != [8]byte{} {
@@ -57,6 +89,30 @@ func (w *ServerWorker) dispatchFlow(ctx context.Context, dest net.Destination, f
 		flow.Interrupt()
 		flow.finish(true)
 		errors.LogInfoInner(ctx, err, "failed to dispatch request to ", dest)
+	}
+}
+
+// finishUpload returns once a session whose connection has ended is to end as
+// well. That is at once, unless its client had ended it: the whole upload has
+// come then, and the target may take tailTimeout to read the rest of it, while
+// the user is not removed (docs/FORK.md). ctx ends with the dispatch.
+func (w *ServerWorker) finishUpload(ctx context.Context, flow *inboundFlow) {
+	if !flow.settle() {
+		return
+	}
+	if w.track != nil {
+		tracked, release, err := w.track(ctx)
+		if err != nil {
+			return
+		}
+		defer release()
+		ctx = tracked
+	}
+	timer := time.NewTimer(tailTimeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
 	}
 }
 

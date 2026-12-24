@@ -35,7 +35,7 @@ type UserConnections struct {
 type TrackedConnection struct {
 	registry   *UserConnections
 	user       *protocol.MemoryUser
-	conn       io.Closer
+	conn       io.Closer // nil for work that has no connection anymore
 	cancel     context.CancelFunc
 	prev, next *TrackedConnection
 	detached   bool // released or revoked; guarded by registry.mu
@@ -73,6 +73,15 @@ func (c *UserConnections) Track(ctx context.Context, users UserLookup, user *pro
 	c.users[user] = tracked
 	c.mu.Unlock()
 	return ctx, tracked, nil
+}
+
+// Tracker returns a function that tracks work which goes on for user after its
+// connection, as Track does the connection: Revoke cancels the context.
+func (c *UserConnections) Tracker(users UserLookup, user *protocol.MemoryUser) func(context.Context) (context.Context, func(), error) {
+	return func(ctx context.Context) (context.Context, func(), error) {
+		ctx, tracked, err := c.Track(ctx, users, user, nil)
+		return ctx, tracked.Release, err
+	}
 }
 
 // Release ends tracking and cancels the connection's context. It is a no-op
@@ -125,7 +134,9 @@ func (c *UserConnections) Revoke(user *protocol.MemoryUser) {
 		t.cancel()
 	}
 	for _, t := range revoked {
-		go closeRevokedConnection(t.user.Email, t.conn)
+		if t.conn != nil {
+			go closeRevokedConnection(t.user.Email, t.conn)
+		}
 	}
 }
 

@@ -30,7 +30,7 @@ func presenceServer(t *testing.T, scope session.PresenceScope, user string, mode
 	worker := NewServerWorkerWithPresence(ctx, func(ctx context.Context, dest net.Destination, link *buf.Link) error {
 		modes <- presenceDispatch{session.PresenceModeFromContext(ctx)}
 		return noopDispatch(ctx, dest, link)
-	}, serverUplink, scope)
+	}, serverUplink, scope, nil)
 	t.Cleanup(func() { common.Close(serverDownlink.Writer); worker.Close() })
 	return worker, serverDownlink
 }

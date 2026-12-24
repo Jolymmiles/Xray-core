@@ -268,7 +268,7 @@ func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *bu
 		s := c.sessions[meta.SessionID]
 		c.RUnlock()
 		if s != nil {
-			c.endByPeer(s)
+			c.endByPeer(s, meta.Option.Has(OptionError))
 		}
 	case SessionStatusKeepAlive:
 	default:
