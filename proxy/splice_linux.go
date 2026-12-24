@@ -13,18 +13,19 @@ import (
 // long that the activity timers take the connection for idle.
 const spliceChunk = 64 << 10
 
-// spliceQueued copies source to target with splice(2) until source ends and
-// passes the size of each part to moved. It returns false if a plain copy has
-// to go on from there.
+// spliceQueued copies source to target with splice(2) and passes the size of
+// each part to moved. Without an error a plain copy has to go on from there:
+// it reads what splice cannot tell apart or pass, the end of source, its error
+// and an urgent mark.
 //
 // Unlike a TCPConn.ReadFrom until the end, as upstream has it, it splices only
 // what source has queued. So it reports traffic when it passes, which keeps
 // the timeouts (docs/FORK.md), and a connection that waits for data holds no
 // pipe, that is, no two descriptors more.
-func spliceQueued(target, source *net.TCPConn, moved func(int64)) (bool, error) {
+func spliceQueued(target, source *net.TCPConn, moved func(int64)) error {
 	raw, err := source.SyscallConn()
 	if err != nil {
-		return false, err
+		return err
 	}
 	queue := tcpQueue{raw: raw}
 	queue.look = queue.lookOnce
@@ -32,26 +33,21 @@ func spliceQueued(target, source *net.TCPConn, moved func(int64)) (bool, error) 
 	part := io.LimitedReader{R: source}
 	for {
 		queued, err := queue.wait()
-		if err != nil {
-			return false, err
+		if err != nil || queued == 0 {
+			return err
 		}
-		if queue.ended {
-			return true, nil
-		}
-		if queued == 0 {
-			return false, nil
-		}
-		for queued > 0 {
+		for {
 			part.N = min(queued, chunk)
 			n, err := target.ReadFrom(&part)
 			moved(n)
-			if err != nil {
-				return false, err
+			if err != nil || n == 0 {
+				return err
 			}
-			if n == 0 {
-				return false, nil
+			// Look again before a part that is not full: more has come behind
+			// it in a busy stream, and it would end with a short segment.
+			if queued -= n; queued < chunk {
+				break
 			}
-			queued -= n
 		}
 	}
 }
@@ -73,46 +69,35 @@ func wholeSegments(target *net.TCPConn) int64 {
 
 // tcpQueue tells how much a TCP socket has queued for its reader.
 type tcpQueue struct {
-	raw   syscall.RawConn
-	look  func(fd uintptr) bool
-	first [1]byte
-	size  int64
-	ended bool
-	err   error
+	raw  syscall.RawConn
+	look func(fd uintptr) bool
+	poll [1]unix.PollFd
+	size int64
 }
 
 // wait returns the size of the queue once the socket is readable. It is 0 at
-// the end, and also where a plain read has to go on: in front of an urgent
-// mark, which splice(2) cannot pass, or if the kernel does not tell the size.
+// the end, after an error and in front of an urgent mark.
 func (q *tcpQueue) wait() (int64, error) {
-	if err := q.raw.Read(q.look); err != nil {
-		return 0, err
-	}
-	return q.size, q.err
+	err := q.raw.Read(q.look)
+	return q.size, err
 }
 
 func (q *tcpQueue) lookOnce(fd uintptr) bool {
-	for {
-		n, _, err := unix.Recvfrom(int(fd), q.first[:], unix.MSG_PEEK)
-		switch err {
-		case nil:
-		case unix.EINTR:
-			continue
-		case unix.EAGAIN:
-			return false
-		default:
-			q.err = err
-			return true
-		}
-		if n == 0 {
-			q.size, q.ended = 0, true
-			return true
-		}
-		size, err := unix.IoctlGetInt(int(fd), unix.SIOCINQ)
-		if err != nil {
-			size = 0
-		}
-		q.size = int64(size)
+	if q.size = queueSize(fd); q.size > 0 {
 		return true
 	}
+	q.poll[0] = unix.PollFd{Fd: int32(fd), Events: unix.POLLIN}
+	if ready, err := unix.Poll(q.poll[:], 0); ready == 0 && err == nil {
+		return false
+	}
+	q.size = queueSize(fd) // it may have come between the two calls
+	return true
+}
+
+func queueSize(fd uintptr) int64 {
+	size, err := unix.IoctlGetInt(int(fd), unix.SIOCINQ)
+	if err != nil {
+		return 0
+	}
+	return int64(size)
 }

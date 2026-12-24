@@ -24,9 +24,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/singmux"
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -37,6 +40,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/raw"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
+	xproxy "golang.org/x/net/proxy"
 )
 
 const (
@@ -145,6 +149,10 @@ func (l *spliceLog) Handle(msg log.Message) {
 	}
 }
 
+type discardLog struct{}
+
+func (discardLog) Handle(log.Message) {}
+
 type spliceServer struct {
 	*core.Instance
 	log   *spliceLog
@@ -171,7 +179,10 @@ func freeSpliceTestPorts(t *testing.T, count int) []int {
 // VLESS Vision inbound over TLS. The "idle" ports use a connIdle of a second.
 func startSpliceServer(t *testing.T) *spliceServer {
 	t.Helper()
-	names := []string{"socks", "slow", "proxied", "vision", "idle", "vision-idle", "vless", "vless-idle", "vmess", "ss2022"}
+	names := []string{
+		"socks", "slow", "proxied", "vision", "idle", "vision-idle", "vless", "vless-idle", "vmess", "ss2022",
+		"secured-socks", "secured-forward", "forward-target", "chained-socks", "vision-chained", "smux", "smux-server",
+	}
 	ports := make(map[string]int, len(names))
 	for i, port := range freeSpliceTestPorts(t, len(names)) {
 		ports[names[i]] = port
@@ -192,12 +203,18 @@ func startSpliceServer(t *testing.T) *spliceServer {
 		"certificate": strings.Split(string(certificatePEM), "\n"), "key": strings.Split(string(keyPEM), "\n"),
 	}}}}
 	vless := m{"decryption": "none", "clients": []any{m{"id": spliceUser, "email": spliceEmail, "flow": "xtls-rprx-vision"}}}
+	clientTLS := func() m {
+		return m{"security": "tls", "tlsSettings": m{"serverName": "example.test", "pinnedPeerCertSha256": hex.EncodeToString(pin[:])}}
+	}
 	client := func(tag, server string) m {
 		return m{
-			"tag": tag, "protocol": "vless",
-			"settings":       m{"address": "127.0.0.1", "port": ports[server], "id": spliceUser, "encryption": "none", "flow": "xtls-rprx-vision"},
-			"streamSettings": m{"security": "tls", "tlsSettings": m{"serverName": "example.test", "pinnedPeerCertSha256": hex.EncodeToString(pin[:])}},
+			"tag": tag, "protocol": "vless", "streamSettings": clientTLS(),
+			"settings": m{"address": "127.0.0.1", "port": ports[server], "id": spliceUser, "encryption": "none", "flow": "xtls-rprx-vision"},
 		}
+	}
+	chained := func(outbound m) m {
+		outbound["streamSettings"].(m)["sockopt"] = m{"dialerProxy": "direct"}
+		return outbound
 	}
 	route := func(outbound string, inbounds ...string) m {
 		return m{"type": "field", "inboundTag": inbounds, "outboundTag": outbound}
@@ -221,6 +238,11 @@ func startSpliceServer(t *testing.T) *spliceServer {
 			inbound("vless", "vless", vless, serverTLS),
 			inbound("vless-idle", "vless", vless, serverTLS),
 			inbound("vmess", "vmess", m{"clients": []any{m{"id": spliceUser}}}, nil),
+			inbound("secured-socks", "socks", m{}, serverTLS),
+			inbound("secured-forward", "dokodemo-door", m{"address": "127.0.0.1", "port": ports["forward-target"], "network": "tcp"}, serverTLS),
+			inbound("chained-socks", "socks", m{}, nil),
+			inbound("vision-chained", "socks", m{}, nil),
+			inbound("smux", "socks", m{}, nil),
 			inbound("ss2022", "shadowsocks", m{"method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==", "network": "tcp"}, nil),
 		},
 		"outbounds": []any{
@@ -228,9 +250,13 @@ func startSpliceServer(t *testing.T) *spliceServer {
 			m{"tag": "direct-idle", "protocol": "freedom", "settings": m{"firewall": allow, "userLevel": 1}},
 			client("client", "vless"),
 			client("client-idle", "vless-idle"),
+			chained(client("client-chained", "vless")),
+			chained(m{"tag": "socks-chained", "protocol": "socks", "settings": m{"address": "127.0.0.1", "port": ports["secured-socks"]}, "streamSettings": clientTLS()}),
+			m{"tag": "smux", "protocol": "freedom", "settings": m{"redirect": fmt.Sprintf("127.0.0.1:%d", ports["smux-server"]), "firewall": allow}, "smux": m{"enabled": true, "protocol": "smux", "maxConnections": 1}},
 		},
 		"routing": m{"rules": []any{
 			route("client", "vision"), route("client-idle", "vision-idle"),
+			route("client-chained", "vision-chained"), route("socks-chained", "chained-socks"), route("smux", "smux"),
 			route("direct-idle", "idle", "vless-idle"),
 		}},
 	})
@@ -253,6 +279,8 @@ func startSpliceServer(t *testing.T) *spliceServer {
 		Certificates: []gotls.Certificate{keyPair}, MinVersion: gotls.VersionTLS13,
 	}}
 	log.RegisterHandler(server.log)
+	// The handler of a closed instance must not get the messages of later tests.
+	t.Cleanup(func() { log.RegisterHandler(discardLog{}) })
 	return server
 }
 
@@ -414,16 +442,20 @@ func TestSpliceThroughRealListeners(t *testing.T) {
 		urgent := make(chan struct{})
 		release := sync.OnceFunc(func() { close(urgent) })
 		defer release()
+		sent := make(chan error, 1)
 		conn, _ := server.connect(t, "socks", func(w io.Writer) {
 			_, _ = w.Write(make([]byte, piece))
 			<-urgent
 			raw, err := w.(*stdnet.TCPConn).SyscallConn()
-			if err != nil {
-				return
+			if err == nil {
+				var sendErr error
+				err = raw.Write(func(fd uintptr) bool {
+					sendErr = syscall.Sendto(int(fd), []byte{0xff}, syscall.MSG_OOB, nil)
+					return sendErr != syscall.EAGAIN
+				})
+				err = errors.Join(err, sendErr)
 			}
-			_ = raw.Write(func(fd uintptr) bool {
-				return syscall.Sendto(int(fd), []byte{0xff}, syscall.MSG_OOB, nil) != syscall.EAGAIN
-			})
+			sent <- err
 			_, _ = w.Write(make([]byte, piece))
 		})
 		if _, err := io.ReadFull(conn, make([]byte, piece)); err != nil {
@@ -431,6 +463,9 @@ func TestSpliceThroughRealListeners(t *testing.T) {
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		release()
+		if err := <-sent; err != nil {
+			t.Fatalf("no urgent mark was sent: %v", err)
+		}
 		got, err := io.ReadAll(conn)
 		if err != nil || !bytes.Equal(got, make([]byte, piece)) {
 			t.Fatalf("got %d of %d bytes after the urgent mark: %v", len(got), piece, err)
@@ -518,6 +553,173 @@ func TestSpliceThroughRealListeners(t *testing.T) {
 				t.Fatalf("a silent connection ended after %v: %v", elapsed, err)
 			}
 		})
+	}
+}
+
+// The client's connection says that it allows splice, and the copies of other
+// connections made for that client see it as well. Only one that writes to the
+// client's own socket, with nothing in between, may be spliced.
+func TestSpliceOnlyIntoTheClientsOwnSocket(t *testing.T) {
+	server := startSpliceServer(t)
+	payload := make([]byte, 2<<20)
+	_, _ = rand.Read(payload)
+	listen := func(t *testing.T, name string, serve func(stdnet.Conn)) {
+		listener, err := stdnet.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", server.ports[name]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+				serve(conn)
+				_ = conn.Close()
+			}
+		}()
+		t.Cleanup(func() {
+			_ = listener.Close()
+			<-done
+		})
+	}
+	expect := func(t *testing.T, r io.Reader) {
+		t.Helper()
+		got := make([]byte, len(payload))
+		if n, err := io.ReadFull(r, got); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("got %d of %d bytes, the same: %t, %v", n, len(payload), bytes.Equal(got[:n], payload[:n]), err)
+		}
+	}
+
+	// TLS between the copy and the socket.
+	t.Run("dokodemo over tls", func(t *testing.T) {
+		listen(t, "forward-target", func(conn stdnet.Conn) {
+			if _, err := io.ReadFull(conn, make([]byte, 1)); err == nil {
+				_, _ = conn.Write(payload)
+			}
+		})
+		conn, err := gotls.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", server.ports["secured-forward"]), &gotls.Config{InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		if _, err := conn.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, conn)
+	})
+
+	// The link to another proxy or transport between them.
+	for _, inbound := range []string{"chained-socks", "vision-chained"} {
+		t.Run("dialerProxy/"+inbound, func(t *testing.T) {
+			conn, _ := server.connect(t, inbound, func(w io.Writer) { _, _ = w.Write(payload) })
+			expect(t, conn)
+		})
+	}
+
+	// The frames of a mux between them, at its server and at its client.
+	t.Run("smux carrier", func(t *testing.T) {
+		service := singmux.NewService(server.Dispatcher)
+		defer service.Close()
+		listen(t, "smux-server", func(conn stdnet.Conn) { _ = service.NewConnection(t.Context(), conn) })
+		conn, _ := server.connect(t, "smux", func(w io.Writer) { _, _ = w.Write(payload) })
+		expect(t, conn)
+	})
+	t.Run("smux stream", func(t *testing.T) {
+		listen(t, "forward-target", func(conn stdnet.Conn) {
+			if _, err := io.ReadFull(conn, make([]byte, 1)); err == nil {
+				_, _ = conn.Write(payload)
+			}
+		})
+		client, err := singmux.NewClient(singmux.Options{Protocol: "smux", MaxConnections: 1, Dialer: socksDialer(func(dest net.Destination) (stdnet.Conn, error) {
+			socks, err := xproxy.SOCKS5("tcp4", fmt.Sprintf("127.0.0.1:%d", server.ports["socks"]), nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			return socks.Dial("tcp", dest.NetAddr())
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		uplinkReader, uplinkWriter := pipe.New()
+		downlinkReader, downlinkWriter := pipe.New()
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		dispatched := make(chan struct{})
+		go func() {
+			defer close(dispatched)
+			_ = client.Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter}, net.TCPDestination(net.LocalHostIP, net.Port(server.ports["forward-target"])))
+			downlinkWriter.Close()
+		}()
+		defer func() {
+			cancel()
+			uplinkWriter.Close()
+			downlinkReader.Interrupt()
+			<-dispatched
+		}()
+		if err := uplinkWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte{1})}); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, &buf.BufferedReader{Reader: downlinkReader})
+	})
+}
+
+type socksDialer func(net.Destination) (stdnet.Conn, error)
+
+func (d socksDialer) DialContext(_ context.Context, dest net.Destination) (stdnet.Conn, error) {
+	return d(dest)
+}
+
+// A client can send so little before Vision turns to direct copy that all of
+// it comes in one packet with the PROXY header (VLESS encryption, 0-RTT). What
+// the reader of that header holds then belongs to the direct copy.
+func TestVisionReadsWhatThePROXYHeaderReaderHolds(t *testing.T) {
+	accepted := make(chan stat.Connection, 1)
+	settings := &internet.MemoryStreamConfig{ProtocolName: "tcp", ProtocolSettings: &raw.Config{}, SocketSettings: &internet.SocketConfig{AcceptProxyProtocol: true}}
+	settings.FinalMask = internet.NewFinalMask(nil, nil, settings.SocketSettings)
+	port := net.Port(freeSpliceTestPorts(t, 1)[0])
+	listener, err := raw.ListenTCP(t.Context(), net.LocalHostIP, port, settings, func(_ context.Context, conn stat.Connection) { accepted <- conn })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := stdnet.Dial("tcp4", stdnet.JoinHostPort("127.0.0.1", port.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	user := bytes.Repeat([]byte{7}, 16)
+	direct := append(append([]byte(nil), user...), 2, 0, 0, 0, 0) // CommandPaddingDirect, no content, no padding
+	if _, err := io.WriteString(client, spliceHeader+string(direct)+"held"); err != nil {
+		t.Fatal(err)
+	}
+	var conn stat.Connection
+	select {
+	case conn = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing accepted")
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	command := make([]byte, len(direct))
+	if _, err := io.ReadFull(conn, command); err != nil {
+		t.Fatal(err)
+	}
+	var rawInput *bytes.Buffer
+	reader := proxy.NewVisionReader(buf.NewReader(bytes.NewReader(command)), proxy.NewTrafficState(user), true, t.Context(), conn, bytes.NewReader(nil), &rawInput, nil)
+	got := ""
+	for got != "held" {
+		mb, err := reader.ReadMultiBuffer()
+		if err != nil {
+			t.Fatalf("direct copy read %q, %v, want what followed the PROXY header", got, err)
+		}
+		got += mb.String()
+		buf.ReleaseMulti(mb)
 	}
 }
 
