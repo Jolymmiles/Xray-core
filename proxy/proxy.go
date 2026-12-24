@@ -851,6 +851,12 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		}
 		if splice {
 			errors.LogDebug(ctx, "CopyRawConn splice")
+			active := func() {
+				timer.Update()
+				if inTimer != nil {
+					inTimer.Update()
+				}
+			}
 			if err := spliceQueued(tc, source, func(n int64) {
 				if readCounter != nil {
 					readCounter.Add(n) // outbound stats
@@ -861,11 +867,8 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 				for w, ok := writer.(*buf.SizeStatWriter); ok; w, ok = w.Writer.(*buf.SizeStatWriter) {
 					w.Counter.Add(n) // user stats
 				}
-				timer.Update()
-				if inTimer != nil {
-					inTimer.Update()
-				}
-			}); err != nil {
+				active()
+			}, active); err != nil {
 				return err
 			}
 			return copyThrough(reader, writer, timer, readCounter)

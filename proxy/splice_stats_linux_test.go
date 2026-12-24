@@ -215,7 +215,7 @@ func TestSpliceQueuedMovesTheStreamInParts(t *testing.T) {
 	if err := spliceQueued(writerConn.(*net.TCPConn), reader, func(n int64) {
 		total += n
 		largest = max(largest, n)
-	}); err != nil {
+	}, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if total != size || largest > limit {
