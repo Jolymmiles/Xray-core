@@ -7,11 +7,14 @@ import (
 	"time"
 )
 
+// serverHello makes a Read wait for the handshake.
+var serverHello = []*TCPSequence{{Sequence: []*TCPItem{{Packet: []byte("hello")}}}}
+
 // A connection closed before anything was written has no handshake to wait for.
 func TestTCPClientCloseEndsAWaitingRead(t *testing.T) {
 	local, remote := net.Pipe()
 	defer remote.Close()
-	conn, err := NewConnClientTCP(&TCPConfig{}, local)
+	conn, err := NewConnClientTCP(&TCPConfig{Servers: serverHello}, local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +46,7 @@ func TestTCPClientCloseDoesNotWaitForADelay(t *testing.T) {
 	const delay = 3000 // ms
 	conn, err := NewConnClientTCP(&TCPConfig{Clients: []*TCPSequence{{Sequence: []*TCPItem{
 		{Packet: []byte("a")}, {Packet: []byte("b"), DelayMin: delay, DelayMax: delay},
-	}}}}, local)
+	}}}, Servers: serverHello}, local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,5 +106,30 @@ func TestTCPClientReadsAheadOfAOneSidedHandshake(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the read waited for a write")
+	}
+}
+
+// noWrites is a connection whose write side is broken.
+type noWrites struct{ net.Conn }
+
+func (noWrites) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// A handshake that failed fails the reads after it, also with a mask that
+// expects nothing from the server.
+func TestTCPClientReadFailsAfterAFailedOneSidedHandshake(t *testing.T) {
+	local, remote := net.Pipe()
+	defer local.Close()
+	defer remote.Close()
+	conn, err := NewConnClientTCP(&TCPConfig{Clients: []*TCPSequence{{Sequence: []*TCPItem{{Packet: []byte("a")}}}}}, noWrites{local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("request")); err == nil {
+		t.Fatal("the handshake did not fail")
+	}
+	go func() { _, _ = remote.Write([]byte("data")) }()
+	_ = local.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := conn.Read(make([]byte, 4)); n != 0 || err == nil {
+		t.Fatalf("read %d bytes, %v", n, err)
 	}
 }
