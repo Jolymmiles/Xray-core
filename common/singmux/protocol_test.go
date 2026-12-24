@@ -162,6 +162,29 @@ func TestPacketGolden(t *testing.T) {
 	}
 }
 
+// A datagram of a UDP stream without per-packet addressing is its length and
+// payload, as sing-box frames its own UDP dials through the mux.
+func TestUnaddressedPacketGolden(t *testing.T) {
+	encoded, err := appendPacketPayload(nil, []byte("abc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantHex = "0003616263"
+	if got := hex.EncodeToString(encoded); got != wantHex {
+		t.Fatalf("packet = %s, want %s", got, wantHex)
+	}
+	payload, err := readPacketPayload(bytes.NewReader(encoded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(payload) != "abc" {
+		t.Fatalf("decoded payload = %q", payload)
+	}
+	if _, err := appendPacketPayload(nil, make([]byte, maxWirePayload+1)); err == nil {
+		t.Fatal("a payload longer than 65535 bytes must be refused")
+	}
+}
+
 // The QUIC sniffer names a server only from datagrams of up to
 // quic.MaxProxiedDatagram bytes, which every proxy framing must carry whole
 // (TestProxyFramingsCarryTheLongestSniffedDatagramsWhole in app/dispatcher).
@@ -255,6 +278,7 @@ func TestProtocolRejectsMalformedInput(t *testing.T) {
 			_, _, err := readPacket(bytes.NewReader([]byte{addressIPv4, 1, 2, 3, 4, 0, 53, 0, 2, 1}))
 			return err
 		}},
+		{"truncated unaddressed packet", func() error { _, err := readPacketPayload(bytes.NewReader([]byte{0, 2, 1})); return err }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

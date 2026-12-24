@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -58,7 +59,7 @@ func (s *h2ClientSession) OpenStream(ctx context.Context, accounted func()) (net
 		Header: make(http.Header),
 		Body:   body,
 	}).WithContext(streamContext)
-	response := &h2Response{done: make(chan struct{})}
+	response := newH2Response()
 	go func() {
 		response.response, response.err = s.client.RoundTrip(request)
 		close(response.done)
@@ -133,6 +134,70 @@ type h2Response struct {
 	once     sync.Once
 	reader   io.ReadCloser
 	readyErr error
+
+	// The first byte of a 200 response body, the stream status, is read
+	// once, by the stream's Read or by a write that met the closed request
+	// body, and kept for Read: only one goroutine may wait in the
+	// transport's body, whose pipe wakes a single reader.
+	firstStarted atomic.Bool
+	firstDone    chan struct{}
+	first        [1]byte
+	firstN       int
+	firstErr     error
+
+	// readTurn admits one Read at a time: the transport's body wakes a single
+	// reader for its data, and one that takes a part of it would leave another
+	// waiting beside the rest. It guards firstTaken.
+	readTurn   chan struct{}
+	firstTaken bool // the status byte went to a Read
+}
+
+func newH2Response() *h2Response {
+	return &h2Response{
+		done:      make(chan struct{}),
+		firstDone: make(chan struct{}),
+		readTurn:  make(chan struct{}, 1),
+	}
+}
+
+// errH2StreamRefused is a 200 response whose body ended before its status
+// byte: the server refused the stream on a carrier that works. A broken
+// carrier or stream ends the body with another error, never with io.EOF. The
+// refusal is no clean end, so a dispatch whose replays are spent returns it.
+var errH2StreamRefused = errors.New("h2mux stream ended before its status")
+
+func (r *h2Response) readFirst() {
+	n, err := r.reader.Read(r.first[:])
+	for n == 0 && err == nil {
+		n, err = r.reader.Read(r.first[:])
+	}
+	if n == 0 && errors.Is(err, io.EOF) {
+		err = errH2StreamRefused
+	}
+	r.firstN, r.firstErr = n, err
+	close(r.firstDone)
+}
+
+// endedBeforeStatus reports whether a 200 response ended before its status
+// byte, waiting for the first read at most until stop or the bound: the
+// transport may close the request body a moment before it ends the response,
+// or, while a reset waits for a stalled carrier, for longer.
+func (r *h2Response) endedBeforeStatus(stop <-chan struct{}, bound time.Duration) bool {
+	if r.prepare() != nil {
+		return false
+	}
+	if r.firstStarted.CompareAndSwap(false, true) {
+		go r.readFirst()
+	}
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-r.firstDone:
+		return r.firstN == 0 && errors.Is(r.firstErr, errH2StreamRefused)
+	case <-stop:
+	case <-timer.C:
+	}
+	return false
 }
 
 func (r *h2Response) prepare() error {
@@ -158,6 +223,24 @@ func (r *h2Response) prepare() error {
 func (r *h2Response) Read(payload []byte) (int, error) {
 	if err := r.prepare(); err != nil {
 		return 0, err
+	}
+	if len(payload) == 0 {
+		return 0, nil
+	}
+	r.readTurn <- struct{}{}
+	defer func() { <-r.readTurn }()
+	if !r.firstTaken {
+		if r.firstStarted.CompareAndSwap(false, true) {
+			r.readFirst()
+		} else {
+			<-r.firstDone
+		}
+		if r.firstN == 0 {
+			return 0, r.firstErr
+		}
+		r.firstTaken = true
+		payload[0] = r.first[0]
+		return 1, nil
 	}
 	return r.reader.Read(payload)
 }
@@ -233,12 +316,13 @@ func (s *h2ClientStream) Write(payload []byte) (int, error) {
 	return count, err
 }
 
-// refusal returns the status error of a stream the server answered with a
-// status other than 200. The transport closes the request body of such a
-// stream once it has read the response, so its write would look like one on a
-// broken carrier; the write waits for the response that ended the stream
-// instead, at most until its deadline or Close. A stream the client ended, or
-// answered with 200, returns nil.
+// refusal returns why the server refused a stream whose request body the
+// transport closed: the status error of a response other than 200, or
+// errH2StreamRefused for a 200 whose body ended before its status byte. The
+// transport closes the request body of such a stream, so its write would
+// look like one on a broken carrier; the write waits for the response that
+// ended the stream instead, at most until its deadline, Close or the
+// handshake timeout. Any other stream returns nil.
 func (s *h2ClientStream) refusal() error {
 	response, ok := s.reader.(*h2Response)
 	if !ok {
@@ -252,6 +336,9 @@ func (s *h2ClientStream) refusal() error {
 	var status *h2StatusError
 	if errors.As(response.prepare(), &status) {
 		return status
+	}
+	if response.endedBeforeStatus(s.uploadEnded, handshakeTimeout) {
+		return errH2StreamRefused
 	}
 	return nil
 }

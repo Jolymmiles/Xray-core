@@ -60,6 +60,13 @@ type Session struct {
 
 	lastReceive atomic.Int64
 	readHeader  [frameHeaderSize]byte
+
+	// pendingOpens holds the remote opens that wait for their first data
+	// frame (Config.AcceptOnFirstData), each with the time it arrived, and
+	// pendingTimer refuses those that waited too long; both are guarded by
+	// streamsMu. The timer runs only while an open waits.
+	pendingOpens map[uint32]time.Time
+	pendingTimer *time.Timer
 }
 
 func newSession(conn io.ReadWriteCloser, config *Config, client bool) (*Session, error) {
@@ -506,14 +513,23 @@ func (s *Session) readLoop() {
 		}
 		switch header.command {
 		case frameOpen:
-			s.acceptRemoteStream(header.streamID)
+			if s.config.AcceptOnFirstData && !s.client {
+				s.holdRemoteOpen(header.streamID)
+			} else {
+				s.acceptRemoteStream(header.streamID)
+			}
 		case frameClose:
 			if stream := s.lookupStream(header.streamID); stream != nil {
 				stream.remoteStopped()
+			} else if s.dropPendingOpen(header.streamID) {
+				s.refuseRemoteOpen(header.streamID)
 			}
 		case frameHalfClose:
 			if stream := s.lookupStream(header.streamID); stream != nil {
 				stream.remoteWriteStopped()
+			} else if s.dropPendingOpen(header.streamID) {
+				// Its request can no longer come.
+				s.refuseRemoteOpen(header.streamID)
 			}
 		case frameData:
 			if header.length == 0 {
@@ -531,6 +547,11 @@ func (s *Session) readLoop() {
 				return
 			}
 			stream := s.lookupStream(header.streamID)
+			promoted := false
+			if stream == nil {
+				stream = s.promotePendingOpen(header.streamID)
+				promoted = stream != nil
+			}
 			if stream == nil {
 				releaseReceiveBuffer(payload)
 				s.releaseReceive(length)
@@ -545,11 +566,14 @@ func (s *Session) readLoop() {
 			}
 			enqueueResult := stream.enqueueWithTimeout(payload, s.config.StreamStallTimeout)
 			if enqueueResult == streamEnqueueQueued {
+				if promoted {
+					s.publishRemoteStream(stream)
+				}
 				continue
 			}
 			releaseReceiveBuffer(payload)
 			s.releaseReceive(length)
-			if enqueueResult == streamEnqueueStalled {
+			if enqueueResult == streamEnqueueStalled || promoted {
 				if err := stream.Abort(); err != nil {
 					return
 				}
@@ -571,11 +595,142 @@ func (s *Session) acceptRemoteStream(streamID uint32) {
 		return
 	}
 	stream := newStream(s, streamID)
+	stream.opened = time.Now()
 	s.streams[streamID] = stream
 	s.streamsMu.Unlock()
 	select {
 	case s.accepts <- stream:
 	case <-s.done:
+	}
+}
+
+// holdRemoteOpen records a remote open that waits for its first data frame
+// (Config.AcceptOnFirstData), or refuses it past MaxPendingOpens.
+func (s *Session) holdRemoteOpen(streamID uint32) {
+	s.streamsMu.Lock()
+	if s.IsClosed() {
+		s.streamsMu.Unlock()
+		return
+	}
+	if _, exists := s.streams[streamID]; exists {
+		s.streamsMu.Unlock()
+		return
+	}
+	if _, pending := s.pendingOpens[streamID]; pending {
+		s.streamsMu.Unlock()
+		return
+	}
+	if len(s.pendingOpens) >= s.config.MaxPendingOpens {
+		s.streamsMu.Unlock()
+		s.refuseRemoteOpen(streamID)
+		return
+	}
+	if s.pendingOpens == nil {
+		s.pendingOpens = make(map[uint32]time.Time)
+	}
+	s.pendingOpens[streamID] = time.Now()
+	if s.pendingTimer == nil {
+		s.pendingTimer = time.AfterFunc(s.config.PendingOpenTimeout, s.expirePendingOpens)
+	}
+	s.streamsMu.Unlock()
+}
+
+// promotePendingOpen turns a waiting open into a stream when its first data
+// frame arrives. It returns nil for an ID that does not wait.
+func (s *Session) promotePendingOpen(streamID uint32) *Stream {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	opened, pending := s.pendingOpens[streamID]
+	if !pending {
+		return nil
+	}
+	s.forgetPendingOpen(streamID)
+	stream := newStream(s, streamID)
+	stream.opened = opened
+	s.streams[streamID] = stream
+	return stream
+}
+
+// publishRemoteStream hands a promoted stream, its first data queued, to
+// AcceptStream. A session that failed meanwhile drained the stream with its
+// other private streams.
+func (s *Session) publishRemoteStream(stream *Stream) {
+	s.acceptSubmitMu.Lock()
+	defer s.acceptSubmitMu.Unlock()
+	if s.IsClosed() {
+		return
+	}
+	select {
+	case s.accepts <- stream:
+	case <-s.done:
+	}
+}
+
+// forgetPendingOpen deletes a waiting open, under streamsMu, and the map
+// with its last entry: a map keeps its buckets when its entries go, about
+// 80 bytes for each open it held at once.
+func (s *Session) forgetPendingOpen(streamID uint32) {
+	delete(s.pendingOpens, streamID)
+	if len(s.pendingOpens) == 0 {
+		s.pendingOpens = nil
+	}
+}
+
+// dropPendingOpen forgets a waiting open and reports whether it waited.
+func (s *Session) dropPendingOpen(streamID uint32) bool {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if _, pending := s.pendingOpens[streamID]; !pending {
+		return false
+	}
+	s.forgetPendingOpen(streamID)
+	return true
+}
+
+// refuseRemoteOpen sends the close frame of a remote stream that was never
+// handed to the application, as Stream.Abort does.
+func (s *Session) refuseRemoteOpen(streamID uint32) {
+	if s.IsClosed() {
+		return
+	}
+	if s.trySubmitControl(frameClose, streamID) || s.queueClose(streamID) {
+		return
+	}
+	s.fail(ErrControlQueueFull)
+}
+
+// expirePendingOpens refuses the opens that waited PendingOpenTimeout for
+// their data and runs again while others wait, at most eight times per
+// timeout.
+func (s *Session) expirePendingOpens() {
+	timeout := s.config.PendingOpenTimeout
+	now := time.Now()
+	var expired []uint32
+	s.streamsMu.Lock()
+	s.pendingTimer = nil
+	if s.IsClosed() {
+		s.streamsMu.Unlock()
+		return
+	}
+	var earliest time.Time
+	for streamID, opened := range s.pendingOpens {
+		if now.Sub(opened) >= timeout {
+			delete(s.pendingOpens, streamID)
+			expired = append(expired, streamID)
+			continue
+		}
+		if earliest.IsZero() || opened.Before(earliest) {
+			earliest = opened
+		}
+	}
+	if earliest.IsZero() {
+		s.pendingOpens = nil
+	} else {
+		s.pendingTimer = time.AfterFunc(max(earliest.Add(timeout).Sub(now), timeout/8), s.expirePendingOpens)
+	}
+	s.streamsMu.Unlock()
+	for _, streamID := range expired {
+		s.refuseRemoteOpen(streamID)
 	}
 }
 
@@ -687,6 +842,11 @@ func (s *Session) fail(err error) {
 		var privateStreams []*Stream
 		var applicationStreams []*Stream
 		s.streamsMu.Lock()
+		s.pendingOpens = nil
+		if s.pendingTimer != nil {
+			s.pendingTimer.Stop()
+			s.pendingTimer = nil
+		}
 		for streamID, stream := range s.streams {
 			if stream.applicationOwned {
 				applicationStreams = append(applicationStreams, stream)

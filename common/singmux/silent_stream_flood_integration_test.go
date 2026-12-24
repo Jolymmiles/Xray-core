@@ -4,6 +4,7 @@ package singmux_test
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +21,7 @@ import (
 	"golang.org/x/net/http2"
 )
 
-// floodCarrier is an authenticated carrier whose streams never send their
+// floodCarrier is an authenticated carrier whose streams never finish their
 // stream request.
 type floodCarrier struct {
 	refused atomic.Int64
@@ -74,8 +76,11 @@ func dialFloodCarrier(t *testing.T, port int, protocol byte) net.Conn {
 }
 
 // floodSMUX sends the open frames of all streams at once and counts the close
-// frames that refuse them.
-func floodSMUX(t *testing.T, port, streams int) *floodCarrier {
+// frames that refuse them. Unless silent is set, each open is followed by the
+// first byte of its stream request: the server accepts a stream on its first
+// data (ENGINE_SPEC.md), so the stream then holds a handshake slot until its
+// deadline.
+func floodSMUX(t *testing.T, port, streams int, silent bool) *floodCarrier {
 	t.Helper()
 	connection := dialFloodCarrier(t, port, 0)
 	carrier := &floodCarrier{ended: make(chan struct{})}
@@ -93,10 +98,17 @@ func floodSMUX(t *testing.T, port, streams int) *floodCarrier {
 			carrier.refused.Add(1)
 		}
 	}()
-	frames := make([]byte, 0, 8*streams)
+	frames := make([]byte, 0, 17*streams)
 	for index := range streams {
+		id := uint32(3 + 2*index)
 		frames = append(frames, 1, 0, 0, 0)
-		frames = binary.LittleEndian.AppendUint32(frames, uint32(3+2*index))
+		frames = binary.LittleEndian.AppendUint32(frames, id)
+		if !silent {
+			// A data frame with the first byte of a TCP request (flags 0).
+			frames = append(frames, 1, 2, 1, 0)
+			frames = binary.LittleEndian.AppendUint32(frames, id)
+			frames = append(frames, 0)
+		}
 	}
 	if _, err := connection.Write(frames); err != nil {
 		t.Fatal(err)
@@ -104,8 +116,11 @@ func floodSMUX(t *testing.T, port, streams int) *floodCarrier {
 	return carrier
 }
 
-// floodH2MUX opens every stream with a CONNECT whose body stays silent and
-// counts the 503 answers.
+// floodH2MUX opens every stream with a CONNECT whose body sends the first
+// byte of its stream request and no more, and counts the streams the server
+// ends: the server takes a slot at a stream's first data and closes a stream
+// past the slots before its status. A server that admits at the headers
+// answers 503 instead, which counts as well.
 func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 	t.Helper()
 	client, err := (&http2.Transport{}).NewClientConn(dialFloodCarrier(t, port, 2))
@@ -118,10 +133,15 @@ func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 		t.Fatal(err)
 	}
 	carrier := &floodCarrier{ended: make(chan struct{})}
-	var ended atomic.Bool
+	var once sync.Once
+	end := func(err error) { once.Do(func() { carrier.end(err) }) }
 	for range streams {
-		body, silent := io.Pipe()
-		t.Cleanup(func() { _ = silent.Close() })
+		body, request := io.Pipe()
+		t.Cleanup(func() { _ = request.Close() })
+		go func() {
+			// A TCP request starts with flags 0.
+			_, _ = request.Write([]byte{0})
+		}()
 		go func() {
 			response, err := client.RoundTrip(&http.Request{
 				Method: http.MethodConnect,
@@ -132,22 +152,32 @@ func floodH2MUX(t *testing.T, port, streams int) *floodCarrier {
 			})
 			switch {
 			case err != nil:
-				if ended.CompareAndSwap(false, true) {
-					carrier.end(err)
-				}
+				end(err)
 			case response.StatusCode == http.StatusServiceUnavailable:
 				carrier.refused.Add(1)
+			default:
+				// Admitted streams hold their slot past the check; the server
+				// ends only a refused one before then.
+				_, err := response.Body.Read(make([]byte, 1))
+				if errors.Is(err, io.EOF) {
+					carrier.refused.Add(1)
+				} else if err != nil {
+					end(fmt.Errorf("response body: %w", err))
+				}
 			}
 		}()
 	}
 	return carrier
 }
 
-// Streams that never send their stream request hold their server's admission
-// until the stream handshake deadline. However many an authenticated client
-// opens, another user's new streams are served, the flooding carriers stay
-// open, and each stream past the bounds is refused at once: a carrier holds
-// 512 such streams, and an inbound 512 besides 8 per carrier (ENGINE_SPEC.md).
+// Streams that begin their stream request and never finish it hold their
+// server's admission until the stream handshake deadline. However many an
+// authenticated client opens, another user's new streams are served, the
+// flooding carriers stay open, and each stream past the bounds is refused at
+// once: a carrier holds 512 such streams, and an inbound 512 besides 8 per
+// carrier (ENGINE_SPEC.md). An SMUX open that sends no data takes no slot: a
+// carrier keeps 4096 of them waiting until the deadline and refuses the rest
+// at once.
 func TestSilentStreamFloodProcess(t *testing.T) {
 	workDir := t.TempDir()
 	binaries := buildE2EBinaries(t, workDir)
@@ -155,15 +185,20 @@ func TestSilentStreamFloodProcess(t *testing.T) {
 
 	for _, test := range []struct {
 		protocol           string
+		silent             bool
 		carriers, streams  int
 		wantRefusedStreams int64
 	}{
-		{"smux", 1, 600, 600 - 512},
-		{"smux", 4, 600, 4*600 - (512 + 4*8)},
-		{"smux", 1, 2000, 2000 - 512},
-		{"h2mux", 4, 200, 4*200 - (512 + 4*8)},
+		{"smux", false, 1, 600, 600 - 512},
+		{"smux", false, 4, 600, 4*600 - (512 + 4*8)},
+		{"smux", false, 1, 2000, 2000 - 512},
+		{"smux", true, 1, 5000, 5000 - 4096},
+		{"h2mux", false, 4, 200, 4*200 - (512 + 4*8)},
 	} {
 		name := fmt.Sprintf("%s/%dx%d", test.protocol, test.carriers, test.streams)
+		if test.silent {
+			name += "/silent"
+		}
 		t.Run(name, func(t *testing.T) {
 			directory := filepath.Join(workDir, strings.ReplaceAll(name, "/", "-"))
 			serverPort, socksPort := freeTCPPort(t), freeTCPUDPPort(t)
@@ -179,7 +214,9 @@ func TestSilentStreamFloodProcess(t *testing.T) {
 				}
 			})
 
-			flood := floodSMUX
+			flood := func(t *testing.T, port, streams int) *floodCarrier {
+				return floodSMUX(t, port, streams, test.silent)
+			}
 			if test.protocol == "h2mux" {
 				flood = floodH2MUX
 			}

@@ -50,6 +50,8 @@ type Stream struct {
 	readDeadline      time.Time
 	writeDeadline     time.Time
 	writeResult       chan error
+	// opened is when the open frame of a remote stream arrived.
+	opened time.Time
 }
 
 func newStream(session *Session, streamID uint32) *Stream {
@@ -66,6 +68,13 @@ func newStream(session *Session, streamID uint32) *Stream {
 // ID returns the stream identifier used on the carrier.
 func (s *Stream) ID() uint32 {
 	return s.id
+}
+
+// OpenedAt returns when the open frame of a remote stream arrived, which may
+// be before the stream was accepted (Config.AcceptOnFirstData); zero for a
+// stream this side opened.
+func (s *Stream) OpenedAt() time.Time {
+	return s.opened
 }
 
 func (s *Stream) Read(destination []byte) (int, error) {

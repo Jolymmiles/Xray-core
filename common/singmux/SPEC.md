@@ -42,6 +42,8 @@ padding length from 256 through 767 and fills the bytes from `crypto/rand`: the
 header already announces the length, so a constant filler would contribute a
 recognisable pattern rather than hide one. A peer that emits another valid
 length or constant padding stays interoperable.
+The client draws the padding of its carrier request the same way: that
+request is the carrier's first record inside TLS or REALITY.
 
 After the carrier request, protocol 0 starts the embedded SMUX v1 engine.
 Protocol 2 starts HTTP/2 prior knowledge directly on the authenticated carrier,
@@ -99,10 +101,13 @@ not before forwarding the request. Until that status arrives, it retains at
 most 2 MiB of outbound stream bytes. A pre-response carrier failure closes the
 failed session, removes that session from the selectable pool, opens one
 replacement stream, and replays those bytes. A stream the server refused on a
-carrier that is still open, with an SMUX close frame before the status or an
-H2MUX status other than 200, is replayed the same way but leaves its carrier
-in the pool. A stream refused while it opens, before the client holds it, is
-opened again; a failed carrier dial is not retried. One dispatch reopens its
+carrier that is still open, with an SMUX close frame before the status, an
+H2MUX 200 whose body ends before its first byte, or an H2MUX status other
+than 200, is replayed the same way but leaves its carrier in the pool. Such
+an H2MUX end fails the stream's reads and writes alike, also once no reopen
+is left: it is no clean end. A stream refused while it opens, before the
+client holds it, is opened again; a failed carrier dial is not retried. One
+dispatch reopens its
 stream at most `maxConnections` times, 4 times when that is unlimited, and
 every reopen counts, whichever way the stream before it ended. Recovery may
 reuse a different healthy pooled session and dials a new carrier only when the
@@ -160,5 +165,15 @@ the negotiated rate. An unlocked rule still permits application settings.
 
 This implementation always requests per-packet addressing. A datagram is
 `destination payload_length(2) payload`. The payload is limited to 65535 bytes.
+Without flag bit 1 a datagram is `payload_length(2) payload` in both
+directions: the client's go to the stream's destination, and a reply carries
+no source, so the server sends each reply as it comes, as a Mux.Cool UDP
+session without XUDP does. sing-box v1.14.10 and v1.15.0-beta.4 open such a
+stream for a UDP dial of their own through the mux, such as a DNS server
+whose detour is the mux outbound; Mihomo v1.19.35 and Xray set flag bit 1.
+The writer sends a datagram, like a stream request, a carrier request with
+its padding and a Brutal response, in one write: on SMUX one frame up to the
+session's maximum frame size (32 KiB), where a field written on its own would
+be a small frame of constant size.
 Malformed carrier framing closes the carrier. Malformed stream or packet
 framing closes only that logical stream.

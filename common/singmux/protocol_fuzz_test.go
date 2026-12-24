@@ -19,6 +19,7 @@ func FuzzProtocolDecoders(f *testing.F) {
 		_ = readStreamResponse(bytes.NewReader(input))
 		_, _ = readDestination(bytes.NewReader(input))
 		_, _, _ = readPacket(bytes.NewReader(input))
+		_, _ = readPacketPayload(bytes.NewReader(input))
 		_, _ = readUvarint(bytes.NewReader(input))
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -179,26 +181,22 @@ func TestServiceAcceptsH2MuxUDPStream(t *testing.T) {
 	}
 }
 
-// An H2MUX carrier at its pending-handshake cap gets 503 for the next stream.
+// A stream whose request starts to arrive while its H2MUX carrier is at its
+// pending-handshake cap is closed at once, before its status.
 func TestServiceBoundsH2MuxPendingHandshakes(t *testing.T) {
 	service := NewService(&echoDispatcher{target: make(chan X.Destination, 1)})
 	service.carrierPendingHandshakes = 1
 	client, closeCarrier := startH2MuxService(t, service, []byte{0, 2})
 	defer closeCarrier()
 
-	firstResponse, firstWriter := openH2MuxStream(t, client)
+	firstResponse, firstWriter := openH2MuxHolding(t, client, service)
 	defer firstResponse.Body.Close()
 	defer firstWriter.Close()
-	if firstResponse.StatusCode != http.StatusOK {
-		t.Fatalf("first HTTP status = %d, want 200", firstResponse.StatusCode)
-	}
 
 	secondResponse, secondWriter := openH2MuxStream(t, client)
 	defer secondResponse.Body.Close()
 	defer secondWriter.Close()
-	if secondResponse.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("second HTTP status = %d, want 503", secondResponse.StatusCode)
-	}
+	requireH2MuxRefusedAtOnce(t, secondResponse, secondWriter, "the stream past the carrier's cap")
 }
 
 type lateH2OwnershipProbe struct {
@@ -537,4 +535,148 @@ func openH2MuxStream(t *testing.T, client *http2.ClientConn) (*http.Response, *i
 		t.Fatal("H2MUX CONNECT did not receive response headers")
 		return nil, nil
 	}
+}
+
+// An H2MUX stream takes a handshake slot when its request starts to arrive,
+// not at its CONNECT headers, as an SMUX stream does at its first data frame:
+// a burst of new streams reaches the server as their headers and then their
+// requests, and slots taken at the headers refused streams whose requests
+// were on their way (SMB-14). The 200 still answers the headers at once.
+func TestServiceAdmitsAnH2MuxStreamAtItsFirstData(t *testing.T) {
+	service := NewService(&echoDispatcher{target: make(chan X.Destination, 1)})
+	service.carrierPendingHandshakes = 1
+	client, closeCarrier := startH2MuxService(t, service, []byte{0, 2})
+	defer closeCarrier()
+
+	for index := range 3 {
+		response, writer := openH2MuxStream(t, client)
+		defer response.Body.Close()
+		defer writer.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("silent stream %d: HTTP status = %d, want 200", index+1, response.StatusCode)
+		}
+	}
+	if pending, _, _, _ := carrierAdmission(service); pending != 0 {
+		t.Fatalf("pending handshakes = %d with only silent streams, want 0", pending)
+	}
+	response, writer := openH2MuxStream(t, client)
+	defer response.Body.Close()
+	defer writer.Close()
+	requireH2MuxServed(t, response, writer, 0, "a stream after three silent ones")
+}
+
+// openH2MuxHolding opens an H2MUX stream that sends the first byte of its
+// request and no more, and waits until the server admitted it, so that it
+// holds a handshake slot until the stream handshake deadline.
+func openH2MuxHolding(t *testing.T, client *http2.ClientConn, service *Service) (*http.Response, *io.PipeWriter) {
+	t.Helper()
+	before, _, _, _ := carrierAdmission(service)
+	response, writer := openH2MuxStream(t, client)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP status = %d, want 200", response.StatusCode)
+	}
+	if _, err := writer.Write(admissionRequest(t)[:1]); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if pending, _, _, _ := carrierAdmission(service); pending > before {
+			return response, writer
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the server took no handshake slot for the stream's first byte")
+		}
+	}
+}
+
+// requireH2MuxRefusedAtOnce checks that the server ended the stream before
+// its status, without waiting for the stream handshake deadline: the refusal
+// of an SMUX close frame.
+func requireH2MuxRefusedAtOnce(t *testing.T, response *http.Response, writer *io.PipeWriter, what string) {
+	t.Helper()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("%s: HTTP status = %d, want 200", what, response.StatusCode)
+	}
+	if _, err := writer.Write(admissionRequest(t)[:1]); err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	read := make(chan error, 1)
+	go func() {
+		_, err := response.Body.Read(make([]byte, 1))
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("%s: read (%v), want the end of the stream before its status", what, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("%s: no refusal within 1 s", what)
+	}
+}
+
+// requireH2MuxServed completes the request of an H2MUX stream that sent its
+// first sent bytes, and requires status 0 and the echo.
+func requireH2MuxServed(t *testing.T, response *http.Response, writer *io.PipeWriter, sent int, what string) {
+	t.Helper()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("%s: HTTP status = %d, want 200", what, response.StatusCode)
+	}
+	if _, err := writer.Write(append(admissionRequest(t)[sent:], "ping"...)); err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		if err := readStreamResponse(response.Body); err != nil {
+			served <- fmt.Errorf("stream status: %w, want 0", err)
+			return
+		}
+		echo := make([]byte, 4)
+		if _, err := io.ReadFull(response.Body, echo); err != nil || string(echo) != "ping" {
+			served <- fmt.Errorf("echo (%q, %v), want %q", echo, err, "ping")
+			return
+		}
+		served <- nil
+	}()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s: no echo within 2 s", what)
+	}
+}
+
+// An H2MUX stream's handshake deadline counts from its CONNECT headers, as an
+// SMUX stream's does from its open frame: a stream that waits in silence and
+// then sends the first byte of its request holds its slot only for what is
+// left of the timeout, not for a whole new one (review R2-1 of #103).
+func TestServiceCountsTheH2MuxHandshakeDeadlineFromTheHeaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 10 * time.Second
+		service := NewService(&echoDispatcher{target: make(chan X.Destination, 4)})
+		service.streamHandshakeTimeout = timeout
+		client, closeCarrier := startH2MuxService(t, service, []byte{0, protocolH2MUX})
+		defer closeCarrier()
+
+		opened := time.Now()
+		response, writer := openH2MuxStream(t, client)
+		defer response.Body.Close()
+		defer writer.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("HTTP status = %d, want 200 at the headers", response.StatusCode)
+		}
+		time.Sleep(timeout * 2 / 3)
+		if _, err := writer.Write(admissionRequest(t)[:1]); err != nil {
+			t.Fatalf("first byte of the request: %v", err)
+		}
+		// The server ends the admitted stream with its END_STREAM, or with
+		// the RST_STREAM of its write deadline, whichever goes first.
+		if n, err := response.Body.Read(make([]byte, 1)); n != 0 || err == nil {
+			t.Fatalf("read (%d, %v), want the server's end of the stream", n, err)
+		}
+		if elapsed := time.Since(opened); elapsed != timeout {
+			t.Fatalf("the server ended the stream %v after its headers, want %v", elapsed, timeout)
+		}
+	})
 }

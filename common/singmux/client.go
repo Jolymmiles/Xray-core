@@ -61,6 +61,10 @@ type Client struct {
 	retired  []clientSession
 	pending  map[clientSession]int
 	closed   bool
+	// dialing is closed when the carrier dial in progress ends or the client
+	// closes, nil while no dial is awaited. A client dials one carrier at a time, outside mu: a dial
+	// with its TLS or REALITY handshake may take seconds.
+	dialing chan struct{}
 }
 
 type clientSession interface {
@@ -174,6 +178,11 @@ func (c *Client) Close() error {
 	sessions := append(c.sessions, c.retired...)
 	c.sessions = nil
 	c.retired = nil
+	if c.dialing != nil {
+		// The opens that wait for the dial find the client closed.
+		close(c.dialing)
+		c.dialing = nil
+	}
 	c.mu.Unlock()
 	for _, session := range sessions {
 		_ = session.Close()
@@ -187,6 +196,11 @@ func (c *Client) openStream(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) openStreamWithOwner(ctx context.Context) (net.Conn, clientSession, error) {
+	// failures counts the carriers on which this open failed. Each new one
+	// is a handshake a censor sees, so the open tries its first carrier and
+	// then at most the recovery budget of others, as Dispatch reopens a
+	// refused stream, instead of dialing until its context ends.
+	failures := 0
 	for {
 		c.mu.Lock()
 		if c.closed {
@@ -232,13 +246,37 @@ func (c *Client) openStreamWithOwner(ctx context.Context) (net.Conn, clientSessi
 		}
 		canCreate := !c.brutal.Enabled && (c.maxConnections == 0 || len(c.sessions) < c.maxConnections)
 		if selected == nil || leastStreams >= c.streamLimit && canCreate {
-			var err error
-			selected, err = c.createSession(ctx)
+			if dialing := c.dialing; dialing != nil {
+				// Another open is dialing the carrier this one needs: wait
+				// for it as long as this context allows, then choose again.
+				c.mu.Unlock()
+				select {
+				case <-dialing:
+					continue
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			}
+			dialing := make(chan struct{})
+			c.dialing = dialing
+			c.mu.Unlock()
+			session, err := c.createSession(ctx)
+			c.mu.Lock()
+			if c.dialing == dialing {
+				c.dialing = nil
+				close(dialing)
+			}
 			if err != nil {
 				c.mu.Unlock()
 				return nil, nil, err
 			}
-			c.sessions = append(c.sessions, selected)
+			if c.closed {
+				c.mu.Unlock()
+				_ = session.Close()
+				return nil, nil, net.ErrClosed
+			}
+			c.sessions = append(c.sessions, session)
+			selected = session
 		}
 		if c.pending == nil {
 			c.pending = make(map[clientSession]int)
@@ -311,6 +349,9 @@ func (c *Client) openStreamWithOwner(ctx context.Context) (net.Conn, clientSessi
 		c.mu.Unlock()
 		if shouldClose {
 			_ = selected.Close()
+		}
+		if failures++; failures > c.recoveryAttempts() {
+			return nil, nil, err
 		}
 	}
 }
@@ -436,7 +477,9 @@ func (c *Client) createSessionAttempt(ctx context.Context, negotiated bool) (ses
 	_ = connection.SetDeadline(deadline)
 	var carrierPadding []byte
 	if c.padding {
-		carrierPadding = make([]byte, 32)
+		// Drawn as the frame padding is: this request is the carrier's first
+		// record inside TLS or REALITY, which a constant length would mark.
+		carrierPadding = make([]byte, randomPaddingLength())
 		if _, err := rand.Read(carrierPadding); err != nil {
 			_ = connection.Close()
 			return nil, err
@@ -606,10 +649,12 @@ func (c *Client) openTargetStream(ctx context.Context, destination X.Destination
 
 // streamRefused reports a stream the server ended before its status on a
 // carrier that works: an SMUX close frame, which ends the read or write with
-// EOF, or an H2MUX CONNECT answered with a status other than 200.
+// EOF; an H2MUX 200 whose body ends before its status byte, which ends both
+// with errH2StreamRefused; or an H2MUX CONNECT answered with a status other
+// than 200.
 func streamRefused(cause error) bool {
 	var status *h2StatusError
-	return errors.Is(cause, io.EOF) || errors.As(cause, &status)
+	return errors.Is(cause, io.EOF) || errors.Is(cause, errH2StreamRefused) || errors.As(cause, &status)
 }
 
 // refusedStreamError is a stream the server refused while it opened, on a

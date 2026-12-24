@@ -131,11 +131,9 @@ func readBrutalRequest(reader io.Reader) (uint64, error) {
 
 func writeBrutalResponse(writer io.Writer, receiveBPS uint64, ok bool, diagnostic string) error {
 	if ok {
-		if err := writeFull(writer, []byte{1}); err != nil {
-			return err
-		}
-		var encoded [8]byte
-		binary.BigEndian.PutUint64(encoded[:], receiveBPS)
+		var encoded [9]byte
+		encoded[0] = 1
+		binary.BigEndian.PutUint64(encoded[1:], receiveBPS)
 		return writeFull(writer, encoded[:])
 	}
 

@@ -69,14 +69,42 @@ carrier that works. `Close` also ends a write of its stream that still waits
 for the queue or the carrier; its own close frame then goes out the same way,
 without waiting. The bytes of that write may reach the peer or not.
 
-The Xray server bounds the streams that wait for their stream request, not
-the active ones. Each carrier holds at most 512 such pending handshakes, as
-many as the whole inbound held before, since a client that opens many streams
-at once sends their open frames ahead of their requests. Its first 8 take
+A client sends a stream's open frame when it opens the stream, ahead of its
+stream request, so a burst of new streams reaches the server as its open
+frames and then its requests. The Xray server's SMUX sessions therefore
+accept a remote stream on its first data frame (`Config.AcceptOnFirstData`):
+until then an open is a map entry of about 80 bytes, at most 4096 per
+carrier, the close-frame backlog, and the map goes when no open waits. An
+open past that bound, one the peer closes or half-closes before any data,
+and one still without data 10 seconds (at most an eighth more) after it
+arrived are refused with a close frame, as the stream handler refused them
+when it had them. The handler's request deadline counts from the open frame,
+so a stream still has 10 seconds in all.
+
+An H2MUX stream likewise reaches the server as its CONNECT headers and then
+the request in its body. The server answers the headers with 200 at once, as
+before, and the handler waits for the first byte of the body before it takes
+a handshake slot: at most 250 such handlers per carrier, the HTTP/2 stream
+limit. A stream whose body ends, or brings nothing within 10 seconds of its
+headers, ends with its empty response; the request deadline counts from the
+headers as well.
+
+The Xray server bounds the streams that wait for the rest of their stream
+request, not the active ones. Each carrier holds at most 512 such pending
+handshakes, as many as the whole inbound held before. Its first 8 take
 slots of its own; the rest take slots of a pool of 512 that every carrier of
 the inbound shares, SMUX and H2MUX alike. A stream past its carrier's cap, or
-past its slots while the pool is full, is refused at once:
-an SMUX close frame, or HTTP 503 on H2MUX. The own slots keep every carrier
+past its slots while the pool is full, is refused at once: it is closed
+before its status, by an SMUX close frame or the end of the H2MUX response
+after its 200. Before #103 an H2MUX stream took its slot at its headers and
+a refused one got HTTP 503, which the Xray client still reopens as a stream
+refused while it opens. The end of the response closes the request body
+under a write of the client, so the client's write reads the response's
+first byte before it fails: a body that ended before that byte is a refusal,
+and the client reopens the stream on its pool and keeps the carrier, whether
+its read or a write met it. Any other end of the request body is a broken
+stream or carrier. Xray releases before #103 retire the carrier on any
+refusal, a 503 as well. The own slots keep every carrier
 admitting streams while others hold the whole pool, so one client cannot
 refuse every user's new streams; the pending handshakes of an inbound are
 bounded by 512 plus 8 per carrier. A stream returns its slot when its
@@ -84,6 +112,16 @@ handshake ends. Active streams are bounded by outbound policy timeouts, and
 on H2MUX by the HTTP/2 limit of 250 concurrent streams per carrier. Carrier
 and stream handshakes each have a 10-second deadline, and context
 cancellation closes a blocked carrier immediately.
+
+A refusal now comes after the request began, where it came at the open frame
+or the headers before #103. Mihomo v1.19.35 waits 200 ms for the data of an
+application that lets the server speak first, and reopened a stream refused
+within that wait; refused after its request, the stream fails, as its other
+refused streams and those of sing-box v1.14.10 did before and do now. With
+servers that refuse every other stream, 5 of 10 such Mihomo connections are
+served where 10 of 10 were, on H2MUX and SMUX alike. No client dials another
+carrier. Refusals themselves are rarer: a slot is held only from the first
+byte of a request to its status.
 
 Keepalive is configurable and disabled by the Xray SMUX integration. When
 enabled, each side sends a stream-zero keepalive at the configured interval and

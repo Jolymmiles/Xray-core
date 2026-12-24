@@ -25,6 +25,17 @@ type Config struct {
 	MaxReceiveBuffer   int
 	MaxStreamBuffer    int
 	StreamStallTimeout time.Duration
+
+	// AcceptOnFirstData makes a server session hand a remote stream to
+	// AcceptStream when its first data frame arrives instead of at its open
+	// frame. Clients send the open frame ahead of the stream request, so a
+	// burst of new streams arrives as its opens and then its requests; until
+	// its data a stream costs only an entry. An open still without data after
+	// PendingOpenTimeout, one past MaxPendingOpens, or one the peer closes
+	// first is refused with a close frame, as an application would refuse it.
+	AcceptOnFirstData  bool
+	MaxPendingOpens    int
+	PendingOpenTimeout time.Duration
 }
 
 func DefaultConfig() *Config {
@@ -57,6 +68,14 @@ func validateConfig(config *Config) error {
 	}
 	if !config.KeepAliveDisabled && (config.KeepAliveInterval <= 0 || config.KeepAliveTimeout < config.KeepAliveInterval) {
 		return errors.New("SMUX keepalive timeout must be at least its interval")
+	}
+	if config.AcceptOnFirstData {
+		if config.MaxPendingOpens <= 0 || config.MaxPendingOpens > pendingCloseLimit {
+			return fmt.Errorf("SMUX pending opens %d are outside 1..%d", config.MaxPendingOpens, pendingCloseLimit)
+		}
+		if config.PendingOpenTimeout <= 0 {
+			return errors.New("SMUX pending open timeout must be positive")
+		}
 	}
 	return nil
 }

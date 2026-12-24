@@ -78,15 +78,15 @@ func writeCarrierRequest(writer io.Writer, protocol byte, padding []byte) error 
 	if padding == nil {
 		return writeFull(writer, []byte{carrierVersionPlain, protocol})
 	}
-	header := []byte{carrierVersionPadded, protocol, 0, 0, 0}
+	// The header and its padding go in one write, so that the header is not a
+	// frame of its own whose constant size marks it.
+	encoded := make([]byte, 5, 5+len(padding))
+	encoded[0], encoded[1] = carrierVersionPadded, protocol
 	if len(padding) != 0 {
-		header[2] = 1
-		binary.BigEndian.PutUint16(header[3:], uint16(len(padding)))
+		encoded[2] = 1
+		binary.BigEndian.PutUint16(encoded[3:], uint16(len(padding)))
 	}
-	if err := writeFull(writer, header); err != nil {
-		return err
-	}
-	return writeFull(writer, padding)
+	return writeFull(writer, append(encoded, padding...))
 }
 
 func writeCarrierNegotiationRequest(writer io.Writer, protocol byte, padding []byte, features uint32, nonce [16]byte) error {
@@ -99,19 +99,16 @@ func writeCarrierNegotiationRequest(writer io.Writer, protocol byte, padding []b
 	if len(padding) > maxWirePayload {
 		return errors.New("carrier padding is too large")
 	}
-	header := make([]byte, 26)
-	header[0] = carrierVersionNegotiated
-	header[1] = protocol
+	encoded := make([]byte, 26, 26+len(padding))
+	encoded[0] = carrierVersionNegotiated
+	encoded[1] = protocol
 	if len(padding) != 0 {
-		header[2] = carrierFlagPadding
+		encoded[2] = carrierFlagPadding
 	}
-	binary.BigEndian.PutUint32(header[4:8], features)
-	copy(header[8:24], nonce[:])
-	binary.BigEndian.PutUint16(header[24:26], uint16(len(padding)))
-	if err := writeFull(writer, header); err != nil {
-		return err
-	}
-	return writeFull(writer, padding)
+	binary.BigEndian.PutUint32(encoded[4:8], features)
+	copy(encoded[8:24], nonce[:])
+	binary.BigEndian.PutUint16(encoded[24:26], uint16(len(padding)))
+	return writeFull(writer, append(encoded, padding...))
 }
 
 func writeCarrierNegotiationResponse(writer io.Writer, status byte, features uint32, nonce [16]byte) error {
@@ -214,12 +211,11 @@ func writeStreamRequest(writer io.Writer, flags uint16, destination X.Destinatio
 	if flags&^streamFlagsKnown != 0 || flags&streamFlagPacketAddr != 0 && flags&streamFlagUDP == 0 {
 		return errors.New("invalid stream flags")
 	}
-	var header [2]byte
-	binary.BigEndian.PutUint16(header[:], flags)
-	if err := writeFull(writer, header[:]); err != nil {
+	encoded, err := appendDestination(binary.BigEndian.AppendUint16(make([]byte, 0, 2+maxDestinationSize), flags), destination)
+	if err != nil {
 		return err
 	}
-	return writeDestination(writer, destination)
+	return writeFull(writer, encoded)
 }
 
 func readStreamRequest(reader io.Reader) (uint16, X.Destination, error) {
@@ -243,38 +239,49 @@ func readStreamRequest(reader io.Reader) (uint16, X.Destination, error) {
 	return flags, destination, nil
 }
 
+// maxDestinationSize is the longest encoded address: a 255-byte domain.
+const maxDestinationSize = 1 + 1 + 255 + 2
+
 func writeDestination(writer io.Writer, destination X.Destination) error {
-	if destination.Address == nil {
-		return errors.New("destination address is required")
+	encoded, err := appendDestination(nil, destination)
+	if err != nil {
+		return err
 	}
-	var encoded []byte
+	return writeFull(writer, encoded)
+}
+
+// appendDestination appends the encoded destination to encoded.
+func appendDestination(encoded []byte, destination X.Destination) ([]byte, error) {
+	if destination.Address == nil {
+		return nil, errors.New("destination address is required")
+	}
 	switch destination.Address.Family() {
 	case X.AddressFamilyIPv4:
 		ip := destination.Address.IP().To4()
 		if ip == nil {
-			return errors.New("invalid IPv4 destination")
+			return nil, errors.New("invalid IPv4 destination")
 		}
 		encoded = append(encoded, addressIPv4)
 		encoded = append(encoded, ip...)
 	case X.AddressFamilyIPv6:
 		ip := destination.Address.IP().To16()
 		if ip == nil || destination.Address.IP().To4() != nil {
-			return errors.New("invalid IPv6 destination")
+			return nil, errors.New("invalid IPv6 destination")
 		}
 		encoded = append(encoded, addressIPv6)
 		encoded = append(encoded, ip...)
 	case X.AddressFamilyDomain:
 		domain := destination.Address.Domain()
 		if len(domain) == 0 || len(domain) > 255 {
-			return errors.New("domain length is outside 1..255")
+			return nil, errors.New("domain length is outside 1..255")
 		}
 		encoded = append(encoded, addressDomain, byte(len(domain)))
 		encoded = append(encoded, domain...)
 	default:
-		return errors.New("unknown destination address family")
+		return nil, errors.New("unknown destination address family")
 	}
 	encoded = binary.BigEndian.AppendUint16(encoded, uint16(destination.Port))
-	return writeFull(writer, encoded)
+	return encoded, nil
 }
 
 func readDestination(reader io.Reader) (X.Destination, error) {
@@ -320,18 +327,26 @@ func readDestination(reader io.Reader) (X.Destination, error) {
 }
 
 func writePacket(writer io.Writer, destination X.Destination, payload []byte) error {
+	encoded, err := appendPacket(nil, destination, payload)
+	if err != nil {
+		return err
+	}
+	return writeFull(writer, encoded)
+}
+
+// appendPacket appends one encoded datagram to encoded. The datagram goes
+// to the stream in one write: its address and length as frames of their own
+// would give each datagram two small frames of constant size.
+func appendPacket(encoded []byte, destination X.Destination, payload []byte) ([]byte, error) {
 	if len(payload) > maxWirePayload {
-		return errors.New("UDP payload is too large")
+		return nil, errors.New("UDP payload is too large")
 	}
-	if err := writeDestination(writer, destination); err != nil {
-		return err
+	encoded, err := appendDestination(encoded, destination)
+	if err != nil {
+		return nil, err
 	}
-	var length [2]byte
-	binary.BigEndian.PutUint16(length[:], uint16(len(payload)))
-	if err := writeFull(writer, length[:]); err != nil {
-		return err
-	}
-	return writeFull(writer, payload)
+	encoded = binary.BigEndian.AppendUint16(encoded, uint16(len(payload)))
+	return append(encoded, payload...), nil
 }
 
 func readPacket(reader io.Reader) (X.Destination, []byte, error) {
@@ -340,15 +355,34 @@ func readPacket(reader io.Reader) (X.Destination, []byte, error) {
 		return X.Destination{}, nil, err
 	}
 	destination.Network = X.Network_UDP
-	var encodedLength [2]byte
-	if _, err := io.ReadFull(reader, encodedLength[:]); err != nil {
-		return X.Destination{}, nil, err
-	}
-	payload := make([]byte, int(binary.BigEndian.Uint16(encodedLength[:])))
-	if _, err := io.ReadFull(reader, payload); err != nil {
+	payload, err := readPacketPayload(reader)
+	if err != nil {
 		return X.Destination{}, nil, err
 	}
 	return destination, payload, nil
+}
+
+// appendPacketPayload appends a datagram of a UDP stream without per-packet
+// addressing: its length and payload, which go to the stream in one write.
+func appendPacketPayload(encoded, payload []byte) ([]byte, error) {
+	if len(payload) > maxWirePayload {
+		return nil, errors.New("UDP payload is too large")
+	}
+	encoded = binary.BigEndian.AppendUint16(encoded, uint16(len(payload)))
+	return append(encoded, payload...), nil
+}
+
+// readPacketPayload reads a datagram's length and payload.
+func readPacketPayload(reader io.Reader) ([]byte, error) {
+	var encodedLength [2]byte
+	if _, err := io.ReadFull(reader, encodedLength[:]); err != nil {
+		return nil, err
+	}
+	payload := make([]byte, int(binary.BigEndian.Uint16(encodedLength[:])))
+	if _, err := io.ReadFull(reader, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 func writeStreamResponse(writer io.Writer, responseErr error) error {

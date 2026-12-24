@@ -26,16 +26,22 @@ const (
 	// reserved slots.
 	defaultMaxPendingHandshakes = 512
 	// defaultCarrierPendingHandshakes bounds the streams one carrier may keep
-	// waiting for their request. It is as large as the shared pool, as the
-	// one inbound-wide limit was before carriers had slots of their own: a
-	// client that opens many streams at once sends their open frames ahead of
-	// their requests, and a lower cap refused such a burst. The reserved
-	// slots, not this cap, keep other carriers admitted.
+	// waiting for the rest of their request. It is as large as the shared
+	// pool, as the one inbound-wide limit was before carriers had slots of
+	// their own. The reserved slots, not this cap, keep other carriers
+	// admitted. An SMUX stream takes a slot only with its first data
+	// (defaultCarrierPendingOpens).
 	defaultCarrierPendingHandshakes = defaultMaxPendingHandshakes
 	// defaultCarrierReservedHandshakes is the number of pending handshakes
 	// every carrier holds outside the shared pool, so that a carrier makes
 	// progress while others hold the whole pool.
 	defaultCarrierReservedHandshakes = 8
+	// defaultCarrierPendingOpens bounds the opens of one SMUX carrier that
+	// wait for their first data frame before they take a handshake slot
+	// (mplsmux.Config.AcceptOnFirstData), a map entry of about 80 bytes each.
+	// It is mplsmux's bound on queued close frames, so that a refused open
+	// can always queue its close.
+	defaultCarrierPendingOpens = 4096
 )
 
 type negotiatedStreamWriter struct {
@@ -394,6 +400,12 @@ func (s *Service) NewConnection(ctx context.Context, connection net.Conn) error 
 	config := mplsmux.DefaultConfig()
 	config.KeepAliveDisabled = true
 	config.LogicalHalfClose = logicalHalfClose
+	// A client sends a stream's open frame ahead of its request: a stream
+	// takes a handshake slot only once its request starts to arrive, so a
+	// burst of opens is not refused for the requests still behind it.
+	config.AcceptOnFirstData = true
+	config.MaxPendingOpens = defaultCarrierPendingOpens
+	config.PendingOpenTimeout = s.streamHandshakeTimeout
 	session, err := mplsmux.Server(connection, config)
 	if err != nil {
 		return err
@@ -463,8 +475,9 @@ func (s *Service) handleStream(ctx context.Context, stream net.Conn, slot handsh
 		writer = &negotiatedStreamWriter{Writer: writer, stream: stream.(interface{ CloseWrite() error })}
 	}
 	if flags&streamFlagUDP != 0 {
-		reader = &packetReader{stream: stream}
-		writer = &packetWriter{stream: stream, destination: destination}
+		unaddressed := flags&streamFlagPacketAddr == 0
+		reader = &packetReader{stream: stream, unaddressed: unaddressed, destination: destination}
+		writer = &packetWriter{stream: stream, unaddressed: unaddressed, destination: destination}
 	}
 	lease := presence.Prepare().Activate()
 	defer lease.Close()
@@ -478,6 +491,21 @@ func abortStream(stream net.Conn) {
 	if aborter, ok := stream.(interface{ Abort() error }); ok {
 		_ = aborter.Abort()
 	}
+}
+
+// streamOpenDeadline bounds a stream's handshake from the arrival of its open
+// frame: an SMUX stream reaches the handler with its first data, and the
+// wait before that counts against the same timeout.
+func (s *Service) streamOpenDeadline(ctx context.Context, stream net.Conn) time.Time {
+	deadline := s.streamDeadline(ctx)
+	if opened, ok := stream.(interface{ OpenedAt() time.Time }); ok {
+		if at := opened.OpenedAt(); !at.IsZero() {
+			if fromOpen := at.Add(s.streamHandshakeTimeout); fromOpen.Before(deadline) {
+				return fromOpen
+			}
+		}
+	}
+	return deadline
 }
 
 func (s *Service) streamDeadline(ctx context.Context) time.Time {
@@ -511,7 +539,7 @@ func streamContext(parent context.Context) context.Context {
 }
 
 func (s *Service) handshakeStream(ctx context.Context, stream net.Conn) (uint16, X.Destination, error) {
-	_ = stream.SetDeadline(s.streamDeadline(ctx))
+	_ = stream.SetDeadline(s.streamOpenDeadline(ctx, stream))
 	defer stream.SetDeadline(time.Time{})
 	flags, destination, err := readStreamRequest(stream)
 	if err != nil {
