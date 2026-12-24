@@ -87,7 +87,11 @@ func (q *tcpQueue) lookOnce(fd uintptr) bool {
 		return true
 	}
 	q.poll[0] = unix.PollFd{Fd: int32(fd), Events: unix.POLLIN}
-	if ready, err := unix.Poll(q.poll[:], 0); ready == 0 && err == nil {
+	ready, err := unix.Poll(q.poll[:], 0)
+	for err == unix.EINTR { // Go signals its own threads
+		ready, err = unix.Poll(q.poll[:], 0)
+	}
+	if ready == 0 && err == nil {
 		return false
 	}
 	q.size = queueSize(fd) // it may have come between the two calls

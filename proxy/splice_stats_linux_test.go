@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -168,6 +169,102 @@ func TestSpliceMovesWholeSegments(t *testing.T) {
 		if chunk := int(wholeSegments(target)); chunk%mss != 0 || chunk > spliceChunk || chunk <= spliceChunk-mss {
 			t.Fatalf("wholeSegments() = %d with segments of %d", chunk, mss)
 		}
+	}
+}
+
+// spliceQueued itself moves the stream, in parts that a slow receiver takes
+// before the activity timers end. It leaves the rest to a plain copy that hides
+// a splice that does nothing, so no test of the whole copy would notice.
+func TestSpliceQueuedMovesTheStreamInParts(t *testing.T) {
+	const size, limit = 1 << 20, 64 << 10
+	source, readerConn := spliceTestTCPPair(t)
+	writerConn, sink := spliceTestTCPPair(t)
+	reader := readerConn.(*net.TCPConn)
+	if err := reader.SetReadBuffer(4 * limit); err != nil {
+		t.Fatal(err)
+	}
+	written := make(chan error, 1)
+	go func() {
+		_, err := source.Write(make([]byte, size))
+		written <- errors.Join(err, source.Close())
+	}()
+	raw, err := reader.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With more than one part queued only the limit keeps a part small.
+	for deadline, queued := time.Now().Add(5*time.Second), int64(0); queued < 2*limit; time.Sleep(time.Millisecond) {
+		var ioctlErr error
+		if err := errors.Join(raw.Control(func(fd uintptr) {
+			var size int
+			size, ioctlErr = unix.IoctlGetInt(int(fd), unix.SIOCINQ)
+			queued = int64(size)
+		}), ioctlErr); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d bytes were queued", queued)
+		}
+	}
+	received := make(chan error, 1)
+	go func() {
+		_, err := io.CopyN(io.Discard, sink, size)
+		received <- err
+	}()
+	var total, largest int64
+	if err := spliceQueued(writerConn.(*net.TCPConn), reader, func(n int64) {
+		total += n
+		largest = max(largest, n)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if total != size || largest > limit {
+		t.Fatalf("spliced %d of %d bytes, at most %d at once; the limit is %d", total, size, largest, limit)
+	}
+	if err := errors.Join(<-written, <-received); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A signal that interrupts the poll does not make an empty socket readable. Go
+// sends SIGURG to its own threads, and one of them would end the splice of a
+// connection for good.
+func TestSpliceWaitsOnAfterASignal(t *testing.T) {
+	_, readerConn := spliceTestTCPPair(t)
+	raw, err := readerConn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	thread := unix.Gettid()
+	stop := make(chan struct{})
+	var signals sync.WaitGroup
+	defer signals.Wait()
+	defer close(stop)
+	for range 2 {
+		signals.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = unix.Tgkill(unix.Getpid(), thread, unix.SIGURG)
+				}
+			}
+		})
+	}
+	var queue tcpQueue
+	looks := 0
+	if err := raw.Control(func(fd uintptr) {
+		for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); looks++ {
+			if queue.lookOnce(fd) {
+				t.Errorf("look %d took the empty socket for readable", looks)
+				return
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
