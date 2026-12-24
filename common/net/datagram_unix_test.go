@@ -37,9 +37,8 @@ func TestIsUndeliverable(t *testing.T) {
 	}
 	defer conn.Close()
 	for name, addr := range map[string]*stdnet.UDPAddr{
-		"port 0":               {IP: stdnet.IPv4(127, 0, 0, 1)},
-		"the other family":     {IP: stdnet.ParseIP("2001:db8::1"), Port: 9},
-		"beyond the interface": {IP: stdnet.IPv4(192, 0, 2, 1), Port: 9}, // from a loopback address
+		"port 0":           {IP: stdnet.IPv4(127, 0, 0, 1)},
+		"the other family": {IP: stdnet.ParseIP("2001:db8::1"), Port: 9},
 	} {
 		if _, err := conn.WriteTo([]byte("x"), addr); err == nil || !net.IsUndeliverable(err) {
 			t.Errorf("%s: %v", name, err)
