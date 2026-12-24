@@ -2,6 +2,7 @@ package hysteria_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	stdnet "net"
 	"testing"
@@ -32,29 +33,47 @@ func narrowPath(t *testing.T, server net.Port, mtu int) net.Port {
 	}
 	t.Cleanup(func() { back.Close() })
 	client := make(chan *stdnet.UDPAddr, 1)
+	failed := func(err error) {
+		if !errors.Is(err, stdnet.ErrClosed) {
+			t.Log("the relay failed: ", err)
+		}
+	}
 	go func() {
+		defer close(client)
 		p := make([]byte, 65536)
 		for first := true; ; first = false {
 			n, addr, err := front.ReadFromUDP(p)
 			if err != nil {
+				failed(err)
 				return
 			}
 			if first {
 				client <- addr
 			}
-			back.Write(p[:n])
+			if _, err := back.Write(p[:n]); err != nil {
+				failed(err)
+				return
+			}
 		}
 	}()
 	go func() {
-		addr := <-client
+		addr, ok := <-client
+		if !ok {
+			return
+		}
 		p := make([]byte, 65536)
 		for {
 			n, err := back.Read(p)
 			if err != nil {
+				failed(err)
 				return
 			}
-			if n+20+8 <= mtu {
-				front.WriteToUDP(p[:n], addr)
+			if n+20+8 > mtu {
+				continue
+			}
+			if _, err := front.WriteToUDP(p[:n], addr); err != nil {
+				failed(err)
+				return
 			}
 		}
 	}()
@@ -101,10 +120,16 @@ func TestMaskedServerReachesNarrowPaths(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(10 * time.Second))
-			payload := make([]byte, 200_000)
-			go conn.Write(payload)
-			if n, err := io.ReadFull(conn, payload); err != nil {
-				t.Fatalf("%d bytes came back: %v", n, err)
+			wrote := make(chan error, 1)
+			go func() {
+				_, err := conn.Write(make([]byte, 200_000))
+				wrote <- err
+			}()
+			if n, err := io.ReadFull(conn, make([]byte, 200_000)); err != nil {
+				t.Errorf("%d bytes came back: %v", n, err)
+			}
+			if err := <-wrote; err != nil { // bounded by the deadline of conn
+				t.Error(err)
 			}
 		})
 	}
