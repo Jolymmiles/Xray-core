@@ -663,14 +663,43 @@ go test ./proxy -run '^$' -bench '^BenchmarkCopyRawConn$' -benchmem \
 | splice | 17.2 us | 0 |
 | readv | 30.7 us | 2103 B, 52 |
 
-A user without `CAP_SYS_RESOURCE` gets pipes of 8 KiB once the user's pipes
-take 64 MiB (`fs.pipe-user-pages-soft`). With that limit used up the
+A user without `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` gets pipes of two pages,
+8 KiB here, once the user's pipes take `fs.pipe-user-pages-soft` pages: by
+default 16384, which is 64 MiB here. An operator can set another number, and 0
+for no limit. With the 64 MiB used up the
 candidate still costs less than the baseline, the higher of two rounds each:
 Vision 121.0, 278.5 and 677.8 ms/GiB against 293.6, 356.1 and 1104.5 for 1, 64
 and 200 connections, SOCKS 217.1, 321.8 and 647.3 against 269.3, 528.6 and
 839.4. One Vision connection at full speed is slower then, 32.6 against 44.3
 Gbit/s. The wide ranges of upstream's loop above, which holds a pipe per
 connection, come from this state. Raising the sysctl avoids it.
+
+The load driver of the tables above is not in the repository. This one is, and
+it compares any builds (`testing/splicebench/run.sh` lists the settings):
+
+```sh
+export MIHOMO=/path/to/mihomo
+NETEM="delay 25ms" testing/splicebench/run.sh \
+  "-n 20 -secs 1.5 -pages" main=... upstream=... new=...
+SECURITY=reality NETEM="delay 25ms" testing/splicebench/run.sh \
+  "-n 20 -secs 1.5 -pages" main=... upstream=... new=...
+NETEM="delay 5ms" testing/splicebench/run.sh \
+  "-n 200 -mbit 2000 -secs 1.5 -pages" main=... upstream=... new=...
+```
+
+Vision through Mihomo 1.19.35, builds of `7e7afd3d` (main), upstream v26.12.22
+(`cb0b20ee`) and #121 with go1.27.5 and the release flags; Linux 6.18 (WSL2),
+16 CPUs, the server on two of them; medians of five rounds with the range:
+
+| CPU, ms/GiB | main | upstream | #121 |
+| --- | ---: | ---: | ---: |
+| TLS, 20 connections, 50 ms round trip | 1933 [1908-1959] | 156 [151-176] | 244 [224-253] |
+| REALITY, 20 connections, 50 ms round trip | 1922 [1910-2036] | 158 [150-159] | 255 [237-314] |
+| TLS, 200 connections, 2 Gbit/s in all, 10 ms round trip | 1917 [1864-2035] | 1463 [1446-1705] | 1787 [1733-1998] |
+| Descriptors with those 200 | 408 | 808 | 416 |
+
+Upstream's MiB per call costs less CPU than parts of 64 KiB on this host. The
+absolute numbers are not comparable with those of the other host above.
 
 What the server sends on the wire after the switch to direct copy, captured on
 a veth pair with MTU 1500 and no segmentation offload, three connections each:
@@ -700,8 +729,8 @@ nine connections:
 | Most common distance between two PSH | 8192 B | 65160 B | 854320 B |
 
 Not measured: a real network card, loss, REALITY's shape (its direct copy is
-the same code), MPTCP. The load driver and the capture tool of these tables
-are not in the repository; only the microbenchmark can be repeated from here.
+the same code), MPTCP. The capture tool of these two tables is not in the
+repository.
 
 Vision on this baseline misses the switch to direct copy in a stream whose
 reads never end with a whole TLS record. A target that sends one large answer

@@ -1,0 +1,254 @@
+// Command splicebench measures the server CPU of downloads through a proxy: a
+// TLS 1.3 target, clients behind a SOCKS inbound, and the medians of the rounds.
+// run.sh starts everything around it.
+package main
+
+import (
+	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"net"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+func cert() tls.Certificate {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	t := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "target.example"}, DNSNames: []string{"target.example"}, NotAfter: time.Now().Add(9999 * time.Hour)}
+	d, err := x509.CreateCertificate(rand.Reader, t, t, &k.PublicKey, k)
+	if err != nil {
+		panic(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{d}, PrivateKey: k}
+}
+
+// target answers requests of 16 bytes: the size to send, 0 for a stream without
+// end, and the bytes a second, 0 for no limit.
+func target(addr string) {
+	l, err := tls.Listen("tcp", addr, &tls.Config{Certificates: []tls.Certificate{cert()}, MinVersion: tls.VersionTLS13, DynamicRecordSizingDisabled: true})
+	if err != nil {
+		panic(err)
+	}
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			panic(err)
+		}
+		go func() {
+			defer c.Close()
+			var q [16]byte
+			for {
+				if _, err := io.ReadFull(c, q[:]); err != nil {
+					return
+				}
+				size, rate := binary.BigEndian.Uint64(q[:]), binary.BigEndian.Uint64(q[8:])
+				p := make([]byte, 128<<10)
+				if rate > 0 {
+					p = p[:min(len(p), max(int(rate/50), 1000))]
+				}
+				start := time.Now()
+				for sent := uint64(0); size == 0 || sent < size; {
+					b := p
+					if size > 0 {
+						b = p[:min(uint64(len(p)), size-sent)]
+					}
+					if _, err := c.Write(b); err != nil {
+						return
+					}
+					sent += uint64(len(b))
+					if rate > 0 {
+						time.Sleep(time.Until(start.Add(time.Duration(float64(sent) / float64(rate) * 1e9))))
+					}
+				}
+			}
+		}()
+	}
+}
+
+func dial(socks, addr string) (*tls.Conn, error) {
+	c, err := net.DialTimeout("tcp", socks, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	h, p, _ := net.SplitHostPort(addr)
+	port, _ := strconv.Atoi(p)
+	c.Write([]byte{5, 1, 0})
+	b := make([]byte, 262)
+	if _, err := io.ReadFull(c, b[:2]); err != nil {
+		return nil, err
+	}
+	c.Write(append(append([]byte{5, 1, 0, 1}, net.ParseIP(h).To4()...), byte(port>>8), byte(port)))
+	if _, err := io.ReadFull(c, b[:10]); err != nil || b[1] != 0 {
+		return nil, fmt.Errorf("socks %v %v", b[1], err)
+	}
+	t := tls.Client(c, &tls.Config{InsecureSkipVerify: true, ServerName: "target.example"})
+	if err := t.Handshake(); err != nil {
+		return nil, err
+	}
+	_ = c.SetDeadline(time.Time{})
+	return t, nil
+}
+
+// cpu returns the CPU time of all threads of a process in milliseconds.
+func cpu(pid int) float64 {
+	total := 0.0
+	threads, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+	for _, thread := range threads {
+		stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/schedstat", pid, thread.Name()))
+		if fields := strings.Fields(string(stat)); len(fields) > 0 {
+			ns, _ := strconv.ParseFloat(fields[0], 64)
+			total += ns / 1e6
+		}
+	}
+	return total
+}
+
+// pages asks for four small answers, as a page has. The last record of each
+// ends a read, at which Vision turns to direct copy.
+func pages(c net.Conn) error {
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	defer c.SetDeadline(time.Time{})
+	var q [16]byte
+	binary.BigEndian.PutUint64(q[:], 3000)
+	for range 4 {
+		if _, err := c.Write(q[:]); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(c, make([]byte, 3000)); err != nil {
+			return err
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return nil
+}
+
+type options struct {
+	socks, target string
+	connections   int
+	seconds, mbit float64
+	pages         bool
+	pid           int
+}
+
+// load prints the CPU in ms/GiB, Mbit/s, failed connections, descriptors and
+// RSS in MiB of the server.
+func load(o options) {
+	var got atomic.Int64
+	var fails atomic.Int32
+	var ready sync.WaitGroup
+	for i := range o.connections {
+		if i%20 == 19 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		ready.Add(1)
+		go func() {
+			c, err := dial(o.socks, o.target)
+			if err == nil && o.pages {
+				err = pages(c)
+			}
+			ready.Done()
+			if err != nil {
+				fails.Add(1)
+				return
+			}
+			ready.Wait() // all start together
+			var q [16]byte
+			binary.BigEndian.PutUint64(q[8:], uint64(o.mbit*1e6/8/float64(o.connections)))
+			_, _ = c.Write(q[:])
+			for p := make([]byte, 256<<10); ; {
+				n, err := c.Read(p)
+				got.Add(int64(n))
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+	ready.Wait()
+	time.Sleep(700 * time.Millisecond)
+	bytes, used, start := got.Load(), cpu(o.pid), time.Now()
+	time.Sleep(time.Duration(o.seconds * float64(time.Second)))
+	bytes, used = got.Load()-bytes, cpu(o.pid)-used
+	files, _ := os.ReadDir(fmt.Sprintf("/proc/%d/fd", o.pid))
+	pages := 0
+	if statm, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", o.pid)); err == nil {
+		_, _ = fmt.Sscan(string(statm), new(int), &pages)
+	}
+	fmt.Printf("%.1f %.0f %d %d %d\n", used/(float64(bytes)/(1<<30)), float64(bytes)*8/1e6/time.Since(start).Seconds(),
+		fails.Load(), len(files), pages*os.Getpagesize()>>20)
+}
+
+// report prints the medians of lines with a name and the five values of load,
+// the CPU with its range.
+func report(in io.Reader, out io.Writer) error {
+	rounds := map[string][5][]float64{}
+	var names []string
+	for lines := bufio.NewScanner(in); lines.Scan(); {
+		fields := strings.Fields(lines.Text())
+		if len(fields) != 6 {
+			return fmt.Errorf("not a result: %q", lines.Text())
+		}
+		values, known := rounds[fields[0]]
+		if !known {
+			names = append(names, fields[0])
+		}
+		for i := range values {
+			value, err := strconv.ParseFloat(fields[i+1], 64)
+			if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+				return fmt.Errorf("not a result: %q", lines.Text())
+			}
+			values[i] = append(values[i], value)
+		}
+		rounds[fields[0]] = values
+	}
+	for _, name := range names {
+		values := rounds[name]
+		for i := range values {
+			slices.Sort(values[i])
+		}
+		median := func(i int) float64 { return values[i][len(values[i])/2] }
+		fmt.Fprintf(out, "%-10s %6.0f [%.0f-%.0f] ms/GiB %7.0f Mbit/s %4.0f descriptors %4.0f MiB RSS %3.0f failed, %d rounds\n",
+			name, median(0), values[0][0], values[0][len(values[0])-1], median(1), median(3), median(4), values[2][len(values[2])-1], len(values[0]))
+	}
+	return nil
+}
+
+func main() {
+	mode := flag.String("mode", "load", "target, load or report")
+	var o options
+	flag.StringVar(&o.socks, "socks", "127.0.0.1:1080", "SOCKS inbound the load goes through")
+	flag.StringVar(&o.target, "target", "10.9.0.2:4443", "address of the target")
+	flag.IntVar(&o.connections, "n", 1, "connections")
+	flag.Float64Var(&o.seconds, "secs", 2, "seconds to measure")
+	flag.Float64Var(&o.mbit, "mbit", 0, "Mbit/s of all connections together, 0 for no limit")
+	flag.BoolVar(&o.pages, "pages", false, "ask for small answers before the download")
+	flag.IntVar(&o.pid, "pid", 0, "process id of the server")
+	flag.Parse()
+	switch *mode {
+	case "target":
+		target(o.target)
+	case "report":
+		if err := report(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	default:
+		load(o)
+	}
+}

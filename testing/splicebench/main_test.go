@@ -1,0 +1,24 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestReport(t *testing.T) {
+	var out strings.Builder
+	in := "main 300 10 0 8 30\npr 50 20 0 9 31\nmain 100 12 2 8 30\nmain 200 11 0 8 30\n"
+	if err := report(strings.NewReader(in), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"200 [100-300] ms/GiB      11 Mbit/s", "2 failed, 3 rounds", "50 [50-50] ms/GiB"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("no %q in\n%s", want, out.String())
+		}
+	}
+	for _, bad := range []string{"main NaN 0 1 8 30\n", "main 1 2\n"} {
+		if err := report(strings.NewReader(bad), &out); err == nil {
+			t.Errorf("%q passed for a result", bad)
+		}
+	}
+}

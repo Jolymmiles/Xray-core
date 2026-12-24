@@ -287,7 +287,13 @@ guard it.
   when a MiB has gathered; an urgent mark (`MSG_OOB`) from the target, which
   splice(2) cannot pass, stops the download for good; and a silent connection
   holds a pipe, two descriptors. Here the copy goes on through the process
-  after an urgent mark, and from a source that is no TCP socket. The counters
+  after an urgent mark, and from a source that is no TCP socket. A part that
+  waits for the client counts as activity as long as the client acknowledges
+  data (`slowReceiver`): Linux wakes a writer when a third of the send buffer
+  is free again, on a slow link later than `downlinkOnly`. A client that
+  acknowledges nothing is cut as before. A copy through the process has no
+  such watch, so under TLS without Vision a slow client can still lose the end
+  of a half-closed download. The counters
   hold what reached the client's socket: of a part whose write failed, the
   rest, less than 64 KiB, is in none of them, while a copy through the process
   has counted it as read. Covered by
@@ -318,13 +324,15 @@ guard it.
   `TestVisionReadsWhatThePROXYHeaderReaderHolds`.
 - The first read of a raw copy goes through the masks of the target's
   connection too (`maskedStartReader`, `proxy/proxy.go`), and closing a
-  `header-custom` client connection ends a read that waits for its handshake.
+  `header-custom` client connection ends a read that waits for its handshake,
+  without waiting for a `delay` in it.
   Upstream reads the socket below the mask from the start. Behind a freedom
   outbound with a `header-custom` mask that expects an answer (`servers`), that
   read races with the handshake for the answer: the client gets the mask's
   bytes, and the handshake waits forever. Covered by
-  `TestRawCopyLeavesTheHandshakeToTheMask` (`proxy`) and
-  `TestTCPClientCloseEndsAWaitingRead`
+  `TestRawCopyLeavesTheHandshakeToTheMask` (`proxy`),
+  `TestTCPClientCloseEndsAWaitingRead` and
+  `TestTCPClientCloseDoesNotWaitForADelay`
   (`transport/internet/finalmask/header/custom`).
 - The accepted connection reaches the raw copy inside carriers of its physical
   peer (`common/net/physical_peer.go`), two of them on a plain socket and more
@@ -345,12 +353,14 @@ guard it.
   parts: up to 2.5% of the segments have PSH, most of them 65160 bytes apart,
   where upstream has it on 0.2 to 0.3%, up to a MiB apart
   (`proxy/vless/BASELINE.md`). Limits of
-  that evidence: one host, a veth pair without delay or loss, Vision over TLS,
-  three kinds of downloads; it says nothing about a classifier that tells
+  that evidence: two hosts, veth pairs without loss, Vision over TLS, a few
+  kinds of downloads; it says nothing about a classifier that tells
   proxies from other TLS servers. The kernel gives a user without
-  `CAP_SYS_RESOURCE`, such as root in a default container, pipes of 8 KiB once
-  the user's pipes take 64 MiB (`fs.pipe-user-pages-soft`), about 64 downloads
-  that wait for slow clients; then the writes of 8192 bytes are back.
+  `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN`, such as root in a default container,
+  pipes of two pages, 8 KiB with pages of 4 KiB, once the user's pipes take
+  `fs.pipe-user-pages-soft` pages. The default is 16384, or 64 MiB, about 64
+  downloads that wait for slow clients; 0 turns the limit off. Then the writes
+  of 8192 bytes are back.
 - The VLESS client checks Vision's outer TLS version before it sends anything,
   as upstream does since e17392a9, but only for a carrier that Vision copies
   directly (`VisionCarrier.HandshakeTLS` and `InvalidTLSVersion`,
