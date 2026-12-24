@@ -3,6 +3,7 @@ package conf_test
 import (
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xtls/xray-core/common/log"
@@ -375,17 +376,35 @@ func TestXDriveTemplateStreamConfig(t *testing.T) {
 	}
 }
 
-type logLines []string
+// logLines collects what is logged. The handler is global, so goroutines an
+// earlier test left behind log into it too, such as the workers of a closed
+// WireGuard device, which log as they stop after Close has returned.
+type logLines struct {
+	mu    sync.Mutex
+	lines []string
+}
 
 func (l *logLines) Handle(msg log.Message) {
-	*l = append(*l, msg.String())
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, msg.String())
+}
+
+// take returns what was logged since the last take.
+func (l *logLines) take() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lines := l.lines
+	l.lines = nil
+	return lines
 }
 
 // "alpn" ["http/1.1"] is warned about where the hello does not carry it, which
 // is outside ECH with a fingerprint that has an ALPN of its own
 func TestXDriveHTTP1ALPNWarning(t *testing.T) {
-	var lines logLines
-	log.RegisterHandler(&lines)
+	var logged logLines
+	log.RegisterHandler(&logged)
+	t.Cleanup(func() { log.RegisterHandler(log.NewLogger(log.CreateStdoutLogWriter())) })
 
 	for _, c := range []struct {
 		method, tlsSettings string
@@ -402,7 +421,7 @@ func TestXDriveHTTP1ALPNWarning(t *testing.T) {
 		{"xdrive", `{"alpn": ["http/1.1"], "fingerprint": "randomized"}`, false},
 		{"xdrive", `{"alpn": ["http/1.1"], "fingerprint": "hellorandomizednoalpn"}`, false},
 	} {
-		lines = nil
+		logged.take()
 		config := new(StreamConfig)
 		if err := json.Unmarshal([]byte(`{
 			"method": "`+c.method+`",
@@ -416,7 +435,7 @@ func TestXDriveHTTP1ALPNWarning(t *testing.T) {
 			t.Fatalf("%s %s: %v", c.method, c.tlsSettings, err)
 		}
 		warned := false
-		for _, line := range lines {
+		for _, line := range logged.take() {
 			warned = warned || strings.HasPrefix(line, "[Warning]") && strings.Contains(line, `"alpn"`)
 		}
 		if warned != c.warn {
