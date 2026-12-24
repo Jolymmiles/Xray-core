@@ -761,13 +761,19 @@ func directSocket(writer buf.Writer) (socket *net.TCPConn, vision bool) {
 		case *VisionWriter:
 			writer, vision = w.Writer, true
 		case *buf.BufferToBytesWriter:
-			conn, _ := w.Writer.(net.Conn)
-			socket, _ = unwrapMasksAndProxyHeaders(stat.TryUnwrapStatsConn(conn)).(*net.TCPConn)
-			return socket, vision
+			return socketOf(w.Writer), vision
+		case *buf.SequentialWriter: // over a mask
+			return socketOf(w.Writer), vision
 		default:
 			return nil, vision
 		}
 	}
+}
+
+func socketOf(writer io.Writer) *net.TCPConn {
+	conn, _ := writer.(net.Conn)
+	socket, _ := unwrapMasksAndProxyHeaders(stat.TryUnwrapStatsConn(conn)).(*net.TCPConn)
+	return socket
 }
 
 // CopyRawConnIfExist use the most efficient copy method.
@@ -806,10 +812,14 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		}
 	}
 
+	// A splice passes by what may still refuse the connection in its Write: a
+	// PROXY header that is not valid, a mask whose handshake failed or is not
+	// over. One plain write that succeeded has the consent of all of them.
+	written := false
 	for {
 		inbound := session.InboundFromContext(ctx)
 		outbounds := session.OutboundsFromContext(ctx)
-		splice := inbound.CanSpliceCopy == 1
+		splice := written && inbound.CanSpliceCopy == 1
 		for _, ob := range outbounds {
 			if ob.CanSpliceCopy != 1 {
 				splice = false
@@ -849,6 +859,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return werr
 			}
+			written = true
 		}
 		if err != nil {
 			if errors.Cause(err) == io.EOF {

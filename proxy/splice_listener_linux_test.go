@@ -47,6 +47,7 @@ const (
 	spliceUser   = "11111111-1111-1111-1111-111111111111"
 	spliceEmail  = "splice@example.test"
 	spliceHeader = "PROXY TCP4 198.51.100.7 203.0.113.1 12345 443\r\n"
+	spliceMask   = "MASK"
 )
 
 // The raw listener wraps an accepted connection in carriers of its peer, below
@@ -181,6 +182,7 @@ func startSpliceServer(t *testing.T) *spliceServer {
 	t.Helper()
 	names := []string{
 		"socks", "slow", "proxied", "vision", "idle", "vision-idle", "vless", "vless-idle", "vmess", "ss2022",
+		"masked", "guarded-by-header", "guarded-by-mask",
 		"secured-socks", "secured-forward", "forward-target", "chained-socks", "vision-chained", "smux", "smux-server",
 	}
 	ports := make(map[string]int, len(names))
@@ -220,6 +222,9 @@ func startSpliceServer(t *testing.T) *spliceServer {
 		return m{"type": "field", "inboundTag": inbounds, "outboundTag": outbound}
 	}
 	allow := []any{m{"action": "allow"}}
+	forward := m{"address": "127.0.0.1", "port": ports["forward-target"], "network": "tcp"}
+	proxyMask := m{"type": "proxy-protocol"}
+	customMask := m{"type": "header-custom", "settings": m{"clients": []any{[]any{m{"packet": spliceMask, "type": "str"}}}}}
 	config, err := json.Marshal(m{
 		"log":   m{"loglevel": "debug"},
 		"stats": m{},
@@ -239,7 +244,10 @@ func startSpliceServer(t *testing.T) *spliceServer {
 			inbound("vless-idle", "vless", vless, serverTLS),
 			inbound("vmess", "vmess", m{"clients": []any{m{"id": spliceUser}}}, nil),
 			inbound("secured-socks", "socks", m{}, serverTLS),
-			inbound("secured-forward", "dokodemo-door", m{"address": "127.0.0.1", "port": ports["forward-target"], "network": "tcp"}, serverTLS),
+			inbound("secured-forward", "dokodemo-door", forward, serverTLS),
+			inbound("masked", "socks", m{}, m{"finalmask": m{"tcp": []any{customMask, proxyMask}}}),
+			inbound("guarded-by-header", "dokodemo-door", forward, m{"sockopt": m{"acceptProxyProtocol": true}}),
+			inbound("guarded-by-mask", "dokodemo-door", forward, m{"finalmask": m{"tcp": []any{customMask}}}),
 			inbound("chained-socks", "socks", m{}, nil),
 			inbound("vision-chained", "socks", m{}, nil),
 			inbound("smux", "socks", m{}, nil),
@@ -333,8 +341,11 @@ func (s *spliceServer) connect(t *testing.T, inbound string, serve func(io.Write
 	t.Cleanup(func() { _ = socket.Close() })
 	_ = socket.SetDeadline(time.Now().Add(20 * time.Second))
 	greeting := "\x05\x01\x00"
-	if inbound == "proxied" {
+	switch inbound {
+	case "proxied":
 		greeting = spliceHeader + greeting
+	case "masked":
+		greeting = spliceHeader + spliceMask + greeting
 	}
 	port := listener.Addr().(*stdnet.TCPAddr).Port
 	for _, step := range []struct {
@@ -387,7 +398,7 @@ func TestSpliceThroughRealListeners(t *testing.T) {
 	server := startSpliceServer(t)
 
 	// Vision is spliced twice: by the server and by the client.
-	for inbound, want := range map[string]int64{"socks": 1, "proxied": 1, "vision": 2} {
+	for inbound, want := range map[string]int64{"socks": 1, "proxied": 1, "masked": 1, "vision": 2} {
 		t.Run("download/"+inbound, func(t *testing.T) {
 			payload := make([]byte, 5<<20+12345)
 			_, _ = rand.Read(payload)
@@ -612,6 +623,30 @@ func TestSpliceOnlyIntoTheClientsOwnSocket(t *testing.T) {
 		}
 		expect(t, conn)
 	})
+
+	// What refuses the connection in its Write between them. The target speaks
+	// first, so its bytes are there before anybody has read from the client.
+	for inbound, wrong := range map[string]string{"guarded-by-header": "no PROXY header\r\n", "guarded-by-mask": "WRONG"} {
+		t.Run("refused/"+inbound, func(t *testing.T) {
+			listen(t, "forward-target", func(conn stdnet.Conn) {
+				_, _ = conn.Write([]byte("banner"))
+				_, _ = io.Copy(io.Discard, conn)
+			})
+			for range 20 {
+				conn, err := stdnet.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", server.ports[inbound]))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+				_, _ = io.WriteString(conn, wrong)
+				got, _ := io.ReadAll(conn)
+				_ = conn.Close()
+				if len(got) > 0 {
+					t.Fatalf("a refused client got %q", got)
+				}
+			}
+		})
+	}
 
 	// The link to another proxy or transport between them.
 	for _, inbound := range []string{"chained-socks", "vision-chained"} {
