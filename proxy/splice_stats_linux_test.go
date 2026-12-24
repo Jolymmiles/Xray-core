@@ -3,9 +3,12 @@
 package proxy
 
 import (
+	"errors"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -13,10 +16,12 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"golang.org/x/sys/unix"
 )
 
-// spliceTestChunk is the MiB that proxy.go splices per ReadFrom (maxSpliceSize).
-// A larger chunk would wait for the end of this test's transfer and fail it.
+// spliceTestChunk is far above the part that one splice moves (spliceChunk). A
+// part of its size or more would wait for the end of this test's transfer and
+// fail it.
 const spliceTestChunk = 1 << 20
 
 // spliceProgressCounter reports once it has counted a whole splice chunk.
@@ -38,7 +43,7 @@ func (c *spliceProgressCounter) Add(delta int64) int64 {
 	return total - delta
 }
 
-func spliceTestTCPPair(t *testing.T) (client, server net.Conn) {
+func spliceTestTCPPair(t testing.TB) (client, server net.Conn) {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -81,10 +86,10 @@ func TestSpliceCopyCountsTrafficBeforeTheEnd(t *testing.T) {
 	}
 	copied := make(chan error, 1)
 	go func() {
+		inboundConn := &stat.CounterConnection{Connection: writerConn, WriteCounter: &counters[1]}
 		copied <- CopyRawConnIfExist(ctx,
-			&stat.CounterConnection{Connection: readerConn, ReadCounter: &counters[0]},
-			&stat.CounterConnection{Connection: writerConn, WriteCounter: &counters[1]},
-			&buf.SizeStatWriter{Counter: &counters[2], Writer: buf.NewWriter(writerConn)},
+			&stat.CounterConnection{Connection: readerConn, ReadCounter: &counters[0]}, inboundConn,
+			&buf.SizeStatWriter{Counter: &counters[2], Writer: buf.NewWriter(inboundConn)},
 			timer, nil)
 	}()
 
@@ -117,5 +122,98 @@ func TestSpliceCopyCountsTrafficBeforeTheEnd(t *testing.T) {
 		if got := counters[i].Value(); got != size {
 			t.Fatalf("counter %d = %d after the end, want %d", i, got, size)
 		}
+	}
+}
+
+// A part of the copy ends with a whole segment of the receiving connection.
+func TestSpliceMovesWholeSegments(t *testing.T) {
+	for _, limit := range []int{536, 1460} {
+		// The segment size is agreed on in the handshake, so the limit has to
+		// be on the listener.
+		var controlErr error
+		config := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+			return errors.Join(raw.Control(func(fd uintptr) {
+				controlErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG, limit)
+			}), controlErr)
+		}}
+		listener, err := config.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		client, err := net.DialTimeout("tcp4", listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		accepted, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer accepted.Close()
+		target := accepted.(*net.TCPConn)
+		raw, err := target.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mss := 0
+		if err := errors.Join(raw.Control(func(fd uintptr) {
+			mss, controlErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG)
+		}), controlErr); err != nil {
+			t.Fatal(err)
+		}
+		if mss <= 0 || mss > limit || spliceChunk%mss == 0 {
+			t.Fatalf("segments of %d bytes prove nothing", mss)
+		}
+		if chunk := int(wholeSegments(target)); chunk%mss != 0 || chunk > spliceChunk || chunk <= spliceChunk-mss {
+			t.Fatalf("wholeSegments() = %d with segments of %d", chunk, mss)
+		}
+	}
+}
+
+// BenchmarkCopyRawConn copies a stream between two sockets, once through
+// splice(2) and once through the process.
+func BenchmarkCopyRawConn(b *testing.B) {
+	for _, mode := range []struct {
+		name   string
+		splice int
+	}{{"splice", 1}, {"readv", 3}} {
+		b.Run(mode.name, func(b *testing.B) {
+			source, readerConn := spliceTestTCPPair(b)
+			writerConn, sink := spliceTestTCPPair(b)
+			for _, conn := range []net.Conn{source, readerConn, writerConn, sink} {
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
+			}
+			ctx := session.ContextWithInbound(b.Context(), &session.Inbound{CanSpliceCopy: mode.splice})
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+			timer := signal.CancelAfterInactivity(ctx, func() {}, 5*time.Minute)
+			defer timer.SetTimeout(0)
+			var running sync.WaitGroup
+			running.Go(func() {
+				_ = CopyRawConnIfExist(ctx, readerConn, writerConn, buf.NewWriter(writerConn), timer, nil)
+			})
+			// The source never waits for the reader of the sink, or both would
+			// wait forever once the buffers between them are full.
+			running.Go(func() {
+				for part := make([]byte, 256<<10); ; {
+					if _, err := source.Write(part); err != nil {
+						return
+					}
+				}
+			})
+			received := make([]byte, 256<<10)
+			b.SetBytes(int64(len(received)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := io.ReadFull(sink, received); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			for _, conn := range []net.Conn{source, readerConn, writerConn, sink} {
+				_ = conn.Close()
+			}
+			running.Wait()
+		})
 	}
 }

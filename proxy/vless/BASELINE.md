@@ -614,3 +614,116 @@ go test ./proxy/vless/multiplex -run '^$' -bench '^BenchmarkClientWorkerDownlink
 Reading: the lock costs about 20 to 35 ns for 8 KB, with samples that span
 20 to 30%, and the reader stays faster than the old engine's. No socket or
 cipher is involved, so this says nothing by itself about throughput.
+
+## Splice of accepted connections (2026-12-24)
+
+Since a961e537 and 69ffb935 no download from an accepted TCP connection was
+spliced (docs/FORK.md). Baseline `698f219e`; the candidate server has the code
+of `3467d09d`, the last commit of the branch that changed it.
+
+`TestVLESSDownloadPerformanceAgainstBaseline` (`common/singmux`, which also
+writes the configurations) downloads from a TLS 1.3 target through a SOCKS
+inbound, or through a VLESS inbound behind the candidate as the client. CPU is
+that of the server process for each GiB that reached the clients:
+
+```sh
+go test -c -trimpath -tags 'integration stress performance' -o perf.test ./common/singmux
+cd common/singmux && bench-run --ccd -- unshare -rn sh -c 'ip link set lo mtu 1500 up
+  exec ../../perf.test -test.v -test.timeout 20m \
+  -test.run "^TestVLESSDownloadPerformanceAgainstBaseline$"'
+```
+
+Host: Linux 7.2.12 (Debian 13) x86_64, AMD Ryzen 9 9950X, `performance`
+governor, go1.27.5. Servers, client, target and load share eight reserved
+cores; other work ran on the other eight. Medians of nine rounds, the builds
+in turn, with the range in brackets:
+
+| Server CPU, ms/GiB | Baseline | Candidate |
+| --- | ---: | ---: |
+| SOCKS, 1 connection | 282.2 [269-297] | 234.2 [186-254] |
+| SOCKS, 64 connections | 1412.4 [1339-1481] | 264.7 [254-278] |
+| SOCKS, 200 connections, 2 Gbit/s in all | 1492.9 [1289-1638] | 1043.1 [802-1272] |
+| TLS Vision, 1 connection | 289.2 [262-345] | 239.9 [232-246] |
+| TLS Vision, 64 connections | 1352.1 [1314-1696] | 269.8 [251-276] |
+| TLS Vision, 200 connections, 2 Gbit/s in all | 1494.6 [1359-1713] | 1080.2 [860-1300] |
+| REALITY Vision, 1 connection | 303.6 [284-338] | 235.8 [128-251] |
+| REALITY Vision, 64 connections | 1636.7 [1239-1702] | 264.1 [246-286] |
+| REALITY Vision, 200 connections, 2 Gbit/s in all | 1465.1 [1281-1863] | 1031.4 [848-1137] |
+
+| Other | Baseline | Candidate |
+| --- | ---: | ---: |
+| Gbit/s, SOCKS, 1 / 64 connections | 32.2 / 37.4 | 30.5 / 71.9 |
+| Gbit/s, TLS Vision, 1 / 64 connections | 31.4 / 34.9 | 30.7 / 64.8 |
+| Gbit/s, REALITY Vision, 1 / 64 connections | 31.1 / 30.2 | 29.0 / 57.4 |
+| Round trip of 64 bytes, SOCKS, p50 / p99 | 11.5 / 19.1 us | 11.4 / 15.1 us |
+| Round trip of 64 bytes, TLS Vision, p50 / p99 | 17.2 / 23.5 us | 17.2 / 21.8 us |
+| Round trip of 64 bytes, REALITY Vision, p50 / p99 | 17.0 / 22.4 us | 17.2 / 22.1 us |
+| Descriptors per idle connection, SOCKS / TLS Vision | 2.00 / 2.00 | 2.18 / 2.00 |
+
+Reading: many connections gain a lot, one gains about a sixth to a quarter and
+is not faster. A single TLS source queues about one record at a time, so each
+splice moves little for its system calls. Without Vision the server encrypts
+and nothing is spliced; there both are equal within the spread (TLS and
+REALITY, 1, 64 and 200 connections). The descriptors above two are pipes that
+Go keeps for reuse.
+
+Against upstream `f964526e`, whose loop splices a MiB per call with the timers
+at 24 h (`XRAY_VLESS_DOWNLOAD_BASELINE=f964526e`, a run of its own), the
+candidate costs the same within the spread, except for one Vision connection:
+6% more, the price of its smaller parts.
+
+| Server CPU, ms/GiB | Upstream | Candidate |
+| --- | ---: | ---: |
+| SOCKS, 1 / 64 / 200 connections | 220.9 / 262.4 / 1052.0 | 253.4 / 276.7 / 1144.9 |
+| TLS Vision, 1 / 64 / 200 connections | 221.8 / 250.0 / 1159.1 | 236.2 / 260.3 / 956.2 |
+
+An idle Vision connection holds 3.99 descriptors there and 2.00 here.
+
+Soak: `TestVLESSDownloadStressAndReconnect` with `XRAY_SMUX_STRESS_CYCLES=580`,
+the four modes side by side for 36 minutes, one server process per mode.
+Every download ended as asked and each cycle left the listener as the only
+socket. Median RSS by quarter stayed within 1.4 MiB of the first (46 to 49
+MiB), a Vision server kept at most 30 pipe descriptors between cycles, and
+about 0.1% of the segments were sent again, with splice as without.
+
+An earlier load, which is not in the repository, sent ready TLS records without
+encrypting them to a server on one core, so that its queue was never empty.
+That is the best case for splice: 316.9 against 39.9 ms/GiB for one Vision
+connection and 259.8 against 43.9 for one SOCKS connection.
+
+The microbenchmark copies 256 KiB per op between two sockets, medians of five:
+
+```sh
+go test ./proxy -run '^$' -bench '^BenchmarkCopyRawConn$' -benchmem \
+  -benchtime 0.5s -count 5 -timeout 60s
+```
+
+| Copy | Time | Allocations |
+| --- | ---: | ---: |
+| splice | 17.2 us | 0 |
+| readv | 30.7 us | 2103 B, 52 |
+
+A user without `CAP_SYS_RESOURCE` gets pipes of 8 KiB once the user's pipes
+take 64 MiB (`fs.pipe-user-pages-soft`). With that limit used up the candidate
+still cost less than the baseline under that earlier load, the higher of two
+rounds each: Vision 121.0, 278.5 and 677.8 ms/GiB against 293.6, 356.1 and
+1104.5 for 1, 64 and 200 connections. One Vision connection at full speed is
+slower then, 32.6 against 44.3 Gbit/s. Raising the sysctl avoids it.
+
+What the server sends on the wire after the switch to direct copy, captured on
+a veth pair with MTU 1500 and no segmentation offload, three connections each:
+
+| Segments from the server | Baseline | Candidate | Upstream f964526e |
+| --- | ---: | ---: | ---: |
+| 3 x 8 MiB at once: full size / with PSH | 86.1% / 14.3% | 99.8% / 2.4% | 99.5% / 2.6% |
+| 40 objects of 1 to 120 KiB: full size / with PSH | 82.2% / 17.8% | 96.1% / 4.4% | 95.8% / 4.7% |
+| 200 messages of 50 to 1400 bytes, 5 ms apart | one segment each | the same | the same |
+
+The baseline's short segments are the 952 bytes at the end of each write of
+8192. At this speed without a limit the 8 MiB downloads of the candidate and
+of upstream show up to 90 fast retransmits, the baseline none. No link or
+queue dropped a packet, and with all processes on one CPU both have none: the
+veth pair reorders packets when the sender moves to another CPU. Not measured: a real network card, delay and loss, REALITY's shape (its
+direct copy is the same code), kernels other than this one, MPTCP. Vision on
+this baseline can miss the switch to direct copy in a stream whose reads never
+end with a whole TLS record; such a connection gains nothing here.

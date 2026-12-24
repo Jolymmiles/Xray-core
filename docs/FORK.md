@@ -275,6 +275,63 @@ guard it.
   it closes. Covered by `proxy/vision_buffers_test.go`,
   `proxy/vision_carrier_test.go` and `TestVisionReaderSwitchTakesBufferedTLSInput`
   (`proxy/vision_reader_test.go`).
+- The raw copy (`proxy.CopyRawConnIfExist`, used by freedom and by Vision's
+  direct copy) splices only what the source socket has queued, at most 64 KiB
+  at a time in whole TCP segments (`spliceQueued`, `proxy/splice_linux.go`),
+  and reports each part to the counters and the activity timers. Upstream
+  splices a MiB per call until the end and sets the timers to 24 h, so there
+  `connIdle` does not apply to such a connection, and a client that vanished
+  without a FIN stays online; a download that outlasts the client's
+  half-close by `downlinkOnly` is cut, because the end of the upload sets the
+  timer back and nothing marks activity; a user's small messages are counted
+  when a MiB has gathered; an urgent mark (`MSG_OOB`) from the target, which
+  splice(2) cannot pass, stops the download for good; and a silent connection
+  holds a pipe, two descriptors. Here the copy goes on through the process
+  after an urgent mark, and from a source that is no TCP socket. Covered by
+  `TestSpliceThroughRealListeners`, `TestSpliceEndsWithItsUser`
+  (`proxy/splice_listener_linux_test.go`) and `TestSpliceMovesWholeSegments`.
+- A copy is spliced only if its writer ends at the client's own TCP socket
+  with nothing in between (`directSocket`, `proxy/proxy.go`). Upstream goes by
+  `session.Inbound.CanSpliceCopy` and `Conn` alone, which every copy made for
+  that client sees. So there the copy behind a `dialerProxy` or a plain HTTP
+  request before a CONNECT on the same connection writes into the client's
+  socket past its pipe, and `dokodemo-door` over TLS or REALITY sends the
+  target's bytes in plaintext below the TLS connection; here SMUX streams and
+  carriers would do so as well. A wrapper that a link's writer gets on the way
+  to the raw copy must be known to `directSocket`, or splice stays off for it.
+  The first write of every copy is a plain one, also when splice could start
+  at once: what refuses a connection does so in its `Write`, such as the
+  reader of a PROXY header that is not valid or a `header-custom` mask whose
+  handshake failed, and a splice would pass it by. Upstream's `dokodemo-door`,
+  which dispatches before it reads, sends the first bytes of a target that
+  speaks first to such a client.
+  Vision's direct copy reads through the reader of a PROXY header, which
+  upstream passes by: with VLESS encryption and 0-RTT the first bytes after
+  the switch can still be in its buffer. Covered by
+  `TestSpliceOnlyIntoTheClientsOwnSocket`,
+  `TestSpliceKeepsAPlainRequestOutOfTheNextTunnel` and
+  `TestVisionReadsWhatThePROXYHeaderReaderHolds`.
+- The accepted connection reaches the raw copy inside carriers of its physical
+  peer (`common/net/physical_peer.go`), two of them on a plain socket and more
+  under TLS, masks and PROXY header readers. `net.UnwrapPhysicalPeer`,
+  `internet.UnwrapTcpMask` and `proxy.UnwrapRawConn` take all of them off. A
+  new wrapper around accepted connections needs a case in
+  `TestUnwrapRawConnReachesTheAcceptedSocket`. While they did not (from
+  a961e537 and 69ffb935 to v26.12.23-1733) no download was spliced, and three
+  things differed from upstream for an observer. Vision's direct copy and
+  other raw downloads left in writes of 8192 bytes, as five full segments and
+  one of 952 bytes with PSH (MTU 1500), about 15% of all segments, which a
+  passive classifier of packet sizes can count. An active prober saw the VMess
+  inbound on raw TCP close at once on a bad request instead of draining it, and
+  the Shadowsocks 2022 inbound end some bad requests with a FIN instead of a
+  reset (`TestRawInboundsAnswerAProbeOnTheSocket`). Now sizes, PSH and gaps of
+  a direct copy are close to upstream's (`proxy/vless/BASELINE.md`). Limits of
+  that evidence: one host, a veth pair without delay or loss, Vision over TLS,
+  three kinds of downloads; it says nothing about a classifier that tells
+  proxies from other TLS servers. The kernel gives a user without
+  `CAP_SYS_RESOURCE`, such as root in a default container, pipes of 8 KiB once
+  the user's pipes take 64 MiB (`fs.pipe-user-pages-soft`), about 64 downloads
+  that wait for slow clients; then the writes of 8192 bytes are back.
 - The VLESS client checks Vision's outer TLS version before it sends anything,
   as upstream does since e17392a9, but only for a carrier that Vision copies
   directly (`VisionCarrier.HandshakeTLS` and `InvalidTLSVersion`,
@@ -2374,7 +2431,8 @@ guard it.
   (`transport/internet/original_destination_linux_test.go`) and the three
   `TestRetrieveOriginalDest*` OpenBSD cases
   (`transport/internet/original_destination_openbsd_test.go`).
-  `TestSpliceCopyCountsTrafficBeforeTheEnd` (`proxy`) guards 300ad019.
+  `TestSpliceCopyCountsTrafficBeforeTheEnd` (`proxy`) guards 300ad019, of
+  which the fork counts smaller parts (`spliceQueued`).
   Upstream's `TestVMessGCMMux` starts each wave of three connections once
   the target closed the previous wave's: the client frees a session's slot of
   `maxInnerConns: 4` only when it reads the connection's EOF, and then sends

@@ -47,8 +47,11 @@ type TcpMaskConn interface {
 	Splice() bool
 }
 
+// UnwrapTcpMask removes the masks that a raw copy may pass by, and the
+// provenance wrappers around and between them.
 func UnwrapTcpMask(conn net.Conn) net.Conn {
 	for {
+		conn = net.UnwrapPhysicalPeer(conn)
 		if v, ok := conn.(TcpMaskConn); ok {
 			if !v.Splice() {
 				return conn

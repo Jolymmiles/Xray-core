@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"strconv"
 	"sync/atomic"
-	"time"
 
 	"github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/app/routing"
@@ -276,7 +275,9 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			}
 		}
 		SuppressOuterCloseNotify(w.conn)
-		readerConn, readCounter, _ := UnwrapRawConn(w.conn)
+		// The reader of a PROXY header stays: it may hold what came in one
+		// packet with the header.
+		readerConn, readCounter, _ := unwrapRawConn(w.conn, internet.UnwrapTcpMask)
 		w.directReadCounter = readCounter
 		w.Reader = buf.NewReader(readerConn)
 	}
@@ -687,6 +688,10 @@ func SuppressOuterCloseNotify(conn net.Conn) {
 
 // UnwrapRawConn support unwrap encryption, stats, mask wrappers, tls, utls, reality, proxyproto, uds-wrapper conn and get raw tcp/uds conn from it
 func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
+	return unwrapRawConn(conn, unwrapMasksAndProxyHeaders)
+}
+
+func unwrapRawConn(conn net.Conn, unwrapTransport func(net.Conn) net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 	var readCounter, writerCounter stats.Counter
 	if conn != nil {
 		conn = net.UnwrapPhysicalPeer(conn)
@@ -717,15 +722,8 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 			}
 		}
 
-		conn = internet.UnwrapTcpMask(conn)
+		conn = unwrapTransport(conn)
 
-		if pc, ok := conn.(interface {
-			ProxyHeader() *proxyproto.Header
-			Raw() net.Conn
-		}); ok {
-			conn = pc.Raw()
-			// 8192 > 4096, there is no need to process pc's bufReader
-		}
 		if uc, ok := conn.(*internet.UnixConnWrapper); ok {
 			conn = uc.UnixConn
 		}
@@ -733,8 +731,50 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 	return conn, readCounter, writerCounter
 }
 
-// see https://github.com/golang/go/blob/8af21751f066eced273ca3ce49506b366847c623/src/internal/poll/splice_linux.go#L25
-const maxSpliceSize = 1 << 20
+// unwrapMasksAndProxyHeaders reaches the accepted or dialed socket below the
+// masks that a raw copy may pass by and the readers of PROXY headers, of which
+// the sockopt and the masks can each add one. It is no socket to read from: a
+// reader of a PROXY header may still hold bytes that followed the header.
+func unwrapMasksAndProxyHeaders(conn net.Conn) net.Conn {
+	for {
+		conn = internet.UnwrapTcpMask(conn)
+		pc, ok := conn.(interface {
+			ProxyHeader() *proxyproto.Header
+			Raw() net.Conn
+		})
+		if !ok {
+			return conn
+		}
+		conn = pc.Raw()
+	}
+}
+
+// directSocket returns the TCP socket that writer writes to, or nil if there
+// is anything in between that a splice would pass by: TLS, a pipe to another
+// proxy or transport, the frames of a mux. Vision has TLS in between until it
+// turns to direct copy, so its writer can get a socket later.
+func directSocket(writer buf.Writer) (socket *net.TCPConn, vision bool) {
+	for {
+		switch w := writer.(type) {
+		case *buf.SizeStatWriter:
+			writer = w.Writer
+		case *VisionWriter:
+			writer, vision = w.Writer, true
+		case *buf.BufferToBytesWriter:
+			return socketOf(w.Writer), vision
+		case *buf.SequentialWriter: // over a mask
+			return socketOf(w.Writer), vision
+		default:
+			return nil, vision
+		}
+	}
+}
+
+func socketOf(writer io.Writer) *net.TCPConn {
+	conn, _ := writer.(net.Conn)
+	socket, _ := unwrapMasksAndProxyHeaders(stat.TryUnwrapStatsConn(conn)).(*net.TCPConn)
+	return socket
+}
 
 // CopyRawConnIfExist use the most efficient copy method.
 // - If caller don't want to turn on splice, do not pass in both reader conn and writer conn
@@ -747,7 +787,15 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	tc, ok := writerConn.(*net.TCPConn)
-	if !ok || readerConn == nil || writerConn == nil {
+	source, isTCP := readerConn.(*net.TCPConn)
+	if !ok || !isTCP {
+		return readV(ctx, reader, writer, timer, readCounter)
+	}
+	// CanSpliceCopy below belongs to the client's connection, and copies that
+	// do not write to it see it too: those of a dialerProxy, of the streams and
+	// the carrier of a mux, of a plain HTTP request before a CONNECT. Only the
+	// writer tells whose copy this is.
+	if socket, vision := directSocket(writer); socket != tc && !vision {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	inbound := session.InboundFromContext(ctx)
@@ -764,43 +812,43 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		}
 	}
 
+	// A splice passes by what may still refuse the connection in its Write: a
+	// PROXY header that is not valid, a mask whose handshake failed or is not
+	// over. One plain write that succeeded has the consent of all of them.
+	written := false
 	for {
 		inbound := session.InboundFromContext(ctx)
 		outbounds := session.OutboundsFromContext(ctx)
-		splice := inbound.CanSpliceCopy == 1
+		splice := written && inbound.CanSpliceCopy == 1
 		for _, ob := range outbounds {
 			if ob.CanSpliceCopy != 1 {
 				splice = false
 			}
 		}
 		if splice {
+			socket, _ := directSocket(writer)
+			splice = socket == tc
+		}
+		if splice {
 			errors.LogDebug(ctx, "CopyRawConn splice")
-			statWriter, _ := writer.(*buf.SizeStatWriter)
-			// runtime.Gosched() // necessary
-			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
-			if inTimer != nil {
-				inTimer.SetTimeout(24 * time.Hour)
-			}
-			// splice in chunks so stats move during the transfer, not only when it ends.
-			// net.TCPConn.ReadFrom still splices through an *io.LimitedReader.
-			for {
-				w, err := tc.ReadFrom(&io.LimitedReader{R: readerConn, N: maxSpliceSize})
+			if err := spliceQueued(tc, source, func(n int64) {
 				if readCounter != nil {
-					readCounter.Add(w) // outbound stats
+					readCounter.Add(n) // outbound stats
 				}
 				if writeCounter != nil {
-					writeCounter.Add(w) // inbound stats
+					writeCounter.Add(n) // inbound stats
 				}
-				if statWriter != nil {
-					statWriter.Counter.Add(w) // user stats
+				for w, ok := writer.(*buf.SizeStatWriter); ok; w, ok = w.Writer.(*buf.SizeStatWriter) {
+					w.Counter.Add(n) // user stats
 				}
-				if err != nil && errors.Cause(err) != io.EOF {
-					return err
+				timer.Update()
+				if inTimer != nil {
+					inTimer.Update()
 				}
-				if err != nil || w < maxSpliceSize {
-					return nil
-				}
+			}); err != nil {
+				return err
 			}
+			return copyThrough(reader, writer, timer, readCounter)
 		}
 		buffer, err := reader.ReadMultiBuffer()
 		if !buffer.IsEmpty() {
@@ -811,6 +859,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return werr
 			}
+			written = true
 		}
 		if err != nil {
 			if errors.Cause(err) == io.EOF {
@@ -823,6 +872,10 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 
 func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer signal.ActivityUpdater, readCounter stats.Counter) error {
 	errors.LogDebug(ctx, "CopyRawConn (maybe) readv")
+	return copyThrough(reader, writer, timer, readCounter)
+}
+
+func copyThrough(reader buf.Reader, writer buf.Writer, timer signal.ActivityUpdater, readCounter stats.Counter) error {
 	if err := buf.Copy(reader, writer, buf.UpdateActivity(timer), buf.AddToStatCounter(readCounter)); err != nil {
 		return errors.New("failed to process response").Base(err)
 	}
@@ -830,10 +883,8 @@ func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer sign
 }
 
 func IsRAWTransportWithoutSecurity(conn stat.Connection) bool {
-	iConn := stat.TryUnwrapStatsConn(conn)
-	iConn = internet.UnwrapTcpMask(iConn)
-	_, ok1 := iConn.(*proxyproto.Conn)
-	_, ok2 := iConn.(*net.TCPConn)
-	_, ok3 := iConn.(*internet.UnixConnWrapper)
-	return ok1 || ok2 || ok3
+	iConn := unwrapMasksAndProxyHeaders(stat.TryUnwrapStatsConn(conn))
+	_, ok1 := iConn.(*net.TCPConn)
+	_, ok2 := iConn.(*internet.UnixConnWrapper)
+	return ok1 || ok2
 }
