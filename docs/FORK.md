@@ -939,8 +939,9 @@ guard it.
     is the site's own; Hysteria's proxy masquerade answers 502. Only the
     `User-Agent` goes along, so a mistyped password does not reach the site. A
     2xx of the site becomes 405.
-  - For nginx: `set_real_ip_from 127.0.0.1` and `real_ip_header
-    X-Forwarded-For` with `xForwarded` give the visitor's address, and
+  - For nginx: `set_real_ip_from 127.0.0.1` and
+    `real_ip_header X-Forwarded-For` with `xForwarded` give the visitor's
+    address, and
     `absolute_redirect off` keeps a plain HTTP port of the site out of its
     redirects. WebSockets of the site work over HTTP/1.1 only. The `url` may
     name a Unix socket (`unix:///run/site.sock` or `/run/site.sock`); nginx
