@@ -830,6 +830,7 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 				defer timer.Stop()
 			} else if !time.Now().Before(deadline) {
 				st.stalled = true
+				c.cond.Broadcast() // a read of the upload ends as well
 				return 0, errHTTP2Stalled
 			}
 		}
@@ -880,7 +881,7 @@ func (b *http2RequestBody) Read(p []byte) (int, error) {
 	st := b.st
 	c := st.c
 	c.mu.Lock()
-	for st.recv.Len() == 0 && !st.recvEnd && st.resetErr == nil && c.err == nil {
+	for st.recv.Len() == 0 && !st.recvEnd && st.resetErr == nil && !st.stalled && c.err == nil {
 		c.cond.Wait()
 	}
 	if st.recv.Len() == 0 {
@@ -888,6 +889,8 @@ func (b *http2RequestBody) Read(p []byte) (int, error) {
 		switch {
 		case st.resetErr != nil:
 			err = st.resetErr
+		case st.stalled && !st.recvEnd:
+			err = errHTTP2Stalled
 		case c.err != nil && !st.recvEnd:
 			err = c.err
 		}

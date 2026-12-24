@@ -617,6 +617,28 @@ func TestHTTP2ServerIgnoresLateTrailers(t *testing.T) {
 		p.writeHeaders(1, true, "trailer", "a")
 		p.awaitPong()
 	})
+	// A client that keeps to the limit has no more uploads under way than that,
+	// however many were cut short before.
+	t.Run("as many as may be open", func(t *testing.T) {
+		p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		id := uint32(1)
+		for range 2 {
+			first := id
+			for ; id < first+2*http2MaxConcurrentStreams; id += 2 {
+				p.writeHeaders(id, false, postFields...)
+			}
+			for ended := 0; ended < http2MaxConcurrentStreams; {
+				if f, ok := p.readFrame().(*http2.RSTStreamFrame); ok {
+					require.Equal(t, http2.ErrCodeNo, f.ErrCode)
+					ended++
+				}
+			}
+		}
+		for late := id - 2*http2MaxConcurrentStreams; late < id; late += 2 {
+			p.writeHeaders(late, true, "trailer", "a")
+		}
+		p.awaitPong()
+	})
 }
 
 // blockedConn stops taking what the server writes.

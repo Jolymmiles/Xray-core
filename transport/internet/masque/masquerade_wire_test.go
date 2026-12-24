@@ -100,7 +100,7 @@ func TestHTTP2ServerEndsBodilessAnswersWithTheirHeaders(t *testing.T) {
 					break
 				}
 			}
-			peer.awaitPong() // and nothing follows on the stream
+			peer.requireSilence()
 		})
 	}
 }
@@ -144,15 +144,18 @@ func TestHTTP2ServerAbortAfterTheEndSendsNothing(t *testing.T) {
 			t.Fatal("a reset after the end")
 		}
 	}
-	require.NoError(t, peer.fr.WritePing(false, [8]byte{1}))
+	peer.requireSilence()
+}
+
+// requireSilence checks that the server has nothing more to send on any stream.
+func (p *http2ClientPeer) requireSilence() {
+	p.t.Helper()
+	require.NoError(p.t, p.fr.WritePing(false, [8]byte{1}))
 	for {
-		switch f := peer.readFrame().(type) {
-		case *http2.RSTStreamFrame:
-			t.Fatal("a reset after the end")
-		case *http2.PingFrame:
-			if f.IsAck() {
-				return
-			}
+		f := p.readFrame()
+		require.Zero(p.t, f.Header().StreamID, "%v after the end", f)
+		if f, ok := f.(*http2.PingFrame); ok && f.IsAck() {
+			return
 		}
 	}
 }
@@ -209,6 +212,10 @@ func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
 			w.Write(make([]byte, 70000))
 			<-r.Context().Done()
 		}},
+		{"handler waits for the upload", "POST", func(w http.ResponseWriter, r *http.Request) {
+			w.Write(make([]byte, 70000))
+			io.Copy(io.Discard, r.Body)
+		}},
 		{"refused tunnel", "CONNECT", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			w.Write(make([]byte, 70000))
@@ -232,7 +239,7 @@ func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
 					if tc.method == "CONNECT" {
 						peer.writeConnect(1)
 					} else {
-						peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "site.example", ":path", "/")
+						peer.writeHeaders(1, tc.method == "GET", ":method", tc.method, ":scheme", "https", ":authority", "site.example", ":path", "/")
 					}
 				}()
 				const patience = 10 * time.Minute
