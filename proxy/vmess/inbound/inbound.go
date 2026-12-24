@@ -284,7 +284,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 
 	if request.Command == protocol.RequestCommandMux {
-		worker := multiplex.NewServerWorkerWithPresence(ctx, dispatcher.DispatchLink, link, session.SnapshotPresenceOf(ctx, dispatcher))
+		worker := multiplex.NewServerWorkerWithPresence(ctx, dispatcher.DispatchLink, link, session.SnapshotPresenceOf(ctx, dispatcher), h.connections.Tracker(h.usersByEmail, request.User))
 		<-worker.WaitClosed()
 		downlink.wait(ctx)
 		return worker.Err()

@@ -1619,6 +1619,60 @@ guard it.
   (`app/dispatcher/xudp_flow_lifetime_test.go`) and
   `TestPublicEndpointTakesAnXUDPFlowAfterItsConnectionClosed`
   (`proxy/vless/reverse/xudp_flow_lifetime_test.go`).
+- A Mux.Cool session that its client has ended outlasts its connection on the
+  server. Upstream (cb0b20ee) and the fork before ran a plain session on the
+  connection's context, so a client that closed the connection right behind
+  the session's END, as the Xray client does with `maxReuseTimes` 1, lost the
+  part of the upload that the outbound had not written yet, often all of it.
+  Now `ServerWorker.dispatchFlow` detaches a plain session's context, which
+  ends with its dispatch, and decides at the end of the connection
+  (`finishUpload`):
+  - A session that got an END without the error option has its whole upload.
+    It goes on for at most five minutes after the connection (`tailTimeout`,
+    as a client's session that still gets its reply), which a target that
+    does not read uses up. It accepts nothing more, its reply is refused, as
+    on a live connection, and its user counts as online only until the END.
+    `RemoveUser` ends it (`proxy.UserConnections.Tracker`), and so do its
+    outbound's removal and the instance's end; `RemoveInbound` does not.
+  - Every other session ends with the connection, as before: one still open,
+    one whose END reports a failed upload, and one that the server ended
+    first, since that one refused what its client sent afterwards. The
+    outbound of one still open now reads an error behind the bytes that had
+    come. It read EOF, upstream's too, and could close a cut upload to the
+    next proxy as a whole one before the cancel reached it. Freedom closes
+    its socket in both cases, so a TCP target sees a FIN then as well.
+    The END and the end of the connection settle a session once, under its
+    lock, and whichever comes first counts. Neither waits for the
+    connection's `Close`, which can block.
+  - The sessions of a connection get their own copy of its addresses, since
+    the inbound takes the lent ones back into a pool at its end
+    (`net.TCPConnectionAddresses`), and a session, or an XUDP flow, that goes
+    on would be routed and logged with another client's.
+  - A reverse connection's sessions keep upstream's behavior, and XUDP flows
+    theirs (above).
+
+  Still lost, with sing-box's server too: the rest of an upload whose target
+  sends a reply after the END, which fails the outbound, also on a live
+  connection; and an END not yet read when a write of another session's reply
+  to the closed connection fails, which ends the connection.
+  The client sees no difference: no frame changes, and the connection closes
+  when it did. Covered by
+  `TestForkServerDeliversAnEndedUploadAfterItsConnectionClosed`,
+  `TestForkServerCutsASessionThatItsClientDidNotEndWell`,
+  `TestForkServerEndsItsSessionsWithoutWaitingForItsConnection`,
+  `TestForkServerSealsACutUploadWithAnError`,
+  `TestForkServerEndAndClosedConnectionDecideOnce`,
+  `TestForkServerEndsReverseSessionsWithTheirConnection`,
+  `TestForkServerBoundsAnEndedUpload`,
+  `TestForkServerTracksAnEndedUploadForItsUser` and
+  `TestForkServerSessionsOwnTheAddressesOfTheirConnection`
+  (`proxy/vless/multiplex/fork_ended_session_test.go`),
+  `TestForkXUDPFlowOutlivesTheEndsOfItsSessions`
+  (`proxy/vless/multiplex/fork_xudp_test.go`),
+  `TestRemoveUserEndsAnUploadThatOutlastsItsConnection`
+  (`proxy/vless/inbound` and `proxy/vmess/inbound`),
+  `TestUserConnectionsTrackerFollowsWorkWithoutAConnection` (`proxy`) and
+  `TestMuxCoolEndedUploadProcess` (`common/singmux`, integration).
 - Structural presence (`testing/presence`) on the multiplex engine: the
   VLESS and VMess inbounds give the server worker the connection user's scope
   (`NewServerWorkerWithPresence`, `session.SnapshotPresenceOf`). A plain

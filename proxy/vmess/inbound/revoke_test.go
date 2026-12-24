@@ -179,10 +179,15 @@ func startRevokeConnection(t *testing.T, handler *Handler, dispatcher routing.Di
 // body chunk.
 func (c *revokeConnection) open(t *testing.T, user *protocol.MemoryUser, payload string) {
 	t.Helper()
+	c.openCommand(t, user, protocol.RequestCommandTCP, payload)
+}
+
+func (c *revokeConnection) openCommand(t *testing.T, user *protocol.MemoryUser, command protocol.RequestCommand, payload string) {
+	t.Helper()
 	request := &protocol.RequestHeader{
 		Version:  encoding.Version,
 		User:     user,
-		Command:  protocol.RequestCommandTCP,
+		Command:  command,
 		Address:  net.LocalHostIP,
 		Port:     80,
 		Security: protocol.SecurityType_AES128_GCM,

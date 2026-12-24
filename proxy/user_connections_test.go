@@ -337,3 +337,36 @@ func TestUserConnectionsSecondReleaseKeepsOtherConnections(t *testing.T) {
 	connections.Revoke(user)
 	live.waitClosed(t, "connection tracked after another one was released twice")
 }
+
+// Work that goes on for a user after its connection ends with the user's
+// removal, is refused once the user is gone, and leaves nothing behind.
+func TestUserConnectionsTrackerFollowsWorkWithoutAConnection(t *testing.T) {
+	user := &protocol.MemoryUser{Email: "user@example.com"}
+	users := staticUserLookup{"user@example.com": user}
+	var connections UserConnections
+	track := connections.Tracker(users, user)
+
+	over, release, err := track(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	requireCanceled(t, over, "released")
+	if len(connections.users) != 0 {
+		t.Fatal("released work is still tracked")
+	}
+
+	running, release, err := track(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	requireLive(t, running, "running")
+	delete(users, "user@example.com")
+	connections.Revoke(user)
+	requireCanceled(t, running, "revoked")
+
+	if _, _, err := track(context.Background()); err == nil {
+		t.Fatal("work of a removed user was tracked")
+	}
+}

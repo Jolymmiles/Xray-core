@@ -57,6 +57,7 @@ type inboundFlow struct {
 	requestWake, responseWake sync.Cond
 	request, response         buf.MultiBuffer
 	requestErr, responseErr   error
+	whole                     bool // the client ended the session: request and requestErr are all of its upload
 	uplinkCounter             stats.Counter
 	uplinkPending             int64
 	uplinkBound               bool
@@ -168,6 +169,19 @@ func (x *inboundFlow) Interrupt() {
 	x.request = buf.ReleaseMulti(x.request)
 	x.requestWake.Broadcast()
 	x.access.Unlock()
+}
+
+// settle ends the session of a plain flow whose connection has ended, unless
+// it has ended before, and reports whether the flow has a whole upload.
+func (x *inboundFlow) settle() bool {
+	x.access.Lock()
+	defer x.access.Unlock()
+	if s := x.binding; s != nil {
+		s.parent.Lock()
+		s.closeLocked(x, false, false)
+		s.parent.Unlock()
+	}
+	return x.whole
 }
 
 type flowOutput struct{ *inboundFlow }

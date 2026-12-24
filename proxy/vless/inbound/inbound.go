@@ -784,7 +784,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		// The worker's reader can still be in a read when WaitClosed returns
 		// (it is not interrupted from below), so the reader is the worker's.
 		releaseReader = false
-		worker := multiplex.NewServerWorkerWithPresence(ctx, dispatch.DispatchLink, link, session.SnapshotPresenceOf(ctx, dispatch))
+		worker := multiplex.NewServerWorkerWithPresence(ctx, dispatch.DispatchLink, link, session.SnapshotPresenceOf(ctx, dispatch), h.connections.Tracker(h.validator, request.User))
 		<-worker.WaitClosed()
 		return nil
 	}

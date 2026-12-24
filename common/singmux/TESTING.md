@@ -203,6 +203,17 @@ second one.
 go test -tags integration ./common/singmux -run '^TestMuxCoolMaxReuseTimes(OldServer)?Process$' -count=1 -timeout 20m -v
 ```
 
+The Mux.Cool ended-upload gate runs an Xray client with `maxReuseTimes` 1
+against an Xray VLESS server, over TLS and REALITY without flow. The
+application writes its upload and closes at once, so the client closes the
+connection right behind the session's END. The target must read every byte
+and then the end of the upload, also when it starts to read after the
+connection has closed.
+
+```sh
+go test -tags integration ./common/singmux -run '^TestMuxCoolEndedUploadProcess$' -count=1 -timeout 10m -v
+```
+
 The matching connection-latency benchmark keeps one Xray client and server
 process alive per mode and opens a new VLESS connection for every operation.
 Use a fixed iteration count on macOS: adaptive multi-second runs can exhaust

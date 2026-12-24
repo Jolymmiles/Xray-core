@@ -145,6 +145,23 @@ func (s *Session) CloseWithError(err error) { s.close(err != nil) }
 func (s *Session) close(failed bool) { s.seal(failed, true) }
 func (s *Session) abort()            { s.seal(false, false) }
 
+// endByClient ends a server session whose END has come. failed is the END's
+// error option: such an upload was cut short.
+func (s *Session) endByClient(failed bool) {
+	c, x := s.parent, s.flow
+	if x != nil {
+		x.access.Lock()
+		defer x.access.Unlock()
+		// A session that ended before may have refused a part.
+		if x.binding == s && x.GlobalID == [8]byte{} && x.requestErr == nil {
+			x.requestErr, x.whole = io.EOF, !failed
+		}
+	}
+	c.Lock()
+	s.closeLocked(x, false, false)
+	c.Unlock()
+}
+
 func (s *Session) seal(failed, local bool) {
 	c, x := s.parent, s.flow
 	if x != nil {
@@ -192,6 +209,10 @@ func (s *Session) closeLocked(x *inboundFlow, failed, local bool) {
 			if x.GlobalID == [8]byte{} {
 				if x.requestErr == nil {
 					x.requestErr = io.EOF
+					if c.Closed() && !session.IsReverseMuxFromContext(c.ctx) {
+						// The connection's end cut the upload short.
+						x.requestErr = io.ErrClosedPipe
+					}
 				}
 				x.responseErr = io.ErrClosedPipe
 				x.response = buf.ReleaseMulti(x.response)
