@@ -175,10 +175,11 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 type serverStreamWriter struct {
 	sync.Mutex
 	writer buf.Writer
+	conn   stat.Connection
 }
 
 func newServerStreamWriter(conn stat.Connection) *serverStreamWriter {
-	return &serverStreamWriter{writer: buf.NewWriter(conn)}
+	return &serverStreamWriter{writer: buf.NewWriter(conn), conn: conn}
 }
 
 // WriteMultiBuffer implements buf.Writer.
@@ -186,6 +187,17 @@ func (w *serverStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	w.Lock()
 	defer w.Unlock()
 	return w.writer.WriteMultiBuffer(mb)
+}
+
+// Close ends the answer; the client may still send. While a write waits for a
+// client that reads nothing, the answer has not ended: the outbound gave up,
+// and the inbound closes the stream when it returns.
+func (w *serverStreamWriter) Close() error {
+	if !w.TryLock() {
+		return nil
+	}
+	defer w.Unlock()
+	return stat.TryCloseWrite(w.conn)
 }
 
 func (s *Server) policyForLevel(level uint32) policy.Session {

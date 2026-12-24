@@ -53,6 +53,12 @@ func (c *interConn) Write(b []byte) (int, error) {
 	return c.stream.Write(b)
 }
 
+func (c *interConn) CloseWrite() error {
+	c.lock <- struct{}{}
+	defer c.unlock()
+	return c.stream.Close()
+}
+
 func (c *interConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
