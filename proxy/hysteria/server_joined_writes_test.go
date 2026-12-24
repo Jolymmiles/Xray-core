@@ -2,6 +2,7 @@ package hysteria
 
 import (
 	"bytes"
+	"errors"
 	stdnet "net"
 	"slices"
 	"testing"
@@ -13,11 +14,17 @@ type recordingConn struct {
 	stdnet.Conn
 	bytes.Buffer
 	writes []int
+	fails  int // the write that fails, counted from 1
 }
+
+var errWrite = errors.New("the stream is gone")
 
 func (c *recordingConn) Read(p []byte) (int, error) { return c.Buffer.Read(p) }
 func (c *recordingConn) Write(p []byte) (int, error) {
 	c.writes = append(c.writes, len(p))
+	if len(c.writes) == c.fails {
+		return 0, errWrite
+	}
 	return c.Buffer.Write(p)
 }
 
@@ -29,6 +36,9 @@ func TestServerWritesBuffersTogether(t *testing.T) {
 		buffers []int
 		writes  []int
 	}{
+		{nil, nil},
+		{[]int{0, 0}, nil},
+		{[]int{0, 1, 0}, []int{1}},
 		{[]int{1}, []int{1}},
 		{[]int{8192}, []int{8192}},
 		{[]int{8192, 8192, 1}, []int{16385}},
@@ -56,6 +66,31 @@ func TestServerWritesBuffersTogether(t *testing.T) {
 		}
 		if !bytes.Equal(conn.Bytes(), payload) {
 			t.Errorf("buffers of %v arrived changed", tt.buffers)
+		}
+	}
+}
+
+// A write that fails ends the MultiBuffer: its error comes back, nothing is
+// written after it, and every buffer is released.
+func TestServerReleasesBuffersOfAFailedWrite(t *testing.T) {
+	for _, fails := range []int{1, 2} {
+		var buffers []*buf.Buffer
+		for range 20 {
+			b := buf.New()
+			b.Extend(buf.Size)
+			buffers = append(buffers, b)
+		}
+		conn := &recordingConn{fails: fails}
+		if err := newServerStreamWriter(conn).WriteMultiBuffer(slices.Clone(buffers)); !errors.Is(err, errWrite) {
+			t.Errorf("write %d failed, the writer returned %v", fails, err)
+		}
+		if len(conn.writes) != fails {
+			t.Errorf("%d writes, although write %d failed", len(conn.writes), fails)
+		}
+		for i, b := range buffers {
+			if b.Cap() != 0 {
+				t.Errorf("write %d failed, buffer %d was not released", fails, i)
+			}
 		}
 	}
 }

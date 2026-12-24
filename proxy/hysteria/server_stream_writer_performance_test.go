@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
@@ -23,13 +24,20 @@ func BenchmarkServerStreamWriter(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer listener.Close()
-	client := dialHysteria(b, context.Background(), net.TCPDestination(net.DomainAddress("localhost"), port), settings)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := dialHysteria(b, ctx, net.TCPDestination(net.DomainAddress("localhost"), port), settings)
 	defer client.Close()
 	if _, err := client.Write([]byte("x")); err != nil {
 		b.Fatal(err)
 	}
 	go io.Copy(io.Discard, client)
-	server := <-conns
+	var server stat.Connection
+	select {
+	case server = <-conns:
+	case <-ctx.Done():
+		b.Fatal("the stream did not reach the listener")
+	}
 	defer server.Close()
 	writer := newServerStreamWriter(server)
 	payload := make([]byte, 8*buf.Size)
