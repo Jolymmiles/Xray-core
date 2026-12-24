@@ -240,20 +240,26 @@ func TestSpliceWaitsOnAfterASignal(t *testing.T) {
 	thread := unix.Gettid()
 	stop := make(chan struct{})
 	var signals sync.WaitGroup
-	defer signals.Wait()
-	defer close(stop)
-	for range 2 {
+	unsent := make([]error, 2)
+	for i := range unsent {
 		signals.Go(func() {
-			for {
+			for unsent[i] == nil {
 				select {
 				case <-stop:
 					return
 				default:
-					_ = unix.Tgkill(unix.Getpid(), thread, unix.SIGURG)
+					unsent[i] = unix.Tgkill(unix.Getpid(), thread, unix.SIGURG)
 				}
 			}
 		})
 	}
+	defer func() {
+		close(stop)
+		signals.Wait()
+		if err := errors.Join(unsent...); err != nil {
+			t.Errorf("the thread got no signal: %v", err)
+		}
+	}()
 	var queue tcpQueue
 	looks := 0
 	if err := raw.Control(func(fd uintptr) {
@@ -286,8 +292,13 @@ func BenchmarkCopyRawConn(b *testing.B) {
 			timer := signal.CancelAfterInactivity(ctx, func() {}, 5*time.Minute)
 			defer timer.SetTimeout(0)
 			var running sync.WaitGroup
+			var closing atomic.Bool
 			running.Go(func() {
-				_ = CopyRawConnIfExist(ctx, readerConn, writerConn, buf.NewWriter(writerConn), timer, nil)
+				err := CopyRawConnIfExist(ctx, readerConn, writerConn, buf.NewWriter(writerConn), timer, nil)
+				if !closing.Load() {
+					b.Errorf("the copy ended early: %v", err)
+					_ = sink.Close() // the benchmark waits in a read of it
+				}
 			})
 			// The source never waits for the reader of the sink, or both would
 			// wait forever once the buffers between them are full.
@@ -307,6 +318,7 @@ func BenchmarkCopyRawConn(b *testing.B) {
 				}
 			}
 			b.StopTimer()
+			closing.Store(true)
 			for _, conn := range []net.Conn{source, readerConn, writerConn, sink} {
 				_ = conn.Close()
 			}
