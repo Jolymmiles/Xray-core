@@ -275,6 +275,35 @@ guard it.
   it closes. Covered by `proxy/vision_buffers_test.go`,
   `proxy/vision_carrier_test.go` and `TestVisionReaderSwitchTakesBufferedTLSInput`
   (`proxy/vision_reader_test.go`).
+- The raw copy (`proxy.CopyRawConnIfExist`, used by freedom and by Vision's
+  direct copy) splices only what the source socket has queued, at most 64 KiB
+  at a time (`spliceQueued`, `proxy/splice_linux.go`), and reports each part
+  to the counters and the activity timers. Upstream splices a MiB per call
+  until the end and sets the timers to 24 h, so there `connIdle` does not
+  apply to such a connection; a download that outlasts the client's half-close
+  by `downlinkOnly` is cut, because the end of the upload sets the timer back
+  and nothing marks activity; a user's small messages are counted when a MiB
+  has gathered; an urgent mark (`MSG_OOB`) from the target, which splice(2)
+  cannot pass, stops the download for good; and a silent connection holds a
+  pipe, two descriptors. Here the copy goes on through the process after an
+  urgent mark, and from a source that is no TCP socket. The accepted
+  connection reaches this code inside carriers of its physical peer
+  (`common/net/physical_peer.go`), two of them on a plain socket and more
+  under TLS, masks and PROXY header readers. `net.UnwrapPhysicalPeer`,
+  `internet.UnwrapTcpMask` and `proxy.UnwrapRawConn` take all of them off;
+  while they did not (from a961e537 and 69ffb935 to v26.12.23-1733) no
+  download was spliced, the VMess inbound closed a raw TCP connection with a
+  bad request at once instead of draining it, and the Shadowsocks 2022
+  inbound did not always reset one, all unlike upstream. A new wrapper around
+  accepted connections needs a case in the first test. The HTTP inbound gives
+  a plain request its own inbound metadata, which never allows splice.
+  Upstream shares it with a CONNECT that follows on the same connection, so
+  there the site of the plain request can write into that tunnel. Covered by
+  `TestUnwrapRawConnReachesTheAcceptedSocket`,
+  `TestSpliceThroughRealListeners`, `TestSpliceEndsWithItsUser`,
+  `TestSpliceKeepsAPlainRequestOutOfTheNextTunnel` and
+  `TestRawInboundsAnswerAProbeOnTheSocket`
+  (`proxy/splice_listener_linux_test.go`).
 - The VLESS client checks Vision's outer TLS version before it sends anything,
   as upstream does since e17392a9, but only for a carrier that Vision copies
   directly (`VisionCarrier.HandshakeTLS` and `InvalidTLSVersion`,
@@ -2320,7 +2349,8 @@ guard it.
   (`transport/internet/original_destination_linux_test.go`) and the three
   `TestRetrieveOriginalDest*` OpenBSD cases
   (`transport/internet/original_destination_openbsd_test.go`).
-  `TestSpliceCopyCountsTrafficBeforeTheEnd` (`proxy`) guards 300ad019.
+  `TestSpliceCopyCountsTrafficBeforeTheEnd` (`proxy`) guards 300ad019, of
+  which the fork counts smaller parts (`spliceQueued`).
   Upstream's `TestVMessGCMMux` starts each wave of three connections once
   the target closed the previous wave's: the client frees a session's slot of
   `maxInnerConns: 4` only when it reads the connection's EOF, and then sends
