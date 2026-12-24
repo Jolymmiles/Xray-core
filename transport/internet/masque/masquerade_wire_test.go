@@ -135,13 +135,13 @@ func TestHTTP2ServerAbortAfterTheEndSendsNothing(t *testing.T) {
 	}))
 	peer.writeHeaders(1, true, ":method", "HEAD", ":scheme", "https", ":authority", "site.example", ":path", "/")
 	peer.writeHeaders(3, true, ":method", "HEAD", ":scheme", "https", ":authority", "site.example", ":path", "/")
-	for answers := 0; answers < 2; {
-		switch f := peer.readFrame().(type) {
-		case *http2.MetaHeadersFrame:
+	for ended := map[uint32]bool{}; len(ended) < 2; {
+		f := peer.readFrame()
+		id := f.Header().StreamID
+		require.False(t, ended[id], "%v after the end", f)
+		if f, ok := f.(*http2.MetaHeadersFrame); ok {
 			require.True(t, f.StreamEnded())
-			answers++
-		case *http2.RSTStreamFrame:
-			t.Fatal("a reset after the end")
+			ended[id] = true
 		}
 	}
 	peer.requireSilence()
