@@ -985,7 +985,9 @@ guard it.
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
     nginx's and Go's do, where an empty DATA frame followed before, and what the
     site sent before it broke off reaches the visitor, as with nginx.
-    Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
+    A header or trailer of the site with a space in its name, which Go's client
+    accepts, is left out: over HTTP/2 and HTTP/3 it would cost the visitor the
+    answer. Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
     nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose

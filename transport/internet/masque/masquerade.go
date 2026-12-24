@@ -5,6 +5,7 @@ import (
 	gotls "crypto/tls"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httputil"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -46,6 +48,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
+		proxy.ModifyResponse = dropMalformedNames
 		siteError := proxy.ErrorHandler
 		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
@@ -58,11 +61,12 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			siteError(w, r, err)
 		}
 		connect = &httputil.ReverseProxy{
-			Rewrite:      proxy.Rewrite,
-			Transport:    connectTransport{proxy.Transport},
-			BufferPool:   proxy.BufferPool,
-			ErrorLog:     proxy.ErrorLog,
-			ErrorHandler: proxy.ErrorHandler,
+			Rewrite:        proxy.Rewrite,
+			Transport:      connectTransport{proxy.Transport},
+			BufferPool:     proxy.BufferPool,
+			ErrorLog:       proxy.ErrorLog,
+			ModifyResponse: proxy.ModifyResponse,
+			ErrorHandler:   proxy.ErrorHandler,
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +102,32 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		}
 		connect.ServeHTTP(w, r)
 	}), nil
+}
+
+// dropMalformedNames leaves out the headers and trailers whose names Go's client
+// accepts with a space in them, as net/http's own server does. Over HTTP/2 and
+// HTTP/3 such a name makes the whole answer malformed.
+func dropMalformedNames(rsp *http.Response) error {
+	malformed := func(name string, _ []string) bool { return !httpguts.ValidHeaderFieldName(name) }
+	maps.DeleteFunc(rsp.Header, malformed)
+	if rsp.StatusCode != http.StatusSwitchingProtocols {
+		rsp.Body = &trailedBody{ReadCloser: rsp.Body, ended: func() { maps.DeleteFunc(rsp.Trailer, malformed) }}
+	}
+	return nil
+}
+
+// trailedBody calls ended at the end of the body, when the trailers are there.
+type trailedBody struct {
+	io.ReadCloser
+	ended func()
+}
+
+func (b *trailedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.ended()
+	}
+	return n, err
 }
 
 // pageWriter gives the answers over HTTP/2 and HTTP/3 the headers net/http
