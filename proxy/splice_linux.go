@@ -28,6 +28,7 @@ func spliceQueued(target, source *net.TCPConn, moved func(int64)) (bool, error) 
 	}
 	queue := tcpQueue{raw: raw}
 	queue.look = queue.lookOnce
+	chunk := wholeSegments(target)
 	part := io.LimitedReader{R: source}
 	for {
 		queued, err := queue.wait()
@@ -41,7 +42,7 @@ func spliceQueued(target, source *net.TCPConn, moved func(int64)) (bool, error) 
 			return false, nil
 		}
 		for queued > 0 {
-			part.N = min(queued, spliceChunk)
+			part.N = min(queued, chunk)
 			n, err := target.ReadFrom(&part)
 			moved(n)
 			if err != nil {
@@ -53,6 +54,21 @@ func spliceQueued(target, source *net.TCPConn, moved func(int64)) (bool, error) 
 			queued -= n
 		}
 	}
+}
+
+// wholeSegments is spliceChunk without the part of a TCP segment at its end.
+// The kernel may send a splice's last segment before the next one fills it, and
+// a short one at every 64 KiB would tell this copy from others on the wire.
+func wholeSegments(target *net.TCPConn) int64 {
+	chunk := spliceChunk
+	if raw, err := target.SyscallConn(); err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			if mss, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG); err == nil && mss > 0 && mss <= chunk {
+				chunk -= chunk % mss
+			}
+		})
+	}
+	return int64(chunk)
 }
 
 // tcpQueue tells how much a TCP socket has queued for its reader.

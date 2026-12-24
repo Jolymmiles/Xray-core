@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"golang.org/x/sys/unix"
 )
 
 // spliceTestChunk is far above the part that one splice moves (spliceChunk). A
@@ -117,6 +118,35 @@ func TestSpliceCopyCountsTrafficBeforeTheEnd(t *testing.T) {
 	for i := range counters {
 		if got := counters[i].Value(); got != size {
 			t.Fatalf("counter %d = %d after the end, want %d", i, got, size)
+		}
+	}
+}
+
+// A part of the copy ends with a whole segment of the receiving connection.
+func TestSpliceMovesWholeSegments(t *testing.T) {
+	for _, mss := range []int{0, 536, 1460} {
+		_, writerConn := spliceTestTCPPair(t)
+		target := writerConn.(*net.TCPConn)
+		raw, err := target.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Control(func(fd uintptr) {
+			if mss > 0 {
+				err = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG, mss)
+			}
+			if err == nil {
+				mss, err = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk := int(wholeSegments(target))
+		if chunk%mss != 0 || chunk > spliceChunk || chunk <= spliceChunk-mss {
+			t.Fatalf("wholeSegments() = %d with segments of %d", chunk, mss)
 		}
 	}
 }
