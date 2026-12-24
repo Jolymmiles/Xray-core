@@ -26,3 +26,16 @@ func TestIsMessageTooLongOnWindows(t *testing.T) {
 		t.Errorf("IsTruncated does not tell MSG_TRUNC")
 	}
 }
+
+// syscall.ENETUNREACH and its like are Go's own numbers on Windows, which no
+// socket reports.
+func TestIsUndeliverableOnWindows(t *testing.T) {
+	for _, errno := range []windows.Errno{windows.WSAENETUNREACH, windows.WSAEHOSTUNREACH, windows.WSAEADDRNOTAVAIL, windows.WSAEINVAL, windows.WSAEACCES} {
+		if err := (&stdnet.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("wsasendto", errno)}); !net.IsUndeliverable(err) {
+			t.Error(err)
+		}
+	}
+	if net.IsUndeliverable(windows.WSAECONNRESET) || net.IsUndeliverable(stdnet.ErrClosed) {
+		t.Error("an error of the socket itself counts")
+	}
+}

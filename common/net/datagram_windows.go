@@ -4,6 +4,7 @@ package net
 
 import (
 	"errors"
+	"net"
 	"syscall"
 
 	"golang.org/x/sys/windows"
@@ -23,4 +24,15 @@ func IsMessageTooLong(err error) bool {
 // WSAEMSGSIZE as well.
 func IsTruncated(flags int) bool {
 	return flags&windows.MSG_TRUNC != 0
+}
+
+// IsUndeliverable reports whether err is the error with which a UDP socket
+// refuses the destination of one datagram: no route or neighbour, no address of
+// its family, port 0, or a local firewall's or route's refusal. It
+// says nothing about the socket's other destinations.
+func IsUndeliverable(err error) bool {
+	var addrErr *net.AddrError // Go's own, for an address of the other family
+	return errors.As(err, &addrErr) ||
+		errors.Is(err, windows.WSAENETUNREACH) || errors.Is(err, windows.WSAEHOSTUNREACH) || errors.Is(err, windows.WSAEADDRNOTAVAIL) ||
+		errors.Is(err, windows.WSAEINVAL) || errors.Is(err, windows.WSAEACCES)
 }
