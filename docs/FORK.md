@@ -619,7 +619,14 @@ guard it.
   datagram above `net.inet.udp.maxdgram`, 9216 bytes by default, and a
   connected socket on Linux reports a router's ICMP "fragmentation needed" for
   an earlier datagram on its next write or read; freedom's reader of a
-  connected socket skips that error. The other writers to a UDP socket that a
+  connected socket skips that error. Freedom also drops, and goes on with the
+  session, a datagram that its socket cannot send to the destination: no route
+  or neighbour, no address of its family, port 0, or a refusal by
+  a local firewall or a `prohibit` route (`net.IsUndeliverable`,
+  `TestIsUndeliverable`,
+  `TestPacketWriterKeepsTheSessionPastAnUnreachableDestination`). Upstream ends
+  the session, so one such datagram of a client gives its other destinations a
+  new source port. The other writers to a UDP socket that a
   whole datagram now reaches drop one their socket refuses as too long and go
   on with the session, where upstream's would end it: those of the
   Shadowsocks, Shadowsocks 2022, SOCKS, WireGuard and MASQUE outbounds, the

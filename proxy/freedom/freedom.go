@@ -801,13 +801,19 @@ func NewPacketWriter(ctx context.Context, conn net.Conn, h *Handler, defaultRule
 // dropsWrite reports whether a writer drops a datagram of size bytes that the
 // socket refused with err and goes on with the session: the inbounds hand a
 // datagram on whole, up to the 65535 bytes their framings allow, as the proxy
-// writers drop one they cannot frame.
+// writers drop one they cannot frame. A destination that takes no datagram says
+// nothing about the session's others, which keep the socket and its port.
 func (d *udpDrops) dropsWrite(err error, size int32) bool {
-	if !isMessageTooLong(err) {
+	tooLong := isMessageTooLong(err)
+	if !tooLong && !net.IsUndeliverable(err) {
 		return false
 	}
 	if d.log.Due() {
-		errors.LogDebug(d.ctx, "dropped a UDP datagram of ", size, " bytes that the socket refuses as too long")
+		if tooLong {
+			errors.LogDebug(d.ctx, "dropped a UDP datagram of ", size, " bytes that the socket refuses as too long")
+		} else {
+			errors.LogDebugInner(d.ctx, err, "dropped a UDP datagram of ", size, " bytes that the socket cannot send to its destination")
+		}
 	}
 	return true
 }
@@ -835,7 +841,7 @@ func isMessageTooLong(err error) bool {
 
 // connectedPacketWriter sends each buffer as a datagram on a connected UDP
 // socket. It drops one longer than its destination takes, and one the socket
-// refuses as too long.
+// refuses.
 type connectedPacketWriter struct {
 	conn    net.Conn
 	longest int32

@@ -13,3 +13,11 @@ func IsMessageTooLong(err error) bool {
 func IsTruncated(flags int) bool {
 	return false
 }
+
+// IsUndeliverable reports whether err is the error with which a UDP socket
+// refuses the destination of one datagram: no route or neighbour, no address of
+// its family, port 0, or a local firewall's or route's refusal. It
+// says nothing about the socket's other destinations. This system names none.
+func IsUndeliverable(err error) bool {
+	return false
+}
