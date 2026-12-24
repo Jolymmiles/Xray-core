@@ -181,7 +181,7 @@ func freeSpliceTestPorts(t *testing.T, count int) []int {
 func startSpliceServer(t *testing.T) *spliceServer {
 	t.Helper()
 	names := []string{
-		"socks", "slow", "proxied", "vision", "idle", "vision-idle", "vless", "vless-idle", "vmess", "ss2022",
+		"socks", "slow", "deep", "proxied", "vision", "idle", "vision-idle", "vless", "vless-idle", "vmess", "ss2022",
 		"masked", "guarded-by-header", "guarded-by-mask",
 		"secured-socks", "secured-forward", "forward-target", "chained-socks", "vision-chained", "smux", "smux-server",
 	}
@@ -236,6 +236,8 @@ func startSpliceServer(t *testing.T) *spliceServer {
 			inbound("socks", "socks", m{}, nil),
 			// SO_SNDBUF, so that a slow reader holds up the copy at once.
 			inbound("slow", "socks", m{}, m{"sockopt": m{"customSockopt": []any{m{"type": "int", "level": "1", "opt": "7", "value": "65536"}}}}),
+			// Linux wakes a writer when a third of this is free again.
+			inbound("deep", "socks", m{}, m{"sockopt": m{"customSockopt": []any{m{"type": "int", "level": "1", "opt": "7", "value": "212992"}}}}),
 			inbound("proxied", "socks", m{}, m{"sockopt": m{"acceptProxyProtocol": true}}),
 			inbound("vision", "socks", m{}, nil),
 			inbound("idle", "socks", m{}, nil),
@@ -334,7 +336,17 @@ func (s *spliceServer) connect(t *testing.T, inbound string, serve func(io.Write
 		<-done
 	})
 
-	socket, err = stdnet.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", s.ports[inbound]))
+	dialer := stdnet.Dialer{}
+	if inbound == "deep" {
+		// With the 64 KiB segments of the loopback a slow reader acknowledges
+		// nothing for as long as it reads the first one.
+		dialer.Control = func(_, _ string, raw syscall.RawConn) (err error) {
+			return errors.Join(raw.Control(func(fd uintptr) {
+				err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, 1460)
+			}), err)
+		}
+	}
+	socket, err = dialer.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", s.ports[inbound]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,6 +547,52 @@ func TestSpliceThroughRealListeners(t *testing.T) {
 		}
 		if total != slow {
 			t.Fatalf("got %d of %d bytes after the half-close", total, slow)
+		}
+	})
+
+	// With a deep send buffer a single part waits for longer than downlinkOnly
+	// until the kernel reports room, although the client takes data all the time.
+	// A client that takes none is cut as before.
+	t.Run("half-close/deep buffer", func(t *testing.T) {
+		t.Parallel()
+		const size = 2 << 20
+		conn, socket := server.connect(t, "deep", func(w io.Writer) { _, _ = w.Write(make([]byte, size)) })
+		if err := socket.(*stdnet.TCPConn).SetReadBuffer(16 << 10); err != nil {
+			t.Fatal(err)
+		}
+		if err := socket.(*stdnet.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		total := int64(0)
+		for slow := time.Now().Add(6 * time.Second); time.Now().Before(slow); time.Sleep(200 * time.Millisecond) {
+			n, err := io.ReadFull(conn, make([]byte, 8<<10))
+			total += int64(n)
+			if err != nil {
+				break
+			}
+		}
+		if rest, err := io.Copy(io.Discard, conn); err != nil || total+rest != size {
+			t.Fatalf("got %d of %d bytes after the half-close: %v", total+rest, size, err)
+		}
+	})
+	t.Run("half-close/stopped reader", func(t *testing.T) {
+		t.Parallel()
+		ended := make(chan struct{})
+		_, socket := server.connect(t, "deep", func(w io.Writer) {
+			defer close(ended)
+			for part := make([]byte, 1<<20); ; {
+				if _, err := w.Write(part); err != nil {
+					return
+				}
+			}
+		})
+		if err := socket.(*stdnet.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ended:
+		case <-time.After(8 * time.Second):
+			t.Fatal("the download of a client that stopped reading went on")
 		}
 	})
 

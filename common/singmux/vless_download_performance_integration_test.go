@@ -172,6 +172,7 @@ func sampleDownloads(t *testing.T, topology *stressTopology, target *net.TCPAddr
 		_ = connection.NetConn().Close()
 	}
 	readers.Wait()
+	clear(open) // the cleanup would hold them until the mode is done
 	select {
 	case err := <-broken:
 		t.Fatalf("a download without an end ended: %v", err)
@@ -207,7 +208,8 @@ func sampleRoundTrips(t *testing.T, topology *stressTopology, target *net.TCPAdd
 
 // descriptorsPerIdleConnection counts what a connection holds that waits for
 // more after its first 16 KiB. The server has to be a fresh one: a used one has
-// pipes left over, which hide those that the connections hold.
+// pipes left over, which hide those that the connections hold. The download
+// that proved the server ready may leave one, 0.01 descriptors per connection.
 func descriptorsPerIdleConnection(t *testing.T, topology *stressTopology, target *net.TCPAddr) float64 {
 	t.Helper()
 	pid := topology.server.command.Process.Pid
@@ -223,7 +225,10 @@ func descriptorsPerIdleConnection(t *testing.T, topology *stressTopology, target
 			t.Fatal(err)
 		}
 	}
-	after := openDescriptors(pid)
+	after, err := openDescriptors(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return float64(after.sockets+after.pipes-before.sockets-before.pipes) / vlessIdleConnections
 }
 

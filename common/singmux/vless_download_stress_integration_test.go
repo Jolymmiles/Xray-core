@@ -82,6 +82,7 @@ func TestVLESSDownloadStressAndReconnect(t *testing.T) {
 				for _, connection := range running {
 					connection.Close()
 				}
+				clear(running) // the cleanup would hold them until the mode is done
 				after := waitServerAtRest(t, server)
 				resources = append(resources, captureProcessResources(t, server))
 				t.Logf("cycle %d: server %+v, sockets and pipes %+v", cycle+1, resources[cycle], after)
@@ -346,7 +347,12 @@ func stressDownloads(topology *stressTopology, target *net.TCPAddr) (int, error)
 				failures = append(failures, err)
 			}
 		case <-sample.C:
-			mostPipes = max(mostPipes, openDescriptors(topology.server.command.Process.Pid).pipes)
+			held, err := openDescriptors(topology.server.command.Process.Pid)
+			if err != nil {
+				sample.Stop()
+				failures = append(failures, fmt.Errorf("descriptors of the server: %w", err))
+			}
+			mostPipes = max(mostPipes, held.pipes)
 		}
 	}
 	return mostPipes, errors.Join(failures...)
@@ -392,13 +398,25 @@ func openDownloads(t *testing.T, socksPort int, target *net.TCPAddr, count int, 
 type descriptors struct{ sockets, pipes int }
 
 // openDescriptors counts the sockets and pipe ends a process has open. Only
-// Linux tells; elsewhere it finds none.
-func openDescriptors(pid int) descriptors {
+// Linux tells; elsewhere it finds none, without an error.
+func openDescriptors(pid int) (descriptors, error) {
 	var count descriptors
+	if runtime.GOOS != "linux" {
+		return count, nil
+	}
 	directory := fmt.Sprintf("/proc/%d/fd", pid)
-	entries, _ := os.ReadDir(directory)
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return count, err
+	}
 	for _, entry := range entries {
-		link, _ := os.Readlink(filepath.Join(directory, entry.Name()))
+		link, err := os.Readlink(filepath.Join(directory, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // closed since
+		}
+		if err != nil {
+			return count, err
+		}
 		switch {
 		case strings.HasPrefix(link, "socket:"):
 			count.sockets++
@@ -406,7 +424,20 @@ func openDescriptors(pid int) descriptors {
 			count.pipes++
 		}
 	}
-	return count
+	return count, nil
+}
+
+// A server that cannot be looked into does not pass for one at rest.
+func TestOpenDescriptorsOfNoProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("counts descriptors on Linux only")
+	}
+	if count, err := openDescriptors(0); err == nil {
+		t.Errorf("no process has %+v", count)
+	}
+	if count, err := openDescriptors(os.Getpid()); err != nil || count == (descriptors{}) {
+		t.Errorf("this process has %+v, %v", count, err)
+	}
 }
 
 // waitServerAtRest waits until the server has let go of all connections. The
@@ -415,7 +446,10 @@ func waitServerAtRest(t *testing.T, pid int) descriptors {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		current := openDescriptors(pid)
+		current, err := openDescriptors(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if current.sockets <= serverAtRest.sockets {
 			return current
 		}

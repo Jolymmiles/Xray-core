@@ -619,7 +619,8 @@ cipher is involved, so this says nothing by itself about throughput.
 
 Since a961e537 and 69ffb935 no download from an accepted TCP connection was
 spliced (docs/FORK.md). Baseline `698f219e`; the candidate server has the code
-of `3467d09d`, the last commit of the branch that changed it.
+of `3467d09d`, the last commit of #120 that changed it. The follow-ups to #120
+came later; see the comparison below.
 
 `TestVLESSDownloadPerformanceAgainstBaseline` (`common/singmux`, which also
 writes the configurations) downloads from a TLS 1.3 target through a SOCKS
@@ -679,6 +680,21 @@ candidate costs the same within the spread, except for one Vision connection:
 
 An idle Vision connection holds 3.99 descriptors there and 2.00 here.
 
+The follow-ups (`e3730901`: polls again after a signal, watches a slow client,
+leaves the first read to the masks) against `105e2750`, the head of #120, in the
+same test. This was another host, Linux 6.18 (WSL2) with 16 CPUs, not isolated,
+so its numbers do not compare with those above. They are equal within the
+spread, as are throughput, round trips and descriptors:
+
+| Server CPU, ms/GiB | #120 | With the follow-ups |
+| --- | ---: | ---: |
+| SOCKS, 1 connection | 633.1 [594-709] | 629.5 [584-757] |
+| SOCKS, 64 connections | 414.0 [234-503] | 405.9 [367-500] |
+| SOCKS, 200 connections, 2 Gbit/s in all | 2637.7 [2342-3303] | 2865.3 [2550-3985] |
+| TLS Vision, 1 connection | 620.1 [585-732] | 651.7 [598-794] |
+| TLS Vision, 64 connections | 663.9 [582-1061] | 704.5 [558-765] |
+| TLS Vision, 200 connections, 2 Gbit/s in all | 3189.4 [2429-3920] | 2836.4 [2406-3673] |
+
 Soak: `TestVLESSDownloadStressAndReconnect` with `XRAY_SMUX_STRESS_CYCLES=580`,
 the four modes side by side for 36 minutes, one server process per mode.
 Every download ended as asked and each cycle left the listener as the only
@@ -703,12 +719,32 @@ go test ./proxy -run '^$' -bench '^BenchmarkCopyRawConn$' -benchmem \
 | splice | 17.2 us | 0 |
 | readv | 30.7 us | 2103 B, 52 |
 
-A user without `CAP_SYS_RESOURCE` gets pipes of 8 KiB once the user's pipes
-take 64 MiB (`fs.pipe-user-pages-soft`). With that limit used up the candidate
+A user without `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` gets pipes of two pages,
+8 KiB here, once the user's pipes take `fs.pipe-user-pages-soft` pages: by
+default 16384, which is 64 MiB here. An operator can set another number, and 0
+for no limit. With the 64 MiB used up the candidate
 still cost less than the baseline under that earlier load, the higher of two
 rounds each: Vision 121.0, 278.5 and 677.8 ms/GiB against 293.6, 356.1 and
 1104.5 for 1, 64 and 200 connections. One Vision connection at full speed is
 slower then, 32.6 against 44.3 Gbit/s. Raising the sysctl avoids it.
+
+With a round trip of 50 ms the smaller parts cost more than on loopback. Also
+not repeatable from the repository: Vision through Mihomo 1.19.35, netem on
+veth pairs, Linux 6.18 (WSL2), the server on two CPUs, medians of five rounds
+with the range. The builds are `7e7afd3d`, upstream v26.12.22 (`cb0b20ee`) and
+`b5531943`:
+
+| CPU, ms/GiB | Baseline | Upstream | Candidate |
+| --- | ---: | ---: | ---: |
+| TLS, 20 connections, 50 ms | 1933 [1908-1959] | 156 [151-176] | 244 [224-253] |
+| REALITY, 20 connections, 50 ms | 1922 [1910-2036] | 158 [150-159] | 255 [237-314] |
+| TLS, 200 connections, 2 Gbit/s in all, 10 ms | 1917 [1864-2035] | 1463 [1446-1705] | 1787 [1733-1998] |
+
+Parts of 128 and 256 KiB (`spliceChunk`) cost 17 and 22% less than 64 KiB there
+with 20 connections, but 3 and 6 of 10 rounds without a limit of speed fell
+below 10 Gbit/s, none with 64 KiB, and upstream's MiB reached 3.3 to 6.2. So
+the part stays at 64 KiB. Why those rounds were slow was not traced; bursts
+that overrun the emulated queue would explain it, and a real path may differ.
 
 What the server sends on the wire after the switch to direct copy, captured on
 a veth pair with MTU 1500 and no segmentation offload, three connections each:
@@ -723,7 +759,26 @@ The baseline's short segments are the 952 bytes at the end of each write of
 8192. At this speed without a limit the 8 MiB downloads of the candidate and
 of upstream show up to 90 fast retransmits, the baseline none. No link or
 queue dropped a packet, and with all processes on one CPU both have none: the
-veth pair reorders packets when the sender moves to another CPU. Not measured: a real network card, delay and loss, REALITY's shape (its
-direct copy is the same code), kernels other than this one, MPTCP. Vision on
-this baseline can miss the switch to direct copy in a stream whose reads never
-end with a whole TLS record; such a connection gains nothing here.
+veth pair reorders packets when the sender moves to another CPU.
+
+The same with a target that is faster than the client: Vision over TLS, the
+client Mihomo 1.19.35, 10 ms of delay each way and 300 Mbit/s towards it
+(netem), three downloads in each of three rounds, without the first 300 KiB of
+each. Linux 6.18 (WSL2), upstream v26.12.22 (`cb0b20ee`), the range over the
+nine connections:
+
+| Segments from the server | Baseline `7e7afd3d` | Candidate | Upstream |
+| --- | ---: | ---: | ---: |
+| Full size | 93.4-100% | 100% | 99.9-100% |
+| With PSH | 0.3-6.8% | 0.4-2.5% | 0.2-0.3% |
+| Most common distance between two PSH | 8192 B | 65160 B | 854320 B |
+
+Not measured: a real network card, loss, REALITY's shape (its direct copy is
+the same code), MPTCP. The capture tool of these two tables is not in the
+repository.
+
+Vision on this baseline misses the switch to direct copy in a stream whose
+reads never end with a whole TLS record. A target that sends one large answer
+at once, with no small record before it, is such a stream: none of 20
+connections switched, over TLS and over REALITY alike, and they gain nothing
+here. After a few small answers all did.
