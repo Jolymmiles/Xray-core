@@ -679,6 +679,13 @@ candidate costs the same within the spread, except for one Vision connection:
 
 An idle Vision connection holds 3.99 descriptors there and 2.00 here.
 
+Soak: `TestVLESSDownloadStressAndReconnect` with `XRAY_SMUX_STRESS_CYCLES=580`,
+the four modes side by side for 36 minutes, one server process per mode.
+Every download ended as asked and each cycle left the listener as the only
+socket. Median RSS by quarter stayed within 1.4 MiB of the first (46 to 49
+MiB), a Vision server kept at most 30 pipe descriptors between cycles, and
+about 0.1% of the segments were sent again, with splice as without.
+
 An earlier load, which is not in the repository, sent ready TLS records without
 encrypting them to a server on one core, so that its queue was never empty.
 That is the best case for splice: 316.9 against 39.9 ms/GiB for one Vision
