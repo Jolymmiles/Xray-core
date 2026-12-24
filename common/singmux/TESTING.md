@@ -408,6 +408,37 @@ go test -tags 'integration stress performance' ./common/singmux \
   -run '^TestHysteriaUDPPerformanceAgainstBaseline$' -count=1 -timeout 40m -v
 ```
 
+`TestVLESSDownloadStressAndReconnect` covers downloads over VLESS TCP, which
+the server splices once Vision has turned to direct copy. For each of TLS and
+REALITY with and without Vision, a cycle runs 64 downloads at once: whole,
+paced, half-closed by the client for longer than `downlinkOnly`, reset by the
+target and left by the client.
+Then the client is killed while 16 more run, and connects anew. Every download
+must end as asked, the server must let go of every socket, hold at most one
+pipe per download and, with Vision on Linux, hold one at all. After the last
+cycle the server is restarted under load. `XRAY_SMUX_STRESS_CYCLES` sets the
+cycles (3 by default; one takes up to ten seconds).
+
+```sh
+go test -tags 'integration stress' ./common/singmux \
+  -run '^TestVLESSDownloadStressAndReconnect$' -count=1 -timeout 10m -v
+```
+
+`TestVLESSDownloadPerformanceAgainstBaseline` compares downloads between a
+baseline and a candidate Xray server behind the same candidate client, and
+through a SOCKS inbound without one; it is a diagnostic without a budget, not
+part of `structural_presence.sh`. In nine alternating rounds it reports server
+CPU time per GiB and throughput for 1, 64 and 200 paced connections, the round
+trip of 64 bytes, and descriptors per idle connection. The baseline is
+`698f219e` (v26.12.23-1733), the last release that spliced no accepted
+connection; `XRAY_VLESS_DOWNLOAD_BASELINE` overrides it with any commit in the
+repository. `proxy/vless/BASELINE.md` records its results and conditions.
+
+```sh
+go test -tags 'integration stress performance' ./common/singmux \
+  -run '^TestVLESSDownloadPerformanceAgainstBaseline$' -count=1 -timeout 20m -v
+```
+
 `XRAY_E2E_BIN`, `SING_BOX_E2E_BIN`, and `MIHOMO_E2E_BIN` may point to existing
 binaries. `XRAY_SMUX_STRESS_CYCLES` controls reconnect cycles.
 

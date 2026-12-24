@@ -618,38 +618,78 @@ cipher is involved, so this says nothing by itself about throughput.
 ## Splice of accepted connections (2026-12-24)
 
 Since a961e537 and 69ffb935 no download from an accepted TCP connection was
-spliced (docs/FORK.md). Baseline `698f219e`, candidate `3467d09d`; "upstream's
-loop" is the baseline with only the carriers taken off, so that it splices a
-MiB per call with the timers at 24 h.
+spliced (docs/FORK.md). Baseline `698f219e`; the candidate server has the code
+of `3467d09d`, the last commit of the branch that changed it.
+
+`TestVLESSDownloadPerformanceAgainstBaseline` (`common/singmux`, which also
+writes the configurations) downloads from a TLS 1.3 target through a SOCKS
+inbound, or through a VLESS inbound behind the candidate as the client. CPU is
+that of the server process for each GiB that reached the clients:
+
+```sh
+go test -c -trimpath -tags 'integration stress performance' -o perf.test ./common/singmux
+cd common/singmux && bench-run --ccd -- unshare -rn sh -c 'ip link set lo mtu 1500 up
+  exec ../../perf.test -test.v -test.timeout 20m \
+  -test.run "^TestVLESSDownloadPerformanceAgainstBaseline$"'
+```
 
 Host: Linux 7.2.12 (Debian 13) x86_64, AMD Ryzen 9 9950X, `performance`
-governor, go1.27.5, release build flags. One Xray server on one core (two
-threads), the load on six others (`bench-run --ccd`), loopback with MTU 1500
-in its own network namespace, under a user of its own so that the pipes of
-other processes do not count (see the limit below). A target sends TLS 1.3
-records; SOCKS goes to freedom directly, Vision over TLS through an Xray
-client that is the same for all servers. Five rounds, the builds in turn, 0.9 s
-a sample after 0.25 s of warm-up. CPU is that of the server process
-(`CLOCK_PROCESS_CPUTIME_ID`) for each GiB that reached the clients. Medians,
-with the range in brackets:
+governor, go1.27.5. Servers, client, target and load share eight reserved
+cores; other work ran on the other eight. Medians of nine rounds, the builds
+in turn, with the range in brackets:
 
-| CPU, ms/GiB | Baseline | Upstream's loop | Candidate |
-| --- | ---: | ---: | ---: |
-| SOCKS, 1 connection | 259.8 [254-275] | 42.6 [40-237] | 43.9 [43-49] |
-| SOCKS, 64 connections | 384.9 [382-434] | 287.4 [122-306] | 135.3 [133-204] |
-| SOCKS, 200 connections, 2 Gbit/s in all | 661.3 [567-704] | 479.4 [464-492] | 289.7 [267-354] |
-| Vision, 1 connection | 316.9 [311-328] | 39.4 [37-41] | 39.9 [40-41] |
-| Vision, 64 connections | 379.4 [342-390] | 269.1 [262-277] | 209.5 [176-237] |
-| Vision, 200 connections, 2 Gbit/s in all | 616.5 [611-631] | 441.5 [439-474] | 266.0 [259-331] |
+| Server CPU, ms/GiB | Baseline | Candidate |
+| --- | ---: | ---: |
+| SOCKS, 1 connection | 282.2 [269-297] | 234.2 [186-254] |
+| SOCKS, 64 connections | 1412.4 [1339-1481] | 264.7 [254-278] |
+| SOCKS, 200 connections, 2 Gbit/s in all | 1492.9 [1289-1638] | 1043.1 [802-1272] |
+| TLS Vision, 1 connection | 289.2 [262-345] | 239.9 [232-246] |
+| TLS Vision, 64 connections | 1352.1 [1314-1696] | 269.8 [251-276] |
+| TLS Vision, 200 connections, 2 Gbit/s in all | 1494.6 [1359-1713] | 1080.2 [860-1300] |
+| REALITY Vision, 1 connection | 303.6 [284-338] | 235.8 [128-251] |
+| REALITY Vision, 64 connections | 1636.7 [1239-1702] | 264.1 [246-286] |
+| REALITY Vision, 200 connections, 2 Gbit/s in all | 1465.1 [1281-1863] | 1031.4 [848-1137] |
 
-| Other | Baseline | Upstream's loop | Candidate |
-| --- | ---: | ---: | ---: |
-| Gbit/s, SOCKS, 1 / 64 connections | 36.9 / 44.5 | 127.4 / 59.2 | 159.6 / 126.3 |
-| Gbit/s, Vision, 1 / 64 connections | 30.0 / 44.9 | 119.9 / 63.5 | 163.2 / 81.9 |
-| Round trip of 64 bytes, SOCKS, p50 / p99 | 10.2 / 12.4 us | 10.4 / 12.4 us | 10.4 / 12.5 us |
-| Round trip of 64 bytes, Vision, p50 / p99 | 15.6 / 18.9 us | 15.4 / 18.3 us | 15.7 / 17.6 us |
-| Descriptors per idle Vision connection | 2 | 4 | 2 |
-| RSS with 500 idle Vision connections | 78.7 MiB | 57.2 MiB | 71.8 MiB |
+| Other | Baseline | Candidate |
+| --- | ---: | ---: |
+| Gbit/s, SOCKS, 1 / 64 connections | 32.2 / 37.4 | 30.5 / 71.9 |
+| Gbit/s, TLS Vision, 1 / 64 connections | 31.4 / 34.9 | 30.7 / 64.8 |
+| Gbit/s, REALITY Vision, 1 / 64 connections | 31.1 / 30.2 | 29.0 / 57.4 |
+| Round trip of 64 bytes, SOCKS, p50 / p99 | 11.5 / 19.1 us | 11.4 / 15.1 us |
+| Round trip of 64 bytes, TLS Vision, p50 / p99 | 17.2 / 23.5 us | 17.2 / 21.8 us |
+| Round trip of 64 bytes, REALITY Vision, p50 / p99 | 17.0 / 22.4 us | 17.2 / 22.1 us |
+| Descriptors per idle connection, SOCKS / TLS Vision | 2.00 / 2.00 | 2.18 / 2.00 |
+
+Reading: many connections gain a lot, one gains about a sixth to a quarter and
+is not faster. A single TLS source queues about one record at a time, so each
+splice moves little for its system calls. Without Vision the server encrypts
+and nothing is spliced; there both are equal within the spread (TLS and
+REALITY, 1, 64 and 200 connections). The descriptors above two are pipes that
+Go keeps for reuse.
+
+Against upstream `f964526e`, whose loop splices a MiB per call with the timers
+at 24 h (`XRAY_VLESS_DOWNLOAD_BASELINE=f964526e`, a run of its own), the
+candidate costs the same within the spread, except for one Vision connection:
+6% more, the price of its smaller parts.
+
+| Server CPU, ms/GiB | Upstream | Candidate |
+| --- | ---: | ---: |
+| SOCKS, 1 / 64 / 200 connections | 220.9 / 262.4 / 1052.0 | 253.4 / 276.7 / 1144.9 |
+| TLS Vision, 1 / 64 / 200 connections | 221.8 / 250.0 / 1159.1 | 236.2 / 260.3 / 956.2 |
+
+An idle Vision connection holds 3.99 descriptors there and 2.00 here.
+
+Soak: `TestVLESSDownloadStressAndReconnect` with `XRAY_SMUX_STRESS_CYCLES=580`,
+the four modes side by side for 36 minutes, one server process per mode.
+Every download ended as asked and each cycle left the listener as the only
+socket. Median RSS by quarter stayed within 1.4 MiB of the first (46 to 49
+MiB), a Vision server kept at most 30 pipe descriptors between cycles, and
+about 0.1% of the segments were sent again, with splice as without.
+
+An earlier load, which is not in the repository, sent ready TLS records without
+encrypting them to a server on one core, so that its queue was never empty.
+That is the best case for splice: 316.9 against 39.9 ms/GiB for one Vision
+connection and 259.8 against 43.9 for one SOCKS connection.
 
 The microbenchmark copies 256 KiB per op between two sockets, medians of five:
 
@@ -666,56 +706,29 @@ go test ./proxy -run '^$' -bench '^BenchmarkCopyRawConn$' -benchmem \
 A user without `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` gets pipes of two pages,
 8 KiB here, once the user's pipes take `fs.pipe-user-pages-soft` pages: by
 default 16384, which is 64 MiB here. An operator can set another number, and 0
-for no limit. With the 64 MiB used up the
-candidate still costs less than the baseline, the higher of two rounds each:
-Vision 121.0, 278.5 and 677.8 ms/GiB against 293.6, 356.1 and 1104.5 for 1, 64
-and 200 connections, SOCKS 217.1, 321.8 and 647.3 against 269.3, 528.6 and
-839.4. One Vision connection at full speed is slower then, 32.6 against 44.3
-Gbit/s. The wide ranges of upstream's loop above, which holds a pipe per
-connection, come from this state. Raising the sysctl avoids it.
+for no limit. With the 64 MiB used up the candidate
+still cost less than the baseline under that earlier load, the higher of two
+rounds each: Vision 121.0, 278.5 and 677.8 ms/GiB against 293.6, 356.1 and
+1104.5 for 1, 64 and 200 connections. One Vision connection at full speed is
+slower then, 32.6 against 44.3 Gbit/s. Raising the sysctl avoids it.
 
-The load driver of the tables above is not in the repository. This one is, and
-it compares any builds (`testing/splicebench/run.sh` lists the settings):
+With a round trip of 50 ms the smaller parts cost more than on loopback. Also
+not repeatable from the repository: Vision through Mihomo 1.19.35, netem on
+veth pairs, Linux 6.18 (WSL2), the server on two CPUs, medians of five rounds
+with the range. The builds are `7e7afd3d`, upstream v26.12.22 (`cb0b20ee`) and
+`b5531943`:
 
-```sh
-export MIHOMO=/path/to/mihomo
-NETEM="delay 25ms" testing/splicebench/run.sh \
-  "-n 20 -secs 1.5 -pages" main=... upstream=... new=...
-SECURITY=reality NETEM="delay 25ms" testing/splicebench/run.sh \
-  "-n 20 -secs 1.5 -pages" main=... upstream=... new=...
-NETEM="delay 5ms" testing/splicebench/run.sh \
-  "-n 200 -mbit 2000 -secs 1.5 -pages" main=... upstream=... new=...
-```
-
-Vision through Mihomo 1.19.35, builds of `7e7afd3d` (main), upstream v26.12.22
-(`cb0b20ee`) and #121 with go1.27.5 and the release flags; Linux 6.18 (WSL2),
-16 CPUs, the server on two of them; medians of five rounds with the range:
-
-| CPU, ms/GiB | main | upstream | #121 |
+| CPU, ms/GiB | Baseline | Upstream | Candidate |
 | --- | ---: | ---: | ---: |
-| TLS, 20 connections, 50 ms round trip | 1933 [1908-1959] | 156 [151-176] | 244 [224-253] |
-| REALITY, 20 connections, 50 ms round trip | 1922 [1910-2036] | 158 [150-159] | 255 [237-314] |
-| TLS, 200 connections, 2 Gbit/s in all, 10 ms round trip | 1917 [1864-2035] | 1463 [1446-1705] | 1787 [1733-1998] |
-| Descriptors with those 200 | 408 | 808 | 416 |
+| TLS, 20 connections, 50 ms | 1933 [1908-1959] | 156 [151-176] | 244 [224-253] |
+| REALITY, 20 connections, 50 ms | 1922 [1910-2036] | 158 [150-159] | 255 [237-314] |
+| TLS, 200 connections, 2 Gbit/s in all, 10 ms | 1917 [1864-2035] | 1463 [1446-1705] | 1787 [1733-1998] |
 
-Upstream's MiB per call costs less CPU than parts of 64 KiB on this host. The
-absolute numbers are not comparable with those of the other host above.
-
-Other limits for a part (`spliceChunk`), 20 connections over REALITY with a 50
-ms round trip and no limit of speed, ten rounds of a second:
-
-| Part | CPU, ms/GiB | Gbit/s, median | Rounds below 10 Gbit/s |
-| --- | ---: | ---: | ---: |
-| 64 KiB | 284 [224-346] | 13.2 | 0 of 10 |
-| 128 KiB | 235 [188-298] | 13.1 | 3 of 10 |
-| 256 KiB | 221 [169-267] | 9.2 | 6 of 10 |
-
-In five rounds of the same load, 1 MiB reached 3.8 to 6.8 Gbit/s and upstream
-3.3 to 6.2. So the part stays at 64 KiB. The reason for the slow rounds was not
-traced; larger bursts that overrun the emulated queue would explain them, and a
-real path may behave otherwise. With 200 connections at 2 Gbit/s in all the
-size made no difference. PSH came on 1.2 to 2.6% of the segments with 64 KiB,
-0.2 to 1.5% with 128 KiB and 0.2 to 0.9% with 256 KiB.
+Parts of 128 and 256 KiB (`spliceChunk`) cost 17 and 22% less than 64 KiB there
+with 20 connections, but 3 and 6 of 10 rounds without a limit of speed fell
+below 10 Gbit/s, none with 64 KiB, and upstream's MiB reached 3.3 to 6.2. So
+the part stays at 64 KiB. Why those rounds were slow was not traced; bursts
+that overrun the emulated queue would explain it, and a real path may differ.
 
 What the server sends on the wire after the switch to direct copy, captured on
 a veth pair with MTU 1500 and no segmentation offload, three connections each:
