@@ -34,3 +34,42 @@ func TestTCPClientCloseEndsAWaitingRead(t *testing.T) {
 		t.Fatal("a closed connection was written to")
 	}
 }
+
+// Closing does not wait for a handshake that sleeps through its delay.
+func TestTCPClientCloseDoesNotWaitForADelay(t *testing.T) {
+	local, remote := net.Pipe()
+	defer remote.Close()
+	const delay = 3000 // ms
+	conn, err := NewConnClientTCP(&TCPConfig{Clients: []*TCPSequence{{Sequence: []*TCPItem{
+		{Packet: []byte("a")}, {Packet: []byte("b"), DelayMin: delay, DelayMax: delay},
+	}}}}, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	written, read := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("request"))
+		written <- err
+	}()
+	go func() {
+		_, err := conn.Read(make([]byte, 1))
+		read <- err
+	}()
+	// The first packet is out: the handshake holds the connection.
+	if _, err := remote.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-read; err == nil {
+		t.Fatal("a closed connection was read")
+	}
+	if elapsed := time.Since(start); elapsed > delay*time.Millisecond/2 {
+		t.Fatalf("closing and the read took %v", elapsed)
+	}
+	if err := <-written; err == nil {
+		t.Fatal("a closed connection was written to")
+	}
+}

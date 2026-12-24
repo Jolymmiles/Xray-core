@@ -21,9 +21,11 @@ type tcpCustomClientConn struct {
 	net.Conn
 	header *tcpCustomClient
 
-	auth bool
-	wg   sync.WaitGroup
-	once sync.Once
+	auth      bool
+	once      sync.Once
+	done      chan struct{} // the handshake is over
+	closeOnce sync.Once
+	closed    chan struct{}
 }
 
 func NewConnClientTCP(c *TCPConfig, raw net.Conn) (net.Conn, error) {
@@ -34,9 +36,9 @@ func NewConnClientTCP(c *TCPConfig, raw net.Conn) (net.Conn, error) {
 			servers: c.Servers,
 			state:   newStateStore(5 * time.Second),
 		},
+		done:   make(chan struct{}),
+		closed: make(chan struct{}),
 	}
-
-	conn.wg.Add(1)
 
 	return conn, nil
 }
@@ -54,9 +56,8 @@ func (c *tcpCustomClientConn) CloseWrite() error {
 // Close also ends a Read that waits for the handshake when no Write has
 // started it.
 func (c *tcpCustomClientConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(c.wg.Done)
-	return err
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 func (c *tcpCustomClientConn) RawConn() net.Conn {
@@ -70,7 +71,11 @@ func (c *tcpCustomClientConn) Splice() bool {
 }
 
 func (c *tcpCustomClientConn) Read(p []byte) (n int, err error) {
-	c.wg.Wait()
+	select {
+	case <-c.done:
+	case <-c.closed:
+		return 0, net.ErrClosed
+	}
 
 	if !c.auth {
 		return 0, errors.New("header auth failed")
@@ -81,6 +86,7 @@ func (c *tcpCustomClientConn) Read(p []byte) (n int, err error) {
 
 func (c *tcpCustomClientConn) Write(p []byte) (n int, err error) {
 	c.once.Do(func() {
+		defer close(c.done)
 		ctx := newEvalContextWithAddrs(c.LocalAddr(), c.RemoteAddr())
 		if vars, ok := c.header.state.get(tcpStateKey(c.LocalAddr(), c.RemoteAddr())); ok {
 			ctx.vars = cloneVars(vars)
@@ -89,13 +95,11 @@ func (c *tcpCustomClientConn) Write(p []byte) (n int, err error) {
 		j := 0
 		for i = range c.header.clients {
 			if !writeSequenceWithContext(c.Conn, c.header.clients[i], ctx) {
-				c.wg.Done()
 				return
 			}
 
 			if j < len(c.header.servers) {
 				if !readSequenceWithContext(c.Conn, c.header.servers[j], ctx) {
-					c.wg.Done()
 					return
 				}
 				j++
@@ -104,7 +108,6 @@ func (c *tcpCustomClientConn) Write(p []byte) (n int, err error) {
 
 		for j < len(c.header.servers) {
 			if !readSequenceWithContext(c.Conn, c.header.servers[j], ctx) {
-				c.wg.Done()
 				return
 			}
 			j++
@@ -112,10 +115,7 @@ func (c *tcpCustomClientConn) Write(p []byte) (n int, err error) {
 
 		c.header.state.set(tcpStateKey(c.LocalAddr(), c.RemoteAddr()), ctx.vars)
 		c.auth = true
-		c.wg.Done()
 	})
-
-	c.wg.Wait()
 
 	if !c.auth {
 		return 0, errors.New("header auth failed")
