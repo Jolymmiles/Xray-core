@@ -358,7 +358,6 @@ func startDownloads(t *testing.T, topology *stressTopology, target *net.TCPAddr,
 	t.Helper()
 	connections := openDownloads(t, topology.socksPort, target, count, downloadRequest{size: math.MaxInt64})
 	for _, connection := range connections {
-		t.Cleanup(func() { _ = connection.Close() })
 		if _, err := io.CopyN(io.Discard, connection, 1<<20); err != nil {
 			t.Fatalf("start downloads: %v", err)
 		}
@@ -366,6 +365,8 @@ func startDownloads(t *testing.T, topology *stressTopology, target *net.TCPAddr,
 	return connections
 }
 
+// openDownloads opens count downloads at once. What the caller leaves open is
+// closed when the test ends.
 func openDownloads(t *testing.T, socksPort int, target *net.TCPAddr, count int, request downloadRequest) []*cryptotls.Conn {
 	t.Helper()
 	connections := make([]*cryptotls.Conn, count)
@@ -375,12 +376,14 @@ func openDownloads(t *testing.T, socksPort int, target *net.TCPAddr, count int, 
 		wait.Go(func() { connections[index], failures[index] = openDownload(socksPort, target, request) })
 	}
 	wait.Wait()
-	if err := errors.Join(failures...); err != nil {
+	t.Cleanup(func() {
 		for _, connection := range connections {
 			if connection != nil {
 				_ = connection.Close()
 			}
 		}
+	})
+	if err := errors.Join(failures...); err != nil {
 		t.Fatalf("open %d downloads: %v", count, err)
 	}
 	return connections
