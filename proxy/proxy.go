@@ -14,7 +14,6 @@ import (
 	"runtime"
 	"strconv"
 	"sync/atomic"
-	"time"
 
 	"github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/app/routing"
@@ -717,15 +716,8 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 			}
 		}
 
-		conn = internet.UnwrapTcpMask(conn)
+		conn = unwrapMasksAndProxyHeaders(conn)
 
-		if pc, ok := conn.(interface {
-			ProxyHeader() *proxyproto.Header
-			Raw() net.Conn
-		}); ok {
-			conn = pc.Raw()
-			// 8192 > 4096, there is no need to process pc's bufReader
-		}
 		if uc, ok := conn.(*internet.UnixConnWrapper); ok {
 			conn = uc.UnixConn
 		}
@@ -733,8 +725,24 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 	return conn, readCounter, writerCounter
 }
 
-// see https://github.com/golang/go/blob/8af21751f066eced273ca3ce49506b366847c623/src/internal/poll/splice_linux.go#L25
-const maxSpliceSize = 1 << 20
+// unwrapMasksAndProxyHeaders reaches the accepted or dialed socket below the
+// masks that a raw copy may pass by and the readers of PROXY headers, of which
+// the sockopt and the masks can each add one.
+func unwrapMasksAndProxyHeaders(conn net.Conn) net.Conn {
+	for {
+		conn = internet.UnwrapTcpMask(conn)
+		pc, ok := conn.(interface {
+			ProxyHeader() *proxyproto.Header
+			Raw() net.Conn
+		})
+		if !ok {
+			return conn
+		}
+		// There is no need to process pc's bufReader: it reads the socket once,
+		// at most 256 bytes, and any handshake before a raw copy is longer.
+		conn = pc.Raw()
+	}
+}
 
 // CopyRawConnIfExist use the most efficient copy method.
 // - If caller don't want to turn on splice, do not pass in both reader conn and writer conn
@@ -747,7 +755,8 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	tc, ok := writerConn.(*net.TCPConn)
-	if !ok || readerConn == nil || writerConn == nil {
+	source, isTCP := readerConn.(*net.TCPConn)
+	if !ok || !isTCP {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	inbound := session.InboundFromContext(ctx)
@@ -776,31 +785,25 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		if splice {
 			errors.LogDebug(ctx, "CopyRawConn splice")
 			statWriter, _ := writer.(*buf.SizeStatWriter)
-			// runtime.Gosched() // necessary
-			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
-			if inTimer != nil {
-				inTimer.SetTimeout(24 * time.Hour)
-			}
-			// splice in chunks so stats move during the transfer, not only when it ends.
-			// net.TCPConn.ReadFrom still splices through an *io.LimitedReader.
-			for {
-				w, err := tc.ReadFrom(&io.LimitedReader{R: readerConn, N: maxSpliceSize})
+			done, err := spliceQueued(tc, source, func(n int64) {
 				if readCounter != nil {
-					readCounter.Add(w) // outbound stats
+					readCounter.Add(n) // outbound stats
 				}
 				if writeCounter != nil {
-					writeCounter.Add(w) // inbound stats
+					writeCounter.Add(n) // inbound stats
 				}
 				if statWriter != nil {
-					statWriter.Counter.Add(w) // user stats
+					statWriter.Counter.Add(n) // user stats
 				}
-				if err != nil && errors.Cause(err) != io.EOF {
-					return err
+				timer.Update()
+				if inTimer != nil {
+					inTimer.Update()
 				}
-				if err != nil || w < maxSpliceSize {
-					return nil
-				}
+			})
+			if done || err != nil {
+				return err
 			}
+			return readV(ctx, reader, writer, timer, readCounter)
 		}
 		buffer, err := reader.ReadMultiBuffer()
 		if !buffer.IsEmpty() {
@@ -830,10 +833,8 @@ func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer sign
 }
 
 func IsRAWTransportWithoutSecurity(conn stat.Connection) bool {
-	iConn := stat.TryUnwrapStatsConn(conn)
-	iConn = internet.UnwrapTcpMask(iConn)
-	_, ok1 := iConn.(*proxyproto.Conn)
-	_, ok2 := iConn.(*net.TCPConn)
-	_, ok3 := iConn.(*internet.UnixConnWrapper)
-	return ok1 || ok2 || ok3
+	iConn := unwrapMasksAndProxyHeaders(stat.TryUnwrapStatsConn(conn))
+	_, ok1 := iConn.(*net.TCPConn)
+	_, ok2 := iConn.(*internet.UnixConnWrapper)
+	return ok1 || ok2
 }

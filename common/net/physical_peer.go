@@ -237,19 +237,24 @@ func acceptedProxyPeerSourceFromConn(conn Conn) acceptedProxyPeerSource {
 	return nil
 }
 
-// UnwrapPhysicalPeer removes only the provenance wrapper.
+// UnwrapPhysicalPeer removes only the provenance wrappers. A connection can
+// have several: the raw listener captures the peer on the accepted socket and
+// preserves it again on what its security layer returned, which without
+// security is the socket's own wrapper.
 func UnwrapPhysicalPeer(conn Conn) Conn {
-	switch conn := conn.(type) {
-	case *physicalPeerSyscallCloseWriteConn:
-		return conn.physicalPeerConn.Conn
-	case *physicalPeerCloseWriteConn:
-		return conn.physicalPeerConn.Conn
-	case *physicalPeerSyscallConn:
-		return conn.physicalPeerConn.Conn
-	case *physicalPeerConn:
-		return conn.Conn
-	default:
-		return conn
+	for {
+		switch carrier := conn.(type) {
+		case *physicalPeerSyscallCloseWriteConn:
+			conn = carrier.physicalPeerConn.Conn
+		case *physicalPeerCloseWriteConn:
+			conn = carrier.physicalPeerConn.Conn
+		case *physicalPeerSyscallConn:
+			conn = carrier.physicalPeerConn.Conn
+		case *physicalPeerConn:
+			conn = carrier.Conn
+		default:
+			return conn
+		}
 	}
 }
 

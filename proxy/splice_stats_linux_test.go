@@ -15,8 +15,9 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-// spliceTestChunk is the MiB that proxy.go splices per ReadFrom (maxSpliceSize).
-// A larger chunk would wait for the end of this test's transfer and fail it.
+// spliceTestChunk is far above the part that one splice moves (spliceChunk). A
+// part of its size or more would wait for the end of this test's transfer and
+// fail it.
 const spliceTestChunk = 1 << 20
 
 // spliceProgressCounter reports once it has counted a whole splice chunk.
@@ -38,7 +39,7 @@ func (c *spliceProgressCounter) Add(delta int64) int64 {
 	return total - delta
 }
 
-func spliceTestTCPPair(t *testing.T) (client, server net.Conn) {
+func spliceTestTCPPair(t testing.TB) (client, server net.Conn) {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -117,5 +118,46 @@ func TestSpliceCopyCountsTrafficBeforeTheEnd(t *testing.T) {
 		if got := counters[i].Value(); got != size {
 			t.Fatalf("counter %d = %d after the end, want %d", i, got, size)
 		}
+	}
+}
+
+// BenchmarkCopyRawConn copies a GiB-scale stream between two sockets, once
+// through splice(2) and once through the process.
+func BenchmarkCopyRawConn(b *testing.B) {
+	for _, mode := range []struct {
+		name   string
+		splice int
+	}{{"splice", 1}, {"readv", 3}} {
+		b.Run(mode.name, func(b *testing.B) {
+			source, readerConn := spliceTestTCPPair(b)
+			writerConn, sink := spliceTestTCPPair(b)
+			for _, conn := range []net.Conn{source, readerConn, writerConn, sink} {
+				_ = conn.SetDeadline(time.Time{})
+			}
+			ctx := session.ContextWithInbound(b.Context(), &session.Inbound{CanSpliceCopy: mode.splice})
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+			timer := signal.CancelAfterInactivity(ctx, func() {}, time.Minute)
+			defer timer.SetTimeout(0)
+			copied := make(chan error, 1)
+			go func() {
+				copied <- CopyRawConnIfExist(ctx, readerConn, writerConn, buf.NewWriter(writerConn), timer, nil)
+			}()
+			part := make([]byte, 256<<10)
+			received := make([]byte, len(part))
+			b.SetBytes(int64(len(part)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := source.Write(part); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := io.ReadFull(sink, received); err != nil {
+					b.Fatal(err)
+				}
+			}
+			_ = source.Close()
+			if err := <-copied; err != nil {
+				b.Fatal(err)
+			}
+		})
 	}
 }
