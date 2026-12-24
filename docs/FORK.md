@@ -964,9 +964,22 @@ guard it.
     got the same result, against 22 of 68 with nginx. Plain HTTP on the TLS
     port gets a 400 page from nginx and no answer here: Go's own 400 text for
     plain HTTP is not sent, as it would name Go. With `alpn` `h3` alone the
-    site's own server can keep TCP 443. Passive classification was not
-    measured; the TCP port accepts the ALPN `http/1.1` and keeps such
-    connections open, which it did not before.
+    site's own server can keep TCP 443. The TCP port accepts the ALPN
+    `http/1.1` and keeps such connections open, which it did not before.
+  - A passive observer (measured on 2026-12-23 on loopback with 10 ms each way,
+    the same quic-go client for every server, 10 handshakes each) sees neither
+    the path nor the user and password, which TLS encrypts, and the same
+    handshake with and without a masquerade. The ServerHello equals that of
+    nginx 1.31.11 and Caddy v2.11.9. The first flight does not: it starts with
+    an Initial of 1350 bytes, where nginx and Caddy send two of 1200, and the
+    server's connection ID has 4 bytes, as Caddy's, against nginx's 20. The
+    masquerade does not change the traffic of a tunnel, which a classifier of
+    packet sizes can tell from page loads: each packet inside makes one
+    datagram, so during a download 43% of the client's packets had 60 to 199
+    bytes (acknowledgements of the inner TCP), against less than 1% for a page
+    of 3 MB from nginx or Caddy over HTTP/3. An idle tunnel of upstream Xray
+    exchanges a keep-alive every 10 s. No classifier and no real network was
+    tested.
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
     nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose
