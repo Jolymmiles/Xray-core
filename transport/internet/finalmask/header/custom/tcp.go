@@ -51,6 +51,14 @@ func (c *tcpCustomClientConn) CloseWrite() error {
 	return nil
 }
 
+// Close also ends a Read that waits for the handshake when no Write has
+// started it.
+func (c *tcpCustomClientConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.wg.Done)
+	return err
+}
+
 func (c *tcpCustomClientConn) RawConn() net.Conn {
 	// c.wg.Wait()
 

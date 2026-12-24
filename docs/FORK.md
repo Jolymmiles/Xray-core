@@ -316,6 +316,16 @@ guard it.
   `TestSpliceOnlyIntoTheClientsOwnSocket`,
   `TestSpliceKeepsAPlainRequestOutOfTheNextTunnel` and
   `TestVisionReadsWhatThePROXYHeaderReaderHolds`.
+- The first read of a raw copy goes through the masks of the target's
+  connection too (`maskedStartReader`, `proxy/proxy.go`), and closing a
+  `header-custom` client connection ends a read that waits for its handshake.
+  Upstream reads the socket below the mask from the start. Behind a freedom
+  outbound with a `header-custom` mask that expects an answer (`servers`), that
+  read races with the handshake for the answer: the client gets the mask's
+  bytes, and the handshake waits forever. Covered by
+  `TestRawCopyLeavesTheHandshakeToTheMask` (`proxy`) and
+  `TestTCPClientCloseEndsAWaitingRead`
+  (`transport/internet/finalmask/header/custom`).
 - The accepted connection reaches the raw copy inside carriers of its physical
   peer (`common/net/physical_peer.go`), two of them on a plain socket and more
   under TLS, masks and PROXY header readers. `net.UnwrapPhysicalPeer`,

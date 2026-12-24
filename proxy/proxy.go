@@ -776,13 +776,33 @@ func socketOf(writer io.Writer) *net.TCPConn {
 	return socket
 }
 
+// maskedStartReader reads once through the masks of a connection before it
+// goes on below them. The Read of a mask waits for the handshake that the first
+// Write starts; the socket below would hand out the target's part of it.
+type maskedStartReader struct {
+	buf.Reader
+	masked buf.Reader
+}
+
+func (r *maskedStartReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if masked := r.masked; masked != nil {
+		r.masked = nil
+		return masked.ReadMultiBuffer()
+	}
+	return r.Reader.ReadMultiBuffer()
+}
+
 // CopyRawConnIfExist use the most efficient copy method.
 // - If caller don't want to turn on splice, do not pass in both reader conn and writer conn
 // - writer are from *buf.Link
 func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net.Conn, writer buf.Writer, timer *signal.ActivityTimer, inTimer *signal.ActivityTimer) error {
-	readerConn, readCounter, _ := UnwrapRawConn(readerConn)
+	masked, readCounter, _ := unwrapRawConn(readerConn, func(conn net.Conn) net.Conn { return conn })
+	readerConn = unwrapMasksAndProxyHeaders(masked)
 	writerConn, _, writeCounter := UnwrapRawConn(writerConn)
 	reader := buf.NewReader(readerConn)
+	if masked != readerConn {
+		reader = &maskedStartReader{Reader: reader, masked: buf.NewReader(masked)}
+	}
 	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
