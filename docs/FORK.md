@@ -979,8 +979,21 @@ guard it.
     datagram, so during a download 43% of the client's packets had 60 to 199
     bytes (acknowledgements of the inner TCP), against less than 1% for a page
     of 3 MB from nginx or Caddy over HTTP/3. An idle tunnel of upstream Xray
-    exchanges a keep-alive every 10 s. No classifier and no real network was
-    tested.
+    exchanges a keep-alive every 10 s.
+  - Classifiers, on 2026-12-26: Chromium 156 loaded 12 synthetic sites on 120
+    emulated paths (10 to 80 ms RTT, 30 to 300 Mbit/s, up to 0.3% loss), each
+    time over a new connection, straight from nginx, Caddy and this listener's
+    masquerade and through tunnels of Mihomo and PrizrakCore builds with
+    user and password added. nDPI 6.0 took all 600 tunnels for plain QUIC or TLS web
+    traffic, with no risk noted. A random forest that saw only sizes, directions
+    and times, tested on sites it was not trained on, told every tunnel from
+    every page load, from 100 packets after the handshake as well: the packets
+    inside have few sizes (over HTTP/3 69% of the server's packets had 1322
+    bytes and 62% of the client's 79), which is MASQUE's own and the masquerade
+    cannot hide. Whether a tunnel's server has a masquerade it could not tell
+    (AUC 0.51). It also told pages of this listener from those of nginx and
+    Caddy, whose QUIC packets start at 1200 bytes instead of 1350.
+    A network of real users and a real censor were not tested.
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
@@ -997,8 +1010,23 @@ guard it.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
     takes no data for 60 s, is disconnected, as by nginx. An upload that the
     site leaves unread has 60 s in all, after which the connection closes.
+  - With a masquerade an idle visitor is left as a web server leaves one. The
+    TLS handshake and the first request have 60 s each, as with nginx and Caddy
+    (HTTP/2 without a preface: nginx only; Caddy waits 10 s). After an answer the
+    connection closes in 75 s, as with nginx, or in 5 minutes, as with Caddy, if
+    the site's last `Server` header says so; over HTTP/2 with a GOAWAY, over
+    HTTP/3 with the reason either gives. Until the site has answered once after
+    a start, it is taken for nginx. HTTP/2 SETTINGS go out
+    before the client speaks, connection errors are named in a GOAWAY, and
+    PINGs are for users only. Before, and still without a
+    masquerade, the HTTP/2 server sends everyone a PING after 10 s of silence and keeps
+    whoever answers for ever, which neither nginx nor Caddy does. An upload
+    that brings nothing for 60 s is reset with PROTOCOL_ERROR, as by nginx.
+    A connection that has carried a tunnel is kept alive as before. Covered by
+    `masquerade_idle_test.go`.
   - A visitor over HTTP/2 who grants no credit for 60 s while an answer waits
-    loses the stream (RST_STREAM, PROTOCOL_ERROR), as with nginx. A tunnel has
+    loses the stream (RST_STREAM, PROTOCOL_ERROR), as with nginx; one who takes
+    nothing from the TCP connection for 60 s loses the connection. A tunnel has
     no such limit.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in

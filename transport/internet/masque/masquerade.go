@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
@@ -19,9 +20,13 @@ import (
 )
 
 const (
-	http1IdleTimeout = 75 * time.Second
-	stallTimeout     = 60 * time.Second // between two reads of a body or writes of an answer, as nginx
-	http1WriteSize   = 32 << 10         // as httputil.ReverseProxy
+	// As nginx leaves its visitors.
+	firstRequestTimeout = 60 * time.Second // for the TLS handshake, then for the first request
+	siteIdleTimeout     = 75 * time.Second // after an answer
+	caddyIdleTimeout    = 5 * time.Minute  // the same of a site that says it is Caddy
+	stallTimeout        = 60 * time.Second // between two reads of a body or writes of an answer
+
+	siteWriteSize = 32 << 10 // as httputil.ReverseProxy
 )
 
 // newMasquerade returns the web server that answers everyone but the users, or
@@ -44,11 +49,15 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
+	result := new(webSite)
 	connect := site
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
-		proxy.ModifyResponse = dropMalformedNames
+		proxy.ModifyResponse = func(rsp *http.Response) error {
+			result.caddy.Store(strings.HasPrefix(rsp.Header.Get("Server"), "Caddy"))
+			return dropMalformedNames(rsp)
+		}
 		siteError := proxy.ErrorHandler
 		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
@@ -69,7 +78,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			ErrorHandler:   proxy.ErrorHandler,
 		}
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	result.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !proxied && r.ProtoMajor >= 2 {
 			page := &pageWriter{ResponseWriter: w}
 			defer page.finish()
@@ -101,7 +110,83 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			r.Method = http.MethodGet
 		}
 		connect.ServeHTTP(w, r)
-	}), nil
+	})
+	return result, nil
+}
+
+// webSite is a masquerade that remembers which server the site says it is.
+type webSite struct {
+	http.Handler
+	caddy atomic.Bool
+}
+
+// idleTimeout returns how long a connection stays open after an answer.
+func (l *Listener) idleTimeout() time.Duration {
+	if l.siteIsCaddy() {
+		return caddyIdleTimeout
+	}
+	return siteIdleTimeout
+}
+
+// idleReason returns what HTTP/3 clients are told when it has passed.
+func (l *Listener) idleReason() string {
+	if l.siteIsCaddy() {
+		return "idle timeout"
+	}
+	return "keepalive timeout"
+}
+
+func (l *Listener) siteIsCaddy() bool {
+	site, ok := l.masquerade.(*webSite)
+	return ok && site.caddy.Load()
+}
+
+// visitorIdle closes an HTTP/3 connection on which nothing was asked for the
+// time of the site. http3.Server has such a timer, but with one time for all.
+type visitorIdle struct {
+	mu      sync.Mutex
+	streams int
+	since   time.Time // when the last stream ended
+	timeout func() time.Duration
+	timer   *time.Timer
+}
+
+type visitorIdleKey struct{}
+
+func newVisitorIdle(timeout func() time.Duration, leave func()) *visitorIdle {
+	v := &visitorIdle{timeout: timeout, since: time.Now()}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.timer = time.AfterFunc(timeout(), func() {
+		v.mu.Lock()
+		idle := v.streams == 0
+		left := v.timeout() - time.Since(v.since) // longer since the site has answered
+		if idle && left > 0 {
+			v.timer.Reset(left)
+			idle = false
+		}
+		v.mu.Unlock()
+		if idle {
+			leave()
+		}
+	})
+	return v
+}
+
+func (v *visitorIdle) begin() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.streams++
+	v.timer.Stop()
+}
+
+func (v *visitorIdle) end() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.streams--; v.streams == 0 {
+		v.since = time.Now()
+		v.timer.Reset(v.timeout())
+	}
 }
 
 // dropMalformedNames leaves out the headers and trailers whose names Go's client
@@ -224,7 +309,7 @@ func connectionState(conn net.Conn) *gotls.ConnectionState {
 }
 
 // serveHTTP1 serves one connection of a visitor and returns when it is closed.
-func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler) {
+func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler, idleTimeout time.Duration) {
 	state := connectionState(conn)
 	l := &oneConnListener{conn: &notifyConn{Conn: conn, closed: make(chan struct{})}}
 	server := &http.Server{
@@ -237,8 +322,8 @@ func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler) {
 			}
 			handler.ServeHTTP(w, r)
 		}),
-		ReadHeaderTimeout: http2HandshakeTimeout,
-		IdleTimeout:       http1IdleTimeout,
+		ReadHeaderTimeout: firstRequestTimeout,
+		IdleTimeout:       idleTimeout,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ErrorLog:          log.New(io.Discard, "", 0),
 	}
@@ -272,14 +357,16 @@ type notifyConn struct {
 	closed chan struct{}
 }
 
-// Write gives every piece its own time, so that only a visitor who takes nothing
-// runs out of it. No deadline stays behind: crypto/tls also writes on its own,
-// and once such a write fails the connection sends nothing more.
-func (c *notifyConn) Write(p []byte) (written int, err error) {
-	defer c.SetWriteDeadline(time.Time{})
+func (c *notifyConn) Write(p []byte) (int, error) { return writeToVisitor(c.Conn, p) }
+
+// writeToVisitor gives every piece its own time, so that only a visitor who takes
+// nothing runs out of it. No deadline stays behind: crypto/tls also writes on its
+// own, and once such a write fails the connection sends nothing more.
+func writeToVisitor(conn net.Conn, p []byte) (written int, err error) {
+	defer conn.SetWriteDeadline(time.Time{})
 	for {
-		c.SetWriteDeadline(time.Now().Add(stallTimeout))
-		n, err := c.Conn.Write(p[written:min(written+http1WriteSize, len(p))])
+		conn.SetWriteDeadline(time.Now().Add(stallTimeout))
+		n, err := conn.Write(p[written:min(written+siteWriteSize, len(p))])
 		written += n
 		if err != nil || written == len(p) {
 			return written, err

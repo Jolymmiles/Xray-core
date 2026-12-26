@@ -61,6 +61,14 @@ type http2ServerConn struct {
 
 	lastFrame atomic.Int64
 
+	// Visitors of a masquerade are left as nginx leaves them: without a PING, and
+	// after idle has run out. Whoever has opened a tunnel is a user, whose
+	// connection is kept alive.
+	site        bool
+	user        atomic.Bool
+	idleTimeout func() time.Duration
+	idle        *time.Timer // runs while no stream is open; nil without a masquerade
+
 	mu              sync.Mutex
 	cond            sync.Cond
 	err             error
@@ -99,14 +107,16 @@ type http2ServerStream struct {
 	resetErr    error
 }
 
-func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler) {
+// serveHTTP2 serves one connection. idleTimeout is nil without a masquerade.
+func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler, idleTimeout func() time.Duration) {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &http2ServerConn{
 		conn:           conn,
 		handler:        handler,
 		ctx:            context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()}),
 		cancel:         cancel,
-		bw:             bufio.NewWriter(conn),
+		site:           idleTimeout != nil,
+		idleTimeout:    idleTimeout,
 		maxFrameSize:   http2DefaultFrameSize,
 		initialWindow:  http2DefaultWindow,
 		connSendWindow: http2DefaultWindow,
@@ -114,24 +124,62 @@ func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler) {
 		streams:        make(map[uint32]*http2ServerStream),
 	}
 	c.cond.L = &c.mu
+	c.bw = bufio.NewWriter(http2ConnWriter{c})
 	c.henc = hpack.NewEncoder(&c.hbuf)
 	c.henc.SetMaxDynamicTableSizeLimit(0)
 	c.lastFrame.Store(time.Now().UnixNano())
 
 	br := bufio.NewReader(conn)
-	preface := make([]byte, len(http2.ClientPreface))
-	conn.SetReadDeadline(time.Now().Add(http2HandshakeTimeout))
-	if _, err := io.ReadFull(br, preface); err != nil || string(preface) != http2.ClientPreface {
-		c.fail(errHTTP2BadPreface)
-		return
-	}
-	conn.SetReadDeadline(time.Time{})
-
 	c.fr = http2.NewFramer(c.bw, br)
 	c.fr.SetMaxReadFrameSize(http2DefaultFrameSize)
 	c.fr.ReadMetaHeaders = hpack.NewDecoder(http2DefaultHeaderTable, nil)
 	c.fr.MaxHeaderListSize = http2MaxHeaderListSize
-	if err := c.write(func(fr *http2.Framer) error {
+	if c.site {
+		// Web servers do not wait for the client to speak first.
+		if err := c.writeSettings(); err != nil {
+			c.fail(err)
+			return
+		}
+		c.mu.Lock()
+		c.idle = time.AfterFunc(c.firstRequestTimeout(), c.closeIdle)
+		c.mu.Unlock()
+	} else {
+		conn.SetReadDeadline(time.Now().Add(http2HandshakeTimeout))
+	}
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(br, preface); err != nil || string(preface) != http2.ClientPreface {
+		if err == nil {
+			c.sayGoodbye(http2.ErrCodeProtocol)
+		}
+		c.fail(errHTTP2BadPreface)
+		return
+	}
+	if !c.site {
+		conn.SetReadDeadline(time.Time{})
+		if err := c.writeSettings(); err != nil {
+			c.fail(err)
+			return
+		}
+	}
+	go c.keepAlive()
+	c.readLoop()
+}
+
+// http2ConnWriter writes to the connection. A visitor of a masquerade who takes
+// nothing for stallTimeout loses it.
+type http2ConnWriter struct {
+	c *http2ServerConn
+}
+
+func (w http2ConnWriter) Write(p []byte) (int, error) {
+	if w.c.site && !w.c.user.Load() {
+		return writeToVisitor(w.c.conn, p)
+	}
+	return w.c.conn.Write(p)
+}
+
+func (c *http2ServerConn) writeSettings() error {
+	return c.write(func(fr *http2.Framer) error {
 		if err := fr.WriteSettings(
 			http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: http2MaxConcurrentStreams},
 			http2.Setting{ID: http2.SettingInitialWindowSize, Val: http2StreamWindow},
@@ -141,12 +189,53 @@ func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler) {
 			return err
 		}
 		return fr.WriteWindowUpdate(0, http2ConnectionWindow-http2DefaultWindow)
-	}); err != nil {
-		c.fail(err)
+	})
+}
+
+// firstRequestTimeout returns how long a visitor may ask for nothing at all:
+// Caddy gives the time it gives after an answer, nginx less.
+func (c *http2ServerConn) firstRequestTimeout() time.Duration {
+	if timeout := c.idleTimeout(); timeout == caddyIdleTimeout {
+		return timeout
+	}
+	return firstRequestTimeout
+}
+
+// closeIdle ends the connection of a visitor who has asked for nothing.
+func (c *http2ServerConn) closeIdle() {
+	c.mu.Lock()
+	idle := c.err == nil && len(c.streams) == 0 && !c.user.Load()
+	c.mu.Unlock()
+	if idle {
+		c.sayGoodbye(http2.ErrCodeNo)
+		c.fail(errHTTP2IdleTimeout)
+	}
+}
+
+// sayGoodbye tells a visitor of a masquerade why the connection ends, as web
+// servers do.
+func (c *http2ServerConn) sayGoodbye(code http2.ErrCode) {
+	if !c.site || c.user.Load() {
 		return
 	}
-	go c.keepAlive()
-	c.readLoop()
+	c.mu.Lock()
+	last := c.lastStreamID
+	c.mu.Unlock()
+	c.write(func(fr *http2.Framer) error {
+		return fr.WriteGoAway(last, code, nil)
+	})
+}
+
+// failRead ends the connection for what the client sent, or did not.
+func (c *http2ServerConn) failRead(err error) {
+	var connErr http2.ConnectionError
+	switch {
+	case go_errors.As(err, &connErr):
+		c.sayGoodbye(http2.ErrCode(connErr))
+	case go_errors.Is(err, http2.ErrFrameTooLarge):
+		c.sayGoodbye(http2.ErrCodeFrameSize)
+	}
+	c.fail(err)
 }
 
 func (c *http2ServerConn) write(f func(*http2.Framer) error) error {
@@ -164,6 +253,9 @@ func (c *http2ServerConn) fail(err error) {
 		c.err = err
 	}
 	streams := slices.Collect(maps.Values(c.streams))
+	if c.idle != nil {
+		c.idle.Stop()
+	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	for _, st := range streams {
@@ -182,6 +274,9 @@ func (c *http2ServerConn) keepAlive() {
 		case <-c.ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		if c.site && !c.user.Load() {
+			continue
 		}
 		idle := time.Since(time.Unix(0, c.lastFrame.Load()))
 		if idle >= http2IdleTimeout {
@@ -208,12 +303,12 @@ func (c *http2ServerConn) readLoop() {
 				}
 				continue
 			}
-			c.fail(err)
+			c.failRead(err)
 			return
 		}
 		c.lastFrame.Store(time.Now().UnixNano())
 		if err := c.handleFrame(f); err != nil {
-			c.fail(err)
+			c.failRead(err)
 			return
 		}
 	}
@@ -373,6 +468,9 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 	}
 	st.sendWindow = c.initialWindow
 	c.streams[f.StreamID] = st
+	if c.idle != nil {
+		c.idle.Stop()
+	}
 	c.mu.Unlock()
 
 	go c.serveStream(st, req)
@@ -615,6 +713,9 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 		st.resetErr = errHTTP2StreamClosed // ends a read of the body the handler left behind
 	}
 	delete(c.streams, st.id)
+	if c.idle != nil && len(c.streams) == 0 && c.err == nil {
+		c.idle.Reset(c.idleTimeout())
+	}
 	if !st.recvEnd {
 		c.cut(st.id)
 	}
@@ -690,6 +791,9 @@ func (st *http2ServerStream) writeHeader(code int) {
 	}
 	st.wroteHeader = code >= http.StatusOK
 	st.tunnel = st.connect && code >= http.StatusOK && code < http.StatusMultipleChoices
+	if st.tunnel {
+		c.user.Store(true)
+	}
 	st.headersOnly = st.wroteHeader && (st.head || !bodyAllowed(code))
 	header := st.header.Clone()
 	c.mu.Unlock()
@@ -822,12 +926,7 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 		if !st.tunnel {
 			if deadline.IsZero() {
 				deadline = time.Now().Add(stallTimeout)
-				timer := time.AfterFunc(stallTimeout, func() {
-					c.mu.Lock() // or it could come just before the Wait
-					defer c.mu.Unlock()
-					c.cond.Broadcast()
-				})
-				defer timer.Stop()
+				defer c.wakeAfter(stallTimeout).Stop()
 			} else if !time.Now().Before(deadline) {
 				st.stalled = true
 				c.cond.Broadcast() // a read of the upload ends as well
@@ -836,6 +935,15 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 		}
 		c.cond.Wait()
 	}
+}
+
+// wakeAfter wakes, after d, whoever waits for the state of the connection.
+func (c *http2ServerConn) wakeAfter(d time.Duration) *time.Timer {
+	return time.AfterFunc(d, func() {
+		c.mu.Lock() // or it could come just before the Wait
+		defer c.mu.Unlock()
+		c.cond.Broadcast()
+	})
 }
 
 type http2ResponseWriter struct {
@@ -881,7 +989,20 @@ func (b *http2RequestBody) Read(p []byte) (int, error) {
 	st := b.st
 	c := st.c
 	c.mu.Lock()
+	var deadline time.Time // for a visitor of a masquerade, as nginx sets it
 	for st.recv.Len() == 0 && !st.recvEnd && st.resetErr == nil && !st.stalled && c.err == nil {
+		if c.site && !st.connect {
+			if deadline.IsZero() {
+				deadline = time.Now().Add(stallTimeout)
+				defer c.wakeAfter(stallTimeout).Stop()
+			} else if !time.Now().Before(deadline) {
+				c.mu.Unlock()
+				if err := c.resetStream(http2.StreamError{StreamID: st.id, Code: http2.ErrCodeProtocol}); err != nil {
+					c.fail(err)
+				}
+				return 0, errHTTP2Stalled
+			}
+		}
 		c.cond.Wait()
 	}
 	if st.recv.Len() == 0 {

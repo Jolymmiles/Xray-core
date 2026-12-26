@@ -27,7 +27,7 @@ func serveHTTP2Pipe(t *testing.T, handler http.Handler) net.Conn {
 	client, server := tcpPipe(t)
 	done := make(chan struct{})
 	go func() {
-		serveHTTP2(context.Background(), server, handler)
+		serveHTTP2(context.Background(), server, handler, nil)
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -662,7 +662,7 @@ func TestHTTP2ServerCreditWaitsForTheWriter(t *testing.T) {
 	conn := &blockedConn{Conn: server, release: make(chan struct{})}
 	done := make(chan struct{})
 	go func() {
-		serveHTTP2(context.Background(), conn, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+		serveHTTP2(context.Background(), conn, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }), nil)
 		close(done)
 	}()
 	var release sync.Once

@@ -229,7 +229,7 @@ func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, server := stdnet.Pipe()
 				defer client.Close()
-				go serveHTTP2(context.Background(), server, tc.handler)
+				go serveHTTP2(context.Background(), server, tc.handler, func() time.Duration { return siteIdleTimeout })
 				peer := &http2ClientPeer{t: t, conn: client, fr: http2.NewFramer(client, client)}
 				peer.henc = hpack.NewEncoder(&peer.hbuf)
 				start := time.Now()

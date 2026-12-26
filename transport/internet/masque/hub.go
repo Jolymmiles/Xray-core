@@ -155,7 +155,13 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 			case "force-brutal":
 				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
 			}
-			return context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
+			ctx = context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
+			if l.masquerade != nil {
+				idle := newVisitorIdle(l.idleTimeout, func() { conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), l.idleReason()) })
+				context.AfterFunc(conn.Context(), func() { idle.timer.Stop() })
+				ctx = context.WithValue(ctx, visitorIdleKey{}, idle)
+			}
+			return ctx
 		},
 	}
 	go func() {
@@ -206,7 +212,11 @@ func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 		return
 	}
 	defer l.track(tlsConn, false)
-	ctx, cancel := context.WithTimeout(l.ctx, http2HandshakeTimeout)
+	timeout := http2HandshakeTimeout
+	if l.masquerade != nil {
+		timeout = firstRequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, timeout)
 	err := tlsConn.HandshakeContext(ctx)
 	cancel()
 	if err != nil {
@@ -216,14 +226,18 @@ func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 	}
 	if protocol := tlsConn.NegotiatedProtocol(); protocol != http2.NextProtoTLS {
 		if l.masquerade != nil {
-			serveHTTP1(l.ctx, tlsConn, l.masquerade)
+			serveHTTP1(l.ctx, tlsConn, l.masquerade, l.idleTimeout())
 			return
 		}
 		errors.LogDebug(ctx, "MASQUE: the client negotiated ", protocol, " instead of h2")
 		tlsConn.Close()
 		return
 	}
-	serveHTTP2(l.ctx, tlsConn, l)
+	var idleTimeout func() time.Duration
+	if l.masquerade != nil {
+		idleTimeout = l.idleTimeout
+	}
+	serveHTTP2(l.ctx, tlsConn, l, idleTimeout)
 }
 
 func (l *Listener) track(conn net.Conn, add bool) bool {
@@ -274,6 +288,10 @@ func (l *Listener) Close() error {
 }
 
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if idle, ok := r.Context().Value(visitorIdleKey{}).(*visitorIdle); ok {
+		idle.begin()
+		defer idle.end()
+	}
 	match := l.path.match(r.URL)
 	if !match && l.masquerade == nil {
 		w.WriteHeader(http.StatusNotFound)
