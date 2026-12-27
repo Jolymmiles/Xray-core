@@ -3,12 +3,14 @@ package hysteria
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"sync/atomic"
 
+	"github.com/apernet/quic-go/http3"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -23,6 +25,11 @@ import (
 //     his would hold up all others.
 //   - It lets a request whose body turned out to be empty be sent again when the
 //     site has hung up on it. HTTP/3 does not say beforehand that there is none.
+//   - It leaves out the body of a GET and the like that has not said how long it is.
+//     Go would wait 200 ms for one, and a site in Go then reads it before it
+//     answers, while web servers answer such a request when they have its header.
+//   - It asks for a page if net/http answered "OPTIONS *" in place of a site that
+//     would get it over HTTP/3.
 type siteTransport struct {
 	*http.Transport
 }
@@ -30,13 +37,31 @@ type siteTransport struct {
 func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	malformed := func(name string, _ []string) bool { return !httpguts.ValidHeaderFieldName(name) }
 	r = r.WithContext(untracedContext{r.Context()})
+	if r.ContentLength <= 0 {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodDelete:
+			r.Body, r.ContentLength = nil, 0
+		}
+	}
+	var body *visitorBody
 	if r.Body != nil && r.Body != http.NoBody && r.GetBody == nil {
-		body := &visitorBody{ReadCloser: r.Body}
+		body = &visitorBody{ReadCloser: r.Body}
 		r.Body, r.GetBody = body, body.again
 	}
 	rsp, err := t.Transport.RoundTrip(r)
 	if err != nil {
+		if body != nil && body.failed.Load() {
+			return nil, fmt.Errorf("%w: %w", errVisitorBody, err)
+		}
 		return nil, err
+	}
+	if _, http3Visitor := r.Context().Value(http3.ServerContextKey).(*http3.Server); http3Visitor && answeredByGo(r, rsp) {
+		rsp.Body.Close()
+		r = r.Clone(r.Context())
+		r.URL.Path = "/*"
+		if rsp, err = t.Transport.RoundTrip(r); err != nil {
+			return nil, err
+		}
 	}
 	maps.DeleteFunc(rsp.Header, malformed)
 	maps.DeleteFunc(rsp.Trailer, malformed) // so far the announced names
@@ -44,6 +69,15 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		rsp.Body = &trailedBody{ReadCloser: rsp.Body, ended: func() { maps.DeleteFunc(rsp.Trailer, malformed) }}
 	}
 	return rsp, nil
+}
+
+// errVisitorBody says that a request failed because of what the visitor sent.
+var errVisitorBody = errors.New("the body of the request failed")
+
+// answeredByGo reports whether net/http itself answered an "OPTIONS *".
+func answeredByGo(r *http.Request, rsp *http.Response) bool {
+	return r.Method == http.MethodOptions && r.URL.Path == "*" &&
+		rsp.StatusCode == http.StatusOK && rsp.ContentLength == 0 && rsp.Header.Get("Server") == ""
 }
 
 // trailedBody calls ended at the end of the body, when the trailers are there.
@@ -77,9 +111,10 @@ func (c untracedContext) Value(key any) any {
 // visitorBody is the body of a request, which may turn out to be empty.
 type visitorBody struct {
 	io.ReadCloser
-	some  bool        // something was read
-	begun atomic.Bool // a Read was called
-	empty atomic.Bool // it has ended without anything in it
+	some   bool        // something was read
+	begun  atomic.Bool // a Read was called
+	empty  atomic.Bool // it has ended without anything in it
+	failed atomic.Bool // it has not come as announced
 }
 
 func (b *visitorBody) Read(p []byte) (int, error) {
@@ -88,6 +123,8 @@ func (b *visitorBody) Read(p []byte) (int, error) {
 	b.some = b.some || n > 0
 	if err == io.EOF {
 		b.empty.Store(!b.some)
+	} else if err != nil {
+		b.failed.Store(true)
 	}
 	return n, err
 }

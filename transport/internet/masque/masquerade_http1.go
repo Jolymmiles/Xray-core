@@ -71,7 +71,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
-		visitor := &failingReader{Reader: conn}
+		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}}
 		io.Copy(site, visitor)
 		if visitor.err != nil {
 			breakOff(site) // or a part of an upload would look whole
@@ -100,6 +100,28 @@ func (r *failingReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if err != nil && err != io.EOF {
 		r.err = err
+	}
+	return n, err
+}
+
+// prefaceReader makes the preface of HTTP/2 at the beginning a request of HTTP/1.1.
+// A site that takes HTTP/2 without TLS would answer in HTTP/2, but over TLS, on a
+// connection for HTTP/1.1, it does not.
+type prefaceReader struct {
+	io.Reader
+	read int // as much of the preface
+}
+
+func (r *prefaceReader) Read(p []byte) (int, error) {
+	const preface, instead = "PRI * HTTP/2.0", "PRI * HTTP/1.1"
+	n, err := r.Reader.Read(p)
+	for i := 0; i < n && r.read < len(preface); i++ {
+		if p[i] != preface[r.read] {
+			r.read = len(preface)
+			break
+		}
+		p[i] = instead[r.read]
+		r.read++
 	}
 	return n, err
 }
