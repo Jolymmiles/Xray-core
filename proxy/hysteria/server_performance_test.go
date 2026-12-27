@@ -82,12 +82,12 @@ func BenchmarkServerPolicyForLevelZero(b *testing.B) {
 }
 
 func BenchmarkServerTCPIOSetup(b *testing.B) {
-	readerSource := bytes.NewReader(nil)
+	readerSource := new(uploadConn)
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := writeTCPResponseOK(io.Discard); err != nil {
 			b.Fatal(err)
 		}
-		hysteriaServerLinkSink = &buf.Link{Reader: buf.NewReader(readerSource), Writer: &serverStreamWriter{writer: buf.NewWriter(io.Discard)}}
+		hysteriaServerLinkSink = &buf.Link{Reader: newServerStreamReader(readerSource, readerSource), Writer: &serverStreamWriter{writer: buf.NewWriter(io.Discard)}}
 	}
 }

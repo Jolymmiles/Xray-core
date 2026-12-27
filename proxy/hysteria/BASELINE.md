@@ -272,7 +272,7 @@ the lock of the stream and may announce new credit. `serverStreamReader` waits
 for the first byte without a buffer and then takes what is there, up to 64 KiB,
 in one read. The official server copies with blocks of 32 KiB.
 
-`TestServerReadsUploadsInBlocks` guards it.
+The tests in `server_block_reads_test.go` guard it.
 
 ### Conditions
 
@@ -297,21 +297,40 @@ The versions ran in turn without a limit, and side by side with one.
 RSS of the server with 1000 streams open, medians of five rounds, all servers
 side by side; the values of one server differ by 2 MB at most when idle. The
 idle ones echoed one byte, the others are silent after a download of 1000 KiB.
-Before is 7e7afd3d. After is this change with the joined writes and the change
-to `buf.ReadVReader` that holds no buffers while a target is silent
-(`common/buf/BASELINE.md`): the client's direction held 8 KiB per stream, the
-target's up to 64 KiB. The last column also returns the parsing storage of the
-request, about 1.5 KiB, when the request is read and not when the stream ends.
+Before is 7e7afd3d. After is this change with the joined writes and a separate
+change to `buf.ReadVReader` that holds no buffers while a target is silent: the
+client's direction held 8 KiB per stream, the target's up to 64 KiB. The column
+"request returned" also gives the parsing storage of the request, 2112 bytes,
+back when the request is read and not when the stream ends. All values but those
+of the last row are MB.
 
-| | before | after | and the request | Hysteria |
+| | before | after | request returned | Hysteria |
 | --- | --- | --- | --- | --- |
 | no stream yet | 34 | | 35 | 21 |
 | 1000 idle | 82 | 75 | 73 | 59 |
 | 1000 after a download | 132 | 77 | 75 | 86 |
 | CPU of these downloads, ms | 7215 | 5874 | 5827 | 5881 |
 
+### Camouflage
+
+An upload read in larger steps can announce its credit in other packets, which a
+passive observer of sizes and timing could see. Captured from the server to the
+client at 300 Mbit/s and 50 ms RTT, 4 s of an upload, five rounds side by side,
+medians:
+
+| | before | after | Hysteria |
+| --- | --- | --- | --- |
+| packets per second | 4545 | 4552 | 4567 |
+| size, median / 90% / 99%, bytes | 34 / 34 / 37 | 34 / 35 / 37 | 34 / 35 / 37 |
+| gap, median / 90%, us | 180 / 443 | 182 / 439 | 181 / 442 |
+
+The differences are within those between rounds. Nothing changes before a client
+has logged in, so for a probe either. No classifier was tested.
+
 ### Limitations
 
+- An upload whose target does not read holds up to 64 KiB of buffers, where it
+  held 8 KiB.
 - The ranges overlap: the medians point to 4-7% less CPU, which five rounds do
   not prove. The speed on a limited link does not change.
 - WSL2 on a desktop CPU, one upload at a time.

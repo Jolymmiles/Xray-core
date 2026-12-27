@@ -2,6 +2,8 @@ package hysteria
 
 import (
 	"context"
+	goerrors "errors"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -188,9 +190,12 @@ func newServerStreamReader(conn, stream net.Conn) buf.Reader {
 }
 
 func (r *serverStreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	// Wait without a block: a stream can stay silent for hours. The Read below
-	// returns the error, if there is one.
-	_, _ = r.stream.Peek(r.first[:])
+	// Wait without a block: a stream can stay silent for hours. A deadline that
+	// passed may be gone when Read looks. How the stream ended Read has to see
+	// itself, or QUIC keeps the stream.
+	if _, err := r.stream.Peek(r.first[:]); goerrors.Is(err, os.ErrDeadlineExceeded) {
+		return nil, err
+	}
 	block := streamBlockPool.Get().(*[streamBlockSize]byte)
 	defer streamBlockPool.Put(block)
 	n, err := r.conn.Read(block[:])
@@ -198,6 +203,11 @@ func (r *serverStreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		return nil, err
 	}
 	return buf.MergeBytes(make(buf.MultiBuffer, 0, (n+buf.Size-1)/buf.Size), block[:n]), err
+}
+
+// Interrupt implements common.Interruptible.
+func (r *serverStreamReader) Interrupt() {
+	common.Interrupt(r.conn)
 }
 
 // serverStreamWriter is the link writer of a Hysteria TCP stream. Mux.Cool
