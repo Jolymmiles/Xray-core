@@ -23,7 +23,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
+	"github.com/xtls/xray-core/transport/internet/finalmask/proxyprotocol"
 	"github.com/xtls/xray-core/transport/internet/finalmask/sudoku"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/http2"
@@ -67,7 +69,7 @@ type socketConn struct {
 	stdnet.Conn
 }
 
-func (socketConn) SyscallConn() (syscall.RawConn, error) { return nil, errors.ErrUnsupported }
+func (socketConn) SyscallConn() (syscall.RawConn, error) { return nil, nil }
 
 // greet begins the client's side of an HTTP/2 connection.
 func greet(t *testing.T, conn io.Writer, peer *http2ClientPeer) bool {
@@ -196,7 +198,8 @@ func TestMasqueradeLeavesIdleVisitorsAsNginx(t *testing.T) {
 					require.IsType(t, &http2.GoAwayFrame{}, f)
 					require.Equal(t, http2.ErrCodeNo, f.(*http2.GoAwayFrame).ErrCode)
 				}
-				rest, _ := io.ReadAll(conn)
+				rest, err := io.ReadAll(conn)
+				require.NoError(t, err)
 				require.Empty(t, rest)
 				require.Equal(t, 60*time.Second, time.Since(start))
 			})
@@ -366,7 +369,12 @@ func TestListenerWatchesHTTP3Visitors(t *testing.T) {
 		rsp, err := transport.RoundTrip(r)
 		require.NoError(t, err)
 		rsp.Body.Close()
-		v := <-watched
+		var v *visitorIdle
+		select {
+		case v = <-watched:
+		case <-ctx.Done():
+			require.Fail(t, "the server did not take the request")
+		}
 		require.Eventually(t, func() bool {
 			streams, over := look(v)
 			return streams == 0 && over == user
@@ -489,6 +497,20 @@ func TestMasqueradeEndsStalledHTTP3Streams(t *testing.T) {
 	}
 }
 
+// What is read after an upload was given up ends at once: the site's client may
+// begin another read only then.
+func TestAbortedUploadStaysAborted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		visitor := &http3Visitor{sent: true}
+		body := &timedBody{ReadCloser: visitor, conn: http.NewResponseController(visitor)}
+		body.abort()
+		start := time.Now()
+		_, err := body.Read(make([]byte, 1))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Zero(t, time.Since(start))
+	})
+}
+
 // The first answer of a connection can be the one that tells what the site is.
 func TestIdleTimeAfterTheFirstAnswer(t *testing.T) {
 	for _, version := range []string{"http/1.1", http2.NextProtoTLS} {
@@ -508,7 +530,8 @@ func TestIdleTimeAfterTheFirstAnswer(t *testing.T) {
 				_, err := io.WriteString(tlsConn, "GET / HTTP/1.1\r\nHost: site.example\r\n\r\n")
 				require.NoError(t, err)
 				start := time.Now()
-				answer, _ := io.ReadAll(tlsConn)
+				answer, err := io.ReadAll(tlsConn)
+				require.NoError(t, err)
 				require.Contains(t, string(answer), "page")
 				require.Equal(t, caddyIdleTimeout, time.Since(start))
 			})
@@ -705,6 +728,17 @@ func TestVisitorConnRepeatsNothingOverMasks(t *testing.T) {
 			require.NoError(t, err)
 			return masked, client
 		},
+	}
+	masks["PROXY header inside sudoku"] = func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn) {
+		mask := &sudoku.Config{Password: "test", Ascii: "prefer_ascii"}
+		listener, err := internet.NewFinalMask([]internet.TCPMask{&proxyprotocol.Config{}, mask}, nil, nil).WrapTCPListener(t.Context(), &oneConnListener{conn: &notifyConn{Conn: server, closed: make(chan struct{})}})
+		require.NoError(t, err)
+		masked, err := listener.Accept()
+		require.NoError(t, err)
+		maskedClient, err := mask.WrapConnClient(t.Context(), client, nil, nil)
+		require.NoError(t, err)
+		go io.WriteString(maskedClient, "PROXY TCP4 198.51.100.7 203.0.113.1 12345 443\r\n") // read or not
+		return masked, maskedClient
 	}
 	for name, wrap := range masks {
 		for _, pause := range []time.Duration{stallStep + 2*time.Second, stallTimeout - time.Second} {

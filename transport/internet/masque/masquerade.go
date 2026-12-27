@@ -277,8 +277,13 @@ type visitorConn struct {
 }
 
 func newVisitorConn(conn net.Conn) *visitorConn {
-	_, isSocket := conn.(syscall.Conn) // no mask has it
-	return &visitorConn{Conn: conn, resumes: isSocket}
+	resumes := false
+	if socket, ok := conn.(syscall.Conn); ok {
+		// A PROXY header inside a mask leaves the method, which then fails.
+		_, err := socket.SyscallConn()
+		resumes = err == nil
+	}
+	return &visitorConn{Conn: conn, resumes: resumes}
 }
 
 // visitorConnOf returns the visitorConn that conn runs over, or nil.
@@ -562,9 +567,11 @@ func (w *http3Answer) stall() {
 
 func (w *http3Answer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// WriteHeader leaves out what the proxy says about an upload that has stopped.
+// WriteHeader leaves out what the proxy says about an upload that has stopped,
+// and preliminary answers, which a "string" can have as its status: they would
+// be written at once, and what is left of one breaks the answer.
 func (w *http3Answer) WriteHeader(status int) {
-	if w.stalled.Load() {
+	if w.stalled.Load() || status < http.StatusOK {
 		return
 	}
 	w.started = true

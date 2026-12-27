@@ -1010,12 +1010,14 @@ guard it.
     A header or trailer of the site with a space in its name, which Go's client
     accepts, is left out: over HTTP/2 and HTTP/3 it would cost the visitor the
     answer. Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
-  - Preliminary answers of the site (103) are not passed on, as by nginx unless
-    `early_hints` is on. Caddy passes them. Go's HTTP/2 client would write them
+  - Preliminary answers of the site (103, over HTTP/2 and HTTP/3 also 100) are
+    not passed on, as by nginx, where `early_hints` can turn on a 103. Caddy
+    passes them. Go's HTTP/2 client would write them
     to the visitor from the loop that reads the site's connection, so that one
-    visitor who does not take his holds up all others. A request without a body
-    on which the site hangs up is sent again, as over HTTP/1.1 and HTTP/2, where
-    an HTTP/3 visitor got a 502. Both hold for the masquerade of Hysteria too.
+    visitor who does not take his holds up all others. When the site hangs up on
+    a request without a body, Go's client may send it again: a GET, but no POST
+    that has gone out. An HTTP/3 visitor always got a 502, since HTTP/3 does not
+    say beforehand that there is no body. Both hold for the masquerade of Hysteria too.
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
     nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose
@@ -1031,7 +1033,8 @@ guard it.
     header (or the one configured for a `string`) says Caddy, its times apply:
     10 s for the HTTP/2 preface, then 5 minutes, also after an answer and over
     HTTP/3. Until the site has answered once after a start, it is taken for
-    nginx; connections that are open then change over within 10 s. HTTP/2
+    nginx; connections that are open then change over within 10 s, those over
+    HTTP/1.1 with their next answer. HTTP/2
     connections end with a GOAWAY (a missing or wrong preface: only as nginx;
     Caddy also sends its WINDOW_UPDATE only after the preface), HTTP/3 with the
     reason that either gives. HTTP/3 visitors who also send no PINGs meet the
@@ -1052,7 +1055,7 @@ guard it.
     HTTP/3 H3_GENERAL_PROTOCOL_ERROR, as with nginx, except for an HTTP/3 answer
     already begun, which ends with H3_INTERNAL_ERROR. Caddy v2.11.9 has the same
     60 s but answers a stopped HTTP/3 upload with 504. Whoever takes nothing
-    from the TCP connection for 60 s loses it. A tunnel has no such limits.
+    from the TCP connection for 60 to 65 s loses it. A tunnel has no such limits.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in
     `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in

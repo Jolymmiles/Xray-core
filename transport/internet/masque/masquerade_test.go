@@ -846,12 +846,17 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 			}
 			go func() { // answers once and hangs up on the second request
 				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(20 * time.Second))
 				r := bufio.NewReader(conn)
 				if _, err := http.ReadRequest(r); err != nil {
 					return
 				}
-				io.WriteString(conn, "HTTP/1.1 200 OK\r\nServer: site\r\nContent-Length: 4\r\n\r\npage")
-				http.ReadRequest(r)
+				if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nServer: site\r\nContent-Length: 4\r\n\r\npage"); err != nil {
+					return
+				}
+				if request, err := http.ReadRequest(r); err == nil { // or it was the last one
+					io.Copy(io.Discard, request.Body)
+				}
 			}()
 		}
 	}()
@@ -864,7 +869,8 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 				require.Equal(t, http.StatusOK, got.status)
 				require.Equal(t, "page", got.body)
 			}
-			got := ask(t, addr, probe{method: http.MethodPost, path: "/", body: "data"})
+			// Go's client would send a GET again, and with an empty body.
+			got := ask(t, addr, probe{method: http.MethodGet, path: "/", body: "data"})
 			require.Equal(t, http.StatusBadGateway, got.status)
 		})
 	}

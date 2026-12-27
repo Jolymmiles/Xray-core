@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,6 +70,25 @@ func TestMasqueradeProxyLeavesOutMalformedNames(t *testing.T) {
 			if name == http.TrailerPrefix+"Bad Trailer" {
 				t.Errorf("the visitor gets the trailer %q", name)
 			}
+		}
+	}
+}
+
+// Go's HTTP/2 client may give up on a connection before it reads the body. The
+// request then goes out whole on another one.
+func TestVisitorBodyIsSentAgainUnlessItWasRead(t *testing.T) {
+	for _, content := range []string{"", "data"} {
+		body := &visitorBody{ReadCloser: io.NopCloser(strings.NewReader(content))}
+		unread, err := body.again()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(unread); err != nil || string(got) != content {
+			t.Errorf("the unread body gave %q and %v, want %q", got, err, content)
+		}
+		read, err := body.again()
+		if refused := err != nil; refused != (content != "") {
+			t.Errorf("the body %q after it was read: %v, %v", content, read, err)
 		}
 	}
 }

@@ -17,8 +17,8 @@ import (
 //   - It leaves out the headers and trailers whose names Go's client accepts with
 //     a space in them, as net/http's own server does. Over HTTP/2 and HTTP/3 such
 //     a name makes the whole answer malformed.
-//   - It keeps preliminary answers (103) from ReverseProxy, as nginx does unless
-//     early_hints is on. ReverseProxy would write them to the visitor from the
+//   - It keeps preliminary answers (100, 103) from ReverseProxy. nginx passes on
+//     neither over HTTP/2 and HTTP/3, a 103 not unless early_hints is on. ReverseProxy would write them to the visitor from the
 //     loop that reads the site's HTTP/2 connection: one visitor who does not take
 //     his would hold up all others.
 //   - It lets a request whose body turned out to be empty be sent again when the
@@ -78,10 +78,12 @@ func (c untracedContext) Value(key any) any {
 type visitorBody struct {
 	io.ReadCloser
 	some  bool        // something was read
-	empty atomic.Bool // it has ended without that
+	begun atomic.Bool // a Read was called
+	empty atomic.Bool // it has ended without anything in it
 }
 
 func (b *visitorBody) Read(p []byte) (int, error) {
+	b.begun.Store(true)
 	n, err := b.ReadCloser.Read(p)
 	b.some = b.some || n > 0
 	if err == io.EOF {
@@ -91,8 +93,11 @@ func (b *visitorBody) Read(p []byte) (int, error) {
 }
 
 func (b *visitorBody) again() (io.ReadCloser, error) {
-	if !b.empty.Load() {
-		return nil, errors.New("the body cannot be sent again")
+	switch {
+	case !b.begun.Load():
+		return b, nil
+	case b.empty.Load():
+		return http.NoBody, nil
 	}
-	return http.NoBody, nil
+	return nil, errors.New("the body cannot be sent again")
 }

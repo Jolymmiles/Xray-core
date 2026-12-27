@@ -49,9 +49,15 @@ func visitHTTP3(t *testing.T, masquerade http.Handler, window uint64, do func(t 
 		require.NoError(t, err)
 		l.ctx, l.cancel = context.WithCancel(context.Background())
 		defer l.Close()
-		l.addConn = func(_ context.Context, conn stat.Connection) { // everyone is a user
+		l.addConn = func(_ context.Context, conn stat.Connection) { // everyone is a user, or says he is none
 			go func() {
-				_, err := conn.(*ServerConn).Accept()
+				conn := conn.(*ServerConn)
+				if conn.Request().Header.Get("Authorization") == "none" {
+					defer conn.Close()
+					assert.True(t, conn.Masquerade())
+					return
+				}
+				_, err := conn.Accept()
 				assert.NoError(t, err)
 			}()
 		}
@@ -68,11 +74,24 @@ func visitHTTP3(t *testing.T, masquerade http.Handler, window uint64, do func(t 
 	})
 }
 
+func tunnelRequest(t *testing.T) *http.Request {
+	t.Helper()
+	r, err := http.NewRequest(http.MethodConnect, "https://site.example"+DefaultPath, nil)
+	require.NoError(t, err)
+	r.Proto = "connect-ip"
+	r.Header.Set("Capsule-Protocol", "?1")
+	return r
+}
+
 func askSlowly(t *testing.T, client *http3.ClientConn, method, body string) *http3.RequestStream {
 	t.Helper()
 	stream, err := client.OpenRequestStream(t.Context())
 	require.NoError(t, err)
 	r := httptest.NewRequest(method, "https://site.example/", nil)
+	if method == http.MethodConnect { // a tunnel that is refused
+		r = tunnelRequest(t)
+		r.Header.Set("Authorization", "none")
+	}
 	require.NoError(t, stream.SendRequestHeader(r))
 	if body == "" {
 		require.NoError(t, stream.Close())
@@ -117,7 +136,7 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 			case <-time.After(10 * stallTimeout):
 			}
 		}, http3.ErrCodeInternalError},
-		{"answer to a refused tunnel", http.MethodConnect, "", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, long) }, http3.ErrCodeInternalError},
+		{"answer to a refused tunnel", http.MethodConnect, "a", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, long) }, http3.ErrCodeInternalError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			site := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,6 +249,21 @@ func TestMasqueradeLimitsHTTP3(t *testing.T) {
 	})
 }
 
+// A string can have the status of a preliminary answer. Such a one would go out
+// at once, without the limit and with nothing after it.
+func TestMasqueradeStringIsNoPreliminaryAnswer(t *testing.T) {
+	site, err := newMasquerade(context.Background(), &Masquerade{Type: "string", String_: "page", StringStatusCode: http.StatusEarlyHints})
+	require.NoError(t, err)
+	visitHTTP3(t, site, 1<<20, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
+		rsp, err := askSlowly(t, client, http.MethodGet, "").ReadResponse()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rsp.StatusCode)
+		body, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "page", string(body))
+	})
+}
+
 // The limit does not hide the panic of a broken site.
 func TestLimitHTTP3KeepsPanics(t *testing.T) {
 	handler := limitHTTP3(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -258,10 +292,7 @@ func TestMasqueradeLeavesIdleHTTP3Visitors(t *testing.T) {
 			require.NoError(t, err)
 		}, false},
 		{"tunnel", func(t *testing.T, client *http3.ClientConn) {
-			r, err := http.NewRequest(http.MethodConnect, "https://site.example/.well-known/masque/ip/*/*/", nil)
-			require.NoError(t, err)
-			r.Proto = "connect-ip"
-			r.Header.Set("Capsule-Protocol", "?1")
+			r := tunnelRequest(t)
 			stream, err := client.OpenRequestStream(t.Context())
 			require.NoError(t, err)
 			require.NoError(t, stream.SendRequestHeader(r))
