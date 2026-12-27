@@ -925,6 +925,35 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- A Hysteria inbound with several ports, such as `"port": "20000-20999"`, has
+  one QUIC listener for all of them on Linux (`internet.Transport.ListensOnPorts`,
+  `transport/internet/udp_ports_linux.go`). Upstream starts a listener for each
+  port. A client that changes the port (`udphop` with `intervalRemote`,
+  `hop_interval` in sing-box, `ports` in Mihomo) keeps its QUIC connection, which
+  the listener of the new port does not know, so its connections stalled with
+  every change. The official server listens on one port and has nftables or
+  iptables redirect the others to it.
+  - Each port keeps its socket. A client is answered from the port it sent to
+    last, the only one a NAT or a firewall on the way lets through. The clients
+    of the first port need no entry for that; of the others the last 65536 are
+    kept, and one that was dropped is known again by its next datagram, which a
+    flood from spoofed addresses can delay but not prevent.
+  - The local address of a connection, as in logs and as the routing's local
+    port, has the first port of the list whichever the client uses. A port that
+    cannot be opened fails the inbound, as before.
+  - An inbound with one port is untouched, and so are other systems and
+    transports. With ten ports and a client that stays on one, the server took
+    8% more CPU for an upload and 2% more for a download, at the same speed
+    (medians of six runs of 1.5 s, loopback, BBR); with 10000 ports it held
+    69 MB when idle instead of 757 MB.
+  - On the wire the answers to a client come from the port it uses, as from the
+    official server behind its redirect. All ports answer a stranger as before.
+    A range of ports that all speak QUIC can itself be noticed by a scan; this
+    changes nothing about that, and was not tested against a classifier.
+  - `TestHysteriaPortRangeProcessMatrix` (`common/singmux`; Xray, sing-box and
+    Mihomo clients, plain and with Gecko), `TestHysteriaListenerServesItsPorts`,
+    `TestPortsOfAnInboundShareAListener` and the `TestUDPPorts` tests
+    (`transport/internet`) guard it.
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
   and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
   (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding

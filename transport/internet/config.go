@@ -13,6 +13,9 @@ type Transport struct {
 	NewConfig ConfigCreator
 	NewDialer NewDialerFunc
 	Listen    ListenFunc
+	// ListensOnPorts is set if one listener serves all ports of an inbound, see
+	// ContextWithListenPorts.
+	ListensOnPorts bool
 }
 
 // Transports maps protocol names to their implementations. Core installs the built-in transports.

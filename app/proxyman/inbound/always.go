@@ -177,17 +177,32 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 				return fail(errors.New(mss.ProtocolName, " listener not registered."))
 			}
 		}
+		var joined *inboundWorker // of a transport with one listener for all ports
+		ports := map[net.Port]bool{}
 		for _, pr := range pl.Range {
 			for port := pr.From; port <= pr.To; port++ {
 				if hasTCP {
 					if port == 0 {
 						return fail(errors.New("port 0 is not allowed for listening on TCP"))
 					}
-					h.workers = append(h.workers, &inboundWorker{
+					if joined != nil {
+						if !ports[net.Port(port)] {
+							ports[net.Port(port)] = true
+							joined.ports = append(joined.ports, net.Port(port))
+						}
+						continue
+					}
+					worker := &inboundWorker{
 						gateway:    net.Destination{Network: net.Network_TCP, Address: address, Port: net.Port(port)},
 						handler:    h,
 						listenFunc: listenFunc,
-					})
+					}
+					h.workers = append(h.workers, worker)
+					if internet.CanListenPorts && !hasUDP && internet.Transports[mss.ProtocolName].ListensOnPorts {
+						joined = worker
+						joined.ports = []net.Port{net.Port(port)}
+						ports[net.Port(port)] = true
+					}
 				}
 				if hasUDP {
 					h.workers = append(h.workers, &inboundWorker{

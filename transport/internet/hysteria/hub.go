@@ -367,7 +367,11 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		quicConfig.MaxIncomingStreams = 1024
 	}
 
-	pktConn, err := streamSettings.FinalMask.ListenUDP(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
+	finalMask := streamSettings.FinalMask
+	if ports := internet.ListenPortsFromContext(ctx); len(ports) > 1 {
+		finalMask = finalMask.WithListenPorts(ports)
+	}
+	pktConn, err := finalMask.ListenUDP(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
 	if err != nil {
 		return nil, err
 	}

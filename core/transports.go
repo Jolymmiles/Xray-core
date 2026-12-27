@@ -22,7 +22,7 @@ var Transports = map[string]internet.Transport{
 	"xhttp":          {NewConfig: func() interface{} { return new(splithttp.Config) }, NewDialer: splithttp.NewDialer, Listen: splithttp.ListenXH},
 	"grpc":           {NewConfig: func() interface{} { return new(grpc.Config) }, NewDialer: grpc.NewDialer, Listen: grpc.Listen},
 	kcp.ProtocolName: {NewConfig: kcp.NewConfig, NewDialer: internet.DialerFromFunc(kcp.DialKCP), Listen: kcp.ListenKCP},
-	"hysteria":       {NewConfig: hysteria.NewConfig, NewDialer: hysteria.NewDialer, Listen: hysteria.Listen},
+	"hysteria":       {NewConfig: hysteria.NewConfig, NewDialer: hysteria.NewDialer, Listen: hysteria.Listen, ListensOnPorts: true},
 	"masque":         {NewConfig: masque.NewConfig, NewDialer: internet.DialerFromFunc(masque.Dial), Listen: masque.Listen},
 	"xdrive":         {NewConfig: func() interface{} { return new(xdrive.Config) }, NewDialer: internet.DialerFromFunc(xdrive.Dial), Listen: xdrive.Serve},
 }

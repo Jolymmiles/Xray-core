@@ -134,3 +134,31 @@ func TestHysteriaResetKeyFailureReleasesUDPPort(t *testing.T) {
 	}
 	assertHysteriaUDPPortAvailable(t, port)
 }
+
+// One listener serves every port of an inbound, and gives all of them back.
+func TestHysteriaListenerServesItsPorts(t *testing.T) {
+	if !internet.CanListenPorts {
+		t.Skip("one listener for several ports needs Linux")
+	}
+	ports := []xnet.Port{xnet.Port(reserveHysteriaUDPPort(t)), xnet.Port(reserveHysteriaUDPPort(t))}
+	settings := hysteriaTestSettings(t)
+	ctx := internet.ContextWithListenPorts(context.Background(), ports)
+	listener, err := Listen(ctx, xnet.LocalHostIP, ports[0], settings, func(context.Context, stat.Connection) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	for _, port := range ports {
+		conn, err := stdnet.ListenUDP("udp4", &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(port)})
+		if err == nil {
+			conn.Close()
+			t.Errorf("nothing listens on port %d", port)
+		}
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range ports {
+		assertHysteriaUDPPortAvailable(t, int(port))
+	}
+}

@@ -18,6 +18,7 @@ type inboundWorker struct {
 	gateway       net.Destination
 	handler       *AlwaysOnInboundHandler
 	listenFunc    internet.ListenFunc
+	ports         []net.Port // all ports of the listener, if it has several
 	cancel        context.CancelFunc
 	closeListener func() error
 }
@@ -81,6 +82,10 @@ func (w *inboundWorker) Start() error {
 		ListenerContext(context.Context) context.Context
 	}); ok {
 		ctx = provider.ListenerContext(ctx)
+	}
+
+	if len(w.ports) > 1 {
+		ctx = internet.ContextWithListenPorts(ctx, w.ports)
 	}
 
 	var listener internet.Listener
