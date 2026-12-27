@@ -106,7 +106,7 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if err != nil {
 		return nil, err
 	}
-	if rule.Webhook != nil {
+	if rule.Webhook != nil && !isRunningSession(originalCtx) {
 		rule.Webhook.Fire(originalCtx, tag)
 	}
 	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}, nil
@@ -139,10 +139,18 @@ func (r *Router) PickRouteTag(ctx routing.Context) (outboundTag string, ruleTag 
 	if err != nil {
 		return "", "", err
 	}
-	if rule.Webhook != nil {
+	if rule.Webhook != nil && !isRunningSession(originalCtx) {
 		rule.Webhook.Fire(originalCtx, tag)
 	}
 	return tag, rule.RuleTag, nil
+}
+
+// isRunningSession reports whether the route asked for is that of one more
+// destination of a session. A client can name one in every datagram, and a
+// webhook, which starts a request, tells of sessions only.
+func isRunningSession(ctx routing.Context) bool {
+	running, ok := ctx.(interface{ IsRunningSession() bool })
+	return ok && running.IsRunningSession()
 }
 
 // AddRule implements routing.Router.

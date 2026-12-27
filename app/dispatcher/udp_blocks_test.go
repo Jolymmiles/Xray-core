@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -296,4 +297,163 @@ func (r *repeatedDatagrams) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	mb := r.batches[r.next%len(r.batches)]
 	r.next++
 	return mb, nil
+}
+
+// targetRouter routes "address:port" to a tag, and to nothing otherwise.
+type targetRouter struct {
+	routeTagPicker
+	tags map[string]string
+}
+
+func (r targetRouter) PickRouteTag(ctx routing.Context) (string, string, error) {
+	target := ctx.GetTargetDomain()
+	if ips := ctx.GetTargetIPs(); target == "" && len(ips) == 1 {
+		target = ips[0].String()
+	}
+	if tag, ok := r.tags[fmt.Sprintf("%s:%d", target, ctx.GetTargetPort())]; ok {
+		return tag, "", nil
+	}
+	return "", "", common.ErrNoClue
+}
+
+func (targetRouter) PickRoute(routing.Context) (routing.Route, error) {
+	return nil, errors.New("not used")
+}
+
+func udpDestination(target string) net.Destination {
+	destination, err := net.ParseDestination("udp:" + target)
+	common.Must(err)
+	return destination
+}
+
+// passUDP reads the datagrams of a session to targets and returns the targets of
+// those that pass.
+func passUDP(t *testing.T, ob *session.Outbound, tags map[string]string, fallback outbound.Handler, targets ...string) []string {
+	t.Helper()
+	d := new(DefaultDispatcher)
+	d.init(&portOutbounds{handlers: map[string]outbound.Handler{"direct": new(captureOutbound), "block": new(blockingOutbound)}, fallback: fallback}, targetRouter{tags: tags}, &policy.Instance{}, nil, nil)
+	source := &datagramSource{end: io.EOF}
+	for _, target := range targets {
+		source.batches = append(source.batches, datagramsTo(target))
+	}
+	reader := d.blockUDPTargets(context.Background(), source, ob, new(session.Content))
+	var passed []string
+	for {
+		mb, err := reader.ReadMultiBuffer()
+		for _, b := range mb {
+			passed = append(passed, b.String())
+		}
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			return passed
+		}
+	}
+}
+
+// The outbound sends what goes to the address of the first datagram to the
+// domain that sniffing put in its place, on any port.
+func TestUDPSessionIsJudgedByWhereItsDatagramsGo(t *testing.T) {
+	const address, domain = "192.0.2.1", "sniffed.example"
+	replaced := &session.Outbound{OriginalTarget: udpDestination(address + ":443"), Target: udpDestination(domain + ":443")}
+	routeOnly := &session.Outbound{OriginalTarget: udpDestination(address + ":443"), Target: udpDestination(address + ":443"), RouteTarget: udpDestination(domain + ":443")}
+	for _, tt := range []struct {
+		name     string
+		ob       *session.Outbound
+		tags     map[string]string
+		fallback outbound.Handler
+		targets  []string
+		want     []string
+	}{
+		{
+			"the domain is blocked on another port", replaced,
+			map[string]string{domain + ":1001": "block"},
+			new(captureOutbound),
+			[]string{address + ":443", address + ":1001", address + ":1002", domain + ":1001"},
+			[]string{address + ":443", address + ":1002"},
+		},
+		{
+			"only the domain is allowed", replaced,
+			map[string]string{domain + ":443": "direct", domain + ":1001": "direct"},
+			new(blockingOutbound),
+			[]string{address + ":443", address + ":1001", address + ":1002"},
+			[]string{address + ":443", address + ":1001"},
+		},
+		{
+			"the domain was only for the route", routeOnly,
+			map[string]string{domain + ":443": "block", domain + ":1001": "block"},
+			new(captureOutbound),
+			[]string{address + ":443", domain + ":443", address + ":1001"},
+			[]string{address + ":443", address + ":1001"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := passUDP(t, tt.ob, tt.tags, tt.fallback, tt.targets...); !slices.Equal(got, tt.want) {
+				t.Errorf("passed %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// The first destination was allowed with what was sniffed, which the others are
+// not judged by. It passes however many follow.
+func TestUDPSessionKeepsItsFirstDestination(t *testing.T) {
+	const first = "192.0.2.1:443"
+	ob := &session.Outbound{OriginalTarget: udpDestination(first), Target: udpDestination(first), RouteTarget: udpDestination("allowed.example:443")}
+	tags, targets := map[string]string{}, []string{first}
+	for i := range 4 * maxUDPDecisions {
+		other := fmt.Sprintf("192.0.2.2:%d", i+1)
+		tags[other] = "direct"
+		targets = append(targets, other)
+	}
+	targets = append(targets, first)
+	if got := passUDP(t, ob, tags, new(blockingOutbound), targets...); !slices.Equal(got, targets) {
+		t.Errorf("%d of %d datagrams passed, the last to %q", len(got), len(targets), got[len(got)-1])
+	}
+}
+
+// Without a default outbound a session to where no rule applies is refused.
+func TestUDPSessionWithoutADefaultOutbound(t *testing.T) {
+	const first = "192.0.2.1:443"
+	ob := &session.Outbound{OriginalTarget: udpDestination(first), Target: udpDestination(first)}
+	if got := passUDP(t, ob, map[string]string{first: "direct", "192.0.2.2:1": "direct"}, nil, first, "192.0.2.2:2", "192.0.2.2:1"); !slices.Equal(got, []string{first, "192.0.2.2:1"}) {
+		t.Errorf("passed %q", got)
+	}
+}
+
+// A datagram that is dropped may come in a slice that is part of its buffer,
+// which another session has as soon as it is released.
+func TestUDPSessionLeavesReleasedDatagramsAlone(t *testing.T) {
+	blocked := udpDestination("192.0.2.2:1")
+	r := &udpBlockReader{passes: map[udpTarget]bool{udpTargetOf(blocked): false}}
+	// One side only takes buffers and the other only releases them, so that they
+	// go from one to the other.
+	datagrams := make(chan buf.MultiBuffer, 64)
+	var group sync.WaitGroup
+	for range 4 {
+		group.Go(func() {
+			for range 20000 {
+				b := buf.New()
+				mb := b.SingleMultiBuffer()
+				b.SetUDPDestination(blocked)
+				if mb[0] != b {
+					t.Error("another session lost its datagram")
+					return
+				}
+				datagrams <- mb
+			}
+		})
+	}
+	go func() {
+		group.Wait()
+		close(datagrams)
+	}()
+	for mb := range datagrams {
+		if mb[0] == nil {
+			t.Error("another session lost its datagram")
+			continue
+		}
+		if mb, dropped := r.drop(mb); !dropped || len(mb) != 0 {
+			t.Fatal("a blocked datagram passed")
+		}
+	}
 }

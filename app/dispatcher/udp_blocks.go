@@ -36,6 +36,10 @@ func udpTargetOf(destination net.Destination) udpTarget {
 	return udpTarget{port: destination.Port}
 }
 
+func (t udpTarget) sameHost(other udpTarget) bool {
+	return t.ip == other.ip && t.domain == other.domain
+}
+
 func (t udpTarget) destination() net.Destination {
 	if t.ip.IsValid() {
 		return net.UDPDestination(net.IPAddress(t.ip.AsSlice()), t.port)
@@ -50,28 +54,44 @@ func (t udpTarget) destination() net.Destination {
 // datagram to an allowed one (docs/FORK.md).
 type udpBlockReader struct {
 	buf.Reader
-	ctx    context.Context
-	d      *DefaultDispatcher
-	route  routing_session.Context
+	ctx   context.Context
+	d     *DefaultDispatcher
+	route udpRoute
+
+	first udpTarget // the route of the session is that of this one
+	// asked and sent are the hosts of the first datagram as the client named it
+	// and as sniffing replaced it. The outbound sends what goes to the one to the
+	// other, whatever the port (buf.EndpointOverrideReader).
+	asked, sent udpTarget
+
 	last   udpTarget // passes
 	passes map[udpTarget]bool
 }
+
+// udpRoute asks for the route of one more destination of a session.
+type udpRoute struct{ routing_session.Context }
+
+// IsRunningSession keeps the router from telling a webhook of a new session.
+func (*udpRoute) IsRunningSession() bool { return true }
 
 // udpBlockTimeoutReader is a udpBlockReader of a buf.TimeoutReader.
 type udpBlockTimeoutReader struct{ udpBlockReader }
 
 // blockUDPTargets returns the reader of a UDP session that the router sent to
-// an outbound for destination, which sniffing may have replaced.
-func (d *DefaultDispatcher) blockUDPTargets(ctx context.Context, reader buf.Reader, destination net.Destination, ob *session.Outbound, content *session.Content) buf.Reader {
+// an outbound for ob.
+func (d *DefaultDispatcher) blockUDPTargets(ctx context.Context, reader buf.Reader, ob *session.Outbound, content *session.Content) buf.Reader {
 	sniffed := *content
-	first := udpTargetOf(ob.OriginalTarget)
+	first := udpTargetOf(ob.Target)
 	r := udpBlockReader{
 		Reader: reader,
 		ctx:    ctx,
 		d:      d,
-		route:  routing_session.Context{Ctx: ctx, Inbound: session.InboundFromContext(ctx), Content: &sniffed},
+		route:  udpRoute{routing_session.Context{Ctx: ctx, Inbound: session.InboundFromContext(ctx), Content: &sniffed}},
+		first:  first,
+		asked:  udpTargetOf(ob.OriginalTarget),
+		sent:   first,
 		last:   first,
-		passes: map[udpTarget]bool{first: true, udpTargetOf(destination): true},
+		passes: make(map[udpTarget]bool),
 	}
 	if _, ok := reader.(buf.TimeoutReader); ok {
 		return &udpBlockTimeoutReader{r}
@@ -110,23 +130,25 @@ func (r *udpBlockReader) Interrupt() {
 // were any.
 func (r *udpBlockReader) drop(mb buf.MultiBuffer) (buf.MultiBuffer, bool) {
 	kept := 0
-	for _, b := range mb {
+	for i, b := range mb {
 		if b != nil && b.UDP != nil && !r.pass(udpTargetOf(*b.UDP)) {
+			mb[i] = nil // before the release: mb may be a part of b
 			b.Release()
 			continue
 		}
-		mb[kept] = b
+		if kept != i {
+			mb[kept], mb[i] = b, nil
+		}
 		kept++
 	}
-	if kept == len(mb) {
-		return mb, false
-	}
-	clear(mb[kept:])
-	return mb[:kept], true
+	return mb[:kept], kept < len(mb)
 }
 
 func (r *udpBlockReader) pass(target udpTarget) bool {
-	if target == r.last {
+	if target.sameHost(r.asked) {
+		target.ip, target.domain = r.sent.ip, r.sent.domain
+	}
+	if target == r.last || target == r.first {
 		return true
 	}
 	pass, known := r.passes[target]
@@ -147,7 +169,7 @@ func (r *udpBlockReader) pass(target udpTarget) bool {
 }
 
 // blocked reports whether the rules send a session to destination to an
-// outbound that drops everything, or to one that does not exist.
+// outbound that drops everything, or to none that exists.
 func (r *udpBlockReader) blocked(destination net.Destination) bool {
 	r.route.Outbound = &session.Outbound{OriginalTarget: destination, Target: destination}
 	tag, rule, err := r.d.pickRouteTag(&r.route)
@@ -158,9 +180,7 @@ func (r *udpBlockReader) blocked(destination net.Destination) bool {
 		if err != common.ErrNoClue {
 			errors.LogErrorInner(r.ctx, err, "failed to pick route for ", destination)
 		}
-		if handler = r.d.ohm.GetDefaultHandler(); handler == nil {
-			return false
-		}
+		handler = r.d.ohm.GetDefaultHandler()
 	}
 	if handler != nil && !blocksAll(handler) {
 		return false

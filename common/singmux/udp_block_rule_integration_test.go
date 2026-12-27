@@ -4,6 +4,7 @@ package singmux_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -82,16 +83,24 @@ func TestUDPBlockRuleProcessMatrix(t *testing.T) {
 				if _, err := association.udp.WriteToUDP(packet, association.relay); err != nil {
 					t.Fatal(err)
 				}
-				// Its reply shows that the datagram before it has been handled.
+				// The server says so when it drops the first one.
+				buffer := make([]byte, 64)
+				for deadline := time.Now().Add(5 * time.Second); !strings.Contains(server.logs.String(), "dropping the datagrams of this UDP session"); {
+					if time.Now().After(deadline) {
+						t.Fatal("the server did not drop the datagram")
+					}
+					if err := blocked.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+						t.Fatal(err)
+					}
+					if n, _, err := blocked.ReadFromUDP(buffer); err == nil {
+						t.Fatalf("%q reached the blocked port", buffer[:n])
+					} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+						t.Fatal(err)
+					}
+				}
+				// The session goes on.
 				if err := association.exchange(allowed, []byte("last")); err != nil {
 					t.Fatal(err)
-				}
-				if err := blocked.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
-					t.Fatal(err)
-				}
-				buffer := make([]byte, 64)
-				if n, _, err := blocked.ReadFromUDP(buffer); err == nil {
-					t.Fatalf("%q reached the blocked port", buffer[:n])
 				}
 			})
 		}
@@ -106,6 +115,7 @@ func blockUDPPort(t *testing.T, encoded []byte, port int) []byte {
 		t.Fatal(err)
 	}
 	config["outbounds"] = append(config["outbounds"].([]any), map[string]any{"tag": "block", "protocol": "blackhole"})
+	config["log"] = map[string]any{"loglevel": "info"}
 	config["routing"] = map[string]any{"rules": []any{
 		map[string]any{"type": "field", "network": "udp", "port": fmt.Sprint(port), "outboundTag": "block"},
 	}}

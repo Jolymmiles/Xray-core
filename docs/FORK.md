@@ -721,20 +721,27 @@ guard it.
   official Hysteria server checks each destination too
   (GHSA-vgrc-hq28-p3xp).
   - The router sees the destination of the datagram and otherwise the session:
-    its inbound, user and what was sniffed of its start. A domain sniffed from
-    the first datagram counts for the first destination only, so with a default
-    outbound that blocks and rules that allow domains, the others are judged by
-    their address.
-  - Up to 256 decisions are kept for a session, so a rule changed at run time
-    holds for new destinations. A destination that is asked about fires the
-    webhook of the rule it matches, and one that is a domain can cost the
-    session the wait for a DNS answer, as in the first datagram's route.
+    its inbound, user and the protocol sniffed of its start. Where sniffing
+    replaced the first address by a domain, what goes to that address on another
+    port is judged by the domain, which it is sent to. With `routeOnly` the
+    domain counts for the first destination only: with a default outbound that
+    blocks and rules that allow domains, the others are judged by their address.
+  - The first destination passes for the whole session. Of the others up to 256
+    decisions are kept, so a rule changed at run time holds for new
+    destinations. Without a default outbound what no rule applies to is dropped,
+    as such a session is refused. Webhooks tell of the session only.
+  - Asking about a domain can wait for a DNS answer, as the route of a session
+    does, and holds up this session meanwhile, also a read with a timeout.
   - No reply tells a client that a datagram was dropped, as with a blocked
     session. Nothing changes for who has not logged in, or on the wire.
   - `TestUDPSessionKeepsToBlockRules`, `TestUDPSessionAsksOncePerDestination`,
-    `TestUDPSessionBoundsItsDecisions` (`app/dispatcher`) and
+    `TestUDPSessionBoundsItsDecisions`,
+    `TestUDPSessionIsJudgedByWhereItsDatagramsGo`,
+    `TestUDPSessionKeepsItsFirstDestination`,
+    `TestUDPSessionLeavesReleasedDatagramsAlone` (`app/dispatcher`),
+    `TestWebhookTellsOfASessionOnce` (`app/router`) and
     `TestUDPBlockRuleProcessMatrix` (`common/singmux`) guard it.
-    `BenchmarkUDPSessionBlockRules`: 15 ns and no allocation for a datagram to
+    `BenchmarkUDPSessionBlockRules`: 19 ns and no allocation for a datagram to
     the destination of the one before, 36 ns in turn to 16.
 - A read from a UDP socket takes up to `buf.Size` (8192) bytes, and the UDP
   hub, which serves the UDP side of Shadowsocks, dokodemo-door and other

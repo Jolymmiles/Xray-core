@@ -810,7 +810,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, 
 	}
 
 	if destination.Network == net.Network_UDP && d.router != nil && isPickRoute != 1 && !blocksAll(handler) {
-		link.Reader = d.blockUDPTargets(ctx, link.Reader, destination, ob, content)
+		link.Reader = d.blockUDPTargets(ctx, link.Reader, ob, content)
 	}
 
 	handlerTag := handler.Tag()
