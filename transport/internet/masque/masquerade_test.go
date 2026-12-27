@@ -830,3 +830,42 @@ func TestMasqueradePassesWebSockets(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ping", string(echo))
 }
+
+// A site may close a connection just as the next request goes out on it. The
+// request is sent again on a new one, whatever the visitor speaks, unless it has
+// a body.
+func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
+	l, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { // answers once and hangs up on the second request
+				defer conn.Close()
+				r := bufio.NewReader(conn)
+				if _, err := http.ReadRequest(r); err != nil {
+					return
+				}
+				io.WriteString(conn, "HTTP/1.1 200 OK\r\nServer: site\r\nContent-Length: 4\r\n\r\npage")
+				http.ReadRequest(r)
+			}()
+		}
+	}()
+	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
+	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
+		t.Run(name, func(t *testing.T) {
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + l.Addr().String()})
+			for range 3 {
+				got := ask(t, addr, probe{method: http.MethodGet, path: "/"})
+				require.Equal(t, http.StatusOK, got.status)
+				require.Equal(t, "page", got.body)
+			}
+			got := ask(t, addr, probe{method: http.MethodPost, path: "/", body: "data"})
+			require.Equal(t, http.StatusBadGateway, got.status)
+		})
+	}
+}

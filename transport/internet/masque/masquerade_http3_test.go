@@ -144,6 +144,11 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 				}
 				require.GreaterOrEqual(t, time.Since(start), stallTimeout)
 				require.LessOrEqual(t, time.Since(start), stallTimeout+stallStep+time.Second)
+				if tc.body != "" {
+					time.Sleep(time.Second)
+					_, err := stream.Write([]byte("b"))
+					require.Error(t, err, "the server still takes the upload")
+				}
 				require.NoError(t, stream.SetReadDeadline(time.Now().Add(stallTimeout)))
 				rsp, err := stream.ReadResponse()
 				if err == nil {
@@ -153,10 +158,6 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 				require.ErrorAs(t, err, &reset)
 				require.Equal(t, tc.code, reset.ErrorCode)
 				require.True(t, reset.Remote)
-				if tc.body != "" {
-					_, err = stream.Write([]byte("b"))
-					require.Error(t, err, "the server still takes the upload")
-				}
 
 				other := httptest.NewRequest(http.MethodGet, "https://site.example/", nil)
 				other.RequestURI = ""
@@ -188,9 +189,11 @@ func TestStalledHTTP3AnswerEndsItsUpload(t *testing.T) {
 		case <-time.After(10 * stallTimeout):
 		}
 	})
+	var siteConn stdnet.Conn
 	transport := &http.Transport{Protocols: protocols, DialContext: func(context.Context, string, string) (stdnet.Conn, error) {
 		client, server := stdnet.Pipe()
 		go (&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Handler: backend})
+		siteConn = client
 		return client, nil
 	}}
 	target, err := url.Parse("http://backend.example")
@@ -198,7 +201,7 @@ func TestStalledHTTP3AnswerEndsItsUpload(t *testing.T) {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.Transport, proxy.FlushInterval, proxy.ErrorLog = transport, -1, log.New(io.Discard, "", 0)
 	visitHTTP3(t, limitHTTP3(proxy), 1024, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
-		defer transport.CloseIdleConnections()
+		defer func() { siteConn.Close() }()
 		released = make(chan struct{})
 		start := time.Now()
 		stream := askSlowly(t, client, "REPORT", "a")

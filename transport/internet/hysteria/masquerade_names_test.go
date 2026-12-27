@@ -12,7 +12,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 )
 
-// namesRecorder keeps the headers of every answer, the preliminary ones too.
+// namesRecorder keeps the headers of every answer.
 type namesRecorder struct {
 	header http.Header
 	sent   map[int]http.Header
@@ -55,10 +55,13 @@ func TestMasqueradeProxyLeavesOutMalformedNames(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	handler.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "GET", "https://site.example/", nil))
-	if w.sent[103].Get("Link") == "" || w.sent[200].Get("X-Kept") == "" || w.header.Get(http.TrailerPrefix+"X-Sum") == "" {
+	if w.sent[200].Get("X-Kept") == "" || w.header.Get(http.TrailerPrefix+"X-Sum") == "" {
 		t.Errorf("good fields are missing: %v, then %v", w.sent, w.header)
 	}
-	for _, header := range []http.Header{w.sent[103], w.sent[200], w.header} {
+	if len(w.sent) != 1 {
+		t.Errorf("the visitor gets the preliminary answer: %v", w.sent)
+	}
+	for _, header := range []http.Header{w.sent[200], w.header} {
 		for name := range header {
 			if !httpguts.ValidHeaderFieldName(name) && name[:min(8, len(name))] != http.TrailerPrefix {
 				t.Errorf("the visitor gets %q", name)

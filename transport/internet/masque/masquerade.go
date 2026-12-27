@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/http/httptrace"
 	"net/http/httputil"
 	"os"
 	"strconv"
@@ -66,7 +65,6 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	connect := site
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
-		proxy.Transport = finalTransport{proxy.Transport}
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
 		proxy.ModifyResponse = func(rsp *http.Response) error {
 			result.learn(rsp.Header.Get("Server"))
@@ -414,31 +412,6 @@ func (w *pageWriter) finish() {
 	if len(w.page) > 0 {
 		w.ResponseWriter.Write(w.page)
 	}
-}
-
-// finalTransport keeps preliminary answers of the site (103) from ReverseProxy,
-// as nginx does unless early_hints is on. It would write them to the visitor from
-// the loop that reads the site's HTTP/2 connection: one visitor who does not take
-// his would hold up all others.
-type finalTransport struct {
-	http.RoundTripper
-}
-
-func (t finalTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	return t.RoundTripper.RoundTrip(r.WithContext(untracedContext{r.Context()}))
-}
-
-// untracedContext hides the httptrace of ReverseProxy, which is all it traces.
-type untracedContext struct {
-	context.Context
-}
-
-func (c untracedContext) Value(key any) any {
-	value := c.Context.Value(key)
-	if _, ok := value.(*httptrace.ClientTrace); ok {
-		return nil
-	}
-	return value
 }
 
 // connectTransport sends its requests as CONNECT.

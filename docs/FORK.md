@@ -1013,7 +1013,9 @@ guard it.
   - Preliminary answers of the site (103) are not passed on, as by nginx unless
     `early_hints` is on. Caddy passes them. Go's HTTP/2 client would write them
     to the visitor from the loop that reads the site's connection, so that one
-    visitor who does not take his holds up all others.
+    visitor who does not take his holds up all others. A request without a body
+    on which the site hangs up is sent again, as over HTTP/1.1 and HTTP/2, where
+    an HTTP/3 visitor got a 502. Both hold for the masquerade of Hysteria too.
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
     nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose

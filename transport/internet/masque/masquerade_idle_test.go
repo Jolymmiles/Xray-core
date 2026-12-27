@@ -670,15 +670,20 @@ func TestVisitorConnKeepsDeadlines(t *testing.T) {
 
 // A write that was waiting when the visitor turned out to be a user goes on.
 func TestVisitorConnLetsUsersWait(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		client, server := stdnet.Pipe()
-		conn := newVisitorConn(socketConn{server})
-		time.AfterFunc(time.Second, conn.open)
-		time.AfterFunc(10*stallTimeout, func() { io.ReadFull(client, make([]byte, 2)) })
-		n, err := conn.Write([]byte("xy"))
-		require.NoError(t, err)
-		require.Equal(t, 2, n)
-	})
+	for _, masked := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := stdnet.Pipe()
+			conn := newVisitorConn(server)
+			if !masked {
+				conn = newVisitorConn(socketConn{server})
+			}
+			time.AfterFunc(time.Second, conn.open)
+			time.AfterFunc(10*stallTimeout, func() { io.ReadFull(client, make([]byte, 2)) })
+			n, err := conn.Write([]byte("xy"))
+			require.NoError(t, err)
+			require.Equal(t, 2, n)
+		})
+	}
 }
 
 // A mask that sends a part of a write, and does not say so when a deadline cuts

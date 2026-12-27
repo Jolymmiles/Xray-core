@@ -1,31 +1,39 @@
 package hysteria
 
 import (
+	"context"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptrace"
-	"net/textproto"
+	"sync/atomic"
 
 	"golang.org/x/net/http/httpguts"
 )
 
-// siteTransport leaves out the headers and trailers whose names Go's client
-// accepts with a space in them, as net/http's own server does. Over HTTP/2 and
-// HTTP/3 such a name makes the whole answer malformed.
+// siteTransport carries the requests of visitors to the site.
+//
+//   - It leaves out the headers and trailers whose names Go's client accepts with
+//     a space in them, as net/http's own server does. Over HTTP/2 and HTTP/3 such
+//     a name makes the whole answer malformed.
+//   - It keeps preliminary answers (103) from ReverseProxy, as nginx does unless
+//     early_hints is on. ReverseProxy would write them to the visitor from the
+//     loop that reads the site's HTTP/2 connection: one visitor who does not take
+//     his would hold up all others.
+//   - It lets a request whose body turned out to be empty be sent again when the
+//     site has hung up on it. HTTP/3 does not say beforehand that there is none.
 type siteTransport struct {
 	*http.Transport
 }
 
 func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	malformed := func(name string, _ []string) bool { return !httpguts.ValidHeaderFieldName(name) }
-	// Comes before the trace of ReverseProxy, which passes a 103 on.
-	r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
-		Got1xxResponse: func(_ int, header textproto.MIMEHeader) error {
-			maps.DeleteFunc(header, malformed)
-			return nil
-		},
-	}))
+	r = r.WithContext(untracedContext{r.Context()})
+	if r.Body != nil && r.Body != http.NoBody && r.GetBody == nil {
+		body := &visitorBody{ReadCloser: r.Body}
+		r.Body, r.GetBody = body, body.again
+	}
 	rsp, err := t.Transport.RoundTrip(r)
 	if err != nil {
 		return nil, err
@@ -50,4 +58,41 @@ func (b *trailedBody) Read(p []byte) (int, error) {
 		b.ended()
 	}
 	return n, err
+}
+
+// untracedContext hides the httptrace of ReverseProxy, which looks for
+// preliminary answers only.
+type untracedContext struct {
+	context.Context
+}
+
+func (c untracedContext) Value(key any) any {
+	value := c.Context.Value(key)
+	if _, ok := value.(*httptrace.ClientTrace); ok {
+		return nil
+	}
+	return value
+}
+
+// visitorBody is the body of a request, which may turn out to be empty.
+type visitorBody struct {
+	io.ReadCloser
+	some  bool        // something was read
+	empty atomic.Bool // it has ended without that
+}
+
+func (b *visitorBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.some = b.some || n > 0
+	if err == io.EOF {
+		b.empty.Store(!b.some)
+	}
+	return n, err
+}
+
+func (b *visitorBody) again() (io.ReadCloser, error) {
+	if !b.empty.Load() {
+		return nil, errors.New("the body cannot be sent again")
+	}
+	return http.NoBody, nil
 }
