@@ -925,6 +925,18 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- The masquerade of Hysteria lets go of a visitor who stops. Who sends nothing
+  more of an upload for 60 s, or takes nothing more of an answer, loses the
+  stream, and the request to the site behind a `proxy` ends with it. nginx and
+  Caddy have the same time; upstream and Hysteria 2.14 have none, so whoever
+  kept the connection alive with PINGs could hold streams and requests for ever,
+  and told the server from nginx that way. One who is only slow is served, and
+  what belongs to users has no limit. The reset says H3_INTERNAL_ERROR where
+  nginx says H3_GENERAL_PROTOCOL_ERROR, unless no answer has begun. An idle
+  connection that the visitor keeps alive stays open, where nginx closes it
+  after 75 s. The code is shared with the MASQUE inbound
+  (`transport/internet/stall`). Covered by `masquerade_stall_test.go` in
+  `transport/internet/hysteria`.
 - The MASQUE inbound can answer strangers as a web site: `masqueSettings.masquerade`
   takes the fields of Hysteria's `masquerade` (`type` is `proxy`, `file`,
   `string` or `404`). Without it, as in upstream, a stranger gets empty 404,

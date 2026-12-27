@@ -23,6 +23,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stall"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/http2"
 )
@@ -145,7 +146,7 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 				}
 			})
 			var served chan struct{}
-			limited := limitHTTP3(site)
+			limited := stall.LimitHTTP3(site)
 			watched := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("X-Other") == "" {
 					defer close(served)
@@ -162,7 +163,7 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 					require.Fail(t, "the stream has no limit")
 				}
 				require.GreaterOrEqual(t, time.Since(start), stallTimeout)
-				require.LessOrEqual(t, time.Since(start), stallTimeout+stallStep+time.Second)
+				require.LessOrEqual(t, time.Since(start), stallTimeout+stall.Step+time.Second)
 				if tc.body != "" {
 					time.Sleep(time.Second)
 					_, err := stream.Write([]byte("b"))
@@ -219,7 +220,7 @@ func TestStalledHTTP3AnswerEndsItsUpload(t *testing.T) {
 	require.NoError(t, err)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.Transport, proxy.FlushInterval, proxy.ErrorLog = transport, -1, log.New(io.Discard, "", 0)
-	visitHTTP3(t, limitHTTP3(proxy), 1024, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
+	visitHTTP3(t, stall.LimitHTTP3(proxy), 1024, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
 		defer func() { siteConn.Close() }()
 		released = make(chan struct{})
 		start := time.Now()
@@ -262,17 +263,6 @@ func TestMasqueradeStringIsNoPreliminaryAnswer(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "page", string(body))
 	})
-}
-
-// The limit does not hide the panic of a broken site.
-func TestLimitHTTP3KeepsPanics(t *testing.T) {
-	handler := limitHTTP3(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.(*http3Answer).stalled.Store(true)
-		panic("broken")
-	}))
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	r.ProtoMajor = 3
-	require.PanicsWithValue(t, "broken", func() { handler.ServeHTTP(httptest.NewRecorder(), r) })
 }
 
 // nginx closes an HTTP/3 connection after 75 s, whether anything was asked or
