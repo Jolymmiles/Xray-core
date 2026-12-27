@@ -269,8 +269,9 @@ all three and the gap 421, 411 and 469 us. No classifier was tested.
 
 The server read an upload from its QUIC stream 8 KiB at a time. Every read takes
 the lock of the stream and may announce new credit. `serverStreamReader` waits
-for the first byte without a buffer and then takes what is there, up to 64 KiB,
-in one read. The official server copies with blocks of 32 KiB.
+for the first byte without a buffer and then takes what is there, up to 32 KiB,
+in one read. The official server copies with blocks of the same size. Blocks of
+64 KiB were no faster beyond noise and hold more memory at a slow target.
 
 The tests in `server_block_reads_test.go` guard it.
 
@@ -292,12 +293,27 @@ not in the repository.
 
 The versions ran in turn without a limit, and side by side with one.
 
+### Memory of uploads to a slow target
+
+RSS of the server with 1000 uploads at once, MB, medians of five rounds, all
+servers side by side. TCP buffers were limited to 16 KiB so that the server and
+not the kernel holds the data. The slow target reads 8 KB/s of each upload.
+
+| | before | 32 KiB | 64 KiB | Hysteria |
+| --- | --- | --- | --- | --- |
+| open, nothing sent | 82 | 76 | 77 | 50 |
+| the target does not read | 115 | 113 | 112 | 88 |
+| slow target, 15 s | 130 | 152 | 159 | 118 |
+| slow target, 70 s | 158 | 193 | 206 | 155 |
+
+All four were still growing after 70 s.
+
 ### Memory of silent connections
 
 RSS of the server with 1000 streams open, medians of five rounds, all servers
 side by side; the values of one server differ by 2 MB at most when idle. The
 idle ones echoed one byte, the others are silent after a download of 1000 KiB.
-Before is 7e7afd3d. After is this change with the joined writes and a separate
+Before is 7e7afd3d. After is this change, measured with blocks of 64 KiB, with the joined writes and a separate
 change to `buf.ReadVReader` that holds no buffers while a target is silent: the
 client's direction held 8 KiB per stream, the target's up to 64 KiB. The column
 "request returned" also gives the parsing storage of the request, 2112 bytes,
@@ -320,17 +336,17 @@ medians:
 
 | | before | after | Hysteria |
 | --- | --- | --- | --- |
-| packets per second | 4545 | 4552 | 4567 |
-| size, median / 90% / 99%, bytes | 34 / 34 / 37 | 34 / 35 / 37 | 34 / 35 / 37 |
-| gap, median / 90%, us | 180 / 443 | 182 / 439 | 181 / 442 |
+| packets per second | 5046 | 4988 | 5031 |
+| size, median / 90% / 99%, bytes | 34 / 34 / 37 | 34 / 34 / 37 | 34 / 34 / 37 |
+| gap, median / 90%, us | 168 / 383 | 168 / 389 | 168 / 381 |
 
 The differences are within those between rounds. Nothing changes before a client
 has logged in, so for a probe either. No classifier was tested.
 
 ### Limitations
 
-- An upload whose target does not read holds up to 64 KiB of buffers, where it
-  held 8 KiB.
+- An upload to a slow target holds up to 32 KiB of buffers, where it held 8 KiB:
+  35 MB more for 1000 of them.
 - The ranges overlap: the medians point to 4-7% less CPU, which five rounds do
   not prove. The speed on a limited link does not change.
 - WSL2 on a desktop CPU, one upload at a time.

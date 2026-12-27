@@ -60,7 +60,7 @@ func (c *uploadConn) Close() error {
 // upload is read in blocks. The block is taken after the wait for data: a
 // stream that is silent holds none.
 func TestServerReadsUploadsInBlocks(t *testing.T) {
-	const block = 65536
+	const block = 32768
 	reset := errors.New("reset by the client")
 	for _, tt := range []struct {
 		size  int

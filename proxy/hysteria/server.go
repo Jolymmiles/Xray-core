@@ -162,8 +162,12 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 }
 
 // streamBlockSize is what the reader of a TCP outbound hands on at once: eight
-// buffers. A stream is read and written in blocks of it.
+// buffers. A stream is written in blocks of it.
 const streamBlockSize = 64 << 10
+
+// uploadBlockSize is what is read of a stream at most. A block stays in buffers
+// while the target takes it, and more than this was not measurably faster.
+const uploadBlockSize = 32 << 10
 
 var streamBlockPool = sync.Pool{New: func() any { return new([streamBlockSize]byte) }}
 
@@ -198,7 +202,7 @@ func (r *serverStreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	}
 	block := streamBlockPool.Get().(*[streamBlockSize]byte)
 	defer streamBlockPool.Put(block)
-	n, err := r.conn.Read(block[:])
+	n, err := r.conn.Read(block[:uploadBlockSize])
 	if n == 0 {
 		return nil, err
 	}
