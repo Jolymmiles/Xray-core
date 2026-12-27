@@ -536,6 +536,16 @@ func captureLogs(t *testing.T) *logged {
 	return l
 }
 
+// awaitSite waits for a signal of the site behind the masquerade.
+func awaitSite(t *testing.T, signal <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the site was not " + what)
+	}
+}
+
 // Any visitor can leave at any time. That is no news, a dead site is.
 func TestMasqueradeLogs(t *testing.T) {
 	for _, started := range []bool{false, true} {
@@ -555,9 +565,9 @@ func TestMasqueradeLogs(t *testing.T) {
 			l, addr := newMasqueradeListener(t, &Masquerade{Type: "proxy", Url: site.URL})
 			p := dialHTTP2Peer(t, addr)
 			p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
-			<-asked
+			awaitSite(t, asked, "asked for the page")
 			require.NoError(t, p.fr.WriteRSTStream(1, http2.ErrCodeCancel))
-			<-left
+			awaitSite(t, left, "told that the visitor left")
 			p.awaitPong()
 			require.NoError(t, l.Close())
 			require.NotContains(t, logs.String(), "roxy error")
@@ -619,7 +629,7 @@ func TestMasqueradeNeverMakesUpAPage(t *testing.T) {
 		defer conn.Close()
 		_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
 		require.NoError(t, err)
-		<-asked
+		awaitSite(t, asked, "asked for the page")
 		require.NoError(t, conn.CloseWrite())
 		conn.SetDeadline(time.Now().Add(5 * time.Second))
 		got, err := io.ReadAll(conn)
@@ -635,8 +645,8 @@ func TestMasqueradeNeverMakesUpAPage(t *testing.T) {
 		require.NoError(t, err)
 		h2 := dialHTTP2Peer(t, addr)
 		h2.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
-		<-asked
-		<-asked
+		awaitSite(t, asked, "asked for the first page")
+		awaitSite(t, asked, "asked for the second page")
 		require.NoError(t, l.Close())
 		h1.SetDeadline(time.Now().Add(5 * time.Second))
 		got, err := io.ReadAll(h1)
