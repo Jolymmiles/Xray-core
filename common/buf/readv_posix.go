@@ -8,6 +8,9 @@ import (
 	"unsafe"
 )
 
+// readvWaitsFirst says whether to wait for readability before the first try.
+const readvWaitsFirst = false
+
 type posixReader struct {
 	iovecs []syscall.Iovec
 }

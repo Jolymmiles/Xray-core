@@ -109,16 +109,27 @@ func (r *ReadVReader) releasePooledReader() {
 }
 
 func (r *ReadVReader) readMulti() (MultiBuffer, error) {
-	bs := r.alloc.Alloc()
-
-	r.mr.Init(bs)
+	var bs []*Buffer
 	var nBytes int32
 	var readErr error
+	waited := !readvWaitsFirst
 	err := r.rawConn.Read(func(fd uintptr) bool {
+		if !waited {
+			waited = true
+			return false
+		}
+		// Taken for each try: a connection that is silent holds no buffers.
+		bs = r.alloc.Alloc()
+		r.mr.Init(bs)
 		nBytes, readErr = r.mr.Read(fd)
-		return nBytes >= 0
+		r.mr.Clear()
+		if nBytes < 0 {
+			ReleaseMulti(MultiBuffer(bs))
+			bs = nil
+			return false
+		}
+		return true
 	})
-	r.mr.Clear()
 
 	if err == nil {
 		err = readErr
@@ -157,17 +168,6 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 
 // ReadMultiBuffer implements Reader.
 func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
-	if r.alloc.Current() == 1 {
-		b, err := ReadBuffer(r.Reader)
-		if b.IsFull() {
-			r.alloc.Adjust(1)
-		}
-		if r.counter != nil && b != nil {
-			r.counter.Add(int64(b.Len()))
-		}
-		return MultiBuffer{b}, err
-	}
-
 	mb, err := r.readMulti()
 	if r.counter != nil && mb != nil {
 		r.counter.Add(int64(mb.Len()))
@@ -175,7 +175,10 @@ func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.alloc.Adjust(uint32(len(mb)))
+	// One buffer is enough until a read fills it.
+	if r.alloc.Current() > 1 || mb[0].IsFull() {
+		r.alloc.Adjust(uint32(len(mb)))
+	}
 	return mb, nil
 }
 
