@@ -931,8 +931,12 @@ guard it.
   Caddy have the same time; upstream and Hysteria 2.14 have none, so whoever
   kept the connection alive with PINGs could hold streams and requests for
   ever, and told the server from nginx that way. One who is only slow is
-  served, and the tunnels of users have no limit; a user who asks for the web
-  site has it too, which no Hysteria client does. A `string` with a status 1xx,
+  served as long as he lets the server send more within 60 s. A client does so
+  in steps that grow with its window: with one of 64 KiB, a visitor who read 205
+  bytes a second lost the page after 70 s here and after 60 s at nginx 1.31.11,
+  and one who read 512 kept it at both (measured on 2026-12-27). The tunnels of
+  users have no limit; a user who asks for the web site has it too, which no
+  Hysteria client does. A `string` with a status 1xx,
   which Hysteria refuses in its config, no longer sends that ahead of its 200.
   The reset says H3_INTERNAL_ERROR where nginx says H3_GENERAL_PROTOCOL_ERROR,
   unless no answer has begun. Headers with a body under 4096 bytes have 60 s in
