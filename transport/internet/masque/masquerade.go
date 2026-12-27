@@ -26,6 +26,7 @@ const (
 	firstRequestTimeout = 60 * time.Second // for the TLS handshake, then for the first request
 	siteIdleTimeout     = 75 * time.Second // after an answer
 	stallTimeout        = 60 * time.Second // between two reads of a body or writes of an answer
+	stallStep           = 5 * time.Second  // how often it is noticed that a write goes on
 
 	// As Caddy does, for a site that says it is one.
 	caddyPrefaceTimeout = 10 * time.Second // for the client preface of HTTP/2
@@ -53,7 +54,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		return nil, err
 	}
 	result := new(webSite)
-	if config.Type == "string" {
+	if strings.EqualFold(config.Type, "string") {
 		for name, value := range config.StringHeaders {
 			if strings.EqualFold(name, "Server") {
 				result.learn(value)
@@ -237,12 +238,36 @@ func (v *visitorIdle) stop() {
 	v.timer.Stop()
 }
 
+// writePatiently writes p as long as some of it is taken in every stallTimeout,
+// and until end if there is one. How much was taken shows only when a write
+// returns, so each has stallStep.
+func writePatiently(p []byte, end func() time.Time, setDeadline func(time.Time), write func([]byte) (int, error)) (written int, err error) {
+	for taken := time.Now(); ; {
+		setDeadline(time.Now().Add(stallStep))
+		n, err := write(p[written:])
+		written += n
+		if n > 0 {
+			taken = time.Now()
+		}
+		if written == len(p) || !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(taken) >= stallTimeout {
+			return written, err
+		}
+		if end := end(); !end.IsZero() && !time.Now().Before(end) {
+			return written, err
+		}
+	}
+}
+
 // visitorConn lies under the TLS of a visitor and closes the connection if the
 // visitor takes nothing for stallTimeout. A slow one takes a little each time.
 type visitorConn struct {
 	net.Conn
-	user     atomic.Bool // no limit: a tunnel was opened
-	deadline atomic.Pointer[time.Time]
+	user atomic.Bool // no limit: a tunnel was opened
+
+	mu      sync.Mutex // for the write deadline of Conn
+	end     time.Time  // the deadline that was set from above
+	step    time.Time  // the one of the write at work
+	writing bool
 }
 
 // visitorConnOf returns the visitorConn that conn runs over, or nil.
@@ -262,13 +287,25 @@ func visitorConnOf(conn net.Conn) *visitorConn {
 func (c *visitorConn) NetConn() net.Conn { return c.Conn }
 
 func (c *visitorConn) SetDeadline(t time.Time) error {
-	c.deadline.Store(&t)
-	return c.Conn.SetDeadline(t)
+	if err := c.Conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
 }
 
 func (c *visitorConn) SetWriteDeadline(t time.Time) error {
-	c.deadline.Store(&t)
-	return c.Conn.SetWriteDeadline(t)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.end = t
+	return c.apply()
+}
+
+// apply sets the earlier of the two deadlines, with mu held.
+func (c *visitorConn) apply() error {
+	if c.writing && (c.end.IsZero() || c.step.Before(c.end)) {
+		return c.Conn.SetWriteDeadline(c.step)
+	}
+	return c.Conn.SetWriteDeadline(c.end)
 }
 
 // Write leaves the deadline that was set, and is bound by it as well: closing a
@@ -277,24 +314,19 @@ func (c *visitorConn) Write(p []byte) (written int, err error) {
 	if c.user.Load() {
 		return c.Conn.Write(p)
 	}
-	for {
-		var end time.Time
-		if t := c.deadline.Load(); t != nil {
-			end = *t
-		}
-		stall := time.Now().Add(stallTimeout)
-		if !end.IsZero() && end.Before(stall) {
-			stall = end
-		}
-		c.Conn.SetWriteDeadline(stall)
-		n, err := c.Conn.Write(p[written:])
-		written += n
-		if n > 0 && written < len(p) && errors.Is(err, os.ErrDeadlineExceeded) && (end.IsZero() || time.Now().Before(end)) {
-			continue
-		}
-		c.Conn.SetWriteDeadline(end)
-		return written, err
+	limit := func(writing bool, step time.Time) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.writing, c.step = writing, step
+		c.apply()
 	}
+	defer limit(false, time.Time{})
+	end := func() time.Time {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.end
+	}
+	return writePatiently(p, end, func(t time.Time) { limit(true, t) }, c.Conn.Write)
 }
 
 // pageWriter gives the answers over HTTP/2 and HTTP/3 the headers net/http
@@ -457,6 +489,7 @@ func limitHTTP3(site http.Handler) http.Handler {
 			r.Body = &timedBody{ReadCloser: r.Body, conn: answer.stream, stalled: &answer.stalled}
 		}
 		site.ServeHTTP(answer, r)
+		answer.served = true
 	})
 }
 
@@ -466,6 +499,7 @@ type http3Answer struct {
 	stream  *http.ResponseController
 	stalled atomic.Bool
 	started bool
+	served  bool // the handler has returned and not panicked
 }
 
 func (w *http3Answer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -475,8 +509,19 @@ func (w *http3Answer) WriteHeader(status int) {
 	if w.stalled.Load() {
 		return
 	}
-	w.started = w.started || status >= http.StatusOK
+	if status >= http.StatusOK {
+		w.started = true
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	// A preliminary answer goes out at once, and WriteHeader reports no error.
+	// What is left of one would break the framing of whatever follows.
+	deadline := time.Now().Add(stallTimeout)
+	w.stream.SetWriteDeadline(deadline)
 	w.ResponseWriter.WriteHeader(status)
+	if !time.Now().Before(deadline) {
+		w.stalled.Store(true)
+	}
 }
 
 func (w *http3Answer) Write(p []byte) (written int, err error) {
@@ -484,18 +529,11 @@ func (w *http3Answer) Write(p []byte) (written int, err error) {
 		return 0, os.ErrDeadlineExceeded
 	}
 	w.started = true
-	for {
-		w.stream.SetWriteDeadline(time.Now().Add(stallTimeout))
-		n, err := w.ResponseWriter.Write(p[written:])
-		written += n
-		if n > 0 && written < len(p) && errors.Is(err, os.ErrDeadlineExceeded) {
-			continue // a slow visitor; the rest continues the DATA frame
-		}
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			w.stalled.Store(true)
-		}
-		return written, err
+	written, err = writePatiently(p, func() time.Time { return time.Time{} }, func(t time.Time) { w.stream.SetWriteDeadline(t) }, w.ResponseWriter.Write)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		w.stalled.Store(true)
 	}
+	return written, err
 }
 
 func (w *http3Answer) FlushError() error {
@@ -504,15 +542,21 @@ func (w *http3Answer) FlushError() error {
 	}
 	w.started = true
 	w.stream.SetWriteDeadline(time.Now().Add(stallTimeout))
-	return w.stream.Flush()
+	err := w.stream.Flush()
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		w.stalled.Store(true)
+	}
+	return err
 }
 
 func (w *http3Answer) Flush() { w.FlushError() }
 
 // finish is deferred by the handler.
 func (w *http3Answer) finish() {
-	// For what the server still has to write once the handler has returned.
-	w.stream.SetWriteDeadline(time.Now().Add(stallTimeout))
+	if w.served && w.started {
+		w.FlushError() // the server would do it, and report a stall in its own way
+	}
+	w.stream.SetWriteDeadline(time.Now().Add(stallTimeout)) // for the trailers
 	if !w.stalled.Load() {
 		return
 	}

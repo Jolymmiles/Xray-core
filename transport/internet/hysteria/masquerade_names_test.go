@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"golang.org/x/net/http/httpguts"
 )
@@ -32,19 +33,28 @@ func TestMasqueradeProxyLeavesOutMalformedNames(t *testing.T) {
 	go func() {
 		conn, err := site.Accept()
 		if err != nil {
+			t.Error(err)
 			return
 		}
 		defer conn.Close()
-		conn.Read(make([]byte, 4096))
-		io.WriteString(conn, "HTTP/1.1 103 Early Hints\r\nBad Hint: a\r\nLink: </a>\r\n\r\n"+
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := conn.Read(make([]byte, 4096)); err != nil {
+			t.Error(err)
+		}
+		_, err = io.WriteString(conn, "HTTP/1.1 103 Early Hints\r\nBad Hint: a\r\nLink: </a>\r\n\r\n"+
 			"HTTP/1.1 200 OK\r\nBad Name: a\r\nX-Kept: b\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\nBad Trailer: a\r\nX-Sum: 1\r\n\r\n")
+		if err != nil {
+			t.Error(err)
+		}
 	}()
 	handler, err := NewMasquerade(context.Background(), &Config{MasqType: "proxy", MasqUrl: "http://" + site.Addr().String()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := &namesRecorder{header: make(http.Header), sent: make(map[int]http.Header)}
-	handler.ServeHTTP(w, httptest.NewRequest("GET", "https://site.example/", nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	handler.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "GET", "https://site.example/", nil))
 	if w.sent[103].Get("Link") == "" || w.sent[200].Get("X-Kept") == "" || w.header.Get(http.TrailerPrefix+"X-Sum") == "" {
 		t.Errorf("good fields are missing: %v, then %v", w.sent, w.header)
 	}

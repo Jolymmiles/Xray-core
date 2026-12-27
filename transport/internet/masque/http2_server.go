@@ -66,6 +66,7 @@ type http2ServerConn struct {
 	// connection is kept alive.
 	site        bool
 	user        atomic.Bool
+	greeted     atomic.Bool // the preface has come
 	idleTimeout func() time.Duration
 	idle        *visitorIdle // nil without a masquerade
 	visitor     *visitorConn // the same, or nil if conn does not run over one
@@ -135,23 +136,27 @@ func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler, idleTi
 	c.fr.SetMaxReadFrameSize(http2DefaultFrameSize)
 	c.fr.ReadMetaHeaders = hpack.NewDecoder(http2DefaultHeaderTable, nil)
 	c.fr.MaxHeaderListSize = http2MaxHeaderListSize
+	caddy := c.site && c.siteIsCaddy()
 	if c.site {
-		// Web servers do not wait for the client to speak first.
-		if err := c.writeSettings(); err != nil {
+		// Web servers do not wait for the client to speak first. Caddy has the
+		// window of the connection wait for the preface.
+		if err := c.greet(true, !caddy); err != nil {
 			c.fail(err)
 			return
 		}
-		if c.siteIsCaddy() {
-			conn.SetReadDeadline(time.Now().Add(caddyPrefaceTimeout))
-		}
 		c.visitor = visitorConnOf(conn)
 		idle := newVisitorIdle(func(asked bool) time.Duration {
-			if !asked && !c.siteIsCaddy() {
+			switch {
+			case !c.siteIsCaddy() && !asked:
 				return firstRequestTimeout
+			case c.siteIsCaddy() && !c.greeted.Load():
+				return caddyPrefaceTimeout
 			}
 			return idleTimeout()
 		}, func() {
-			c.sayGoodbye(http2.ErrCodeNo)
+			if c.greeted.Load() || !c.siteIsCaddy() {
+				c.sayGoodbye(http2.ErrCodeNo)
+			}
 			c.fail(errHTTP2IdleTimeout)
 		})
 		defer idle.stop()
@@ -170,12 +175,13 @@ func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler, idleTi
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	if !c.site {
-		if err := c.writeSettings(); err != nil {
+	if !c.site || caddy {
+		if err := c.greet(!c.site, true); err != nil {
 			c.fail(err)
 			return
 		}
-	} else if c.siteIsCaddy() {
+	}
+	if c.greeted.Store(true); c.site && c.siteIsCaddy() {
 		c.idle.mu.Lock()
 		c.idle.restart()
 		c.idle.mu.Unlock()
@@ -184,15 +190,21 @@ func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler, idleTi
 	c.readLoop()
 }
 
-func (c *http2ServerConn) writeSettings() error {
+// greet writes the first frames of the server.
+func (c *http2ServerConn) greet(settings, window bool) error {
 	return c.write(func(fr *http2.Framer) error {
-		if err := fr.WriteSettings(
-			http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: http2MaxConcurrentStreams},
-			http2.Setting{ID: http2.SettingInitialWindowSize, Val: http2StreamWindow},
-			http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: http2MaxHeaderListSize},
-			http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1},
-		); err != nil {
-			return err
+		if settings {
+			if err := fr.WriteSettings(
+				http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: http2MaxConcurrentStreams},
+				http2.Setting{ID: http2.SettingInitialWindowSize, Val: http2StreamWindow},
+				http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: http2MaxHeaderListSize},
+				http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1},
+			); err != nil {
+				return err
+			}
+		}
+		if !window {
+			return nil
 		}
 		return fr.WriteWindowUpdate(0, http2ConnectionWindow-http2DefaultWindow)
 	})

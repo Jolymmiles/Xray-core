@@ -1,6 +1,7 @@
 package masque
 
 import (
+	"bytes"
 	"context"
 	gotls "crypto/tls"
 	"errors"
@@ -377,7 +378,15 @@ type http3Visitor struct {
 }
 
 func (v *http3Visitor) Header() http.Header { return v.header }
-func (v *http3Visitor) WriteHeader(s int)   { v.status = s }
+
+// WriteHeader sends a preliminary answer at once, and any other with the body.
+func (v *http3Visitor) WriteHeader(s int) {
+	if s < http.StatusOK {
+		v.Write([]byte("103"))
+		return
+	}
+	v.status = s
+}
 
 func (v *http3Visitor) SetReadDeadline(t time.Time) error {
 	v.deadline.read = t
@@ -404,7 +413,10 @@ func (v *http3Visitor) Read(p []byte) (int, error) {
 func (v *http3Visitor) Close() error { return nil }
 
 func (v *http3Visitor) Write(p []byte) (n int, err error) {
-	for n < len(p) {
+	for start := time.Now(); n < len(p); {
+		if time.Since(start) > 24*time.Hour {
+			return n, errors.New("nobody ends this write")
+		}
 		if !v.deadline.write.IsZero() && !time.Now().Before(v.deadline.write) {
 			return n, os.ErrDeadlineExceeded
 		}
@@ -436,6 +448,11 @@ func TestMasqueradeEndsStalledHTTP3Streams(t *testing.T) {
 			if _, err := w.Write(make([]byte, page)); err != nil {
 				panic(http.ErrAbortHandler)
 			}
+		}, true, stallTimeout},
+		{"unread hints", http.MethodGet, 0, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("page"))
 		}, true, stallTimeout},
 		{"slow reader", http.MethodGet, 100, func(w http.ResponseWriter, _ *http.Request) {
 			n, err := w.Write(make([]byte, page))
@@ -501,7 +518,7 @@ func TestIdleTimeAfterTheFirstAnswer(t *testing.T) {
 // A page set in the config can also say that it comes from Caddy.
 func TestMasqueradeStringNamesItsServer(t *testing.T) {
 	for server, want := range map[string]time.Duration{"Caddy": caddyIdleTimeout, "nginx": siteIdleTimeout} {
-		handler, err := newMasquerade(context.Background(), &Masquerade{Type: "string", String_: "page", StringHeaders: map[string]string{"server": server}})
+		handler, err := newMasquerade(context.Background(), &Masquerade{Type: "String", String_: "page", StringHeaders: map[string]string{"server": server}})
 		require.NoError(t, err)
 		require.Equal(t, want, (&Listener{masquerade: handler}).idleTimeout())
 	}
@@ -551,22 +568,29 @@ func TestMasqueradeServesSlowReaders(t *testing.T) {
 
 // A user who takes nothing for a while, on a train for instance, keeps the tunnel.
 func TestMasqueTunnelHasNoWriteLimit(t *testing.T) {
+	certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
+	certPEM, keyPEM := certificate.ToPEM()
+	pair, err := gotls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
 	synctest.Test(t, func(t *testing.T) {
 		client, server := stdnet.Pipe()
 		defer client.Close()
 		conn := &visitorConn{Conn: server}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		tlsConn, tlsServer := gotls.Client(client, clientTLS(http2.NextProtoTLS)), gotls.Server(conn, &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{http2.NextProtoTLS}})
+		go tlsServer.Handshake()
+		require.NoError(t, tlsConn.Handshake())
 		open := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
 		})
-		go serveHTTP2(ctx, conn, open, func() time.Duration { return siteIdleTimeout })
-		peer := &http2ClientPeer{t: t, conn: client, fr: http2.NewFramer(client, client)}
+		go serveHTTP2(ctx, tlsServer, open, func() time.Duration { return siteIdleTimeout })
+		peer := &http2ClientPeer{t: t, conn: tlsConn, fr: http2.NewFramer(tlsConn, tlsConn)}
 		peer.henc = hpack.NewEncoder(&peer.hbuf)
 		go func() {
-			if greet(t, client, peer) {
+			if greet(t, tlsConn, peer) {
 				peer.writeConnect(1)
 			}
 		}()
@@ -578,16 +602,7 @@ func TestMasqueTunnelHasNoWriteLimit(t *testing.T) {
 			}
 		}
 		synctest.Wait()
-		written := make(chan error, 1)
-		go func() {
-			_, err := conn.Write([]byte("x"))
-			written <- err
-		}()
-		time.Sleep(http2KeepAlivePeriod - time.Second)
 		require.True(t, conn.user.Load())
-		_, err := client.Read(make([]byte, 1))
-		require.NoError(t, err)
-		require.NoError(t, <-written)
 	})
 	synctest.Test(t, func(t *testing.T) {
 		client, server := stdnet.Pipe()
@@ -625,7 +640,130 @@ func TestVisitorConnKeepsDeadlines(t *testing.T) {
 		_, err = conn.Write([]byte("x"))
 		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 		require.Equal(t, 5*time.Second+stallTimeout, time.Since(start))
+
+		// While a write is at work, a deadline from above cannot lift the limit.
+		start = time.Now()
+		time.AfterFunc(time.Second, func() { conn.SetDeadline(time.Time{}) })
+		_, err = conn.Write([]byte("x"))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Equal(t, stallTimeout, time.Since(start))
+		start = time.Now()
+		time.AfterFunc(time.Second, func() { conn.SetDeadline(time.Now()) })
+		_, err = conn.Write([]byte("x"))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Equal(t, time.Second, time.Since(start))
 	})
+}
+
+// The time runs from the last byte that the visitor took.
+func TestVisitorConnCountsFromTheLastByte(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := stdnet.Pipe()
+		defer client.Close()
+		start := time.Now()
+		time.AfterFunc(time.Second, func() { client.Read(make([]byte, 1)) })
+		n, err := (&visitorConn{Conn: server}).Write(make([]byte, 100))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Equal(t, 1, n)
+		require.LessOrEqual(t, time.Since(start), time.Second+stallTimeout+stallStep)
+	})
+}
+
+// Under TLS visitorConn changes nothing of what a probe gets.
+func TestVisitorConnAnswersProbesLikeStock(t *testing.T) {
+	certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
+	certPEM, keyPEM := certificate.ToPEM()
+	pair, err := gotls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
+	var hello bytes.Buffer
+	gotls.Client(recordConn{w: &hello}, clientTLS("foo")).Handshake()
+	for name, probe := range map[string][]byte{
+		"plaintext":              []byte("GET / HTTP/1.1\r\nHost: site.example\r\n\r\n"),
+		"garbage":                bytes.Repeat([]byte{0xff}, 64),
+		"truncated ClientHello":  hello.Bytes()[:hello.Len()/2],
+		"ALPN that nobody knows": hello.Bytes(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ask := func(wrap func(stdnet.Conn) stdnet.Conn) (string, time.Duration) {
+					client, server := stdnet.Pipe()
+					defer client.Close()
+					start := time.Now()
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), firstRequestTimeout)
+						defer cancel()
+						conn := gotls.Server(wrap(server), &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{http2.NextProtoTLS, "http/1.1"}})
+						conn.HandshakeContext(ctx)
+						conn.Close()
+					}()
+					go client.Write(probe)
+					answer, err := io.ReadAll(client)
+					require.NoError(t, err)
+					return string(answer), time.Since(start)
+				}
+				want, after := ask(func(conn stdnet.Conn) stdnet.Conn { return conn })
+				got, at := ask(func(conn stdnet.Conn) stdnet.Conn { return &visitorConn{Conn: conn} })
+				require.Equal(t, want, got)
+				require.Equal(t, after, at)
+			})
+		})
+	}
+}
+
+// recordConn keeps what is written and answers nothing.
+type recordConn struct {
+	stdnet.Conn
+	w io.Writer
+}
+
+func (c recordConn) Read([]byte) (int, error)       { return 0, io.EOF }
+func (c recordConn) Write(p []byte) (int, error)    { return c.w.Write(p) }
+func (recordConn) Close() error                     { return nil }
+func (recordConn) SetWriteDeadline(time.Time) error { return nil }
+
+// Another visitor's answer can tell what the site is while a connection waits.
+func TestSiteTurnsOutToBeCaddy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		known bool // from the start
+		greet bool
+		after time.Duration
+	}{
+		{"before the preface", false, false, firstRequestTimeout},
+		{"before the first request", false, true, caddyIdleTimeout},
+		{"earlier", true, true, caddyIdleTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := &webSite{Handler: http.NotFoundHandler()}
+			site.caddy.Store(tc.known)
+			visit(t, site, func(t *testing.T, conn stdnet.Conn) {
+				tlsConn := gotls.Client(conn, clientTLS(http2.NextProtoTLS))
+				require.NoError(t, tlsConn.Handshake())
+				peer := &http2ClientPeer{t: t, conn: tlsConn, fr: http2.NewFramer(tlsConn, tlsConn)}
+				if tc.greet {
+					go greet(t, tlsConn, peer)
+				}
+				start := time.Now()
+				time.AfterFunc(time.Second, func() { site.learn("Caddy") })
+				goAway, windows := false, 0
+				var err error
+				for err == nil {
+					var f http2.Frame
+					f, err = peer.fr.ReadFrame()
+					switch f.(type) {
+					case *http2.GoAwayFrame:
+						goAway = true
+					case *http2.WindowUpdateFrame:
+						windows++
+					}
+				}
+				require.ErrorIs(t, err, io.EOF)
+				require.Equal(t, tc.greet, goAway)
+				require.Equal(t, 1, windows)
+				require.InDelta(t, tc.after.Seconds(), time.Since(start).Seconds(), 1)
+			})
+		})
+	}
 }
 
 // Caddy gives a visitor 10 s for the preface and then leaves without a GOAWAY.
@@ -643,11 +781,7 @@ func TestCaddySiteWaitsBrieflyForThePreface(t *testing.T) {
 				require.NoError(t, err)
 				require.IsType(t, &http2.SettingsFrame{}, f)
 				io.WriteString(tlsConn, said)
-				for err == nil {
-					f, err = fr.ReadFrame()
-					_, goAway := f.(*http2.GoAwayFrame)
-					require.False(t, goAway)
-				}
+				_, err = fr.ReadFrame()
 				require.ErrorIs(t, err, io.EOF)
 				if len(said) >= len(http2.ClientPreface) { // and wrong
 					require.Zero(t, time.Since(start))

@@ -131,6 +131,11 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 	if err != nil {
 		return errors.New("failed to listen UDP on ", address, ":", port).Base(err)
 	}
+	return l.serveHTTP3(tlsConfig.GetTLSConfig(), quicConfig, quicParams)
+}
+
+// serveHTTP3 serves what comes to pktConn.
+func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config, quicParams *internet.QuicParams) error {
 	var resetKey *quic.StatelessResetKey
 	if !quicParams.DisableStatelessReset {
 		resetKey = &quic.StatelessResetKey{}
@@ -138,8 +143,8 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 	}
 	l.transport = &quic.Transport{Conn: l.pktConn, DisableGSO: quicParams.DisableGSO, StatelessResetKey: resetKey}
 
-	gotlsConfig := tlsConfig.GetTLSConfig()
 	gotlsConfig.NextProtos = []string{http3.NextProtoH3}
+	var err error
 	l.quicListener, err = l.transport.Listen(gotlsConfig, quicConfig)
 	if err != nil {
 		return err
