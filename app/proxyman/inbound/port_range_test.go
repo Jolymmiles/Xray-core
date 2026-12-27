@@ -42,7 +42,7 @@ func TestPortsOfAnInboundShareAListener(t *testing.T) {
 				calls = append(calls, call{port, internet.ListenPortsFromContext(ctx)})
 				return nil, context.Canceled // it need not start
 			},
-			NewConfig:      func() proto.Message { return new(stats.Config) }, // of no use
+			NewConfig:      func() any { return new(stats.Config) }, // of no use
 			ListensOnPorts: joins,
 		}
 		t.Cleanup(func() { delete(internet.Transports, name) })
