@@ -1,6 +1,7 @@
 package masque
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	gotls "crypto/tls"
@@ -579,11 +580,13 @@ func TestMasqueradeServesSlowReaders(t *testing.T) {
 				} else {
 					_, err := io.WriteString(tlsConn, "GET / HTTP/1.1\r\nHost: site.example\r\nConnection: close\r\n\r\n")
 					require.NoError(t, err)
-					b, err := io.ReadAll(tlsConn)
+					rsp, err := http.ReadResponse(bufio.NewReader(tlsConn), nil)
+					require.NoError(t, err)
+					b, err := io.ReadAll(rsp.Body)
 					require.NoError(t, err, "after %d bytes and %v", len(b), time.Since(start))
 					got = len(b)
 				}
-				require.GreaterOrEqual(t, got, 40000)
+				require.Equal(t, 40000, got)
 				require.Greater(t, time.Since(start), 4*stallTimeout)
 			})
 		})

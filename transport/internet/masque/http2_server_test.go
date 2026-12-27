@@ -337,7 +337,7 @@ func TestHTTP2ServerJoinsCookies(t *testing.T) {
 		cookies <- r.Header["Cookie"]
 	}))
 	p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "proxy.example", ":path", "/", "cookie", "a=1", "cookie", "b=2")
-	require.Equal(t, []string{"a=1; b=2"}, <-cookies)
+	require.Equal(t, []string{"a=1; b=2"}, receive(t, cookies))
 }
 
 func TestHTTP2ServerInformationalStatus(t *testing.T) {
@@ -412,7 +412,11 @@ func TestHTTP2ServerReturnsCreditOfUnreadBodies(t *testing.T) {
 		for arrived = false; !arrived; {
 			read()
 		}
-		answer <- struct{}{}
+		select {
+		case answer <- struct{}{}:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the upload has no handler")
+		}
 		for ended != id {
 			read()
 		}
@@ -466,7 +470,7 @@ func TestHTTP2ServerContentLength(t *testing.T) {
 	}{{[]string{"content-length", "4"}, 4}, {nil, -1}} {
 		id := uint32(2*i + 1)
 		p.writeHeaders(id, false, append([]string{":method", "POST", ":scheme", "https", ":authority", "proxy.example", ":path", "/"}, c.header...)...)
-		require.Equal(t, c.want, <-lengths)
+		require.Equal(t, c.want, receive(t, lengths))
 		p.readResponse(id)
 		require.IsType(t, &http2.RSTStreamFrame{}, p.readFrame())
 	}
@@ -560,17 +564,19 @@ func TestHTTP2ServerReturnsCreditOfPadding(t *testing.T) {
 // Credit of a stream is of no use after its reset; that of the connection is.
 func TestHTTP2ServerReturnsNoCreditToAStreamItReset(t *testing.T) {
 	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
 	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		<-resume
 		io.Copy(io.Discard, r.Body)
 	}))
+	defer release()
 	p.writeHeaders(1, false, append(postFields, "content-length", strconv.Itoa(http2WindowUpdateSize))...)
 	for range http2WindowUpdateSize / http2DefaultFrameSize {
 		require.NoError(t, p.fr.WriteData(1, false, make([]byte, http2DefaultFrameSize)))
 	}
 	require.NoError(t, p.fr.WriteData(1, false, []byte("too much")))
 	require.Equal(t, http2.ErrCodeProtocol, p.awaitReset(1))
-	close(resume)
+	release()
 	for connection := int64(0); connection < http2WindowUpdateSize; {
 		if f, ok := p.readFrame().(*http2.WindowUpdateFrame); ok {
 			require.Zero(t, f.StreamID)

@@ -115,5 +115,10 @@ func TestVisitorBodyIsSentAgainUnlessItWasRead(t *testing.T) {
 		if refused := err != nil; refused != (content != "") {
 			t.Errorf("the body %q after it was read: %v, %v", content, read, err)
 		}
+		if err == nil {
+			if got, err := io.ReadAll(read); err != nil || len(got) > 0 {
+				t.Errorf("the empty body gives %q and %v the second time", got, err)
+			}
+		}
 	}
 }

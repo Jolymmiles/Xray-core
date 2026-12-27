@@ -932,19 +932,24 @@ guard it.
   password. With it every request but a CONNECT-IP with a valid password goes
   to the masquerade, a wrong password like any other. The TCP port of an
   inbound with `h2` then also speaks HTTP/1.1.
-  - Over HTTP/2 and HTTP/3 the site is asked for each request, not handed the
-    connection as a VLESS fallback does: an HTTP/2 client may ask for a tunnel
-    only after the server's SETTINGS allow it, and QUIC has no byte stream to
-    hand on. No tunnel begins over HTTP/1.1, so such a connection is handed to
-    the site as it is (`masquerade_http1.go`), if its `url` is `http` without a
-    path or a Unix socket, and neither `rewriteHost` nor `xForwarded` is set.
-    The site then sees all a visitor sends, and its own answers, times and ends
-    of connections reach him. Otherwise Go's server speaks to him, and passes on
-    whether the site says `Connection: keep-alive` or `close`. On 2026-12-27, 53
-    HTTP/1.1 probes, malformed ones among them, got the same from nginx 1.31.11
-    and through the masquerade; when every request was asked for, 1 of them did,
-    since nginx names the connection in each answer and Go does not. A site that
-    is not there still makes an empty 502. Covered by `masquerade_http1_test.go`.
+  - Over HTTP/2 and HTTP/3 the site is asked for each request, not handed
+    the connection as a VLESS fallback does: an HTTP/2 client may ask for a
+    tunnel only after the server's SETTINGS allow it, and QUIC has no byte
+    stream to hand on. No tunnel begins over HTTP/1.1, so such a connection is
+    handed to the site as it is (`masquerade_http1.go`), if its `url` is `http`
+    without a path and query or a Unix socket, no `HTTP_PROXY` applies to it,
+    and neither `rewriteHost` nor `xForwarded` is set.  The site then sees all
+    a visitor sends, and its own answers, times and ends of connections reach
+    him, a broken one as broken. What this entry says below about CONNECT
+    and time limits then holds for the site and not for Xray. The site also
+    gets headers such as `X-Forwarded-For` as the visitor wrote them, so
+    it must not trust them from this address. Otherwise Go's server speaks
+    to him, and passes on whether the site says `Connection: keep-alive` or
+    `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
+    got the same from nginx 1.31.11 and through the masquerade; when every
+    request was asked for, 1 of them did, since nginx names the connection
+    in each answer and Go does not. A site that is not there still makes an
+    empty 502. Covered by `masquerade_http1_test.go`.
   - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
     is the site's own; Hysteria's proxy masquerade answers 502. Only the
     `User-Agent` goes along, so a mistyped password does not reach the site. A
@@ -1020,6 +1025,8 @@ guard it.
     A header or trailer of the site with a space in its name, which Go's client
     accepts, is left out: over HTTP/2 and HTTP/3 it would cost the visitor the
     answer. Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
+  - Trailers of a visitor's request do not reach a site that is asked for each
+    request: Go's `ReverseProxy` leaves them out.
   - A request for `*`, such as `OPTIONS *`, reaches the site as it is, and nginx
     answers it with its 400 page. Before, the site was asked for `/%2A`. Over
     HTTP/1.1 Go's server does not answer it itself with an empty 200, as it
