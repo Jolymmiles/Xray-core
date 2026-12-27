@@ -157,12 +157,12 @@ func TestServerStreamReaderInterrupts(t *testing.T) {
 	}
 }
 
-type linkDispatcher struct {
+type uploadDispatcher struct {
 	routing.Dispatcher
 	link *buf.Link
 }
 
-func (d *linkDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
+func (d *uploadDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *buf.Link) error {
 	d.link = link
 	return nil
 }
@@ -180,7 +180,7 @@ func TestServerProcessReadsInBlocks(t *testing.T) {
 	upload := make([]byte, 3*buf.Size)
 	conn := &processConn{uploadConn: uploadConn{data: append(wire, upload...), end: io.EOF}}
 	var counter countedBytes
-	dispatcher := new(linkDispatcher)
+	dispatcher := new(uploadDispatcher)
 	ctx := session.ContextWithInbound(context.Background(), new(session.Inbound))
 	if err := new(Server).Process(ctx, net.Network_TCP, &stat.CounterConnection{Connection: conn, ReadCounter: &counter}, dispatcher); err != nil {
 		t.Fatal(err)
@@ -251,7 +251,7 @@ func TestServerReadsQUICStreamsInBlocks(t *testing.T) {
 	}
 	defer conn.Close()
 	server := &Server{validator: account.NewValidator(ctx), sessionPolicy: policy.SessionDefault()}
-	dispatcher := new(linkDispatcher)
+	dispatcher := new(uploadDispatcher)
 	if err := server.Process(session.ContextWithInbound(ctx, new(session.Inbound)), net.Network_TCP, conn, dispatcher); err != nil {
 		t.Fatal(err)
 	}
