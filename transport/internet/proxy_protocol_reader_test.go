@@ -33,11 +33,15 @@ func TestReaderBehindProxyProtocol(t *testing.T) {
 		{"deadline passed", func(t *testing.T, server net.Conn, reader buf.Reader, send func(string)) {
 			send(header)
 			server.RemoteAddr()
-			server.SetReadDeadline(time.Now().Add(-time.Second))
+			if err := server.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := reader.ReadMultiBuffer(); !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Fatal(err)
 			}
-			server.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			send(payload)
 		}},
 	} {
@@ -57,20 +61,23 @@ func TestReaderBehindProxyProtocol(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer server.Close()
-			server.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			reader := buf.NewReader(server)
-			tc.before(t, server, reader, func(s string) {
+			send := func(s string) {
 				if _, err := io.WriteString(client, s); err != nil {
 					t.Fatal(err)
 				}
-			})
+			}
+			tc.before(t, server, reader, send)
 			for _, want := range []string{payload, "more"} {
 				mb, err := reader.ReadMultiBuffer()
 				if err != nil || mb.String() != want {
 					t.Fatalf("read %q and %v, want %q", mb.String(), err, want)
 				}
 				buf.ReleaseMulti(mb)
-				io.WriteString(client, "more")
+				send("more")
 			}
 		})
 	}

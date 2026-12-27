@@ -102,7 +102,9 @@ plain TCP socket through `buf.NewReader` gains by it, whatever the inbound.
 
 The first read of a connection goes through the connection and does hold one
 buffer: behind a PROXY header it has the payload that came with the header, and
-a reader that went to the socket at once would lose it.
+a reader that went to the socket at once would lose it. On Windows every read of
+a single buffer goes that way, as before: a read there cannot be tried without
+blocking a thread.
 
 `TestReadVReaderWaitsWithoutBuffers` and `TestReaderBehindProxyProtocol`
 (`transport/internet`) guard this.

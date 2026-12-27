@@ -7,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 // waitingReader is a socket whose data comes at the second read. It keeps the
@@ -102,6 +106,44 @@ func TestReadVReaderWaitsWithoutBuffers(t *testing.T) {
 	}
 }
 
+// The first read goes through the connection, and on Windows every read of one
+// buffer. The others go to the socket, small ones too.
+func TestReadVReaderReadsTheConnectionFirst(t *testing.T) {
+	errSocket := errors.New("the socket was asked")
+	raw := waitingRawConn{wait: func() error { return errSocket }}
+	for range 2 { // the second reader comes from the pool, if it keeps it
+		reader := NewPooledReadVReader(strings.NewReader("ab"), raw, nil)
+		reader.Reader = iotest.OneByteReader(reader.Reader)
+		mb, err := reader.ReadMultiBuffer()
+		if err != nil || mb.String() != "a" {
+			t.Fatalf("the first read returned %q and %v", mb.String(), err)
+		}
+		ReleaseMulti(mb)
+		reader.mr = new(waitingReader)
+		mb, err = reader.ReadMultiBuffer()
+		if readvWaitsFirst {
+			if err != nil || mb.String() != "b" {
+				t.Fatalf("the second read returned %q and %v", mb.String(), err)
+			}
+		} else if !errors.Is(err, errSocket) {
+			t.Fatalf("the second read returned %q and %v, want the socket's error", mb.String(), err)
+		}
+		ReleaseMulti(mb)
+		ReleasePooledReadVReader(reader)
+	}
+	used := &ReadVReader{mr: newMultiReader(), drained: true}
+	readVReaderPool.Put(used)
+	for range 100 { // until the pool hands it out
+		reader := NewPooledReadVReader(nil, raw, nil)
+		if reader.drained {
+			t.Fatal("a pooled reader skips the first read through its new connection")
+		}
+		if reader == used {
+			break
+		}
+	}
+}
+
 // Data that is there is read at once, except where a try would block the thread.
 func TestReadVReaderWaitsFirstWhereItMust(t *testing.T) {
 	socket := &waitingReader{reads: 1, n: 5}
@@ -132,6 +174,11 @@ func TestReadVReaderLeavesWhatItReturned(t *testing.T) {
 	var want [][]byte
 	for range 3 {
 		tcpReader, client := tcpPair(t)
+		for _, conn := range []net.Conn{client, tcpReader.Reader.(net.Conn)} {
+			if err := conn.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		reader := NewPooledReader(tcpReader.Reader)
 		for i := range 6 {
 			message := bytes.Repeat([]byte{byte(len(kept) + 1)}, 3*Size)
