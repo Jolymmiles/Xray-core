@@ -271,3 +271,35 @@ func TestServerReadsQUICStreamsInBlocks(t *testing.T) {
 		t.Fatalf("the interrupted stream returned %v", err)
 	}
 }
+
+var errStorageHeld = errors.New("the storage of the request is held")
+
+type storageDispatcher struct{ routing.Dispatcher }
+
+// DispatchLink lasts as long as the stream. What the request was parsed in is
+// back in the pool by then.
+func (storageDispatcher) DispatchLink(context.Context, net.Destination, *buf.Link) error {
+	if serverTCPRequestPool.Get() == nil {
+		return errStorageHeld
+	}
+	return nil
+}
+
+func TestServerReturnsRequestStorageBeforeTheStreamEnds(t *testing.T) {
+	const address = "192.0.2.1:443"
+	wire := append([]byte{byte(len(address))}, address...)
+	wire = append(wire, 0)
+	for range 50 { // the pool may drop what it is given now and then
+		serverTCPRequestPool = sync.Pool{}
+		conn := &processConn{uploadConn: uploadConn{data: slices.Clone(wire), end: io.EOF}}
+		ctx := session.ContextWithInbound(context.Background(), new(session.Inbound))
+		err := new(Server).Process(ctx, net.Network_TCP, conn, storageDispatcher{})
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, errStorageHeld) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal(errStorageHeld)
+}
