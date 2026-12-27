@@ -3,6 +3,7 @@
 package buf
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +50,9 @@ func (c waitingRawConn) Read(f func(uintptr) bool) error {
 func TestReadVReaderWaitsWithoutBuffers(t *testing.T) {
 	errDeadline := errors.New("deadline")
 	for _, current := range []uint32{1, 2, 8} {
+		if current == 1 && readvWaitsFirst {
+			continue // a single buffer is read through the connection there
+		}
 		for _, tc := range []struct {
 			name    string
 			waitErr error
@@ -81,6 +85,7 @@ func TestReadVReaderWaitsWithoutBuffers(t *testing.T) {
 				}}, nil)
 				reader.mr = socket
 				reader.alloc.current = current
+				reader.drained = true
 				mb, err := reader.ReadMultiBuffer()
 				if !errors.Is(err, tc.want) || mb.Len() != tc.n {
 					t.Fatalf("read %d bytes and %v, want %d and %v", mb.Len(), err, tc.n, tc.want)
@@ -94,5 +99,65 @@ func TestReadVReaderWaitsWithoutBuffers(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Data that is there is read at once, except where a try would block the thread.
+func TestReadVReaderWaitsFirstWhereItMust(t *testing.T) {
+	socket := &waitingReader{reads: 1, n: 5}
+	waits := 0
+	reader := NewReadVReader(nil, waitingRawConn{wait: func() error {
+		waits++
+		if socket.reads != 1 {
+			t.Error("tried before it waited")
+		}
+		return nil
+	}}, nil)
+	reader.mr = socket
+	reader.alloc.current = 2
+	mb, err := reader.ReadMultiBuffer()
+	if err != nil || mb.Len() != 5 {
+		t.Fatalf("read %d bytes and %v", mb.Len(), err)
+	}
+	ReleaseMulti(mb)
+	if (waits != 0) != readvWaitsFirst {
+		t.Fatalf("waited %d times", waits)
+	}
+}
+
+// What was handed out is the consumer's: later reads and the next connection
+// that takes the pooled reader do not write to it.
+func TestReadVReaderLeavesWhatItReturned(t *testing.T) {
+	var kept []MultiBuffer
+	var want [][]byte
+	for range 3 {
+		tcpReader, client := tcpPair(t)
+		reader := NewPooledReader(tcpReader.Reader)
+		for i := range 6 {
+			message := bytes.Repeat([]byte{byte(len(kept) + 1)}, 3*Size)
+			if i == 0 {
+				message = message[:Size] // read through the connection
+			}
+			if _, err := client.Write(message); err != nil {
+				t.Fatal(err)
+			}
+			for left := len(message); left > 0; {
+				mb, err := reader.ReadMultiBuffer()
+				if err != nil {
+					t.Fatal(err)
+				}
+				left -= int(mb.Len())
+				kept, want = append(kept, mb), append(want, message[:mb.Len()])
+			}
+		}
+		ReleasePooledReader(reader)
+	}
+	for i, mb := range kept {
+		got := make([]byte, mb.Len())
+		mb.Copy(got)
+		if !bytes.Equal(got, want[i]) {
+			t.Errorf("read %d was written to later", i)
+		}
+		ReleaseMulti(mb)
 	}
 }

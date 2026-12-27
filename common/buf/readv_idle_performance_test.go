@@ -35,7 +35,7 @@ func tcpPair(tb testing.TB) (*ReadVReader, net.Conn) {
 }
 
 // BenchmarkReadVReaderRead is one read of data that is already there (ready),
-// and one that has to wait for the other end first (waiting).
+// and one of an answer that is asked for first and has mostly not come (waiting).
 func BenchmarkReadVReaderRead(b *testing.B) {
 	for _, size := range []int{100, Size, 8 * Size} {
 		message := make([]byte, size)
@@ -60,6 +60,7 @@ func BenchmarkReadVReaderRead(b *testing.B) {
 		b.Run(fmt.Sprintf("waiting/%d", size), func(b *testing.B) {
 			reader, client := tcpPair(b)
 			go func() { // answers every byte with a message
+				defer client.Close()
 				ask := make([]byte, 1)
 				for {
 					if _, err := io.ReadFull(client, ask); err != nil {

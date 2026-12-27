@@ -100,7 +100,12 @@ for as long as it stayed open. They are now taken when there is something to
 read, for each try, and given back if there is not. Every outbound that reads a
 plain TCP socket through `buf.NewReader` gains by it, whatever the inbound.
 
-`TestReadVReaderWaitsWithoutBuffers` guards it.
+The first read of a connection goes through the connection and does hold one
+buffer: behind a PROXY header it has the payload that came with the header, and
+a reader that went to the socket at once would lose it.
+
+`TestReadVReaderWaitsWithoutBuffers` and `TestReaderBehindProxyProtocol`
+(`transport/internet`) guard this.
 
 ### Conditions
 
@@ -121,7 +126,9 @@ RSS of the server with 1000 connections open, each silent after a download of
 ### Cost of a read
 
 `go test ./common/buf -run '^$' -bench ReadVReaderRead -benchmem -benchtime 200ms -cpu 1`,
-six alternating rounds, medians. A `waiting` read finds nothing at first.
+six alternating rounds, medians. `ready` data is there before the read, a
+`waiting` read follows a request to the other end and mostly finds nothing at
+first. A reader's first reads cost two allocations more, once.
 
 | case | before, ns/op | after, ns/op | before, allocs | after, allocs |
 | --- | ---: | ---: | ---: | ---: |

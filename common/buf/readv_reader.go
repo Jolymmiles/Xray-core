@@ -61,6 +61,10 @@ type ReadVReader struct {
 	mr      multiReader
 	alloc   allocStrategy
 	counter stats.Counter
+	// drained is set once Reader has given data. A connection behind a PROXY
+	// header holds what came with it, less than one buffer; after that its
+	// socket can be read past it.
+	drained bool
 
 	// of the read at work
 	tryFunc func(fd uintptr) bool // try, made once
@@ -94,6 +98,7 @@ func NewPooledReadVReader(reader io.Reader, rawConn syscall.RawConn, counter sta
 	pooled.Reader = reader
 	pooled.rawConn = rawConn
 	pooled.alloc.current = 1
+	pooled.drained = false
 	pooled.counter = counter
 	return pooled
 }
@@ -179,6 +184,19 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 
 // ReadMultiBuffer implements Reader.
 func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
+	if r.alloc.Current() == 1 && (!r.drained || readvWaitsFirst) {
+		b, err := ReadBuffer(r.Reader)
+		if b.IsFull() {
+			r.alloc.Adjust(1)
+		}
+		if b != nil {
+			r.drained = true
+			if r.counter != nil {
+				r.counter.Add(int64(b.Len()))
+			}
+		}
+		return MultiBuffer{b}, err
+	}
 	mb, err := r.readMulti()
 	if r.counter != nil && mb != nil {
 		r.counter.Add(int64(mb.Len()))
