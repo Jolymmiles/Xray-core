@@ -1,0 +1,243 @@
+package hysteria
+
+import (
+	"context"
+	gotls "crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet/stat"
+)
+
+// dialMasquerade returns a stranger's HTTP/3 connection to a server that
+// masquerades as the site at url.
+func dialMasquerade(t *testing.T, url string) *http3.ClientConn {
+	t.Helper()
+	settings := hysteriaTestSettings(t)
+	settings.ProtocolSettings = &Config{Auth: "test", MasqType: "proxy", MasqUrl: url, MasqUrlInsecure: true}
+	port := reserveHysteriaUDPPort(t)
+	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), settings, func(context.Context, stat.Connection) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tlsConfig := &gotls.Config{
+		ServerName:         "localhost",
+		InsecureSkipVerify: true, // #nosec G402 -- generated test certificate
+		NextProtos:         []string{"h3"},
+	}
+	conn, err := quic.DialAddr(ctx, fmt.Sprintf("127.0.0.1:%d", port), tlsConfig, &quic.Config{InitialStreamReceiveWindow: 64 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseWithError(0, "") })
+	return (&http3.Transport{DisableCompression: true}).NewClientConn(conn)
+}
+
+// openRequest sends the header of a request and leaves its stream open.
+func openRequest(t *testing.T, conn *http3.ClientConn, r *http.Request) *http3.RequestStream {
+	t.Helper()
+	stream, err := conn.OpenRequestStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := stream.SendRequestHeader(r); err != nil {
+		t.Fatal(err)
+	}
+	return stream
+}
+
+// The site is asked for what the visitor asked for: Go's client would ask for
+// gzip on its own and unpack the answer, which then has no length, and
+// ReverseProxy sorts a query and leaves out what Go cannot parse.
+func TestMasqueradeProxyAsksWhatTheVisitorAsked(t *testing.T) {
+	asked := make(chan *http.Request, 1)
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked <- r
+		w.Header().Set("Content-Length", "4")
+		io.WriteString(w, "page")
+	}))
+	defer site.Close()
+	for url, uri := range map[string]string{
+		site.URL:              "/dir?b=1;a=2&c=%zz&a=3",
+		site.URL + "?lang=en": "/dir?lang=en&b=1;a=2&c=%zz&a=3",
+	} {
+		conn := dialMasquerade(t, url)
+		for _, encoding := range []string{"", "br"} {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/dir?b=1;a=2&c=%zz&a=3", nil)
+			if encoding != "" {
+				r.Header.Set("Accept-Encoding", encoding)
+			}
+			rsp, err := conn.RoundTrip(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rsp.Body.Close()
+			got := <-asked
+			if got.RequestURI != uri || got.Header.Get("Accept-Encoding") != encoding {
+				t.Errorf("the site was asked for %q with the encoding %q, want %q and %q", got.RequestURI, got.Header.Get("Accept-Encoding"), uri, encoding)
+			}
+			if rsp.ContentLength != 4 {
+				t.Errorf("the answer has the length %d", rsp.ContentLength)
+			}
+		}
+	}
+}
+
+// Web servers answer a GET when they have its header. A site in Go reads a body
+// it was told of first, and Go's client waits for one for 200 ms.
+func TestMasqueradeProxyAnswersAGetBeforeItsStreamEnds(t *testing.T) {
+	bodies := make(chan int64, 1)
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodies <- r.ContentLength
+		io.WriteString(w, "page")
+	}))
+	defer site.Close()
+	conn := dialMasquerade(t, site.URL)
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodDelete} {
+		stream := openRequest(t, conn, httptest.NewRequestWithContext(t.Context(), method, "https://localhost/", nil))
+		rsp, err := stream.ReadResponse()
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		if length := <-bodies; rsp.StatusCode != http.StatusOK || length != 0 {
+			t.Errorf("%s got %d for a body of %d", method, rsp.StatusCode, length)
+		}
+		select {
+		case <-stream.Context().Done(): // the server wants no more
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the stream stays open", method)
+		}
+		var stopped *quic.StreamError
+		if err := context.Cause(stream.Context()); !errors.As(err, &stopped) || stopped.ErrorCode != quic.StreamErrorCode(http3.ErrCodeNoError) {
+			t.Errorf("%s: the server ends the request with %v", method, err)
+		}
+	}
+	// A body that was announced is passed on.
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "https://localhost/", strings.NewReader("body"))
+	rsp, err := conn.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsp.Body.Close()
+	if length := <-bodies; length != 4 {
+		t.Errorf("the announced body has the length %d at the site", length)
+	}
+}
+
+// The site has not failed when a visitor does not send what he announced.
+func TestMasqueradeProxyResetsAMalformedUpload(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	defer site.Close()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://localhost/", strings.NewReader("part"))
+	r.ContentLength = 5
+	rsp, err := dialMasquerade(t, site.URL).RoundTrip(r)
+	var reset *http3.Error
+	if !errors.As(err, &reset) {
+		t.Fatalf("got the answer %v and %v, want a reset", rsp, err)
+	}
+}
+
+// Over HTTP/3 a site in Go, such as Caddy, has a page for "OPTIONS *". Over
+// HTTP/1.1 net/http answers it instead of the site.
+func TestMasqueradeProxyOptionsAsteriskOfAGoSite(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "Caddy")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer site.Close()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "https://localhost/", nil)
+	r.URL.Path = "*"
+	rsp, err := dialMasquerade(t, site.URL).RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsp.Body.Close()
+	if rsp.StatusCode != http.StatusNotFound || rsp.Header.Get("Server") != "Caddy" {
+		t.Errorf("got %d from %q, want 404 from Caddy", rsp.StatusCode, rsp.Header.Get("Server"))
+	}
+}
+
+// http.Dir("") is the directory Xray runs in, with its config.
+func TestMasqueradeFileNeedsADirectory(t *testing.T) {
+	if _, err := NewMasquerade(t.Context(), &Config{MasqType: "file"}); err == nil {
+		t.Error("the working directory is the site")
+	}
+	if _, err := NewMasquerade(t.Context(), &Config{MasqType: "file", MasqFile: t.TempDir()}); err != nil {
+		t.Error(err)
+	}
+}
+
+// What a site says nothing about is not guessed: web servers pass such an
+// answer on without a type.
+func TestMasqueradeProxyGuessesNoType(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = nil
+		io.WriteString(w, "page")
+	}))
+	defer site.Close()
+	rsp, err := dialMasquerade(t, site.URL).RoundTrip(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsp.Body.Close()
+	if kind, ok := rsp.Header["Content-Type"]; ok {
+		t.Errorf("the answer has the type %q", kind)
+	}
+}
+
+// Go's HTTP/2 client takes 4 MiB of an answer ahead of whoever reads it, for
+// each of the thousand streams a visitor may open.
+func TestMasqueradeProxyTakesLittleAheadOfAVisitor(t *testing.T) {
+	const page = 8 << 20
+	written := make(chan int, 1)
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("the site is asked over %s", r.Proto)
+		}
+		control := http.NewResponseController(w)
+		n := 0
+		for block := make([]byte, 16<<10); n < page; n += len(block) {
+			control.SetWriteDeadline(time.Now().Add(time.Second)) // nothing is taken any more
+			if _, err := w.Write(block); err != nil {
+				break
+			}
+			if err := control.Flush(); err != nil {
+				break
+			}
+		}
+		written <- n
+	}))
+	site.EnableHTTP2 = true
+	site.StartTLS()
+	defer site.Close()
+	stream := openRequest(t, dialMasquerade(t, site.URL), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
+	if _, err := stream.ReadResponse(); err != nil {
+		t.Fatal(err)
+	}
+	// The window of the visitor takes 64 KiB.
+	select {
+	case n := <-written:
+		if n > 512<<10 {
+			t.Errorf("%d KiB of the answer were taken for a visitor who does not read", n>>10)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the site still writes")
+	}
+}

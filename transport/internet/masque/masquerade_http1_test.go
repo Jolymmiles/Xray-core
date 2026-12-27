@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -240,5 +241,64 @@ func TestMasqueradeHTTP1NamesTheConnectionAsTheSite(t *testing.T) {
 			_, err = b.ReadByte()
 			require.ErrorIs(t, err, io.EOF)
 		}
+	}
+}
+
+// A site that takes HTTP/2 without TLS would answer the preface of HTTP/2 in
+// HTTP/2, which no server does on a connection that is for HTTP/1.1.
+func TestMasqueradeHTTP1NeverBecomesHTTP2(t *testing.T) {
+	const rest = "\r\n\r\nSM\r\n\r\n"
+	got := make(chan string, 1)
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		b, _ := io.ReadAll(conn)
+		got <- string(b)
+	})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
+	for sent, want := range map[string]string{
+		"PRI * HTTP/2.0" + rest:                       "PRI * HTTP/1.1" + rest,
+		"PRI / HTTP/2.0" + rest:                       "PRI / HTTP/2.0" + rest,
+		"GET / HTTP/1.1\r\n\r\nPRI * HTTP/2.0" + rest: "GET / HTTP/1.1\r\n\r\nPRI * HTTP/2.0" + rest,
+	} {
+		for _, step := range []int{1, len(sent)} {
+			conn := dialHTTP1(t, addr)
+			for part := range slices.Chunk([]byte(sent), step) {
+				_, err := conn.Write(part)
+				require.NoError(t, err)
+			}
+			require.NoError(t, conn.CloseWrite())
+			require.Equal(t, want, receive(t, got), "in steps of %d", step)
+		}
+	}
+}
+
+// A visitor who has gone, or a listener that has closed, leaves nothing to a site
+// that is still at work and does not look at its connection.
+func TestMasqueradeHTTP1ConnectionDoesNotOutliveItsVisitor(t *testing.T) {
+	for _, how := range []string{"the visitor resets", "the listener closes"} {
+		t.Run(how, func(t *testing.T) {
+			begun, end := make(chan struct{}, 1), make(chan struct{})
+			defer close(end)
+			site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+				io.ReadFull(conn, make([]byte, 1))
+				begun <- struct{}{}
+				<-end
+			})
+			listener, addr := newMasqueradeListener(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
+			conn := dialHTTP1(t, addr)
+			_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+			require.NoError(t, err)
+			receive(t, begun)
+			if how == "the visitor resets" {
+				breakOff(conn)
+			} else {
+				listener.Close()
+			}
+			require.Eventually(t, func() bool {
+				l := listener.(*Listener)
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				return len(l.conns) == 0
+			}, 5*time.Second, 10*time.Millisecond)
+		})
 	}
 }

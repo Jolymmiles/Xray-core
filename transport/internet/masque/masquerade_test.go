@@ -966,7 +966,11 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 				require.Equal(t, "page", got.body)
 			}
 			// Go's client would send a GET again, and with an empty body.
-			got := ask(t, addr, probe{method: http.MethodGet, path: "/", body: "data"})
+			var length map[string]string
+			if name == "h2" {
+				length = map[string]string{"content-length": "4"} // which the others send on their own
+			}
+			got := ask(t, addr, probe{method: http.MethodGet, path: "/", body: "data", header: length})
 			require.Equal(t, http.StatusBadGateway, got.status)
 		})
 	}
@@ -989,5 +993,19 @@ func TestMasqueradeMakesUpNoLength(t *testing.T) {
 			require.Equal(t, http.StatusOK, got.status)
 			require.Empty(t, got.length, "%s %s", p.method, p.path)
 		}
+	}
+}
+
+// What a site says nothing about is not guessed.
+func TestMasqueradeGuessesNoType(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = nil
+		io.WriteString(w, "page")
+	}))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
+	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
+		require.Equal(t, answer{status: http.StatusOK, length: "4", body: "page"}, ask(t, addr, probe{method: http.MethodGet, path: "/"}), name)
 	}
 }

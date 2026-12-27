@@ -94,6 +94,9 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			defer page.finish()
 			w = page
 		}
+		if proxied {
+			w.Header()["Content-Type"] = nil // the server would guess one the site did not give
+		}
 		ctx := r.Context()
 		if ctx.Value(http.ServerContextKey) == nil {
 			// ReverseProxy passes an answer the site broke off as a whole one

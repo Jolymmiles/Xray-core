@@ -965,13 +965,17 @@ guard it.
     him, a broken one as broken. What this entry says below about CONNECT
     and time limits then holds for the site and not for Xray. The site also
     gets headers such as `X-Forwarded-For` as the visitor wrote them, so
-    it must not trust them from this address. Otherwise Go's server speaks
+    it must not trust them from this address: with nginx, set `xForwarded` if it
+    has a `set_real_ip_from` for it. Otherwise Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
     got the same from nginx 1.31.11 and through the masquerade; when every
     request was asked for, 1 of them did, since nginx names the connection
     in each answer and Go does not. A site that is not there still makes an
-    empty 502. Covered by `masquerade_http1_test.go`.
+    empty 502. The preface of HTTP/2 becomes a request of HTTP/1.1 on such a
+    connection, since Caddy would take it on a port without TLS. The site's
+    `Server` is not looked at there, so what it says is learned over HTTP/2 and
+    HTTP/3 only. Covered by `masquerade_http1_test.go`.
   - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
     is the site's own; Hysteria's proxy masquerade answers 502. Only the
     `User-Agent` goes along, so a mistyped password does not reach the site. A
@@ -1052,7 +1056,9 @@ guard it.
   - A request for `*`, such as `OPTIONS *`, reaches the site as it is, and nginx
     answers it with its 400 page. Before, the site was asked for `/%2A`. Over
     HTTP/1.1 Go's server does not answer it itself with an empty 200, as it
-    does in Caddy. Over HTTP/3 quic-go refuses `*` with a method other than
+    does in Caddy. A site in Go answers `OPTIONS *` with that empty 200 before it
+    gets there; over HTTP/3, where Caddy has its own answer, the site is then
+    asked for `/%2A` (`TestMasqueradeProxyOptionsAsteriskOfAGoSite`). Over HTTP/3 quic-go refuses `*` with a method other than
     OPTIONS as malformed, without asking the site
     (`TestMasqueradeLeavesTheAsteriskToTheSite`).
   - Preliminary answers of the site (103, over HTTP/2 and HTTP/3 also 100) are
@@ -1063,6 +1069,32 @@ guard it.
     a request without a body, Go's client may send it again: a GET, but no POST
     that has gone out. An HTTP/3 visitor always got a 502, since HTTP/3 does not
     say beforehand that there is no body. Both hold for the masquerade of Hysteria too.
+  - The site is asked for what the visitor asked for, here and behind Hysteria
+    (`masquerade_site_test.go` in `transport/internet/hysteria`). Go's client
+    asked for gzip on its own and unpacked the answer: from a site that
+    compresses, whoever did not ask for it got a page without its length and
+    `Accept-Ranges` and with another `ETag`. `ReverseProxy` sorted a query and
+    left out parameters with `;` or a wrong `%`, which a redirect shows. Both are
+    so in upstream and in Hysteria 2.14. A type is no longer guessed for an
+    answer without one.
+  - A GET, HEAD, OPTIONS or DELETE that does not say how long its body is goes to
+    the site without one, as soon as its header is there. Go would wait 200 ms
+    for a body, and Caddy behind it answered only when the visitor had ended the
+    stream; both answer at once themselves. A POST without its body still waits
+    for a site in Go. A site that reads such bodies does not get them.
+  - An upload that breaks off or is malformed after its header resets the stream;
+    it was answered with an empty 502, which the site never gives. nginx and Caddy
+    often answer it with a page.
+  - A site over `https` that speaks HTTP/2 sends up to 128 KiB ahead of a visitor,
+    not Go's 4 MiB, which one visitor with a thousand streams that he hardly reads
+    could make gigabytes. The `file` type needs a `dir`: without one it showed the
+    directory that Xray was started in.
+  - What still tells the masquerade from the site: the order of the header fields
+    (by name over HTTP/2 and over HTTP/1.1 with `xForwarded`, at random over
+    HTTP/3, as in Caddy); no end of a connection after nginx's 1000 requests; and
+    behind Hysteria its QUIC transport parameters. An inbound also takes every
+    server name unless `rejectUnknownSni` is set, where nginx may refuse them
+    (`ssl_reject_handshake`).
   - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
     (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
     nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose
