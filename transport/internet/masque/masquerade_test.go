@@ -875,3 +875,23 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 		})
 	}
 }
+
+// A site that does not say how long its page is says so nowhere, and a visitor
+// over HTTP/3 must not be told that the page is empty.
+func TestMasqueradeMakesUpNoLength(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NewResponseController(w).Flush()
+		if r.URL.Path == "/" {
+			io.WriteString(w, "page")
+		}
+	}))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+	for _, p := range []probe{{method: http.MethodHead, path: "/"}, {method: http.MethodGet, path: "/"}, {method: http.MethodGet, path: "/empty"}} {
+		for range 20 { // ReverseProxy may write the header first, or not
+			got := askHTTP3(t, addr, p)
+			require.Equal(t, http.StatusOK, got.status)
+			require.Empty(t, got.length, "%s %s", p.method, p.path)
+		}
+	}
+}

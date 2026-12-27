@@ -936,7 +936,8 @@ guard it.
   Hysteria refuses in its config, no longer sends that ahead of its 200. The
   reset says H3_INTERNAL_ERROR where nginx says H3_GENERAL_PROTOCOL_ERROR,
   unless no answer has begun. An idle connection that the visitor keeps alive
-  stays open, where nginx closes it after 75 s. The code is shared with the MASQUE inbound
+  stays open, where nginx closes it after 75 s. When the site does not say how
+  long its page is, the answer to a HEAD no longer says 0. The code is shared with the MASQUE inbound
   (`transport/internet/stall`). Covered by `masquerade_stall_test.go` in
   `transport/internet/hysteria`.
 - The MASQUE inbound can answer strangers as a web site: `masqueSettings.masquerade`

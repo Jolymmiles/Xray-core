@@ -9,6 +9,7 @@ import (
 	"net/http/httptrace"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/transport/internet/stall"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -37,6 +38,9 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	rsp, err := t.Transport.RoundTrip(r)
 	if err != nil {
 		return nil, err
+	}
+	if rsp.ContentLength < 0 {
+		stall.LengthUnknown(r.Context())
 	}
 	maps.DeleteFunc(rsp.Header, malformed)
 	maps.DeleteFunc(rsp.Trailer, malformed) // so far the announced names

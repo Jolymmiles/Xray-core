@@ -105,7 +105,7 @@ func LimitHTTP3(site http.Handler) http.Handler {
 		defer cancel()
 		answer := &http3Answer{ResponseWriter: w, stream: http.NewResponseController(w), cancel: cancel}
 		defer answer.finish()
-		r = r.WithContext(ctx)
+		r = r.WithContext(context.WithValue(ctx, answerKey{}, answer))
 		if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodConnect {
 			answer.body = &Body{ReadCloser: r.Body, conn: answer.stream, stalled: &answer.stalled}
 			r.Body = answer.body
@@ -113,6 +113,17 @@ func LimitHTTP3(site http.Handler) http.Handler {
 		site.ServeHTTP(answer, r)
 		answer.served = true
 	})
+}
+
+type answerKey struct{}
+
+// LengthUnknown is told, with the context of a visitor's request, that the site
+// has not said how long its answer is. Without it the length of an answer that
+// ends before its header is sent is what was written, which is 0 for HEAD.
+func LengthUnknown(ctx context.Context) {
+	if answer, ok := ctx.Value(answerKey{}).(*http3Answer); ok {
+		answer.lengthUnknown = true
+	}
 }
 
 // http3Answer is the answer to a visitor over HTTP/3.
@@ -124,6 +135,8 @@ type http3Answer struct {
 	stalled atomic.Bool
 	started bool
 	served  bool // the handler has returned and not panicked
+
+	lengthUnknown bool
 }
 
 // stall notes that the visitor has stopped. The proxy ignores a flush that fails,
@@ -182,7 +195,7 @@ func (w *http3Answer) Flush() { w.FlushError() }
 func (w *http3Answer) finish() {
 	if w.served && w.started {
 		// The server would do it, and report a stall in its own way.
-		if answer, ok := w.ResponseWriter.(interface{ Finish() error }); ok {
+		if answer, ok := w.ResponseWriter.(interface{ Finish() error }); ok && !w.lengthUnknown {
 			w.flush(answer.Finish) // adds the length of a short answer
 		} else {
 			w.FlushError()
