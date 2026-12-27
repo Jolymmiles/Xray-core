@@ -140,8 +140,11 @@ func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler, idleTi
 			c.fail(err)
 			return
 		}
+		if c.siteIsCaddy() {
+			conn.SetReadDeadline(time.Now().Add(caddyPrefaceTimeout))
+		}
 		c.mu.Lock()
-		c.idle = time.AfterFunc(c.firstRequestTimeout(), c.closeIdle)
+		c.idle = time.AfterFunc(firstRequestTimeout, c.closeIdle)
 		c.mu.Unlock()
 	} else {
 		conn.SetReadDeadline(time.Now().Add(http2HandshakeTimeout))
@@ -154,12 +157,16 @@ func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler, idleTi
 		c.fail(errHTTP2BadPreface)
 		return
 	}
+	conn.SetReadDeadline(time.Time{})
 	if !c.site {
-		conn.SetReadDeadline(time.Time{})
 		if err := c.writeSettings(); err != nil {
 			c.fail(err)
 			return
 		}
+	} else if c.siteIsCaddy() {
+		c.mu.Lock()
+		c.idle.Reset(caddyIdleTimeout)
+		c.mu.Unlock()
 	}
 	go c.keepAlive()
 	c.readLoop()
@@ -192,13 +199,8 @@ func (c *http2ServerConn) writeSettings() error {
 	})
 }
 
-// firstRequestTimeout returns how long a visitor may ask for nothing at all:
-// Caddy gives the time it gives after an answer, nginx less.
-func (c *http2ServerConn) firstRequestTimeout() time.Duration {
-	if timeout := c.idleTimeout(); timeout == caddyIdleTimeout {
-		return timeout
-	}
-	return firstRequestTimeout
+func (c *http2ServerConn) siteIsCaddy() bool {
+	return c.idleTimeout() == caddyIdleTimeout
 }
 
 // closeIdle ends the connection of a visitor who has asked for nothing.

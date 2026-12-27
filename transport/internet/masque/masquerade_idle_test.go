@@ -4,6 +4,7 @@ import (
 	"context"
 	gotls "crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	stdnet "net"
 	"net/http"
@@ -230,6 +231,33 @@ func TestIdleTimeOfOpenConnectionsFollowsTheSite(t *testing.T) {
 			require.Equal(t, caddyIdleTimeout, open)
 		})
 	})
+}
+
+// Caddy gives a visitor 10 s for the preface and then leaves without a GOAWAY.
+func TestCaddySiteWaitsBrieflyForThePreface(t *testing.T) {
+	site := &webSite{Handler: http.NotFoundHandler()}
+	site.caddy.Store(true)
+	for _, said := range []string{"", http2.ClientPreface[:10]} {
+		t.Run(fmt.Sprintf("%d bytes of it", len(said)), func(t *testing.T) {
+			visit(t, site, func(t *testing.T, conn stdnet.Conn) {
+				tlsConn := gotls.Client(conn, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{http2.NextProtoTLS}})
+				require.NoError(t, tlsConn.Handshake())
+				start := time.Now()
+				fr := http2.NewFramer(nil, tlsConn)
+				f, err := fr.ReadFrame()
+				require.NoError(t, err)
+				require.IsType(t, &http2.SettingsFrame{}, f)
+				io.WriteString(tlsConn, said)
+				for err == nil {
+					f, err = fr.ReadFrame()
+					_, goAway := f.(*http2.GoAwayFrame)
+					require.False(t, goAway)
+				}
+				require.ErrorIs(t, err, io.EOF)
+				require.Equal(t, 10*time.Second, time.Since(start))
+			})
+		})
+	}
 }
 
 // An upload may be slow, but not stop, whatever the site thinks of it.

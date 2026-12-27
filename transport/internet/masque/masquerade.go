@@ -23,10 +23,12 @@ const (
 	// As nginx leaves its visitors.
 	firstRequestTimeout = 60 * time.Second // for the TLS handshake, then for the first request
 	siteIdleTimeout     = 75 * time.Second // after an answer
-	caddyIdleTimeout    = 5 * time.Minute  // the same of a site that says it is Caddy
 	stallTimeout        = 60 * time.Second // between two reads of a body or writes of an answer
 
-	siteWriteSize = 32 << 10 // as httputil.ReverseProxy
+	// As Caddy does, for a site that says it is one.
+	caddyPrefaceTimeout = 10 * time.Second // for the client preface of HTTP/2
+	caddyIdleTimeout    = 5 * time.Minute  // after it, or after an answer
+	siteWriteSize       = 32 << 10         // as httputil.ReverseProxy
 )
 
 // newMasquerade returns the web server that answers everyone but the users, or

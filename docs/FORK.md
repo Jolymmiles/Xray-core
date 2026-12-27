@@ -993,7 +993,15 @@ guard it.
     cannot hide. Whether a tunnel's server has a masquerade it could not tell
     (AUC 0.51). It also told pages of this listener from those of nginx and
     Caddy, whose QUIC packets start at 1200 bytes instead of 1350.
-    A network of real users and a real censor were not tested.
+  - Real network, on 2026-12-27: one server, one home connection, 29 ms RTT.
+    The masquerade answered, tunnels of Mihomo and PrizrakCore worked over
+    HTTP/3 and HTTP/2, and one of each lived through 200 s of silence. With the
+    clients' default `mtu` of 1280 the first request over HTTP/3 took 3.4 to
+    3.6 s in 4 of 6 tunnels: their QUIC packets start too small for a full
+    packet inside. `mtu: 1200` in the client avoids it (0.4 s). A tunnel over
+    HTTP/3 was slower than over HTTP/2 (28 to 35 against 75 Mbit/s down), as on
+    an emulated path without loss; the cause is not known. No network with a
+    censor was tested.
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
@@ -1011,18 +1019,18 @@ guard it.
     takes no data for 60 s, is disconnected, as by nginx. An upload that the
     site leaves unread has 60 s in all, after which the connection closes.
   - With a masquerade an idle visitor is left as a web server leaves one. The
-    TLS handshake and the first request have 60 s each, as with nginx and Caddy
-    (HTTP/2 without a preface: nginx only; Caddy waits 10 s). After an answer the
-    connection closes in 75 s, as with nginx, or in 5 minutes, as with Caddy, if
-    the site's last `Server` header says so; over HTTP/2 with a GOAWAY, over
-    HTTP/3 with the reason either gives. Until the site has answered once after
-    a start, it is taken for nginx. HTTP/2 SETTINGS go out
-    before the client speaks, connection errors are named in a GOAWAY, and
-    PINGs are for users only. Before, and still without a
-    masquerade, the HTTP/2 server sends everyone a PING after 10 s of silence and keeps
-    whoever answers for ever, which neither nginx nor Caddy does. An upload
-    that brings nothing for 60 s is reset with PROTOCOL_ERROR, as by nginx.
-    A connection that has carried a tunnel is kept alive as before. Covered by
+    TLS handshake and the first request have 60 s each, and after an answer the
+    connection closes in 75 s, as with nginx. If the site's last `Server` header
+    says Caddy, its times apply: 10 s for the HTTP/2 preface, then 5 minutes,
+    also after an answer and over HTTP/3. Until the site has answered once after
+    a start, it is taken for nginx. HTTP/2 connections end with a GOAWAY (a
+    missing preface: only as nginx), HTTP/3 with the reason that either gives.
+    HTTP/2 SETTINGS go out before the client speaks, connection errors are named
+    in a GOAWAY, and an upload that brings nothing for 60 s is reset with
+    PROTOCOL_ERROR, as by nginx. PINGs are for users only: without a masquerade
+    the HTTP/2 server still sends everyone a PING in silence and keeps whoever
+    answers for ever, which neither nginx nor Caddy does. A connection that has
+    carried a tunnel is kept alive as before. Covered by
     `masquerade_idle_test.go`.
   - A visitor over HTTP/2 who grants no credit for 60 s while an answer waits
     loses the stream (RST_STREAM, PROTOCOL_ERROR), as with nginx; one who takes
