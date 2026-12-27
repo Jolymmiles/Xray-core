@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -113,7 +114,12 @@ func TestMasqueradeLetsGoOfStalledVisitors(t *testing.T) {
 		site   func(w http.ResponseWriter, r *http.Request)
 	}{
 		{"upload", "REPORT", "a", func(_ http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) }},
-		{"answer", http.MethodGet, "", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, long) }},
+		{"answer", http.MethodGet, "", func(w http.ResponseWriter, _ *http.Request) {
+			// Without a length ReverseProxy flushes from a timer, which waits for a
+			// mutex beside the stalled write and keeps the clock of the bubble still.
+			w.Header().Set("Content-Length", strconv.Itoa(len(long)))
+			io.WriteString(w, long)
+		}},
 		{"answer of a site that says nothing more", http.MethodGet, "", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Pad", long[:30000])
 			http.NewResponseController(w).Flush()
