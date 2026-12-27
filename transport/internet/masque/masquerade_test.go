@@ -698,7 +698,7 @@ func TestMasqueradeNeverMakesUpAPage(t *testing.T) {
 	defer site.CloseClientConnections() // ends a request that a failure left there
 
 	t.Run("half-closed", func(t *testing.T) {
-		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
 		conn, err := gotls.Dial("tcp", addr, clientTLS("http/1.1"))
 		require.NoError(t, err)
 		defer conn.Close()
@@ -918,7 +918,8 @@ func TestMasqueradePassesWebSockets(t *testing.T) {
 
 // A site may close a connection just as the next request goes out on it. The
 // request is sent again on a new one, whatever the visitor speaks, unless it has
-// a body.
+// a body. With xForwarded that is so over HTTP/1.1 too: without it the visitor speaks to
+// the site itself.
 func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 	l, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -948,7 +949,7 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
 	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
 		t.Run(name, func(t *testing.T) {
-			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + l.Addr().String()})
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + l.Addr().String(), UrlXForwarded: true})
 			for range 3 {
 				got := ask(t, addr, probe{method: http.MethodGet, path: "/"})
 				require.Equal(t, http.StatusOK, got.status)

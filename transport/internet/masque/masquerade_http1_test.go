@@ -1,0 +1,184 @@
+package masque
+
+import (
+	"bufio"
+	gotls "crypto/tls"
+	"io"
+	stdnet "net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// bareSite is a site of which the test sees and says every byte. It serves each
+// connection with serve.
+func bareSite(t *testing.T, network, addr string, serve func(conn stdnet.Conn)) stdnet.Listener {
+	t.Helper()
+	listener, err := stdnet.Listen(network, addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(10 * time.Second))
+				serve(conn)
+			}()
+		}
+	}()
+	return listener
+}
+
+func dialHTTP1(t *testing.T, addr string) *gotls.Conn {
+	t.Helper()
+	conn, err := gotls.Dial("tcp", addr, clientTLS("http/1.1"))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	return conn
+}
+
+// No tunnel begins over HTTP/1.1, so the site gets all a visitor says, and he
+// all the site says: what is malformed, and how a connection ends, is up to it.
+func TestMasqueradeHandsHTTP1ToTheSite(t *testing.T) {
+	const page = "HTTP/1.1 400 Bad Request\r\nserver: raw\r\nETag: \"1\"\r\nConnection: close\r\nContent-Length: 2\r\n\r\nno"
+	requests := []string{
+		"GET / HTTP/1.1\r\n\r\n",
+		"GET / HTTP/1.0\r\n\r\n",
+		"GET /%zz HTTP/1.1\r\nHost: a b\r\nX A: b\r\n\r\n",
+		"\x16\x03\x01 no HTTP\r\n\r\n",
+	}
+	got := make(chan string, 1)
+	serve := func(conn stdnet.Conn) {
+		var request strings.Builder
+		for b := bufio.NewReader(conn); !strings.HasSuffix(request.String(), "\r\n\r\n"); {
+			c, err := b.ReadByte()
+			if err != nil {
+				break
+			}
+			request.WriteByte(c)
+		}
+		got <- request.String()
+		io.WriteString(conn, page)
+	}
+	socket := filepath.Join(t.TempDir(), "site.sock")
+	bareSite(t, "unix", socket, serve)
+	for name, url := range map[string]string{
+		"TCP":    "http://" + bareSite(t, "tcp", "127.0.0.1:0", serve).Addr().String(),
+		"socket": "unix://" + socket,
+	} {
+		t.Run(name, func(t *testing.T) {
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: url})
+			for _, request := range requests {
+				conn := dialHTTP1(t, addr)
+				_, err := io.WriteString(conn, request)
+				require.NoError(t, err)
+				answer, err := io.ReadAll(conn)
+				require.NoError(t, err)
+				require.Equal(t, page, string(answer))
+				require.Equal(t, request, <-got)
+			}
+		})
+	}
+}
+
+// A visitor who is still sending gets the answer that ended his connection.
+func TestMasqueradeHTTP1AnswerBeforeTheUploadEnds(t *testing.T) {
+	const page = "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		io.ReadFull(conn, make([]byte, 10))
+		io.WriteString(conn, page)
+		conn.(*stdnet.TCPConn).CloseWrite()
+		io.Copy(io.Discard, conn) // as nginx, for some seconds
+	})
+	conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()}))
+	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000000\r\n\r\n")
+	require.NoError(t, err)
+	for range 100 {
+		_, err := conn.Write(make([]byte, 16384))
+		require.NoError(t, err)
+	}
+	answer, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Equal(t, page, string(answer))
+}
+
+// The end of either side ends the other.
+func TestMasqueradeHTTP1ConnectionsEndTogether(t *testing.T) {
+	begun, ended := make(chan struct{}, 1), make(chan error, 1)
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		io.ReadFull(conn, make([]byte, 1))
+		begun <- struct{}{}
+		_, err := io.Copy(io.Discard, conn)
+		ended <- err
+	})
+	masquerade := &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()}
+	t.Run("the visitor leaves", func(t *testing.T) {
+		conn := dialHTTP1(t, listenMasquerade(t, masquerade))
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\n")
+		require.NoError(t, err)
+		<-begun
+		conn.Close()
+		require.NoError(t, <-ended)
+	})
+	t.Run("the listener closes", func(t *testing.T) {
+		listener, addr := newMasqueradeListener(t, masquerade)
+		conn := dialHTTP1(t, addr)
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\n")
+		require.NoError(t, err)
+		<-begun
+		listener.Close()
+		_, err = conn.Read(make([]byte, 1))
+		require.Error(t, err)
+		require.NotErrorIs(t, err, stdnet.ErrClosed)
+		<-ended
+	})
+}
+
+// Where the requests have to be changed on their way, or the site is asked over
+// TLS, the answers still say about the connection what the site says.
+func TestMasqueradeHTTP1NamesTheConnectionAsTheSite(t *testing.T) {
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		for b := bufio.NewReader(conn); ; {
+			r, err := http.ReadRequest(b)
+			if err != nil {
+				return
+			}
+			answer := "HTTP/1.1 200 OK\r\nServer: nginx\r\nConnection: " + strings.TrimPrefix(r.URL.Path, "/") + "\r\nContent-Length: 2\r\n\r\nok"
+			if r.URL.Path == "/" {
+				answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+			}
+			io.WriteString(conn, answer)
+			if r.URL.Path == "/close" {
+				return
+			}
+		}
+	})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String(), UrlXForwarded: true})
+	for path, want := range map[string]string{"/keep-alive": "keep-alive", "/close": "close", "/": ""} {
+		conn := dialHTTP1(t, addr)
+		_, err := io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: a\r\n\r\n")
+		require.NoError(t, err)
+		b := bufio.NewReader(conn)
+		rsp, err := http.ReadResponse(b, nil)
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, want == "close", rsp.Close, path) // ReadResponse takes this header away
+		if want != "close" {
+			require.Equal(t, want, rsp.Header.Get("Connection"), path)
+		}
+		if want == "close" {
+			_, err = b.ReadByte()
+			require.ErrorIs(t, err, io.EOF)
+		}
+	}
+}

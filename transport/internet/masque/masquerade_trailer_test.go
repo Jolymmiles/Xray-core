@@ -75,7 +75,7 @@ func TestMasqueradePassesTrailers(t *testing.T) {
 func TestMasqueradeLeavesOutMalformedNames(t *testing.T) {
 	const answer = "HTTP/1.1 200 OK\r\nX-Kept: b\r\nTransfer-Encoding: chunked\r\n"
 	const body = "\r\n4\r\nbody\r\n0\r\n"
-	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: rawSite(t, map[string]string{
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", UrlXForwarded: true, Url: rawSite(t, map[string]string{
 		"header":  answer + "Bad Name: a\r\n" + body + "\r\n",
 		"hints":   "HTTP/1.1 103 Early Hints\r\nBad Name: a\r\nLink: </a>\r\n\r\n" + answer + body + "\r\n",
 		"trailer": answer + body + "Bad Name: a\r\n\r\n",
