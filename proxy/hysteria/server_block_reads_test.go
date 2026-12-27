@@ -56,8 +56,8 @@ func (c *uploadConn) Close() error {
 	return nil
 }
 
-// Each read of a QUIC stream takes its lock and may announce new credit, so an
-// upload is read in blocks. The block is taken after the wait for data: a
+// The target gets what one read brings in one write, so an upload is read in
+// blocks. The block is taken after the wait for data: a
 // stream that is silent holds none.
 func TestServerReadsUploadsInBlocks(t *testing.T) {
 	const block = 32768

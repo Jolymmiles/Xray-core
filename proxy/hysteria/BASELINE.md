@@ -267,11 +267,13 @@ all three and the gap 421, 411 and 469 us. No classifier was tested.
 
 ## Uploads in blocks
 
-The server read an upload from its QUIC stream 8 KiB at a time. Every read takes
-the lock of the stream and may announce new credit. `serverStreamReader` waits
-for the first byte without a buffer and then takes what is there, up to 32 KiB,
-in one read. The official server copies with blocks of the same size. Blocks of
-64 KiB were no faster beyond noise and hold more memory at a slow target.
+The server read an upload from its QUIC stream 8 KiB at a time and wrote each
+piece to the target with a system call of its own. `serverStreamReader` waits for
+the first byte without a buffer and then takes what is there, up to 32 KiB, in
+one read, and the target gets it in one write. The read itself is not cheaper
+(see below); the saving is in the writes. The official server copies with blocks
+of the same size. Blocks of 64 KiB were no faster beyond noise and hold more
+memory at a slow target.
 
 The tests in `server_block_reads_test.go` guard it.
 
@@ -292,6 +294,43 @@ not in the repository.
 | the same: peak RSS, MB | 41 | 40 | 41 | 26 |
 
 The versions ran in turn without a limit, and side by side with one.
+
+A later run with more rounds, in turn and in alternating order without a limit
+and side by side with one. "Wait only" is this change with blocks of 8 KiB:
+server CPU in ms per Mbit/s of the run, median and range.
+
+| | before | wait only | 32 KiB |
+| --- | --- | --- | --- |
+| no limit, 2 s, 10 rounds | 1.234 (1.220-1.301) | 1.243 (1.231-1.253) | 1.101 (1.039-1.117) |
+| 300 Mbit/s, 4 s, 8 rounds | 8.82 (8.59-8.98) | 8.83 (8.71-8.90) | 8.75 (8.35-8.97) |
+| the same, 30 uploads at once | 12.21 (12.07-12.31) | 12.42 (12.19-12.48) | 12.35 (12.25-12.52) |
+
+Without a limit the ranges of 32 KiB and of the others do not meet: 11% less.
+The server made 135,000 and 137,000 write calls in two runs with 8 KiB, and 70,000
+in both with 32 KiB (`syscw` in `/proc/<pid>/io`). On a limited link data comes
+in smaller pieces, and nothing changes.
+
+### Cost of a read
+
+`BenchmarkServerStreamReaderRead` reads an upload from memory, and 32 KiB of one
+that keeps coming from a QUIC stream over loopback, whose cost includes the
+sender. "Buffers" is the reader of before. Six alternating rounds, medians and
+ranges in ns:
+
+```sh
+CGO_ENABLED=0 go test ./proxy/hysteria -run '^$' -bench ServerStreamReaderRead \
+  -benchmem -benchtime 200ms -cpu 1 -timeout 60s
+```
+
+| | buffers | blocks | allocations, B |
+| --- | ---: | ---: | ---: |
+| memory, 100 B | 72 (70-83) | 94 (93-98) | 2 and 2, 56 |
+| memory, 8 KiB | 128 (127-129) | 212 (204-300) | 2 and 2, 56 |
+| memory, 32 KiB | 538 (530-572) | 1224 (1210-1254) | 8 and 5, 224 |
+| QUIC, 32 KiB | 95689 (95004-112738) | 98334 (96227-102979) | 161 and 160, about 7000 |
+
+A block is copied once more, into buffers, which costs 0.7 us for 32 KiB. Against
+the cost of receiving them it does not show.
 
 ### Memory of uploads to a slow target
 
@@ -347,6 +386,6 @@ has logged in, so for a probe either. No classifier was tested.
 
 - An upload to a slow target holds up to 32 KiB of buffers, where it held 8 KiB:
   35 MB more for 1000 of them.
-- The ranges overlap: the medians point to 4-7% less CPU, which five rounds do
-  not prove. The speed on a limited link does not change.
+- The gain needs uploads faster than a common link; on one of 300 Mbit/s neither
+  the CPU time nor the speed changes.
 - WSL2 on a desktop CPU, one upload at a time.

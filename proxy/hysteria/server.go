@@ -175,9 +175,9 @@ type peeker interface {
 	Peek(p []byte) (int, error)
 }
 
-// serverStreamReader is the link reader of a Hysteria TCP stream. Each read of
-// a QUIC stream takes its lock and may announce new credit, so it reads a block
-// at once and copies it into buffers.
+// serverStreamReader is the link reader of a Hysteria TCP stream. The target gets
+// what one read brings in one write, so it reads a block at once and copies it
+// into buffers.
 type serverStreamReader struct {
 	conn   net.Conn
 	stream peeker
