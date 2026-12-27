@@ -634,6 +634,7 @@ func TestMasqueradeLogs(t *testing.T) {
 				close(left)
 			}))
 			defer site.Close()
+			defer site.CloseClientConnections() // ends a request that a failure left there
 			logs := captureLogs(t)
 			l, addr := newMasqueradeListener(t, &Masquerade{Type: "proxy", Url: site.URL})
 			p := dialHTTP2Peer(t, addr)
@@ -694,6 +695,7 @@ func TestMasqueradeNeverMakesUpAPage(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer site.Close()
+	defer site.CloseClientConnections() // ends a request that a failure left there
 
 	t.Run("half-closed", func(t *testing.T) {
 		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
