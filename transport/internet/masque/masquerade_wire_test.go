@@ -43,7 +43,7 @@ func rawSite(t *testing.T, answers map[string]string) string {
 
 // An HTTP/2 visitor gets the frames that the reverse proxy sends on Go's own
 // server: a field that the site sends in its header and announces as a trailer
-// is in both places, and 1xx answers do not replace the final one.
+// is in both places. A 103 of the site stays here, as with nginx.
 func TestMasqueradeHeadersBesideTrailers(t *testing.T) {
 	const page = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\nX-Sum: early\r\n\r\n4\r\nbody\r\n0\r\nX-Sum: late\r\n\r\n"
 	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: rawSite(t, map[string]string{
@@ -71,11 +71,7 @@ func TestMasqueradeHeadersBesideTrailers(t *testing.T) {
 					ended = f.StreamEnded()
 				}
 			}
-			want := []string{"200 early", "body", " early late"}
-			if path == "hints" {
-				want = append([]string{"103"}, want...)
-			}
-			require.Equal(t, want, blocks)
+			require.Equal(t, []string{"200 early", "body", " early late"}, blocks)
 		})
 	}
 }

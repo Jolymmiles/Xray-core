@@ -4,9 +4,12 @@ import (
 	"context"
 	gotls "crypto/tls"
 	"io"
+	"log"
 	stdnet "net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -21,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"golang.org/x/net/http2"
 )
 
 // visitHTTP3 is visit for a listener that answers over HTTP/3, on a simulated
@@ -108,14 +112,12 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 		{"headers of a stream whose site says nothing more", http.MethodGet, "", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Pad", long)
 			w.(http.Flusher).Flush() // the proxy does not learn whether it worked
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * stallTimeout):
+			}
 		}, http3.ErrCodeInternalError},
-		{"early hints", http.MethodGet, "", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("X-Pad", long)
-			w.WriteHeader(http.StatusEarlyHints)
-			w.Header().Del("X-Pad")
-			io.WriteString(w, "page")
-		}, http3.ErrCodeGeneralProtocolError},
+		{"answer to a refused tunnel", http.MethodConnect, "", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, long) }, http3.ErrCodeInternalError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			site := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -123,13 +125,27 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 					tc.serve(w, r)
 				}
 			})
-			visitHTTP3(t, limitHTTP3(site), 1024, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
-				stream := askSlowly(t, client, tc.method, tc.body)
-				time.Sleep(stallTimeout + 10*time.Second)
-				rsp, err := stream.ReadResponse()
-				for err == nil && rsp.StatusCode < http.StatusOK {
-					rsp, err = stream.ReadResponse()
+			var served chan struct{}
+			limited := limitHTTP3(site)
+			watched := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Other") == "" {
+					defer close(served)
 				}
+				limited.ServeHTTP(w, r)
+			})
+			visitHTTP3(t, watched, 1024, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
+				served = make(chan struct{})
+				start := time.Now()
+				stream := askSlowly(t, client, tc.method, tc.body)
+				select { // the server lets go of the stream when it is done with it
+				case <-served:
+				case <-time.After(10 * stallTimeout):
+					require.Fail(t, "the stream has no limit")
+				}
+				require.GreaterOrEqual(t, time.Since(start), stallTimeout)
+				require.LessOrEqual(t, time.Since(start), stallTimeout+stallStep+time.Second)
+				require.NoError(t, stream.SetReadDeadline(time.Now().Add(stallTimeout)))
+				rsp, err := stream.ReadResponse()
 				if err == nil {
 					_, err = io.Copy(io.Discard, rsp.Body)
 				}
@@ -137,6 +153,10 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 				require.ErrorAs(t, err, &reset)
 				require.Equal(t, tc.code, reset.ErrorCode)
 				require.True(t, reset.Remote)
+				if tc.body != "" {
+					_, err = stream.Write([]byte("b"))
+					require.Error(t, err, "the server still takes the upload")
+				}
 
 				other := httptest.NewRequest(http.MethodGet, "https://site.example/", nil)
 				other.RequestURI = ""
@@ -150,14 +170,58 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 	}
 }
 
+// A visitor who takes nothing of the answer costs the site its request after 60 s
+// also while his upload goes on: Go's HTTP/2 client ends a cancelled request only
+// after the body it sends has returned.
+func TestStalledHTTP3AnswerEndsItsUpload(t *testing.T) {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	var released chan struct{}
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(released)
+		_, err := io.ReadFull(r.Body, make([]byte, 1))
+		assert.NoError(t, err)
+		w.Header().Set("X-Pad", strings.Repeat("a", 30000))
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * stallTimeout):
+		}
+	})
+	transport := &http.Transport{Protocols: protocols, DialContext: func(context.Context, string, string) (stdnet.Conn, error) {
+		client, server := stdnet.Pipe()
+		go (&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Handler: backend})
+		return client, nil
+	}}
+	target, err := url.Parse("http://backend.example")
+	require.NoError(t, err)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport, proxy.FlushInterval, proxy.ErrorLog = transport, -1, log.New(io.Discard, "", 0)
+	visitHTTP3(t, limitHTTP3(proxy), 1024, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
+		defer transport.CloseIdleConnections()
+		released = make(chan struct{})
+		start := time.Now()
+		stream := askSlowly(t, client, "REPORT", "a")
+		time.AfterFunc(stallTimeout-10*time.Second, func() { stream.Write([]byte("b")) }) // may meet the end of the test
+		select {
+		case <-released:
+		case <-time.After(11 * stallTimeout):
+			require.Fail(t, "the site was never let go")
+		}
+		require.InDelta(t, stallTimeout.Seconds(), time.Since(start).Seconds(), 1)
+	})
+}
+
 // Every masquerade has the limit.
 func TestMasqueradeLimitsHTTP3(t *testing.T) {
 	site, err := newMasquerade(context.Background(), &Masquerade{Type: "string", String_: strings.Repeat("a", 30000)})
 	require.NoError(t, err)
 	visitHTTP3(t, site, 1024, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
-		rsp, err := askSlowly(t, client, http.MethodGet, "").ReadResponse()
+		stream := askSlowly(t, client, http.MethodGet, "")
+		rsp, err := stream.ReadResponse()
 		require.NoError(t, err)
 		time.Sleep(stallTimeout + 10*time.Second)
+		require.NoError(t, stream.SetReadDeadline(time.Now().Add(stallTimeout)))
 		_, err = io.Copy(io.Discard, rsp.Body)
 		require.Error(t, err)
 	})

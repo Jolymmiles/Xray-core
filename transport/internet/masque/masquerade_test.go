@@ -678,7 +678,7 @@ func TestServeHTTP1DropsStalledVisitors(t *testing.T) {
 				done := make(chan struct{})
 				start := time.Now()
 				go func() {
-					serveHTTP1(context.Background(), &visitorConn{Conn: server}, tc.handler, func() time.Duration { return siteIdleTimeout })
+					serveHTTP1(context.Background(), newVisitorConn(socketConn{server}), tc.handler, func() time.Duration { return siteIdleTimeout })
 					close(done)
 				}()
 				_, err := io.WriteString(client, tc.request)
@@ -706,7 +706,7 @@ func TestServeHTTP1KeepsSlowVisitors(t *testing.T) {
 	serve := func(handler http.HandlerFunc) (stdnet.Conn, *deadlineConn) {
 		client, server := stdnet.Pipe()
 		conn := &deadlineConn{Conn: server}
-		go serveHTTP1(context.Background(), &visitorConn{Conn: conn}, handler, func() time.Duration { return siteIdleTimeout })
+		go serveHTTP1(context.Background(), newVisitorConn(socketConn{conn}), handler, func() time.Duration { return siteIdleTimeout })
 		return client, conn
 	}
 	t.Run("upload", func(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,6 +23,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
+	"github.com/xtls/xray-core/transport/internet/finalmask/sudoku"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -47,7 +50,7 @@ func visit(t *testing.T, masquerade http.Handler, do func(t *testing.T, conn std
 		}
 		done := make(chan struct{})
 		go func() {
-			l.serveHTTP2Conn(server, &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{http2.NextProtoTLS, "http/1.1"}})
+			l.serveHTTP2Conn(socketConn{server}, &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{http2.NextProtoTLS, "http/1.1"}})
 			close(done)
 		}()
 		defer func() {
@@ -58,6 +61,13 @@ func visit(t *testing.T, masquerade http.Handler, do func(t *testing.T, conn std
 		do(t, client)
 	})
 }
+
+// socketConn passes for a connection without a mask.
+type socketConn struct {
+	stdnet.Conn
+}
+
+func (socketConn) SyscallConn() (syscall.RawConn, error) { return nil, errors.ErrUnsupported }
 
 // greet begins the client's side of an HTTP/2 connection.
 func greet(t *testing.T, conn io.Writer, peer *http2ClientPeer) bool {
@@ -382,14 +392,7 @@ type http3Visitor struct {
 
 func (v *http3Visitor) Header() http.Header { return v.header }
 
-// WriteHeader sends a preliminary answer at once, and any other with the body.
-func (v *http3Visitor) WriteHeader(s int) {
-	if s < http.StatusOK {
-		v.Write([]byte("103"))
-		return
-	}
-	v.status = s
-}
+func (v *http3Visitor) WriteHeader(s int) { v.status = s }
 
 func (v *http3Visitor) SetReadDeadline(t time.Time) error {
 	v.deadline.read = t
@@ -451,11 +454,6 @@ func TestMasqueradeEndsStalledHTTP3Streams(t *testing.T) {
 			if _, err := w.Write(make([]byte, page)); err != nil {
 				panic(http.ErrAbortHandler)
 			}
-		}, true, stallTimeout},
-		{"unread hints", http.MethodGet, 0, func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusEarlyHints)
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("page"))
 		}, true, stallTimeout},
 		{"slow reader", http.MethodGet, 100, func(w http.ResponseWriter, _ *http.Request) {
 			n, err := w.Write(make([]byte, page))
@@ -578,7 +576,7 @@ func TestMasqueTunnelHasNoWriteLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := stdnet.Pipe()
 		defer client.Close()
-		conn := &visitorConn{Conn: server}
+		conn := newVisitorConn(socketConn{server})
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		tlsConn, tlsServer := gotls.Client(client, clientTLS(http2.NextProtoTLS)), gotls.Server(conn, &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{http2.NextProtoTLS}})
@@ -609,8 +607,8 @@ func TestMasqueTunnelHasNoWriteLimit(t *testing.T) {
 	})
 	synctest.Test(t, func(t *testing.T) {
 		client, server := stdnet.Pipe()
-		conn := &visitorConn{Conn: server}
-		conn.user.Store(true)
+		conn := newVisitorConn(socketConn{server})
+		conn.open()
 		time.AfterFunc(10*stallTimeout, func() { client.Read(make([]byte, 1)) })
 		_, err := conn.Write([]byte("x"))
 		require.NoError(t, err)
@@ -633,7 +631,7 @@ func TestVisitorConnKeepsDeadlines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := stdnet.Pipe()
 		defer client.Close()
-		conn := &visitorConn{Conn: server}
+		conn := newVisitorConn(socketConn{server})
 		start := time.Now()
 		conn.SetWriteDeadline(start.Add(5 * time.Second))
 		_, err := conn.Write([]byte("x"))
@@ -643,6 +641,18 @@ func TestVisitorConnKeepsDeadlines(t *testing.T) {
 		_, err = conn.Write([]byte("x"))
 		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 		require.Equal(t, 5*time.Second+stallTimeout, time.Since(start))
+		start = time.Now()
+		conn.SetWriteDeadline(start.Add(10 * stallTimeout))
+		_, err = conn.Write([]byte("x"))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Equal(t, stallTimeout, time.Since(start), "a later deadline lifted the limit")
+
+		start = time.Now()
+		conn.SetDeadline(start.Add(time.Second))
+		_, err = conn.Read(make([]byte, 1))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Equal(t, time.Second, time.Since(start))
+		conn.SetDeadline(time.Time{})
 
 		// While a write is at work, a deadline from above cannot lift the limit.
 		start = time.Now()
@@ -662,13 +672,85 @@ func TestVisitorConnKeepsDeadlines(t *testing.T) {
 func TestVisitorConnLetsUsersWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, server := stdnet.Pipe()
-		conn := &visitorConn{Conn: server}
-		time.AfterFunc(time.Second, func() { conn.user.Store(true) })
+		conn := newVisitorConn(socketConn{server})
+		time.AfterFunc(time.Second, conn.open)
 		time.AfterFunc(10*stallTimeout, func() { io.ReadFull(client, make([]byte, 2)) })
 		n, err := conn.Write([]byte("xy"))
 		require.NoError(t, err)
 		require.Equal(t, 2, n)
 	})
+}
+
+// A mask that sends a part of a write, and does not say so when a deadline cuts
+// it, gets each write once.
+func TestVisitorConnRepeatsNothingOverMasks(t *testing.T) {
+	const record = "\x16\x03\x03\x00\x06abcdef"
+	masks := map[string]func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn){
+		"sudoku": func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn) {
+			mask := &sudoku.Config{Password: "test", Ascii: "prefer_ascii"}
+			maskedServer, err := mask.WrapConnServer(t.Context(), server)
+			require.NoError(t, err)
+			maskedClient, err := mask.WrapConnClient(t.Context(), client, nil, nil)
+			require.NoError(t, err)
+			return maskedServer, maskedClient
+		},
+		"fragment": func(t *testing.T, server, client stdnet.Conn) (stdnet.Conn, stdnet.Conn) {
+			mask := &fragment.Config{PacketsTo: 1, LengthsMin: []int64{3}, LengthsMax: []int64{3}, DelaysMin: []int64{0}, DelaysMax: []int64{0}}
+			masked, err := mask.WrapConnServer(t.Context(), server)
+			require.NoError(t, err)
+			return masked, client
+		},
+	}
+	for name, wrap := range masks {
+		for _, pause := range []time.Duration{stallStep + 2*time.Second, stallTimeout - time.Second} {
+			t.Run(fmt.Sprint(name, pause), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					pipe, server := stdnet.Pipe()
+					masked, client := wrap(t, server, &pausingConn{Conn: pipe, pause: pause})
+					written := make(chan error, 1)
+					go func() {
+						_, err := newVisitorConn(masked).Write([]byte(record))
+						written <- err
+						server.Close()
+					}()
+					got, err := io.ReadAll(client)
+					require.NoError(t, err)
+					require.NoError(t, <-written)
+					if name == "fragment" { // two records
+						require.Len(t, got, len(record)+5)
+					} else {
+						require.Equal(t, record, string(got))
+					}
+				})
+			})
+		}
+	}
+	synctest.Test(t, func(t *testing.T) { // and the limit
+		client, server := stdnet.Pipe()
+		defer client.Close()
+		start := time.Now()
+		_, err := newVisitorConn(server).Write([]byte("x"))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Equal(t, stallTimeout, time.Since(start))
+	})
+}
+
+// pausingConn stops once for a while after the first four bytes.
+type pausingConn struct {
+	stdnet.Conn
+	pause time.Duration
+	reads int
+}
+
+func (c *pausingConn) Read(p []byte) (int, error) {
+	c.reads++
+	switch c.reads {
+	case 1:
+		p = p[:min(len(p), 4)]
+	case 2:
+		time.Sleep(c.pause)
+	}
+	return c.Conn.Read(p)
 }
 
 // The time runs from the last byte that the visitor took.
@@ -678,9 +760,10 @@ func TestVisitorConnCountsFromTheLastByte(t *testing.T) {
 		defer client.Close()
 		start := time.Now()
 		time.AfterFunc(time.Second, func() { client.Read(make([]byte, 1)) })
-		n, err := (&visitorConn{Conn: server}).Write(make([]byte, 100))
+		n, err := newVisitorConn(socketConn{server}).Write(make([]byte, 100))
 		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 		require.Equal(t, 1, n)
+		require.GreaterOrEqual(t, time.Since(start), time.Second+stallTimeout)
 		require.LessOrEqual(t, time.Since(start), time.Second+stallTimeout+stallStep)
 	})
 }
@@ -701,26 +784,37 @@ func TestVisitorConnAnswersProbesLikeStock(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ask := func(wrap func(stdnet.Conn) stdnet.Conn) (string, time.Duration) {
+				ask := func(wrap func(stdnet.Conn) stdnet.Conn, leave bool) (string, time.Duration) {
 					client, server := stdnet.Pipe()
 					defer client.Close()
 					start := time.Now()
+					done := make(chan struct{})
 					go func() {
+						defer close(done)
 						ctx, cancel := context.WithTimeout(context.Background(), firstRequestTimeout)
 						defer cancel()
 						conn := gotls.Server(wrap(server), &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{http2.NextProtoTLS, "http/1.1"}})
 						conn.HandshakeContext(ctx)
 						conn.Close()
 					}()
-					go client.Write(probe)
+					if leave { // in the middle of the probe
+						_, err := client.Write(probe[:4])
+						require.NoError(t, err)
+						client.Close()
+						<-done
+						return "", time.Since(start)
+					}
+					go client.Write(probe) // the server need not take all of it
 					answer, err := io.ReadAll(client)
 					require.NoError(t, err)
 					return string(answer), time.Since(start)
 				}
-				want, after := ask(func(conn stdnet.Conn) stdnet.Conn { return conn })
-				got, at := ask(func(conn stdnet.Conn) stdnet.Conn { return &visitorConn{Conn: conn} })
-				require.Equal(t, want, got)
-				require.Equal(t, after, at)
+				for _, leave := range []bool{false, true} {
+					want, after := ask(func(conn stdnet.Conn) stdnet.Conn { return conn }, leave)
+					got, at := ask(func(conn stdnet.Conn) stdnet.Conn { return newVisitorConn(socketConn{conn}) }, leave)
+					require.Equal(t, want, got)
+					require.Equal(t, after, at)
+				}
 			})
 		})
 	}
@@ -745,7 +839,7 @@ func TestSiteTurnsOutToBeCaddy(t *testing.T) {
 		greet bool
 		after time.Duration
 	}{
-		{"before the preface", false, false, firstRequestTimeout},
+		{"before the preface", false, false, caddyPrefaceTimeout},
 		{"before the first request", false, true, caddyIdleTimeout},
 		{"earlier", true, true, caddyIdleTimeout + 5*time.Second},
 	} {
@@ -766,7 +860,7 @@ func TestSiteTurnsOutToBeCaddy(t *testing.T) {
 				}
 				start := time.Now()
 				time.AfterFunc(time.Second, func() { site.learn("Caddy") })
-				goAway, windows := false, 0
+				goAway, windows, settings := false, 0, 0
 				var err error
 				for err == nil {
 					var f http2.Frame
@@ -776,9 +870,14 @@ func TestSiteTurnsOutToBeCaddy(t *testing.T) {
 						goAway = true
 					case *http2.WindowUpdateFrame:
 						windows++
+					case *http2.SettingsFrame:
+						if !f.(*http2.SettingsFrame).IsAck() {
+							settings++
+						}
 					}
 				}
 				require.ErrorIs(t, err, io.EOF)
+				require.Equal(t, 1, settings)
 				require.Equal(t, tc.greet, goAway)
 				require.Equal(t, 1, windows)
 				require.InDelta(t, tc.after.Seconds(), time.Since(start).Seconds(), 1)

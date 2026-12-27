@@ -212,7 +212,7 @@ func (l *Listener) acceptHTTP2(config *gotls.Config) {
 
 func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 	if l.masquerade != nil {
-		conn = &visitorConn{Conn: conn}
+		conn = newVisitorConn(conn)
 	}
 	tlsConn := tls.Server(conn, config).(*tls.Conn)
 	if !l.track(tlsConn, true) {

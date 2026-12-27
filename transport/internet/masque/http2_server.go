@@ -808,7 +808,7 @@ func (st *http2ServerStream) writeHeader(code int) {
 			c.idle.stop()
 		}
 		if c.visitor != nil {
-			c.visitor.user.Store(true)
+			c.visitor.open()
 		}
 	}
 	st.headersOnly = st.wroteHeader && (st.head || !bodyAllowed(code))
