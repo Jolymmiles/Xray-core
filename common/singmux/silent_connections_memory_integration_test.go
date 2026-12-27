@@ -3,6 +3,8 @@
 package singmux_test
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -21,6 +23,8 @@ const (
 	silentConnections         = 1000
 	silentDownload            = 1000 << 10
 	silentRounds              = 5
+	// silentTimeout ends a connection of a round, which takes some 12 s.
+	silentTimeout = 2 * time.Minute
 )
 
 // TestSilentConnectionsMemoryAgainstBaseline reports the RSS of a baseline and
@@ -45,39 +49,35 @@ func TestSilentConnectionsMemoryAgainstBaseline(t *testing.T) {
 		t.Run(protocol, func(t *testing.T) {
 			rss := make([][]uint64, len(servers))
 			for round := range silentRounds {
-				var ready, measured sync.WaitGroup
-				var processes []*e2eProcess
-				ready.Add(len(servers))
+				processes := make([]*e2eProcess, len(servers))
+				clients := make([]*e2eProcess, len(servers))
+				socksPorts := make([]int, len(servers))
 				for i, server := range servers {
 					scenarioDir := filepath.Join(workDir, strings.ReplaceAll(t.Name(), "/", "-"), server.name+string(rune('0'+round)))
 					if err := os.MkdirAll(scenarioDir, 0o700); err != nil {
 						t.Fatal(err)
 					}
-					process, client, socksPort := startSilentTopology(t, scenarioDir, protocol, server.binary, binaries, certificate, privateKey)
-					processes = append(processes, client, process)
-					measured.Go(func() {
-						connections, err := openSilentConnections(socksPort, source)
-						defer func() {
-							for _, connection := range connections {
-								connection.Close()
-							}
-						}()
-						ready.Done()
-						if err != nil {
-							t.Errorf("%s: %v", server.name, err)
-							return
-						}
-						ready.Wait()
-						time.Sleep(2 * time.Second) // the servers have been silent as long
-						rss[i] = append(rss[i], captureProcessResources(t, process.command.Process.Pid).rssKiB)
-					})
+					processes[i], clients[i], socksPorts[i] = startSilentTopology(t, scenarioDir, protocol, server.binary, binaries, certificate, privateKey)
 				}
-				measured.Wait()
-				for _, process := range processes {
+
+				connections := make([][]net.Conn, len(servers))
+				failures := make([]error, len(servers))
+				var downloads sync.WaitGroup
+				for i := range servers {
+					downloads.Go(func() { connections[i], failures[i] = openSilentConnections(socksPorts[i], source) })
+				}
+				downloads.Wait()
+				t.Cleanup(func() { closeSilentConnections(connections) })
+				if err := errors.Join(failures...); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(2 * time.Second) // the servers have been silent as long
+				for i, process := range processes {
+					rss[i] = append(rss[i], captureProcessResources(t, process.command.Process.Pid).rssKiB)
+				}
+				closeSilentConnections(connections)
+				for _, process := range append(clients, processes...) {
 					stopE2EProcess(t, process)
-				}
-				if t.Failed() {
-					return
 				}
 			}
 			for i, server := range servers {
@@ -124,21 +124,31 @@ func startSilentSource(t *testing.T) *net.TCPAddr {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = listener.Close() })
-	go func() {
+	var serving sync.WaitGroup
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		stop()
+		_ = listener.Close()
+		serving.Wait()
+	})
+	serving.Go(func() {
 		for {
 			connection, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			go func() {
+			serving.Go(func() {
 				defer connection.Close()
+				defer context.AfterFunc(ctx, func() { connection.Close() })()
+				if err := connection.SetDeadline(time.Now().Add(silentTimeout)); err != nil {
+					return
+				}
 				if _, err := connection.Write(make([]byte, silentDownload)); err == nil {
 					_, _ = io.Copy(io.Discard, connection)
 				}
-			}()
+			})
 		}
-	}()
+	})
 	return listener.Addr().(*net.TCPAddr)
 }
 
@@ -156,6 +166,9 @@ func openSilentConnections(socksPort int, source *net.TCPAddr) ([]net.Conn, erro
 			defer func() { <-slots }()
 			connection, err := dialSOCKSTCPAttempt(socksPort, source.IP.String(), source.Port)
 			if err == nil {
+				err = connection.SetDeadline(time.Now().Add(silentTimeout))
+			}
+			if err == nil {
 				_, err = io.CopyN(io.Discard, connection, silentDownload)
 			}
 			mu.Lock()
@@ -170,4 +183,12 @@ func openSilentConnections(socksPort int, source *net.TCPAddr) ([]net.Conn, erro
 	}
 	group.Wait()
 	return open, failure
+}
+
+func closeSilentConnections(servers [][]net.Conn) {
+	for _, connections := range servers {
+		for _, connection := range connections {
+			_ = connection.Close()
+		}
+	}
 }
