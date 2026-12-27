@@ -105,6 +105,11 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 			w.(http.Flusher).Flush()
 			io.WriteString(w, "page")
 		}, http3.ErrCodeInternalError},
+		{"headers of a stream whose site says nothing more", http.MethodGet, "", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Pad", long)
+			w.(http.Flusher).Flush() // the proxy does not learn whether it worked
+			<-r.Context().Done()
+		}, http3.ErrCodeInternalError},
 		{"early hints", http.MethodGet, "", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("X-Pad", long)
 			w.WriteHeader(http.StatusEarlyHints)
@@ -143,6 +148,30 @@ func TestMasqueradeResetsStalledHTTP3Streams(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Every masquerade has the limit.
+func TestMasqueradeLimitsHTTP3(t *testing.T) {
+	site, err := newMasquerade(context.Background(), &Masquerade{Type: "string", String_: strings.Repeat("a", 30000)})
+	require.NoError(t, err)
+	visitHTTP3(t, site, 1024, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
+		rsp, err := askSlowly(t, client, http.MethodGet, "").ReadResponse()
+		require.NoError(t, err)
+		time.Sleep(stallTimeout + 10*time.Second)
+		_, err = io.Copy(io.Discard, rsp.Body)
+		require.Error(t, err)
+	})
+}
+
+// The limit does not hide the panic of a broken site.
+func TestLimitHTTP3KeepsPanics(t *testing.T) {
+	handler := limitHTTP3(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.(*http3Answer).stalled.Store(true)
+		panic("broken")
+	}))
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.ProtoMajor = 3
+	require.PanicsWithValue(t, "broken", func() { handler.ServeHTTP(httptest.NewRecorder(), r) })
 }
 
 // nginx closes an HTTP/3 connection after 75 s, whether anything was asked or

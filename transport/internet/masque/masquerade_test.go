@@ -1,6 +1,7 @@
 package masque
 
 import (
+	"bufio"
 	"context"
 	gotls "crypto/tls"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	xlog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -794,4 +796,37 @@ func TestPageWriterKeepsTheDateOfThePage(t *testing.T) {
 	io.WriteString(page, "page")
 	page.finish()
 	require.Equal(t, date, w.Header().Get("Date"))
+}
+
+// A site's WebSocket works over HTTP/1.1, in both directions.
+func TestMasqueradePassesWebSockets(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, err = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: "+r.Header.Get("Upgrade")+"\r\n\r\n")
+		assert.NoError(t, err)
+		_, err = io.CopyN(conn, rw, 4)
+		assert.NoError(t, err)
+	}))
+	defer site.Close()
+	conn, err := gotls.Dial("tcp", listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL}), clientTLS("http/1.1"))
+	require.NoError(t, err)
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: site.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	require.NoError(t, err)
+	br := bufio.NewReader(conn)
+	rsp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, rsp.StatusCode)
+	_, err = io.WriteString(conn, "ping")
+	require.NoError(t, err)
+	echo := make([]byte, 4)
+	_, err = io.ReadFull(br, echo)
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(echo))
 }

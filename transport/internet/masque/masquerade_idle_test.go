@@ -101,7 +101,7 @@ func visitHTTP2(t *testing.T, conn stdnet.Conn, patience time.Duration, request 
 			<-asked
 			require.NoError(t, peer.fr.WritePing(true, f.Data))
 		case *http2.RSTStreamFrame:
-			require.Equal(t, http2.ErrCodeNo, f.ErrCode, "after %v", time.Since(start))
+			require.Zero(t, time.Since(start), "only a refused request is reset: %v", f)
 		case *http2.GoAwayFrame:
 			frame := *f
 			goAway = &frame
@@ -132,6 +132,9 @@ func TestMasqueradeLeavesIdleVisitorsAsNginx(t *testing.T) {
 				time.Sleep(10 * time.Second)
 				assert.NoError(t, peer.fr.WritePing(false, [8]byte{}))
 			}
+		}, 75 * time.Second, 1},
+		{"after a request that is refused", page, func(peer *http2ClientPeer) {
+			peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "site.example", ":path", "/", "content-length", "5")
 		}, 75 * time.Second, 1},
 		{"after a slow page", http.HandlerFunc(func(http.ResponseWriter, *http.Request) { time.Sleep(5 * time.Minute) }), getPage, 5*time.Minute + 75*time.Second, 1},
 	} {
@@ -655,6 +658,19 @@ func TestVisitorConnKeepsDeadlines(t *testing.T) {
 	})
 }
 
+// A write that was waiting when the visitor turned out to be a user goes on.
+func TestVisitorConnLetsUsersWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := stdnet.Pipe()
+		conn := &visitorConn{Conn: server}
+		time.AfterFunc(time.Second, func() { conn.user.Store(true) })
+		time.AfterFunc(10*stallTimeout, func() { io.ReadFull(client, make([]byte, 2)) })
+		n, err := conn.Write([]byte("xy"))
+		require.NoError(t, err)
+		require.Equal(t, 2, n)
+	})
+}
+
 // The time runs from the last byte that the visitor took.
 func TestVisitorConnCountsFromTheLastByte(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -731,7 +747,7 @@ func TestSiteTurnsOutToBeCaddy(t *testing.T) {
 	}{
 		{"before the preface", false, false, firstRequestTimeout},
 		{"before the first request", false, true, caddyIdleTimeout},
-		{"earlier", true, true, caddyIdleTimeout},
+		{"earlier", true, true, caddyIdleTimeout + 5*time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			site := &webSite{Handler: http.NotFoundHandler()}
@@ -741,7 +757,12 @@ func TestSiteTurnsOutToBeCaddy(t *testing.T) {
 				require.NoError(t, tlsConn.Handshake())
 				peer := &http2ClientPeer{t: t, conn: tlsConn, fr: http2.NewFramer(tlsConn, tlsConn)}
 				if tc.greet {
-					go greet(t, tlsConn, peer)
+					go func() {
+						if tc.known { // Caddy's time runs from the preface
+							time.Sleep(5 * time.Second)
+						}
+						greet(t, tlsConn, peer)
+					}()
 				}
 				start := time.Now()
 				time.AfterFunc(time.Second, func() { site.learn("Caddy") })

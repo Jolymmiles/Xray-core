@@ -326,7 +326,13 @@ func (c *visitorConn) Write(p []byte) (written int, err error) {
 		defer c.mu.Unlock()
 		return c.end
 	}
-	return writePatiently(p, end, func(t time.Time) { limit(true, t) }, c.Conn.Write)
+	written, err = writePatiently(p, end, func(t time.Time) { limit(true, t) }, c.Conn.Write)
+	if end := end(); c.user.Load() && errors.Is(err, os.ErrDeadlineExceeded) && (end.IsZero() || time.Now().Before(end)) {
+		limit(false, time.Time{}) // a user since this write began
+		n, err := c.Conn.Write(p[written:])
+		return written + n, err
+	}
+	return written, err
 }
 
 // pageWriter gives the answers over HTTP/2 and HTTP/3 the headers net/http
@@ -482,10 +488,12 @@ func limitHTTP3(site http.Handler) http.Handler {
 			site.ServeHTTP(w, r)
 			return
 		}
-		answer := &http3Answer{ResponseWriter: w, stream: http.NewResponseController(w)}
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		answer := &http3Answer{ResponseWriter: w, stream: http.NewResponseController(w), cancel: cancel}
 		defer answer.finish()
+		r = r.WithContext(ctx)
 		if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodConnect {
-			r = r.WithContext(r.Context())
 			r.Body = &timedBody{ReadCloser: r.Body, conn: answer.stream, stalled: &answer.stalled}
 		}
 		site.ServeHTTP(answer, r)
@@ -497,9 +505,17 @@ func limitHTTP3(site http.Handler) http.Handler {
 type http3Answer struct {
 	http.ResponseWriter
 	stream  *http.ResponseController
+	cancel  context.CancelFunc // of the request to the site
 	stalled atomic.Bool
 	started bool
 	served  bool // the handler has returned and not panicked
+}
+
+// stall notes that the visitor has stopped. The proxy ignores a flush that fails,
+// and may be waiting for a site that says nothing more.
+func (w *http3Answer) stall() {
+	w.stalled.Store(true)
+	w.cancel()
 }
 
 func (w *http3Answer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -520,7 +536,7 @@ func (w *http3Answer) WriteHeader(status int) {
 	w.stream.SetWriteDeadline(deadline)
 	w.ResponseWriter.WriteHeader(status)
 	if !time.Now().Before(deadline) {
-		w.stalled.Store(true)
+		w.stall()
 	}
 }
 
@@ -531,7 +547,7 @@ func (w *http3Answer) Write(p []byte) (written int, err error) {
 	w.started = true
 	written, err = writePatiently(p, func() time.Time { return time.Time{} }, func(t time.Time) { w.stream.SetWriteDeadline(t) }, w.ResponseWriter.Write)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
-		w.stalled.Store(true)
+		w.stall()
 	}
 	return written, err
 }
@@ -544,7 +560,7 @@ func (w *http3Answer) FlushError() error {
 	w.stream.SetWriteDeadline(time.Now().Add(stallTimeout))
 	err := w.stream.Flush()
 	if errors.Is(err, os.ErrDeadlineExceeded) {
-		w.stalled.Store(true)
+		w.stall()
 	}
 	return err
 }

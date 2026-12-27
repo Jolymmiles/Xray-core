@@ -233,7 +233,9 @@ func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
 				peer := &http2ClientPeer{t: t, conn: client, fr: http2.NewFramer(client, client)}
 				peer.henc = hpack.NewEncoder(&peer.hbuf)
 				start := time.Now()
+				asked := make(chan struct{})
 				go func() { // a pipe has no buffer: write beside the read below
+					defer close(asked)
 					io.WriteString(client, http2.ClientPreface)
 					peer.fr.WriteSettings()
 					if tc.method == "CONNECT" {
@@ -253,6 +255,7 @@ func TestHTTP2ServerResetsStalledAnswers(t *testing.T) {
 					switch f := f.(type) {
 					case *http2.PingFrame:
 						if !f.IsAck() {
+							<-asked
 							require.NoError(t, peer.fr.WritePing(true, f.Data))
 						}
 					case *http2.DataFrame:
