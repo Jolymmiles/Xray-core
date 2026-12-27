@@ -264,3 +264,36 @@ all three and the gap 421, 411 and 469 us. No classifier was tested.
 
 - WSL2 on a desktop CPU: the relative change, not server capacity.
 - One download at a time; many busy streams at once were not measured.
+
+## Uploads in blocks
+
+The server read an upload from its QUIC stream 8 KiB at a time. Every read takes
+the lock of the stream and may announce new credit. `serverStreamReader` waits
+for the first byte without a buffer and then takes what is there, up to 64 KiB,
+in one read. The official server copies with blocks of 32 KiB.
+
+`TestServerReadsUploadsInBlocks` guards it.
+
+### Conditions
+
+2026-12-27, Go 1.27.5, linux/amd64, `CGO_ENABLED=0`, AMD Ryzen 7 5700X, 16
+threads, WSL2, the official Hysteria 2.14 client, one upload. Before is
+c77a67d6, which already joins the writes of downloads. Medians of five rounds,
+with the lowest and highest value for the CPU time of the server. The harness is
+not in the repository.
+
+| | before | 32 KiB | 64 KiB | Hysteria |
+| --- | --- | --- | --- | --- |
+| no limit, 2.5 s: Mbit/s | 3265 | 3543 | 3580 | 3532 |
+| the same: server CPU, ms | 5624 (4742-6055) | 5389 (5297-5440) | 5248 (5095-5345) | 5248 (4740-5578) |
+| 300 Mbit/s, 25 ms each way, 6 s: Mbit/s | 263.9 | 263.7 | 263.8 | 263.8 |
+| the same: server CPU, ms | 3561 (3422-3684) | 3412 (3313-3578) | 3417 (3266-3495) | 3413 (3195-3434) |
+| the same: peak RSS, MB | 41 | 40 | 41 | 26 |
+
+The versions ran in turn without a limit, and side by side with one.
+
+### Limitations
+
+- The ranges overlap: the medians point to 4-7% less CPU, which five rounds do
+  not prove. The speed on a limited link does not change.
+- WSL2 on a desktop CPU, one upload at a time.
