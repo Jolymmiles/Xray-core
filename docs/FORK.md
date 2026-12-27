@@ -707,6 +707,35 @@ guard it.
   `TestLargeUDPDatagramProcessMatrix` (`common/singmux`, integration: sing-box,
   Mihomo and Xray clients over VLESS, XUDP, Trojan and VMess with and without
   global padding).
+- The route of a UDP session is picked for its first datagram, and the session
+  keeps that outbound and its socket wherever its other datagrams go, as
+  upstream's does. Upstream passes those on unchecked, so a client reached any
+  destination that a routing rule blocks by a first datagram to an allowed one,
+  over every inbound whose UDP sessions name a destination per datagram
+  (Hysteria, VLESS and VMess with XUDP, Trojan, Shadowsocks, SOCKS). Here the
+  dispatcher asks the router about each new destination of a session
+  (`udpBlockReader`) and drops the datagrams to one whose route is a blackhole,
+  that is freedom with a first firewall rule that blocks everything, or an
+  outbound that does not exist. The session goes on. A destination whose route
+  is another outbound that passes traffic still uses that of the session. The
+  official Hysteria server checks each destination too
+  (GHSA-vgrc-hq28-p3xp).
+  - The router sees the destination of the datagram and otherwise the session:
+    its inbound, user and what was sniffed of its start. A domain sniffed from
+    the first datagram counts for the first destination only, so with a default
+    outbound that blocks and rules that allow domains, the others are judged by
+    their address.
+  - Up to 256 decisions are kept for a session, so a rule changed at run time
+    holds for new destinations. A destination that is asked about fires the
+    webhook of the rule it matches, and one that is a domain can cost the
+    session the wait for a DNS answer, as in the first datagram's route.
+  - No reply tells a client that a datagram was dropped, as with a blocked
+    session. Nothing changes for who has not logged in, or on the wire.
+  - `TestUDPSessionKeepsToBlockRules`, `TestUDPSessionAsksOncePerDestination`,
+    `TestUDPSessionBoundsItsDecisions` (`app/dispatcher`) and
+    `TestUDPBlockRuleProcessMatrix` (`common/singmux`) guard it.
+    `BenchmarkUDPSessionBlockRules`: 15 ns and no allocation for a datagram to
+    the destination of the one before, 36 ns in turn to 16.
 - A read from a UDP socket takes up to `buf.Size` (8192) bytes, and the UDP
   hub, which serves the UDP side of Shadowsocks, dokodemo-door and other
   inbounds, the socket of a SOCKS UDP association (`TempUDPConn`), and

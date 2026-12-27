@@ -757,22 +757,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, 
 			return
 		}
 	} else if d.router != nil {
-		var outTag, ruleTag string
-		var err error
-		picker := d.routePicker
-		if picker == nil {
-			picker, _ = d.router.(routeTagPicker)
-		}
-		if picker != nil {
-			outTag, ruleTag, err = picker.PickRouteTag(routingLink)
-		} else {
-			var route routing.Route
-			route, err = d.router.PickRoute(routingLink)
-			if err == nil {
-				outTag = route.GetOutboundTag()
-				ruleTag = route.GetRuleTag()
-			}
-		}
+		outTag, ruleTag, err := d.pickRouteTag(routingLink)
 		if err == nil {
 			if h := d.ohm.GetHandler(outTag); h != nil {
 				isPickRoute = 2
@@ -822,6 +807,10 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, 
 			presenceScope = d.presenceProvider.SnapshotPresence(ctx)
 		}
 		ctx = session.ContextWithPresenceMode(session.ContextWithPresenceScope(ctx, presenceScope), session.PresenceModeUntracked)
+	}
+
+	if destination.Network == net.Network_UDP && d.router != nil && isPickRoute != 1 && !blocksAll(handler) {
+		link.Reader = d.blockUDPTargets(ctx, link.Reader, destination, ob, content)
 	}
 
 	handlerTag := handler.Tag()
