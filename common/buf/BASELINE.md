@@ -125,6 +125,26 @@ RSS of the server with 1000 connections open, each silent after a download of
 | VLESS, TLS | Mihomo v1.19.35 | 121 MB | 81 MB |
 | Trojan, TLS | Mihomo v1.19.35 | 143 MB | 105 MB |
 
+These came from a harness outside the repository.
+`TestSilentConnectionsMemoryAgainstBaseline` repeats the measurement for
+Hysteria and VLESS: it builds the baseline, opens
+the 1000 connections of each server through its own Mihomo client, waits 2 s and
+reads the RSS from `/proc`, five rounds with both servers side by side.
+`XRAY_SILENT_BASELINE` names another baseline.
+
+```sh
+CGO_ENABLED=0 go test -tags 'integration stress performance' ./common/singmux \
+  -run '^TestSilentConnectionsMemoryAgainstBaseline$' -count=1 -timeout 10m -v
+```
+
+Its configurations differ (BBR for Hysteria, sniffing for VLESS), so its numbers
+stand on their own:
+
+| inbound | before, median (range) | after, median (range) |
+| --- | ---: | ---: |
+| Hysteria | 162 MB (161-168) | 105 MB (103-106) |
+| VLESS, TLS | 161 MB (159-170) | 105 MB (104-107) |
+
 ### Cost of a read
 
 `go test ./common/buf -run '^$' -bench ReadVReaderRead -benchmem -benchtime 200ms -cpu 1`,
@@ -146,8 +166,9 @@ two allocations more of a small `waiting` read are the slice and the `Buffer`
 of the try that found nothing, 56 bytes.
 
 VLESS over TLS through Mihomo on loopback, one connection, five alternating
-rounds of 2 s: download 5573 and 5692 Mbit/s with 1236 and 1220 ms of server
-CPU, upload 5622 and 5913 Mbit/s with 2097 and 2093 ms.
+rounds of 2 s with a harness that is not in the repository: download 5573 and
+5692 Mbit/s with 1236 and 1220 ms of server CPU, upload 5622 and 5913 Mbit/s
+with 2097 and 2093 ms.
 
 ### Limitations
 

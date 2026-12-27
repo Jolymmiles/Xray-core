@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 // tcpPair returns a reader of one end of a TCP connection and the other end.
@@ -17,7 +18,7 @@ func tcpPair(tb testing.TB) (*ReadVReader, net.Conn) {
 		tb.Fatal(err)
 	}
 	defer listener.Close()
-	client, err := net.Dial("tcp", listener.Addr().String())
+	client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -27,6 +28,11 @@ func tcpPair(tb testing.TB) (*ReadVReader, net.Conn) {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { client.Close(); server.Close() })
+	for _, conn := range []net.Conn{client, server} {
+		if err := conn.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+			tb.Fatal(err)
+		}
+	}
 	rawConn, err := server.(*net.TCPConn).SyscallConn()
 	if err != nil {
 		tb.Fatal(err)
