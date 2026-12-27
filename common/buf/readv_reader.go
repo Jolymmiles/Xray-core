@@ -61,6 +61,13 @@ type ReadVReader struct {
 	mr      multiReader
 	alloc   allocStrategy
 	counter stats.Counter
+
+	// of the read at work
+	tryFunc func(fd uintptr) bool // try, made once
+	waited  bool
+	bs      []*Buffer
+	nBytes  int32
+	readErr error
 }
 
 var readVReaderPool sync.Pool
@@ -108,32 +115,36 @@ func (r *ReadVReader) releasePooledReader() {
 	ReleasePooledReadVReader(r)
 }
 
-func (r *ReadVReader) readMulti() (MultiBuffer, error) {
-	var bs []*Buffer
-	var nBytes int32
-	var readErr error
-	waited := !readvWaitsFirst
-	err := r.rawConn.Read(func(fd uintptr) bool {
-		if !waited {
-			waited = true
-			return false
-		}
-		// Taken for each try: a connection that is silent holds no buffers.
-		bs = r.alloc.Alloc()
-		r.mr.Init(bs)
-		nBytes, readErr = r.mr.Read(fd)
-		r.mr.Clear()
-		if nBytes < 0 {
-			ReleaseMulti(MultiBuffer(bs))
-			bs = nil
-			return false
-		}
-		return true
-	})
-
-	if err == nil {
-		err = readErr
+// try is what rawConn.Read calls until it returns true. The buffers are taken
+// for each try: a connection that is silent holds none.
+func (r *ReadVReader) try(fd uintptr) bool {
+	if !r.waited {
+		r.waited = true
+		return false
 	}
+	r.bs = r.alloc.Alloc()
+	r.mr.Init(r.bs)
+	r.nBytes, r.readErr = r.mr.Read(fd)
+	r.mr.Clear()
+	if r.nBytes < 0 {
+		ReleaseMulti(MultiBuffer(r.bs))
+		r.bs = nil
+		return false
+	}
+	return true
+}
+
+func (r *ReadVReader) readMulti() (MultiBuffer, error) {
+	if r.tryFunc == nil {
+		r.tryFunc = r.try
+	}
+	r.waited, r.nBytes = !readvWaitsFirst, 0
+	err := r.rawConn.Read(r.tryFunc)
+	bs, nBytes := r.bs, r.nBytes
+	if err == nil {
+		err = r.readErr
+	}
+	r.bs, r.readErr = nil, nil
 	if err != nil {
 		ReleaseMulti(MultiBuffer(bs))
 		return nil, err
