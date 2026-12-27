@@ -124,7 +124,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		sessionPolicy := s.policyForLevel(inbound.User.Level)
 
 		common.Must(conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)))
-		request, err := readServerTCPRequest(conn)
+		dest, err := readServerDestination(conn)
 		if err != nil {
 			log.Record(&log.AccessMessage{
 				From:   conn.RemoteAddr(),
@@ -134,17 +134,8 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			})
 			return errors.New("failed to create request from: ", conn.RemoteAddr()).Base(err)
 		}
-		defer releaseServerTCPRequest(request)
 		common.Must(conn.SetReadDeadline(time.Time{}))
 
-		dest := request.destination
-		// Dispatchers and asynchronous logs may retain the destination after
-		// this request's parsing storage returns to its pool.
-		if dest.Address.Family().IsDomain() {
-			dest.Address = net.DomainAddress(strings.Clone(dest.Address.Domain()))
-		} else {
-			dest.Address = net.IPAddress(dest.Address.IP())
-		}
 		from, to := net.FormatAccessEndpointsFromAddr(conn.RemoteAddr(), dest)
 		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
 			FromString: from,
@@ -243,6 +234,24 @@ func (w *serverStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	}
 	buf.ReleaseMulti(mb)
 	return nil
+}
+
+// readServerDestination reads a TCP request. The parsing storage goes back to
+// its pool here, not when the connection ends hours later, so the destination
+// is a copy.
+func readServerDestination(conn net.Conn) (net.Destination, error) {
+	request, err := readServerTCPRequest(conn)
+	if err != nil {
+		return net.Destination{}, err
+	}
+	defer releaseServerTCPRequest(request)
+	dest := request.destination
+	if dest.Address.Family().IsDomain() {
+		dest.Address = net.DomainAddress(strings.Clone(dest.Address.Domain()))
+	} else {
+		dest.Address = net.IPAddress(dest.Address.IP())
+	}
+	return dest, nil
 }
 
 func (s *Server) policyForLevel(level uint32) policy.Session {

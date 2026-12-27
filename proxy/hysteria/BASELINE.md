@@ -292,6 +292,24 @@ not in the repository.
 
 The versions ran in turn without a limit, and side by side with one.
 
+### Memory of silent connections
+
+RSS of the server with 1000 streams open, medians of five rounds, all servers
+side by side; the values of one server differ by 2 MB at most when idle. The
+idle ones echoed one byte, the others are silent after a download of 1000 KiB.
+Before is 7e7afd3d. After is this change with the joined writes and the change
+to `buf.ReadVReader` that holds no buffers while a target is silent
+(`common/buf/BASELINE.md`): the client's direction held 8 KiB per stream, the
+target's up to 64 KiB. The last column also returns the parsing storage of the
+request, about 1.5 KiB, when the request is read and not when the stream ends.
+
+| | before | after | and the request | Hysteria |
+| --- | --- | --- | --- | --- |
+| no stream yet | 34 | | 35 | 21 |
+| 1000 idle | 82 | 75 | 73 | 59 |
+| 1000 after a download | 132 | 77 | 75 | 86 |
+| CPU of these downloads, ms | 7215 | 5874 | 5827 | 5881 |
+
 ### Limitations
 
 - The ranges overlap: the medians point to 4-7% less CPU, which five rounds do
