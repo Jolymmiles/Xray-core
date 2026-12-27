@@ -938,6 +938,9 @@ guard it.
   users have no limit; a user who asks for the web site has it too, which no
   Hysteria client does. A `string` with a status 1xx,
   which Hysteria refuses in its config, no longer sends that ahead of its 200.
+  An unread answer of some KiB that nginx has handed over whole is not reset
+  there, and Caddy ends an unread answer with a FIN in the middle; here either
+  is reset.
   The reset says H3_INTERNAL_ERROR where nginx says H3_GENERAL_PROTOCOL_ERROR,
   unless no answer has begun. Headers with a body under 4096 bytes have 60 s in
   all. Request headers that are never finished hold their stream while PINGs

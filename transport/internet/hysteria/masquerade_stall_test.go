@@ -1,6 +1,7 @@
 package hysteria
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -247,4 +248,29 @@ func TestMasqueradeWaitsForSlowVisitorsAndUsers(t *testing.T) {
 			}
 		}
 	})
+}
+
+// What a site says with a status below 100 is no answer, and not a 200 either.
+func TestMasqueradeRefusesAStatusThatIsNone(t *testing.T) {
+	site, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer site.Close()
+	go func() {
+		conn, err := site.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+			io.WriteString(conn, "HTTP/1.1 099 No\r\nContent-Length: 4\r\n\r\npage")
+		}
+	}()
+	rsp, err := dialMasquerade(t, "http://"+site.Addr().String()).RoundTrip(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
+	var reset *http3.Error
+	if !errors.As(err, &reset) {
+		t.Errorf("got %v and %v, want a reset", rsp, err)
+	}
 }

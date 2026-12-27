@@ -153,9 +153,10 @@ func (w *http3Answer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // WriteHeader leaves out what the proxy says about an upload that has stopped,
 // and preliminary answers, which a "string" can have as its status: they would
-// be written at once, and what is left of one breaks the answer.
+// be written at once, and what is left of one breaks the answer. A status under
+// 100 is for the server to refuse.
 func (w *http3Answer) WriteHeader(status int) {
-	if w.stalled.Load() || status < http.StatusOK {
+	if w.stalled.Load() || status >= http.StatusContinue && status < http.StatusOK {
 		return
 	}
 	w.started = true
