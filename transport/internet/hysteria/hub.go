@@ -389,7 +389,7 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(u)
 				if pr.In.URL.Path == "*" { // of the server as a whole, which SetURL makes "/*"
-					pr.Out.URL.Path, pr.Out.URL.RawPath = "*", ""
+					pr.Out.URL.Path, pr.Out.URL.RawPath, pr.Out.URL.RawQuery = "*", "", pr.In.URL.RawQuery
 				}
 				if !config.MasqUrlRewriteHost {
 					pr.Out.Host = pr.In.Host

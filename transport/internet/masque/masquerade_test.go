@@ -2,6 +2,7 @@ package masque
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	gotls "crypto/tls"
 	"fmt"
@@ -380,15 +381,20 @@ func TestMasqueradeLeavesTheAsteriskToTheSite(t *testing.T) {
 	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
 	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
 		t.Run(name, func(t *testing.T) {
-			proxied := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+			proxied := []string{
+				listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL}),
+				listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "/root?lang=en"}),
+			}
 			local := listenMasquerade(t, &Masquerade{Type: "string", String_: "page", StringHeaders: map[string]string{"Server": "site"}})
 			for _, method := range []string{http.MethodOptions, http.MethodGet} {
 				if name == "h3" && method != http.MethodOptions {
 					continue // quic-go refuses it as malformed
 				}
-				got := ask(t, proxied, probe{method: method, path: "*"})
-				require.Equal(t, answer{http.StatusBadRequest, "site", "text/plain; charset=utf-8", got.length, method + " *"}, got)
-				got = ask(t, local, probe{method: method, path: "*"})
+				for _, addr := range proxied {
+					got := ask(t, addr, probe{method: method, path: "*"})
+					require.Equal(t, answer{http.StatusBadRequest, "site", "text/plain; charset=utf-8", got.length, method + " *"}, got)
+				}
+				got := ask(t, local, probe{method: method, path: "*"})
 				require.Equal(t, answer{http.StatusOK, "site", "text/plain; charset=utf-8", "4", "page"}, got)
 			}
 		})
@@ -820,15 +826,19 @@ func TestServeHTTP1KeepsSlowVisitors(t *testing.T) {
 			defer client.Close()
 			_, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
 			require.NoError(t, err)
-			got, buf := 0, make([]byte, 10<<10)
+			got, buf := new(bytes.Buffer), make([]byte, 10<<10)
 			for err == nil {
 				var n int
 				n, err = client.Read(buf)
-				got += n
+				got.Write(buf[:n])
 				time.Sleep(time.Second)
 			}
 			require.Equal(t, io.EOF, err)
-			require.Greater(t, got, len(page))
+			rsp, err := http.ReadResponse(bufio.NewReader(got), nil)
+			require.NoError(t, err)
+			body, err := io.ReadAll(rsp.Body)
+			require.NoError(t, err)
+			require.Len(t, body, len(page))
 			// A deadline left behind would fail what crypto/tls writes on its own
 			// later, such as the answer to a key update.
 			require.False(t, conn.limited.Load())

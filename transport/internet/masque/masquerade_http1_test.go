@@ -6,6 +6,7 @@ import (
 	"io"
 	stdnet "net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -35,6 +36,17 @@ func bareSite(t *testing.T, network, addr string, serve func(conn stdnet.Conn)) 
 		}
 	}()
 	return listener
+}
+
+// receive takes what comes on ch, within the time a test may wait.
+func receive[T any](t *testing.T, ch <-chan T) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing came for 5 seconds")
+	}
+	return v
 }
 
 func dialHTTP1(t *testing.T, addr string) *gotls.Conn {
@@ -84,7 +96,7 @@ func TestMasqueradeHandsHTTP1ToTheSite(t *testing.T) {
 				answer, err := io.ReadAll(conn)
 				require.NoError(t, err)
 				require.Equal(t, page, string(answer))
-				require.Equal(t, request, <-got)
+				require.Equal(t, request, receive(t, got))
 			}
 		})
 	}
@@ -125,21 +137,69 @@ func TestMasqueradeHTTP1ConnectionsEndTogether(t *testing.T) {
 		conn := dialHTTP1(t, listenMasquerade(t, masquerade))
 		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\n")
 		require.NoError(t, err)
-		<-begun
+		receive(t, begun)
 		conn.Close()
-		require.NoError(t, <-ended)
+		require.NoError(t, receive(t, ended))
 	})
 	t.Run("the listener closes", func(t *testing.T) {
 		listener, addr := newMasqueradeListener(t, masquerade)
 		conn := dialHTTP1(t, addr)
 		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\n")
 		require.NoError(t, err)
-		<-begun
+		receive(t, begun)
 		listener.Close()
 		_, err = conn.Read(make([]byte, 1))
 		require.Error(t, err)
-		require.NotErrorIs(t, err, stdnet.ErrClosed)
-		<-ended
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.NotErrorIs(t, receive(t, ended), os.ErrDeadlineExceeded)
+	})
+}
+
+// What the site breaks off does not reach the visitor as a whole, nor what he
+// breaks off the site.
+func TestMasqueradeHTTP1PassesOnABreak(t *testing.T) {
+	broken := func(t *testing.T, conn stdnet.Conn) {
+		t.Helper()
+		_, err := io.Copy(io.Discard, conn)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	}
+	reset := func(conn stdnet.Conn) {
+		conn.(*stdnet.TCPConn).SetLinger(0)
+		conn.Close()
+	}
+	t.Run("answer", func(t *testing.T) {
+		read := make(chan struct{})
+		site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+			io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\nhalf")
+			select {
+			case <-read:
+				reset(conn)
+			case <-time.After(5 * time.Second):
+			}
+		})
+		conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()}))
+		_, err := io.ReadFull(conn, make([]byte, len("HTTP/1.1 200 OK\r\n\r\nhalf")))
+		require.NoError(t, err)
+		close(read)
+		broken(t, conn)
+	})
+	t.Run("upload", func(t *testing.T) {
+		begun, ended := make(chan struct{}, 1), make(chan error, 1)
+		site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, 1))
+			begun <- struct{}{}
+			_, err := io.Copy(io.Discard, conn)
+			ended <- err
+		})
+		conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()}))
+		_, err := io.WriteString(conn, "POST / HTTP/1.1\r\n")
+		require.NoError(t, err)
+		receive(t, begun)
+		reset(conn.NetConn())
+		err = receive(t, ended)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
 	})
 }
 

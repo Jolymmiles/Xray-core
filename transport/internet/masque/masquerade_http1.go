@@ -71,14 +71,53 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
-		io.Copy(site, conn)
-		closeWrite(site)
+		visitor := &failingReader{Reader: conn}
+		io.Copy(site, visitor)
+		if visitor.err != nil {
+			breakOff(site) // or a part of an upload would look whole
+			return
+		}
+		closeWrite(site) // which may have its answer under way, also if it takes no more
 	}()
-	io.Copy(conn, site)
+	if _, err := io.Copy(conn, site); err != nil {
+		breakOff(conn) // or a part of the answer would look whole
+		<-sent
+		return true
+	}
 	conn.SetReadDeadline(time.Now().Add(lingerTimeout))
 	closeWrite(conn)
 	<-sent // the site reads on for a while, or has closed
 	return true
+}
+
+// failingReader keeps the error of a read, apart from the end.
+type failingReader struct {
+	io.Reader
+	err error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
+}
+
+// breakOff closes a connection as one that failed: without the alert that ends a
+// TLS connection, and with a reset if TCP lies right under it.
+func breakOff(conn net.Conn) {
+	for {
+		c, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			break
+		}
+		conn = c.NetConn()
+	}
+	if c, ok := conn.(*net.TCPConn); ok {
+		c.SetLinger(0)
+	}
+	conn.Close()
 }
 
 // closeWrite says that nothing more comes, on every layer that can.
