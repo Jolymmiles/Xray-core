@@ -234,6 +234,9 @@ func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 	}
 	if protocol := tlsConn.NegotiatedProtocol(); protocol != http2.NextProtoTLS {
 		if l.masquerade != nil {
+			if site, ok := l.masquerade.(*webSite); ok && site.handHTTP1(l.ctx, tlsConn) {
+				return
+			}
 			serveHTTP1(l.ctx, tlsConn, l.masquerade, l.idleTimeout)
 			return
 		}

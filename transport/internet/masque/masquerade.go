@@ -54,7 +54,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
-	result := new(webSite)
+	result := &webSite{dial: siteDialer(config)}
 	if strings.EqualFold(config.Type, "string") {
 		for name, value := range config.StringHeaders {
 			if strings.EqualFold(name, "Server") {
@@ -66,7 +66,9 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
+		proxy.Transport = connectionTransport{proxy.Transport}
 		proxy.ModifyResponse = func(rsp *http.Response) error {
+			nameConnection(rsp)
 			result.learn(rsp.Header.Get("Server"))
 			return nil
 		}
@@ -102,6 +104,9 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			// unless it runs in a server, which it knows by this key.
 			ctx = context.WithValue(ctx, http.ServerContextKey, (*http.Server)(nil))
 		}
+		if r.ProtoMajor == 1 {
+			ctx = context.WithValue(ctx, siteConnectionKey{}, new(string))
+		}
 		r = r.Clone(ctx)
 		if r.Method != http.MethodConnect {
 			if r.Body != nil {
@@ -130,6 +135,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 // webSite is a masquerade that remembers which server the site says it is.
 type webSite struct {
 	http.Handler
+	dial  func(context.Context) (net.Conn, error) // nil if the site is only asked, by Handler
 	caddy atomic.Bool
 }
 

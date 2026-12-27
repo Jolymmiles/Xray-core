@@ -932,9 +932,19 @@ guard it.
   password. With it every request but a CONNECT-IP with a valid password goes
   to the masquerade, a wrong password like any other. The TCP port of an
   inbound with `h2` then also speaks HTTP/1.1.
-  - The site is asked for each request, not handed the connection as a VLESS
-    fallback does: an HTTP/2 client may ask for a tunnel only after the
-    server's SETTINGS allow it, and QUIC has no byte stream to hand on.
+  - Over HTTP/2 and HTTP/3 the site is asked for each request, not handed the
+    connection as a VLESS fallback does: an HTTP/2 client may ask for a tunnel
+    only after the server's SETTINGS allow it, and QUIC has no byte stream to
+    hand on. No tunnel begins over HTTP/1.1, so such a connection is handed to
+    the site as it is (`masquerade_http1.go`), if its `url` is `http` without a
+    path or a Unix socket, and neither `rewriteHost` nor `xForwarded` is set.
+    The site then sees all a visitor sends, and its own answers, times and ends
+    of connections reach him. Otherwise Go's server speaks to him, and passes on
+    whether the site says `Connection: keep-alive` or `close`. On 2026-12-27, 53
+    HTTP/1.1 probes, malformed ones among them, got the same from nginx 1.31.11
+    and through the masquerade; when every request was asked for, 1 of them did,
+    since nginx names the connection in each answer and Go does not. A site that
+    is not there still makes an empty 502. Covered by `masquerade_http1_test.go`.
   - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
     is the site's own; Hysteria's proxy masquerade answers 502. Only the
     `User-Agent` goes along, so a mistyped password does not reach the site. A
@@ -954,13 +964,13 @@ guard it.
     announced both over HTTP/3, Facebook, HAProxy and Wikipedia the first over
     HTTP/2, and Caddy v2.11.9 the first over HTTP/3. nginx announces neither
     over HTTP/2, so SETTINGS that carry them contradict a `Server: nginx`
-    header. The HTTP/2 and HTTP/3 frames, the spelling of HTTP/1.1 header names
-    (`Etag`) and the answers to malformed HTTP are those of Xray and Go, not of
+    header. The HTTP/2 and HTTP/3 frames and the answers to malformed HTTP are those of Xray and Go, not of
     the site's server, so a prober that sends malformed requests can tell this
     listener from nginx. Compared with nginx 1.31.11: pages, 404 and refused
     tunnels are the same, while nginx answers most malformed HTTP/2 and HTTP/3
-    requests with its 400 page and this listener resets the stream; over
-    HTTP/1.1 a request without `Host` gets the text of Go's server. In front of
+    requests with its 400 page and this listener resets the stream. With
+    `xForwarded`, `rewriteHost` or an `https` site a malformed HTTP/1.1 request,
+    such as one without `Host`, gets the text of Go's server. In front of
     Caddy v2.11.9, which uses quic-go as well, 59 of 68 HTTP/3 and QUIC probes
     got the same result, against 22 of 68 with nginx. Plain HTTP on the TLS
     port gets a 400 page from nginx and no answer here: Go's own 400 text for
