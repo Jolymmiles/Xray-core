@@ -1,0 +1,61 @@
+package hysteria
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"golang.org/x/net/http/httpguts"
+)
+
+// namesRecorder keeps the headers of every answer, the preliminary ones too.
+type namesRecorder struct {
+	header http.Header
+	sent   map[int]http.Header
+}
+
+func (w *namesRecorder) Header() http.Header         { return w.header }
+func (w *namesRecorder) Write(p []byte) (int, error) { return len(p), nil }
+func (w *namesRecorder) WriteHeader(status int)      { w.sent[status] = w.header.Clone() }
+
+// Over HTTP/3 one malformed name costs the visitor the whole answer, and Go's
+// client accepts a space in the names that the site sends.
+func TestMasqueradeProxyLeavesOutMalformedNames(t *testing.T) {
+	site, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer site.Close()
+	go func() {
+		conn, err := site.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.Read(make([]byte, 4096))
+		io.WriteString(conn, "HTTP/1.1 103 Early Hints\r\nBad Hint: a\r\nLink: </a>\r\n\r\n"+
+			"HTTP/1.1 200 OK\r\nBad Name: a\r\nX-Kept: b\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\nBad Trailer: a\r\nX-Sum: 1\r\n\r\n")
+	}()
+	handler, err := NewMasquerade(context.Background(), &Config{MasqType: "proxy", MasqUrl: "http://" + site.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &namesRecorder{header: make(http.Header), sent: make(map[int]http.Header)}
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "https://site.example/", nil))
+	if w.sent[103].Get("Link") == "" || w.sent[200].Get("X-Kept") == "" || w.header.Get(http.TrailerPrefix+"X-Sum") == "" {
+		t.Errorf("good fields are missing: %v, then %v", w.sent, w.header)
+	}
+	for _, header := range []http.Header{w.sent[103], w.sent[200], w.header} {
+		for name := range header {
+			if !httpguts.ValidHeaderFieldName(name) && name[:min(8, len(name))] != http.TrailerPrefix {
+				t.Errorf("the visitor gets %q", name)
+			}
+			if name == http.TrailerPrefix+"Bad Trailer" {
+				t.Errorf("the visitor gets the trailer %q", name)
+			}
+		}
+	}
+}

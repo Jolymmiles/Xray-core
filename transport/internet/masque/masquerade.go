@@ -3,20 +3,22 @@ package masque
 import (
 	"context"
 	gotls "crypto/tls"
+	"errors"
 	"io"
 	"log"
-	"maps"
 	"net/http"
 	"net/http/httputil"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
-	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -28,7 +30,6 @@ const (
 	// As Caddy does, for a site that says it is one.
 	caddyPrefaceTimeout = 10 * time.Second // for the client preface of HTTP/2
 	caddyIdleTimeout    = 5 * time.Minute  // after it, or after an answer
-	siteWriteSize       = 32 << 10         // as httputil.ReverseProxy
 )
 
 // newMasquerade returns the web server that answers everyone but the users, or
@@ -52,13 +53,20 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		return nil, err
 	}
 	result := new(webSite)
+	if config.Type == "string" {
+		for name, value := range config.StringHeaders {
+			if strings.EqualFold(name, "Server") {
+				result.learn(value)
+			}
+		}
+	}
 	connect := site
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
 		proxy.ModifyResponse = func(rsp *http.Response) error {
-			result.caddy.Store(strings.HasPrefix(rsp.Header.Get("Server"), "Caddy"))
-			return dropMalformedNames(rsp)
+			result.learn(rsp.Header.Get("Server"))
+			return nil
 		}
 		siteError := proxy.ErrorHandler
 		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
@@ -113,6 +121,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		}
 		connect.ServeHTTP(w, r)
 	})
+	result.Handler = limitHTTP3(result.Handler)
 	return result, nil
 }
 
@@ -121,6 +130,8 @@ type webSite struct {
 	http.Handler
 	caddy atomic.Bool
 }
+
+func (s *webSite) learn(server string) { s.caddy.Store(strings.HasPrefix(server, "Caddy")) }
 
 // idleTimeout returns how long a connection stays open after an answer.
 func (l *Listener) idleTimeout() time.Duration {
@@ -143,79 +154,147 @@ func (l *Listener) siteIsCaddy() bool {
 	return ok && site.caddy.Load()
 }
 
-// visitorIdle closes an HTTP/3 connection on which nothing was asked for the
-// time of the site. http3.Server has such a timer, but with one time for all.
+// visitorIdle closes a connection on which nothing was asked for the time of the
+// site. http3.Server has such a timer, but with one time for all.
 type visitorIdle struct {
+	timeout func(asked bool) time.Duration
+	leave   func()
+
 	mu      sync.Mutex
 	streams int
-	since   time.Time // when the last stream ended
-	timeout func() time.Duration
+	asked   bool      // something was asked before
+	since   time.Time // when the last stream ended, or the connection began
+	over    bool      // the connection is closed, or belongs to a user
+	left    bool      // leave was called
 	timer   *time.Timer
 }
 
 type visitorIdleKey struct{}
 
-func newVisitorIdle(timeout func() time.Duration, leave func()) *visitorIdle {
-	v := &visitorIdle{timeout: timeout, since: time.Now()}
+func newVisitorIdle(timeout func(asked bool) time.Duration, leave func()) *visitorIdle {
+	v := &visitorIdle{timeout: timeout, leave: leave, since: time.Now()}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.timer = time.AfterFunc(timeout(), func() {
-		v.mu.Lock()
-		idle := v.streams == 0
-		left := v.timeout() - time.Since(v.since) // longer since the site has answered
-		if idle && left > 0 {
-			v.timer.Reset(left)
-			idle = false
-		}
-		v.mu.Unlock()
-		if idle {
-			leave()
-		}
-	})
+	v.timer = time.AfterFunc(v.next(), v.check)
 	return v
 }
 
-func (v *visitorIdle) begin() {
+// next returns, with mu held, when to look again. The time can change while a
+// connection is idle: another visitor's answer tells what the site is.
+func (v *visitorIdle) next() time.Duration {
+	return min(v.timeout(v.asked)-time.Since(v.since), siteIdleTimeout)
+}
+
+func (v *visitorIdle) check() {
+	v.mu.Lock()
+	if v.over || v.streams > 0 {
+		v.mu.Unlock()
+		return
+	}
+	if next := v.next(); next > 0 {
+		v.timer.Reset(next)
+		v.mu.Unlock()
+		return
+	}
+	v.over, v.left = true, true
+	v.mu.Unlock()
+	v.leave()
+}
+
+// begin notes a request and reports whether it may be answered: not on a
+// connection that is being closed.
+func (v *visitorIdle) begin() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.streams++
+	v.asked = true
 	v.timer.Stop()
+	return !v.left
 }
 
 func (v *visitorIdle) end() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.streams--; v.streams == 0 {
+		v.restart()
+	}
+}
+
+// restart begins the wait anew, with mu held.
+func (v *visitorIdle) restart() {
+	if !v.over {
 		v.since = time.Now()
-		v.timer.Reset(v.timeout())
+		v.timer.Reset(v.next())
 	}
 }
 
-// dropMalformedNames leaves out the headers and trailers whose names Go's client
-// accepts with a space in them, as net/http's own server does. Over HTTP/2 and
-// HTTP/3 such a name makes the whole answer malformed.
-func dropMalformedNames(rsp *http.Response) error {
-	malformed := func(name string, _ []string) bool { return !httpguts.ValidHeaderFieldName(name) }
-	maps.DeleteFunc(rsp.Header, malformed)
-	maps.DeleteFunc(rsp.Trailer, malformed) // so far the announced names
-	if rsp.StatusCode != http.StatusSwitchingProtocols {
-		rsp.Body = &trailedBody{ReadCloser: rsp.Body, ended: func() { maps.DeleteFunc(rsp.Trailer, malformed) }}
-	}
-	return nil
+// stop ends the watch: the connection is closed, or carries a tunnel. Whoever
+// has opened one is a user, also after it.
+func (v *visitorIdle) stop() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.over = true
+	v.timer.Stop()
 }
 
-// trailedBody calls ended at the end of the body, when the trailers are there.
-type trailedBody struct {
-	io.ReadCloser
-	ended func()
+// visitorConn lies under the TLS of a visitor and closes the connection if the
+// visitor takes nothing for stallTimeout. A slow one takes a little each time.
+type visitorConn struct {
+	net.Conn
+	user     atomic.Bool // no limit: a tunnel was opened
+	deadline atomic.Pointer[time.Time]
 }
 
-func (b *trailedBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err == io.EOF {
-		b.ended()
+// visitorConnOf returns the visitorConn that conn runs over, or nil.
+func visitorConnOf(conn net.Conn) *visitorConn {
+	for {
+		switch c := conn.(type) {
+		case *visitorConn:
+			return c
+		case interface{ NetConn() net.Conn }:
+			conn = c.NetConn()
+		default:
+			return nil
+		}
 	}
-	return n, err
+}
+
+func (c *visitorConn) NetConn() net.Conn { return c.Conn }
+
+func (c *visitorConn) SetDeadline(t time.Time) error {
+	c.deadline.Store(&t)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *visitorConn) SetWriteDeadline(t time.Time) error {
+	c.deadline.Store(&t)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// Write leaves the deadline that was set, and is bound by it as well: closing a
+// TLS connection sets one for its last alert.
+func (c *visitorConn) Write(p []byte) (written int, err error) {
+	if c.user.Load() {
+		return c.Conn.Write(p)
+	}
+	for {
+		var end time.Time
+		if t := c.deadline.Load(); t != nil {
+			end = *t
+		}
+		stall := time.Now().Add(stallTimeout)
+		if !end.IsZero() && end.Before(stall) {
+			stall = end
+		}
+		c.Conn.SetWriteDeadline(stall)
+		n, err := c.Conn.Write(p[written:])
+		written += n
+		if n > 0 && written < len(p) && errors.Is(err, os.ErrDeadlineExceeded) && (end.IsZero() || time.Now().Before(end)) {
+			continue
+		}
+		c.Conn.SetWriteDeadline(end)
+		return written, err
+	}
 }
 
 // pageWriter gives the answers over HTTP/2 and HTTP/3 the headers net/http
@@ -311,10 +390,11 @@ func connectionState(conn net.Conn) *gotls.ConnectionState {
 }
 
 // serveHTTP1 serves one connection of a visitor and returns when it is closed.
-func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler, idleTimeout time.Duration) {
+func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler, idleTimeout func() time.Duration) {
 	state := connectionState(conn)
 	l := &oneConnListener{conn: &notifyConn{Conn: conn, closed: make(chan struct{})}}
-	server := &http.Server{
+	var server *http.Server
+	server = &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.TLS = state
 			if r.Body != http.NoBody {
@@ -325,9 +405,13 @@ func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler, idleTi
 			handler.ServeHTTP(w, r)
 		}),
 		ReadHeaderTimeout: firstRequestTimeout,
-		IdleTimeout:       idleTimeout,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ErrorLog:          log.New(io.Discard, "", 0),
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateIdle { // the answer may have told what the site is
+				server.IdleTimeout = idleTimeout()
+			}
+		},
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		ErrorLog:    log.New(io.Discard, "", 0),
 	}
 	server.Serve(l)
 	<-l.conn.closed
@@ -339,7 +423,8 @@ func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler, idleTi
 // answer may take long.
 type timedBody struct {
 	io.ReadCloser
-	conn *http.ResponseController
+	conn    *http.ResponseController
+	stalled *atomic.Bool // set when the visitor has stopped, if not nil
 }
 
 func (b *timedBody) extend() { b.conn.SetReadDeadline(time.Now().Add(stallTimeout)) }
@@ -350,30 +435,104 @@ func (b *timedBody) Read(p []byte) (int, error) {
 	if err == io.EOF {
 		b.conn.SetReadDeadline(time.Time{})
 	}
+	if b.stalled != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+		b.stalled.Store(true)
+	}
 	return n, err
+}
+
+// limitHTTP3 resets the stream of a visitor who stops in the middle of an upload,
+// or takes nothing of the answer for stallTimeout. HTTP/2 has this in its server,
+// HTTP/1.1 below it.
+func limitHTTP3(site http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 3 {
+			site.ServeHTTP(w, r)
+			return
+		}
+		answer := &http3Answer{ResponseWriter: w, stream: http.NewResponseController(w)}
+		defer answer.finish()
+		if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodConnect {
+			r = r.WithContext(r.Context())
+			r.Body = &timedBody{ReadCloser: r.Body, conn: answer.stream, stalled: &answer.stalled}
+		}
+		site.ServeHTTP(answer, r)
+	})
+}
+
+// http3Answer is the answer to a visitor over HTTP/3.
+type http3Answer struct {
+	http.ResponseWriter
+	stream  *http.ResponseController
+	stalled atomic.Bool
+	started bool
+}
+
+func (w *http3Answer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// WriteHeader leaves out what the proxy says about an upload that has stopped.
+func (w *http3Answer) WriteHeader(status int) {
+	if w.stalled.Load() {
+		return
+	}
+	w.started = w.started || status >= http.StatusOK
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *http3Answer) Write(p []byte) (written int, err error) {
+	if w.stalled.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	w.started = true
+	for {
+		w.stream.SetWriteDeadline(time.Now().Add(stallTimeout))
+		n, err := w.ResponseWriter.Write(p[written:])
+		written += n
+		if n > 0 && written < len(p) && errors.Is(err, os.ErrDeadlineExceeded) {
+			continue // a slow visitor; the rest continues the DATA frame
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			w.stalled.Store(true)
+		}
+		return written, err
+	}
+}
+
+func (w *http3Answer) FlushError() error {
+	if w.stalled.Load() {
+		return os.ErrDeadlineExceeded
+	}
+	w.started = true
+	w.stream.SetWriteDeadline(time.Now().Add(stallTimeout))
+	return w.stream.Flush()
+}
+
+func (w *http3Answer) Flush() { w.FlushError() }
+
+// finish is deferred by the handler.
+func (w *http3Answer) finish() {
+	// For what the server still has to write once the handler has returned.
+	w.stream.SetWriteDeadline(time.Now().Add(stallTimeout))
+	if !w.stalled.Load() {
+		return
+	}
+	if p := recover(); p != nil && p != http.ErrAbortHandler {
+		panic(p)
+	}
+	if streamer, ok := w.ResponseWriter.(http3.HTTPStreamer); ok && !w.started {
+		if stream, err := streamer.HTTPStream(); err == nil {
+			stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError)) // as nginx
+			stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError))
+			return
+		}
+	}
+	panic(http.ErrAbortHandler)
 }
 
 type notifyConn struct {
 	net.Conn
 	once   sync.Once
 	closed chan struct{}
-}
-
-func (c *notifyConn) Write(p []byte) (int, error) { return writeToVisitor(c.Conn, p) }
-
-// writeToVisitor gives every piece its own time, so that only a visitor who takes
-// nothing runs out of it. No deadline stays behind: crypto/tls also writes on its
-// own, and once such a write fails the connection sends nothing more.
-func writeToVisitor(conn net.Conn, p []byte) (written int, err error) {
-	defer conn.SetWriteDeadline(time.Time{})
-	for {
-		conn.SetWriteDeadline(time.Now().Add(stallTimeout))
-		n, err := conn.Write(p[written:min(written+siteWriteSize, len(p))])
-		written += n
-		if err != nil || written == len(p) {
-			return written, err
-		}
-	}
 }
 
 func (c *notifyConn) Close() error {

@@ -1021,21 +1021,26 @@ guard it.
   - With a masquerade an idle visitor is left as a web server leaves one. The
     TLS handshake and the first request have 60 s each, and after an answer the
     connection closes in 75 s, as with nginx. If the site's last `Server` header
-    says Caddy, its times apply: 10 s for the HTTP/2 preface, then 5 minutes,
-    also after an answer and over HTTP/3. Until the site has answered once after
-    a start, it is taken for nginx. HTTP/2 connections end with a GOAWAY (a
-    missing preface: only as nginx), HTTP/3 with the reason that either gives.
-    HTTP/2 SETTINGS go out before the client speaks, connection errors are named
-    in a GOAWAY, and an upload that brings nothing for 60 s is reset with
-    PROTOCOL_ERROR, as by nginx. PINGs are for users only: without a masquerade
-    the HTTP/2 server still sends everyone a PING in silence and keeps whoever
-    answers for ever, which neither nginx nor Caddy does. A connection that has
-    carried a tunnel is kept alive as before. Covered by
-    `masquerade_idle_test.go`.
-  - A visitor over HTTP/2 who grants no credit for 60 s while an answer waits
-    loses the stream (RST_STREAM, PROTOCOL_ERROR), as with nginx; one who takes
-    nothing from the TCP connection for 60 s loses the connection. A tunnel has
-    no such limit.
+    (or the one configured for a `string`) says Caddy, its times apply: 10 s for
+    the HTTP/2 preface, then 5 minutes, also after an answer and over HTTP/3.
+    Until the site has answered once after a start, it is taken for nginx.
+    HTTP/2 connections end with a GOAWAY (a missing or wrong preface: only as
+    nginx), HTTP/3 with the reason that either gives. HTTP/3 visitors who also
+    send no PINGs meet the QUIC idle timeout first, 30 s by default, and are
+    dropped without a word: so are Caddy's, and nginx's after 75 s.
+    HTTP/2 SETTINGS go out before the client speaks and connection errors are
+    named in a GOAWAY. PINGs are for users only: without a masquerade the HTTP/2
+    server still sends everyone a PING in silence and keeps whoever answers for
+    ever, which neither nginx nor Caddy does. A connection that has carried a
+    tunnel is kept alive as before. Covered by `masquerade_idle_test.go`.
+  - A visitor who sends nothing of an upload for 60 s, or takes nothing of an
+    answer for 60 s, loses the stream over HTTP/2 and HTTP/3 and the connection
+    over HTTP/1.1; one who is only slow does not. Over HTTP/2 the reset says
+    PROTOCOL_ERROR and over HTTP/3 H3_GENERAL_PROTOCOL_ERROR, as with nginx,
+    except for an HTTP/3 answer already begun, which ends with
+    H3_INTERNAL_ERROR. Caddy v2.11.9 has the same 60 s but answers a stopped
+    HTTP/3 upload with 504. Whoever takes nothing from the TCP connection for
+    60 s loses it. A tunnel has no such limits.
   - Covered by `transport/internet/masque/masquerade_test.go`,
     `http2_server_test.go` there, `TestMasqueServerMasquerade` in
     `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in

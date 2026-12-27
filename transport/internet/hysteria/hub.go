@@ -394,7 +394,7 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 					pr.SetXForwarded()
 				}
 			},
-			Transport:  transport,
+			Transport:  siteTransport{transport},
 			BufferPool: newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")

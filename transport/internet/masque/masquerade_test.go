@@ -126,6 +126,18 @@ func listenMasquerade(t *testing.T, masquerade *Masquerade) string {
 
 func newMasqueradeListener(t *testing.T, masquerade *Masquerade) (internet.Listener, string) {
 	t.Helper()
+	return listenMasque(t, masquerade, func(_ context.Context, conn stat.Connection) {
+		go func() {
+			defer conn.Close()
+			if sconn := conn.(*ServerConn); !sconn.Masquerade() {
+				sconn.Reject(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {"Basic"}})
+			}
+		}()
+	})
+}
+
+func listenMasque(t *testing.T, masquerade *Masquerade, handler internet.ConnHandler) (internet.Listener, string) {
+	t.Helper()
 	certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	port := freePort(t)
 	l, err := Listen(context.Background(), net.LocalHostIP, net.Port(port), &internet.MemoryStreamConfig{
@@ -136,14 +148,7 @@ func newMasqueradeListener(t *testing.T, masquerade *Masquerade) (internet.Liste
 			Certificate:  []*tls.Certificate{tls.ParseCertificate(certificate)},
 			NextProtocol: []string{"h3", "h2"},
 		},
-	}, func(_ context.Context, conn stat.Connection) {
-		go func() {
-			defer conn.Close()
-			if sconn := conn.(*ServerConn); !sconn.Masquerade() {
-				sconn.Reject(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {"Basic"}})
-			}
-		}()
-	})
+	}, handler)
 	require.NoError(t, err)
 	t.Cleanup(func() { l.Close() })
 	return l, "127.0.0.1:" + strconv.Itoa(port)
@@ -671,7 +676,7 @@ func TestServeHTTP1DropsStalledVisitors(t *testing.T) {
 				done := make(chan struct{})
 				start := time.Now()
 				go func() {
-					serveHTTP1(context.Background(), server, tc.handler, siteIdleTimeout)
+					serveHTTP1(context.Background(), &visitorConn{Conn: server}, tc.handler, func() time.Duration { return siteIdleTimeout })
 					close(done)
 				}()
 				_, err := io.WriteString(client, tc.request)
@@ -699,7 +704,7 @@ func TestServeHTTP1KeepsSlowVisitors(t *testing.T) {
 	serve := func(handler http.HandlerFunc) (stdnet.Conn, *deadlineConn) {
 		client, server := stdnet.Pipe()
 		conn := &deadlineConn{Conn: server}
-		go serveHTTP1(context.Background(), conn, handler, siteIdleTimeout)
+		go serveHTTP1(context.Background(), &visitorConn{Conn: conn}, handler, func() time.Duration { return siteIdleTimeout })
 		return client, conn
 	}
 	t.Run("upload", func(t *testing.T) {

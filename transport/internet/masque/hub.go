@@ -157,8 +157,8 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 			}
 			ctx = context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
 			if l.masquerade != nil {
-				idle := newVisitorIdle(l.idleTimeout, func() { conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), l.idleReason()) })
-				context.AfterFunc(conn.Context(), func() { idle.timer.Stop() })
+				idle := newVisitorIdle(func(bool) time.Duration { return l.idleTimeout() }, func() { conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), l.idleReason()) })
+				context.AfterFunc(conn.Context(), idle.stop)
 				ctx = context.WithValue(ctx, visitorIdleKey{}, idle)
 			}
 			return ctx
@@ -206,6 +206,9 @@ func (l *Listener) acceptHTTP2(config *gotls.Config) {
 }
 
 func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
+	if l.masquerade != nil {
+		conn = &visitorConn{Conn: conn}
+	}
 	tlsConn := tls.Server(conn, config).(*tls.Conn)
 	if !l.track(tlsConn, true) {
 		tlsConn.Close()
@@ -226,7 +229,7 @@ func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 	}
 	if protocol := tlsConn.NegotiatedProtocol(); protocol != http2.NextProtoTLS {
 		if l.masquerade != nil {
-			serveHTTP1(l.ctx, tlsConn, l.masquerade, l.idleTimeout())
+			serveHTTP1(l.ctx, tlsConn, l.masquerade, l.idleTimeout)
 			return
 		}
 		errors.LogDebug(ctx, "MASQUE: the client negotiated ", protocol, " instead of h2")
@@ -289,8 +292,10 @@ func (l *Listener) Close() error {
 
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if idle, ok := r.Context().Value(visitorIdleKey{}).(*visitorIdle); ok {
-		idle.begin()
 		defer idle.end()
+		if !idle.begin() {
+			panic(http.ErrAbortHandler)
+		}
 	}
 	match := l.path.match(r.URL)
 	if !match && l.masquerade == nil {
@@ -377,6 +382,9 @@ func (c *ServerConn) Accept() (*connectip.Conn, error) {
 		c.mu.Lock()
 		c.ipConn = ipConn
 		c.mu.Unlock()
+		if idle, ok := c.request.Context().Value(visitorIdleKey{}).(*visitorIdle); ok && err == nil {
+			idle.stop() // a user from now on
+		}
 	})
 	if err != nil {
 		return nil, err

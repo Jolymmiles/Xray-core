@@ -77,6 +77,7 @@ func TestMasqueradeLeavesOutMalformedNames(t *testing.T) {
 	const body = "\r\n4\r\nbody\r\n0\r\n"
 	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: rawSite(t, map[string]string{
 		"header":  answer + "Bad Name: a\r\n" + body + "\r\n",
+		"hints":   "HTTP/1.1 103 Early Hints\r\nBad Name: a\r\nLink: </a>\r\n\r\n" + answer + body + "\r\n",
 		"trailer": answer + body + "Bad Name: a\r\n\r\n",
 		// ReverseProxy compares the number of trailers with the number announced.
 		"announced": answer + "Trailer: Bad Name\r\n" + body + "Bad Name: a\r\nX-Sum: 1\r\n\r\n",
@@ -87,7 +88,7 @@ func TestMasqueradeLeavesOutMalformedNames(t *testing.T) {
 	h3 := &http3.Transport{TLSClientConfig: clientTLS("h3")}
 	t.Cleanup(func() { h1.CloseIdleConnections(); h2.CloseIdleConnections(); h3.Close() })
 	for name, rt := range map[string]http.RoundTripper{"h1": h1, "h2": h2, "h3": h3} {
-		for path, sum := range map[string]string{"/header": "", "/trailer": "", "/announced": "1", "/both": "1"} {
+		for path, sum := range map[string]string{"/header": "", "/hints": "", "/trailer": "", "/announced": "1", "/both": "1"} {
 			t.Run(name+path, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()

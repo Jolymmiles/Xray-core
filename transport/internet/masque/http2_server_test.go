@@ -84,16 +84,17 @@ func (p *http2ClientPeer) readFrame() http2.Frame {
 	return f
 }
 
+// writeHeaders may run beside the test, so it does not end it.
 func (p *http2ClientPeer) writeHeaders(streamID uint32, endStream bool, fields ...string) {
 	p.t.Helper()
 	p.hbuf.Reset()
 	for i := 0; i < len(fields); i += 2 {
-		require.NoError(p.t, p.henc.WriteField(hpack.HeaderField{Name: fields[i], Value: fields[i+1]}))
+		assert.NoError(p.t, p.henc.WriteField(hpack.HeaderField{Name: fields[i], Value: fields[i+1]}))
 	}
 	block := p.hbuf.Bytes()
 	chunk := block[:min(len(block), http2DefaultFrameSize)]
 	block = block[len(chunk):]
-	require.NoError(p.t, p.fr.WriteHeaders(http2.HeadersFrameParam{
+	assert.NoError(p.t, p.fr.WriteHeaders(http2.HeadersFrameParam{
 		StreamID:      streamID,
 		BlockFragment: chunk,
 		EndHeaders:    len(block) == 0,
@@ -102,7 +103,7 @@ func (p *http2ClientPeer) writeHeaders(streamID uint32, endStream bool, fields .
 	for len(block) > 0 {
 		chunk = block[:min(len(block), http2DefaultFrameSize)]
 		block = block[len(chunk):]
-		require.NoError(p.t, p.fr.WriteContinuation(streamID, len(block) == 0, chunk))
+		assert.NoError(p.t, p.fr.WriteContinuation(streamID, len(block) == 0, chunk))
 	}
 }
 
