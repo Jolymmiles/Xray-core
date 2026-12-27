@@ -111,7 +111,7 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 
 					addConn:        h.addConn,
 					udpIdleTimeout: time.Duration(h.config.UdpIdleTimeout) * time.Second,
-					physicalPeer:   h.conn.RemoteAddr(),
+					physicalPeer:   internet.UDPPortsPeer(h.conn.RemoteAddr()),
 				}
 				go udpSM.clean()
 				go udpSM.run()
@@ -131,6 +131,7 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.AuthHTTP(w, r) {
 		return
 	}
+	r.RemoteAddr = internet.UDPPortsPeer(h.conn.RemoteAddr()).String()
 	h.masqHandler.ServeHTTP(w, r)
 }
 
@@ -154,8 +155,8 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 		h.addConn(ContextWithUser(h.ctx, user), &interConn{
 			stream:       stream,
 			local:        h.conn.LocalAddr(),
-			remote:       h.conn.RemoteAddr(),
-			physicalPeer: h.conn.RemoteAddr(),
+			remote:       internet.UDPPortsPeer(h.conn.RemoteAddr()),
+			physicalPeer: internet.UDPPortsPeer(h.conn.RemoteAddr()),
 
 			lock: make(chan struct{}, 1),
 		})

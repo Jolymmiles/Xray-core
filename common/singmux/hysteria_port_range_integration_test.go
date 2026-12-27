@@ -3,12 +3,14 @@
 package singmux_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +25,9 @@ const hysteriaPortRange = 10
 func TestHysteriaPortRangeProcessMatrix(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-level Hysteria port range matrix")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("one listener for several ports needs Linux")
 	}
 	workDir := t.TempDir()
 	binaries := buildE2EBinaries(t, workDir)
@@ -86,11 +91,18 @@ func echoOnce(connection net.Conn) error {
 	if err := connection.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		return err
 	}
-	if _, err := connection.Write([]byte("echo")); err != nil {
+	sent := []byte(time.Now().Format(time.RFC3339Nano))
+	if _, err := connection.Write(sent); err != nil {
 		return err
 	}
-	_, err := io.ReadFull(connection, make([]byte, 4))
-	return err
+	got := make([]byte, len(sent))
+	if _, err := io.ReadFull(connection, got); err != nil {
+		return err
+	}
+	if !bytes.Equal(got, sent) {
+		return fmt.Errorf("the echo of %q is %q", sent, got)
+	}
+	return nil
 }
 
 // freePortBlock returns the first of count adjacent ports of 127.0.0.1 that

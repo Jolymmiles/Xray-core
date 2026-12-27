@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	stdnet "net"
-	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -101,8 +100,11 @@ func TestUDPPortsAnswerFromThePortOfTheClient(t *testing.T) {
 						}
 						p := make([]byte, 100)
 						n, from, err := client.ReadFromUDP(p)
-						if err != nil || string(p[:n]) != message || from.Port != to {
-							t.Fatalf("%q from port %d, %v; want %q from port %d", p[:n], from.Port, err, message, to)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if string(p[:n]) != message || from.Port != to {
+							t.Fatalf("%q from port %d, want %q from port %d", p[:n], from.Port, message, to)
 						}
 					}
 				}
@@ -164,20 +166,22 @@ func TestUDPPortsReadDeadlineAndClose(t *testing.T) {
 		t.Fatalf("a read without a deadline ended: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	client := newUDPClient(t) // whose datagram nobody takes
+	client := newUDPClient(t) // most of whose datagrams nobody takes
 	for range 2 * udpBatchSize {
-		client.WriteToUDP([]byte("x"), &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(ports[1])})
+		if _, err := client.WriteToUDP([]byte("x"), &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(ports[1])}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := <-ended; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read goes on beside datagrams")
 	}
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
-	}
-	for conn.batch != nil { // read before
-		if err := read(); err != nil {
-			t.Fatal(err)
-		}
 	}
 	if err := read(); !errors.Is(err, stdnet.ErrClosed) {
 		t.Errorf("a read after Close: %v", err)
@@ -199,22 +203,50 @@ func TestUDPPortsFailTogether(t *testing.T) {
 	listenPorts(t, "127.0.0.1", ports[:2])
 }
 
-// Spoofed senders do not fill the memory.
-func TestUDPPortsRememberABoundedNumberOfClients(t *testing.T) {
-	conn := listenPorts(t, "127.0.0.1", freeUDPPorts(t, 2))
-	for i := range udpPortsHomes + 1000 {
-		ip := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
-		conn.settle([]ipv4.Message{{Addr: stdnet.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 1))}}, conn.sockets[1])
+// Strangers who send to every port of a wide range do not fill the memory: the
+// sockets keep what finds no batch, and all of it is read in the end.
+func TestUDPPortsBoundTheirBatches(t *testing.T) {
+	ports := freeUDPPorts(t, 4*udpBatches)
+	conn := listenPorts(t, "127.0.0.1", ports)
+	client := newUDPClient(t)
+	for _, port := range ports {
+		if _, err := client.WriteToUDP([]byte("x"), &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(port)}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if n := len(conn.homes); n != udpPortsHomes {
-		t.Fatalf("%d clients are remembered, want %d", n, udpPortsHomes)
+	for deadline := time.Now().Add(5 * time.Second); len(conn.idle) > 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d batches are idle beside %d ports with a datagram", len(conn.idle), len(ports))
+		}
 	}
-	last := stdnet.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 1, 3, 231}), 1))
-	if conn.home(last) != conn.sockets[1] {
-		t.Error("the last client is forgotten")
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for range ports {
+		if _, _, err := conn.ReadFrom(make([]byte, 10)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	conn.settle([]ipv4.Message{{Addr: last}}, conn.sockets[0])
-	if n := len(conn.homes); n != udpPortsHomes-1 || conn.home(last) != conn.sockets[0] {
-		t.Errorf("a client that is back on the first port is still remembered, %d in all", n)
+	for deadline := time.Now().Add(5 * time.Second); len(conn.idle) < udpBatches; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d batches came back", len(conn.idle), udpBatches)
+		}
 	}
+}
+
+// A deadline that is replaced as it passes does not pass for the new one.
+func TestReadDeadlineIsReplacedAsItPasses(t *testing.T) {
+	d := newReadDeadline()
+	for range 1000 {
+		d.set(time.Now().Add(20 * time.Microsecond))
+		for start := time.Now(); time.Since(start) < 20*time.Microsecond; {
+		}
+		d.set(time.Now().Add(time.Hour))
+		passed := d.wait()
+		time.Sleep(time.Microsecond)
+		select {
+		case <-passed:
+			t.Fatal("the new deadline has passed")
+		default:
+		}
+	}
+	d.set(time.Time{})
 }

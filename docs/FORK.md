@@ -934,10 +934,15 @@ guard it.
   every change. The official server listens on one port and has nftables or
   iptables redirect the others to it.
   - Each port keeps its socket. A client is answered from the port it sent to
-    last, the only one a NAT or a firewall on the way lets through. The clients
-    of the first port need no entry for that; of the others the last 65536 are
-    kept, and one that was dropped is known again by its next datagram, which a
-    flood from spoofed addresses can delay but not prevent.
+    last, the only one a NAT or a firewall on the way lets through. The port is
+    noted in the zone of the client's address (`internet.UDPPortsPeer` takes it
+    off again), and QUIC takes over the address of a packet only when it has
+    decrypted it. So a datagram with a forged source address does not move the
+    answers, and nothing is remembered for a stranger.
+  - A stateless reset is made with one key for all ports, as with the one
+    listener of the official server; with a listener for each port the keys
+    differed. With a mask (Salamander, Gecko) and a wildcard address the kernel
+    chooses the source IP of an answer, as with one port.
   - The local address of a connection, as in logs and as the routing's local
     port, has the first port of the list whichever the client uses. A port that
     cannot be opened fails the inbound, as before.
@@ -945,15 +950,22 @@ guard it.
     transports. With ten ports and a client that stays on one, the server took
     8% more CPU for an upload and 2% more for a download, at the same speed
     (medians of six runs of 1.5 s, loopback, BBR); with 10000 ports it held
-    69 MB when idle instead of 757 MB.
+    72 MB when idle instead of 773 MB, and 122 MB instead of 2357 MB at the peak
+    of a flood of 1200-byte datagrams to all of them (6 s, one sender).
+    Eight clients on eight ports together uploaded 15% less, 8130 Mbit/s instead
+    of 9619, with 10% more CPU for the same data, as one QUIC listener reads for
+    all ports; the official server behind its redirect made 7365. Their
+    downloads were as fast as before (9018 and 9028, official 5775; medians of
+    five runs of 1.2 s on a machine with 16 threads that the clients share).
   - On the wire the answers to a client come from the port it uses, as from the
     official server behind its redirect. All ports answer a stranger as before.
     A range of ports that all speak QUIC can itself be noticed by a scan; this
     changes nothing about that, and was not tested against a classifier.
   - `TestHysteriaPortRangeProcessMatrix` (`common/singmux`; Xray, sing-box and
     Mihomo clients, plain and with Gecko), `TestHysteriaListenerServesItsPorts`,
-    `TestPortsOfAnInboundShareAListener` and the `TestUDPPorts` tests
-    (`transport/internet`) guard it.
+    `TestPortsOfAnInboundShareAListener`, `TestReadDeadlineIsReplacedAsItPasses`
+    and the `TestUDPPorts` tests (`transport/internet`;
+    `TestUDPPortsFollowTheClientOnly` sends the forged datagrams) guard it.
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
   and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
   (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding

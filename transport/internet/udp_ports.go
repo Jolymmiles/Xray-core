@@ -2,6 +2,7 @@ package internet
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +33,27 @@ func (fm FinalMask) WithListenPorts(ports []net.Port) FinalMask {
 	return fm
 }
 
+// The connection of WithListenPorts notes in the zone of a client's address
+// which port the datagram came to, "@" and the port after the zone proper, and
+// sends what goes to that address from there. So whoever keeps the address of a
+// client keeps the way to it: QUIC takes over the address of a packet that it
+// has decrypted, and nobody else can turn the answers to another port. The
+// first port is not noted in an address without a zone.
+const udpPortMark = '@'
+
+// UDPPortsPeer returns the address of a client without the note of the port it
+// came to, for whoever shows it or compares it.
+func UDPPortsPeer(addr net.Addr) net.Addr {
+	if udpAddr, ok := addr.(*net.UDPAddr); ok {
+		if mark := strings.LastIndexByte(udpAddr.Zone, udpPortMark); mark >= 0 {
+			peer := *udpAddr
+			peer.Zone = udpAddr.Zone[:mark]
+			return &peer
+		}
+	}
+	return addr
+}
+
 // readDeadline is a deadline a select can wait for, as of net.Pipe.
 type readDeadline struct {
 	mu     sync.Mutex
@@ -39,52 +61,44 @@ type readDeadline struct {
 	passed chan struct{}
 }
 
+func newReadDeadline() *readDeadline {
+	return &readDeadline{passed: make(chan struct{})}
+}
+
 func (d *readDeadline) set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.timer != nil {
 		d.timer.Stop()
-		d.timer = nil
+		d.timer = nil // what has fired and waits for mu is of no more use
 	}
 	select {
 	case <-d.passed:
-		d.passed = nil
-	default:
-	}
-	if d.passed == nil {
 		d.passed = make(chan struct{})
+	default:
 	}
 	if t.IsZero() {
 		return
 	}
-	passed := d.passed
-	if left := time.Until(t); left > 0 {
-		d.timer = time.AfterFunc(left, func() {
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			if d.passed == passed {
-				d.pass()
-			}
-		})
+	left := time.Until(t)
+	if left <= 0 {
+		close(d.passed)
 		return
 	}
-	d.pass()
-}
-
-// pass must run once for a channel, under mu.
-func (d *readDeadline) pass() {
-	select {
-	case <-d.passed:
-	default:
-		close(d.passed)
-	}
+	var timer *time.Timer
+	timer = time.AfterFunc(left, func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.timer == timer {
+			d.timer = nil
+			close(d.passed)
+		}
+	})
+	d.timer = timer
 }
 
 func (d *readDeadline) wait() <-chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.passed == nil {
-		d.passed = make(chan struct{})
-	}
 	return d.passed
 }

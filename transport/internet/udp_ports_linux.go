@@ -6,6 +6,7 @@ import (
 	stdnet "net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,10 +22,9 @@ const CanListenPorts = true
 
 const (
 	udpBatchSize = 8
-	// udpPortsHomes bounds the remembered clients: spoofed senders could
-	// otherwise fill the memory. A forgotten one is known again by its next
-	// datagram.
-	udpPortsHomes = 1 << 16
+	// udpBatches bounds the batches of a connection, some 66 KB each. A socket
+	// whose datagrams find none keeps them, as when nobody reads.
+	udpBatches = 16
 )
 
 // udpBatch is what one read of a socket brought, or the error it ended with.
@@ -34,39 +34,49 @@ type udpBatch struct {
 	err      error
 }
 
-var udpBatches = sync.Pool{New: func() any {
+func newUDPBatch() *udpBatch {
 	b := &udpBatch{messages: make([]ipv4.Message, udpBatchSize)}
 	for i := range b.messages {
 		b.messages[i].Buffers = [][]byte{make([]byte, 8192)}
 		b.messages[i].OOB = make([]byte, 128)
 	}
 	return b
-}}
+}
+
+// udpPortSocket is the socket of one port.
+type udpPortSocket struct {
+	*net.UDPConn
+	mark string // in the zone of the addresses of its clients
+}
 
 // udpPortsConn is one packet connection on several ports of an address. It
-// answers a client from the port the client sent to last, the only one a NAT or
-// a firewall on the way lets through. QUIC takes it for a UDP socket: it reads
-// batches with control messages and sends with segmentation offload.
+// answers a client from the port in its address (UDPPortsPeer), the only one a
+// NAT or a firewall on the way lets through. QUIC takes it for a UDP socket: it
+// reads batches with control messages and sends with segmentation offload.
 type udpPortsConn struct {
-	sockets  []*net.UDPConn
+	sockets  []udpPortSocket
+	byMark   map[string]*net.UDPConn
+	idle     chan *udpBatch // nil for one not made yet
 	batches  chan *udpBatch
 	closed   chan struct{}
 	readers  sync.WaitGroup
 	close    func() error
-	deadline readDeadline
+	deadline *readDeadline
 
 	reading sync.Mutex
 	batch   *udpBatch // the rest of the last one, under reading
-
-	mu    sync.RWMutex
-	homes map[netip.AddrPort]*net.UDPConn // clients of another port than the first
 }
 
 func listenUDPPorts(ctx context.Context, addr *net.UDPAddr, ports []net.Port, sockopt *SocketConfig) (net.PacketConn, error) {
 	c := &udpPortsConn{
-		batches: make(chan *udpBatch),
-		closed:  make(chan struct{}),
-		homes:   make(map[netip.AddrPort]*net.UDPConn),
+		byMark:   make(map[string]*net.UDPConn, len(ports)),
+		idle:     make(chan *udpBatch, udpBatches),
+		batches:  make(chan *udpBatch),
+		closed:   make(chan struct{}),
+		deadline: newReadDeadline(),
+	}
+	for range udpBatches {
+		c.idle <- nil
 	}
 	c.close = sync.OnceValue(c.closeAll)
 	for _, port := range ports {
@@ -81,40 +91,50 @@ func listenUDPPorts(ctx context.Context, addr *net.UDPAddr, ports []net.Port, so
 			_ = c.Close()
 			return nil, errors.New("not a UDP socket on port ", port)
 		}
-		c.sockets = append(c.sockets, socket)
+		mark := string(udpPortMark) + port.String()
+		c.sockets = append(c.sockets, udpPortSocket{socket, mark})
+		c.byMark[mark] = socket
 	}
-	for _, socket := range c.sockets {
-		c.readers.Go(func() { c.read(socket) })
+	for i := range c.sockets {
+		c.readers.Go(func() { c.read(c.sockets[i], i == 0) })
 	}
 	return c, nil
 }
 
-// read hands on what comes in on one socket. It takes buffers when there is
+// read hands on what comes in on one socket. It takes a batch when there is
 // something to read: most ports of a wide range are silent.
-func (c *udpPortsConn) read(socket *net.UDPConn) {
+func (c *udpPortsConn) read(socket udpPortSocket, first bool) {
 	raw, err := socket.SyscallConn()
 	if err != nil {
 		return
 	}
-	reader := ipv4.NewPacketConn(socket)
+	reader := ipv4.NewPacketConn(socket.UDPConn)
 	for {
 		if err := raw.Read(readable); err != nil {
 			return // closed
 		}
-		b := udpBatches.Get().(*udpBatch)
+		var b *udpBatch
+		select {
+		case b = <-c.idle:
+		case <-c.closed:
+			return
+		}
+		if b == nil {
+			b = newUDPBatch()
+		}
 		b.next = 0
 		b.n, b.err = reader.ReadBatch(b.messages, 0)
 		if goerrors.Is(b.err, stdnet.ErrClosed) {
-			udpBatches.Put(b)
 			return
 		}
-		if b.err == nil {
-			c.settle(b.messages[:b.n], socket)
+		for i := range b.messages[:max(b.n, 0)] {
+			if client, ok := b.messages[i].Addr.(*net.UDPAddr); ok && (!first || client.Zone != "") {
+				client.Zone += socket.mark
+			}
 		}
 		select {
 		case c.batches <- b:
 		case <-c.closed:
-			udpBatches.Put(b)
 			return
 		}
 	}
@@ -125,53 +145,20 @@ func readable(fd uintptr) bool {
 	return n != 0 || err != nil
 }
 
-// settle notes the socket the senders of messages use now.
-func (c *udpPortsConn) settle(messages []ipv4.Message, socket *net.UDPConn) {
-	var last netip.AddrPort
-	for i := range messages {
-		addr, ok := messages[i].Addr.(*net.UDPAddr)
-		if !ok {
-			continue
+// way returns the socket for an address and the address without its mark.
+func (c *udpPortsConn) way(addr *net.UDPAddr) (*net.UDPConn, netip.AddrPort) {
+	socket, zone := c.sockets[0].UDPConn, addr.Zone
+	if mark := strings.LastIndexByte(zone, udpPortMark); mark >= 0 {
+		if noted := c.byMark[zone[mark:]]; noted != nil {
+			socket, zone = noted, zone[:mark]
 		}
-		client := clientOf(addr)
-		if client == last {
-			continue
-		}
-		last = client
-		c.mu.RLock()
-		home := c.homes[client]
-		c.mu.RUnlock()
-		if home == socket || home == nil && socket == c.sockets[0] {
-			continue
-		}
-		c.mu.Lock()
-		if socket == c.sockets[0] {
-			delete(c.homes, client)
-		} else {
-			if home == nil && len(c.homes) >= udpPortsHomes {
-				for other := range c.homes {
-					delete(c.homes, other)
-					break
-				}
-			}
-			c.homes[client] = socket
-		}
-		c.mu.Unlock()
 	}
-}
-
-func clientOf(addr *net.UDPAddr) netip.AddrPort {
-	client := addr.AddrPort()
-	return netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
-}
-
-func (c *udpPortsConn) home(addr *net.UDPAddr) *net.UDPConn {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if socket := c.homes[clientOf(addr)]; socket != nil {
-		return socket
+	ip, _ := netip.AddrFromSlice(addr.IP)
+	ip = ip.Unmap()
+	if zone != "" {
+		ip = ip.WithZone(zone)
 	}
-	return c.sockets[0]
+	return socket, netip.AddrPortFrom(ip, uint16(addr.Port))
 }
 
 // take calls use with what is read and not handed on yet, which it must not
@@ -179,15 +166,15 @@ func (c *udpPortsConn) home(addr *net.UDPAddr) *net.UDPConn {
 func (c *udpPortsConn) take(use func([]ipv4.Message) int) error {
 	c.reading.Lock()
 	defer c.reading.Unlock()
+	passed := c.deadline.wait()
+	select { // before what is there, as with a socket
+	case <-c.closed:
+		return stdnet.ErrClosed
+	case <-passed:
+		return os.ErrDeadlineExceeded
+	default:
+	}
 	if c.batch == nil {
-		passed := c.deadline.wait()
-		select { // a deadline that has passed comes first, as with a socket
-		case <-passed:
-			return os.ErrDeadlineExceeded
-		case <-c.closed:
-			return stdnet.ErrClosed
-		default:
-		}
 		select {
 		case c.batch = <-c.batches:
 		case <-passed:
@@ -203,7 +190,7 @@ func (c *udpPortsConn) take(use func([]ipv4.Message) int) error {
 	}
 	if err != nil || b.next >= b.n {
 		c.batch = nil
-		udpBatches.Put(b)
+		c.idle <- b
 	}
 	return err
 }
@@ -248,7 +235,8 @@ func (c *udpPortsConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (c *udpPortsConn) WriteMsgUDP(p, oob []byte, addr *net.UDPAddr) (n, oobn int, err error) {
-	return c.home(addr).WriteMsgUDP(p, oob, addr)
+	socket, to := c.way(addr)
+	return socket.WriteMsgUDPAddrPort(p, oob, to)
 }
 
 func (c *udpPortsConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -256,22 +244,23 @@ func (c *udpPortsConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if !ok {
 		return 0, syscall.EINVAL
 	}
-	return c.home(udpAddr).WriteTo(p, udpAddr)
+	socket, to := c.way(udpAddr)
+	return socket.WriteToUDPAddrPort(p, to)
 }
 
 func (c *udpPortsConn) Close() error { return c.close() }
 
 func (c *udpPortsConn) closeAll() error {
 	close(c.closed)
-	errs := c.each((*net.UDPConn).Close)
+	err := c.each((*net.UDPConn).Close)
 	c.readers.Wait()
-	return errs
+	return err
 }
 
 func (c *udpPortsConn) each(f func(*net.UDPConn) error) error {
 	var errs []error
 	for _, socket := range c.sockets {
-		errs = append(errs, f(socket))
+		errs = append(errs, f(socket.UDPConn))
 	}
 	return errors.Combine(errs...)
 }
