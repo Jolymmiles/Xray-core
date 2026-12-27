@@ -929,17 +929,18 @@ guard it.
   more of an upload for 60 s, or takes nothing more of an answer, loses the
   stream, and the request to the site behind a `proxy` ends with it. nginx and
   Caddy have the same time; upstream and Hysteria 2.14 have none, so whoever
-  kept the connection alive with PINGs could hold streams and requests for ever,
-  and told the server from nginx that way. One who is only slow is served, and
-  the tunnels of users have no limit; a user who asks for the web site has it
-  too, which no Hysteria client does. A `string` with a status 1xx, which
-  Hysteria refuses in its config, no longer sends that ahead of its 200. The
-  reset says H3_INTERNAL_ERROR where nginx says H3_GENERAL_PROTOCOL_ERROR,
+  kept the connection alive with PINGs could hold streams and requests for
+  ever, and told the server from nginx that way. One who is only slow is
+  served, and the tunnels of users have no limit; a user who asks for the web
+  site has it too, which no Hysteria client does. A `string` with a status 1xx,
+  which Hysteria refuses in its config, no longer sends that ahead of its 200.
+  The reset says H3_INTERNAL_ERROR where nginx says H3_GENERAL_PROTOCOL_ERROR,
   unless no answer has begun. Headers with a body under 4096 bytes have 60 s in
   all. Request headers that are never finished hold their stream while PINGs
-  come, as in Caddy 2.11.9; nginx resets it after 60 s. An idle connection that the visitor keeps alive
-  stays open, where nginx closes it after 75 s. When the site does not say how
-  long its page is, the answer to a HEAD no longer says 0. The code is shared with the MASQUE inbound
+  come, as in Caddy 2.11.9; nginx resets it after 60 s. An idle connection that
+  the visitor keeps alive stays open, where nginx closes it after 75 s. When
+  the site does not say how long its page is, the answer to a HEAD no longer
+  says 0. The code is shared with the MASQUE inbound
   (`transport/internet/stall`). Covered by `masquerade_stall_test.go` in
   `transport/internet/hysteria`.
 - The MASQUE inbound can answer strangers as a web site: `masqueSettings.masquerade`
