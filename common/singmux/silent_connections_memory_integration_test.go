@@ -3,6 +3,7 @@
 package singmux_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -75,6 +76,11 @@ func TestSilentConnectionsMemoryAgainstBaseline(t *testing.T) {
 				for i, process := range processes {
 					rss[i] = append(rss[i], captureProcessResources(t, process.command.Process.Pid).rssKiB)
 				}
+				for i, server := range servers { // a server that has let go of them needs less
+					if err := echoOverSilentConnections(connections[i]); err != nil {
+						t.Fatalf("%s: a connection was gone when the memory was read: %v", server.name, err)
+					}
+				}
 				closeSilentConnections(connections)
 				for _, process := range append(clients, processes...) {
 					stopE2EProcess(t, process)
@@ -117,7 +123,7 @@ func startSilentTopology(t *testing.T, dir, protocol, serverBinary string, binar
 }
 
 // startSilentSource serves connections that give silentDownload bytes and then
-// nothing.
+// only what they get.
 func startSilentSource(t *testing.T) *net.TCPAddr {
 	t.Helper()
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -144,7 +150,7 @@ func startSilentSource(t *testing.T) *net.TCPAddr {
 					return
 				}
 				if _, err := connection.Write(make([]byte, silentDownload)); err == nil {
-					_, _ = io.Copy(io.Discard, connection)
+					_, _ = io.Copy(connection, connection)
 				}
 			})
 		}
@@ -183,6 +189,29 @@ func openSilentConnections(socksPort int, source *net.TCPAddr) ([]net.Conn, erro
 	}
 	group.Wait()
 	return open, failure
+}
+
+// echoOverSilentConnections sends a byte over each connection and takes it back,
+// 32 at a time.
+func echoOverSilentConnections(connections []net.Conn) error {
+	failures := make([]error, len(connections))
+	var group sync.WaitGroup
+	slots := make(chan struct{}, 32)
+	for i, connection := range connections {
+		group.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			sent, got := [1]byte{byte(i)}, [1]byte{}
+			if _, failures[i] = connection.Write(sent[:]); failures[i] != nil {
+				return
+			}
+			if _, failures[i] = io.ReadFull(connection, got[:]); failures[i] == nil && got != sent {
+				failures[i] = errors.New("the echo is another byte")
+			}
+		})
+	}
+	group.Wait()
+	return cmp.Or(failures...)
 }
 
 func closeSilentConnections(servers [][]net.Conn) {
