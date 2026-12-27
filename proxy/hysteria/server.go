@@ -162,17 +162,52 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 		// Like the UDP link, these stay reachable after Process returns.
 		return dispatcher.DispatchLink(ctx, dest, &buf.Link{
-			Reader: buf.NewReader(conn),
+			Reader: newServerStreamReader(conn, iConn),
 			Writer: newServerStreamWriter(conn),
 		})
 	}
 }
 
-// streamWriteSize is what the reader of a TCP outbound hands on at once: eight
-// buffers.
-const streamWriteSize = 64 << 10
+// streamBlockSize is what the reader of a TCP outbound hands on at once: eight
+// buffers. A stream is read and written in blocks of it.
+const streamBlockSize = 64 << 10
 
-var streamWritePool = sync.Pool{New: func() any { return new([streamWriteSize]byte) }}
+var streamBlockPool = sync.Pool{New: func() any { return new([streamBlockSize]byte) }}
+
+type peeker interface {
+	Peek(p []byte) (int, error)
+}
+
+// serverStreamReader is the link reader of a Hysteria TCP stream. Each read of
+// a QUIC stream takes its lock and may announce new credit, so it reads a block
+// at once and copies it into buffers.
+type serverStreamReader struct {
+	conn   net.Conn
+	stream peeker
+	first  [1]byte
+}
+
+// newServerStreamReader reads from conn, which may count what passes through
+// stream below it.
+func newServerStreamReader(conn, stream net.Conn) buf.Reader {
+	if stream, ok := stream.(peeker); ok {
+		return &serverStreamReader{conn: conn, stream: stream}
+	}
+	return buf.NewReader(conn)
+}
+
+func (r *serverStreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	// Wait without a block: a stream can stay silent for hours. The Read below
+	// returns the error, if there is one.
+	_, _ = r.stream.Peek(r.first[:])
+	block := streamBlockPool.Get().(*[streamBlockSize]byte)
+	defer streamBlockPool.Put(block)
+	n, err := r.conn.Read(block[:])
+	if n == 0 {
+		return nil, err
+	}
+	return buf.MergeBytes(make(buf.MultiBuffer, 0, (n+buf.Size-1)/buf.Size), block[:n]), err
+}
 
 // serverStreamWriter is the link writer of a Hysteria TCP stream. Mux.Cool
 // session handlers write their frames through it from separate goroutines, so
@@ -196,8 +231,8 @@ func (w *serverStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if len(mb) < 2 {
 		return w.writer.WriteMultiBuffer(mb)
 	}
-	joined := streamWritePool.Get().(*[streamWriteSize]byte)
-	defer streamWritePool.Put(joined)
+	joined := streamBlockPool.Get().(*[streamBlockSize]byte)
+	defer streamBlockPool.Put(joined)
 	for !mb.IsEmpty() {
 		var n int
 		mb, n = buf.SplitBytes(mb, joined[:])

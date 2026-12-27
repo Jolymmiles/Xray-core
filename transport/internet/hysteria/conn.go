@@ -39,6 +39,11 @@ func (c *interConn) Read(b []byte) (int, error) {
 	return c.stream.Read(b)
 }
 
+// Peek waits for len(b) bytes and copies them without consuming them.
+func (c *interConn) Peek(b []byte) (int, error) {
+	return c.stream.Peek(b)
+}
+
 func (c *interConn) Write(b []byte) (int, error) {
 	c.lock <- struct{}{}
 	defer c.unlock()
