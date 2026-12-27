@@ -74,17 +74,42 @@ func TestMasqueradeProxyLeavesOutMalformedNames(t *testing.T) {
 	}
 }
 
+// closableBody is not read after Close, as the body of an HTTP/3 request.
+type closableBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *closableBody) Read(p []byte) (int, error) {
+	if b.closed {
+		return 0, io.ErrClosedPipe
+	}
+	return b.Reader.Read(p)
+}
+
+func (b *closableBody) Close() error {
+	b.closed = true
+	return nil
+}
+
 // Go's HTTP/2 client may give up on a connection before it reads the body. The
 // request then goes out whole on another one.
 func TestVisitorBodyIsSentAgainUnlessItWasRead(t *testing.T) {
 	for _, content := range []string{"", "data"} {
-		body := &visitorBody{ReadCloser: io.NopCloser(strings.NewReader(content))}
+		visitor := &closableBody{Reader: strings.NewReader(content)}
+		body := &visitorBody{ReadCloser: visitor}
+		if err := body.Close(); err != nil { // net/http does before it asks for the body again
+			t.Fatal(err)
+		}
 		unread, err := body.again()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got, err := io.ReadAll(unread); err != nil || string(got) != content {
 			t.Errorf("the unread body gave %q and %v, want %q", got, err, content)
+		}
+		if err := body.Close(); err != nil || !visitor.closed {
+			t.Errorf("the body %q stays open after it was read: %v", content, err)
 		}
 		read, err := body.again()
 		if refused := err != nil; refused != (content != "") {

@@ -1028,6 +1028,12 @@ guard it.
     A header or trailer of the site with a space in its name, which Go's client
     accepts, is left out: over HTTP/2 and HTTP/3 it would cost the visitor the
     answer. Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
+  - A request for `*`, such as `OPTIONS *`, reaches the site as it is, and nginx
+    answers it with its 400 page. Before, the site was asked for `/%2A`. Over
+    HTTP/1.1 Go's server does not answer it itself with an empty 200, as it
+    does in Caddy. Over HTTP/3 quic-go refuses `*` with a method other than
+    OPTIONS as malformed, without asking the site
+    (`TestMasqueradeLeavesTheAsteriskToTheSite`).
   - Preliminary answers of the site (103, over HTTP/2 and HTTP/3 also 100) are
     not passed on, as by nginx, where `early_hints` can turn on a 103. Caddy
     passes them. Go's HTTP/2 client would write them

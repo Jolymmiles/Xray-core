@@ -10,6 +10,7 @@ import (
 	stdnet "net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -56,6 +57,16 @@ type probe struct {
 	path   string // empty for a CONNECT to an authority
 	header map[string]string
 	body   string
+}
+
+// aim puts the path in the request, which may be "*".
+func (p probe) aim(t *testing.T, r *http.Request) {
+	t.Helper()
+	if p.path != "" {
+		target, err := url.ParseRequestURI(p.path)
+		require.NoError(t, err)
+		r.URL.Path, r.URL.RawPath, r.URL.RawQuery = target.Path, target.RawPath, target.RawQuery
+	}
 }
 
 const tunnelProtocol = ":protocol"
@@ -166,8 +177,9 @@ func askHTTP3(t *testing.T, addr string, p probe) answer {
 	defer transport.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	r, err := http.NewRequestWithContext(ctx, p.method, "https://"+addr+p.path, strings.NewReader(p.body))
+	r, err := http.NewRequestWithContext(ctx, p.method, "https://"+addr, strings.NewReader(p.body))
 	require.NoError(t, err)
+	p.aim(t, r)
 	if p.method == http.MethodConnect {
 		r.Body = nil
 	}
@@ -250,12 +262,9 @@ func askOver(t *testing.T, conn stdnet.Conn, host string, p probe) answer {
 		DialContext:        func(context.Context, string, string) (stdnet.Conn, error) { return conn, nil },
 	}
 	defer transport.CloseIdleConnections()
-	path := p.path
-	if path == "" {
-		path = "/"
-	}
-	r, err := http.NewRequest(p.method, "http://"+host+path, strings.NewReader(p.body))
+	r, err := http.NewRequest(p.method, "http://"+host+"/", strings.NewReader(p.body))
 	require.NoError(t, err)
+	p.aim(t, r)
 	for k, v := range p.header {
 		if k != tunnelProtocol {
 			r.Header.Set(k, v)
@@ -355,6 +364,70 @@ func TestMasqueradeUnixSocket(t *testing.T) {
 			require.Equal(t, page.body, refused.body, name)
 		}
 	}
+}
+
+// The site itself answers a request for "*", nginx with a 400 and its page. Go's
+// server has an empty 200 of its own for OPTIONS, and ReverseProxy asks for "/*".
+func TestMasqueradeLeavesTheAsteriskToTheSite(t *testing.T) {
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "site")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, "%s %s", r.Method, r.RequestURI)
+	}))
+	site.Config.DisableGeneralOptionsHandler = true
+	site.Start()
+	defer site.Close()
+	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
+	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
+		t.Run(name, func(t *testing.T) {
+			proxied := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL})
+			local := listenMasquerade(t, &Masquerade{Type: "string", String_: "page", StringHeaders: map[string]string{"Server": "site"}})
+			for _, method := range []string{http.MethodOptions, http.MethodGet} {
+				if name == "h3" && method != http.MethodOptions {
+					continue // quic-go refuses it as malformed
+				}
+				got := ask(t, proxied, probe{method: method, path: "*"})
+				require.Equal(t, answer{http.StatusBadRequest, "site", "text/plain; charset=utf-8", got.length, method + " *"}, got)
+				got = ask(t, local, probe{method: method, path: "*"})
+				require.Equal(t, answer{http.StatusOK, "site", "text/plain; charset=utf-8", "4", "page"}, got)
+			}
+		})
+	}
+}
+
+// Go's server answered OPTIONS * before the limit for uploads was set.
+func TestServeHTTP1DropsAStalledUploadToTheAsterisk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := stdnet.Pipe()
+		defer client.Close()
+		start := time.Now()
+		go io.WriteString(client, "OPTIONS * HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nab")
+		go io.Copy(io.Discard, client)
+		time.AfterFunc(10*stallTimeout, func() { client.Close() })
+		serveHTTP1(context.Background(), newVisitorConn(socketConn{server}), http.NotFoundHandler(), func() time.Duration { return siteIdleTimeout })
+		require.LessOrEqual(t, time.Since(start), 2*stallTimeout)
+	})
+}
+
+// A string can have the status of a preliminary answer, after which another
+// status would follow.
+func TestMasqueradeStringHasOneStatus(t *testing.T) {
+	addr := listenMasquerade(t, &Masquerade{Type: "string", String_: "page", StringStatusCode: http.StatusEarlyHints})
+	conn, err := gotls.Dial("tcp", addr, clientTLS("http/1.1"))
+	require.NoError(t, err)
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	got, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(got), "HTTP/1.1 200 "), "%q", got)
+
+	p := dialHTTP2Peer(t, addr)
+	p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
+	_, headers, body := p.readResponse(1)
+	require.Equal(t, "200", headers.PseudoValue("status"))
+	require.Equal(t, "page", string(body))
 }
 
 // A site that accepts CONNECT must not make a refused tunnel look open.

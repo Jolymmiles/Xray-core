@@ -388,6 +388,9 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 		masqHandler = &httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(u)
+				if pr.In.URL.Path == "*" { // of the server as a whole, which SetURL makes "/*"
+					pr.Out.URL.Path, pr.Out.URL.RawPath = "*", ""
+				}
 				if !config.MasqUrlRewriteHost {
 					pr.Out.Host = pr.In.Host
 				}
@@ -403,15 +406,15 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 			},
 		}
 	case "string":
+		status := int(config.MasqStringStatusCode)
+		if status < http.StatusOK { // none, or one that another would have to follow
+			status = http.StatusOK
+		}
 		masqHandler = rejectConnect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for k, v := range config.MasqStringHeaders {
 				w.Header().Set(k, v)
 			}
-			if config.MasqStringStatusCode != 0 {
-				w.WriteHeader(int(config.MasqStringStatusCode))
-			} else {
-				w.WriteHeader(http.StatusOK)
-			}
+			w.WriteHeader(status)
 			_, _ = w.Write([]byte(config.MasqString))
 		}))
 	default:

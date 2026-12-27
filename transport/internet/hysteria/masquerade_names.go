@@ -96,6 +96,15 @@ func (b *visitorBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Close leaves a body that was not read to the server, for the request to be sent
+// again with it. The server closes it when the answer has ended.
+func (b *visitorBody) Close() error {
+	if !b.begun.Load() {
+		return nil
+	}
+	return b.ReadCloser.Close()
+}
+
 func (b *visitorBody) again() (io.ReadCloser, error) {
 	switch {
 	case !b.begun.Load():
