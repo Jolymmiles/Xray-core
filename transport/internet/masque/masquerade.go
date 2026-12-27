@@ -464,7 +464,8 @@ func serveHTTP1(ctx context.Context, conn net.Conn, handler http.Handler, idleTi
 			}
 			handler.ServeHTTP(w, r)
 		}),
-		ReadHeaderTimeout: firstRequestTimeout,
+		DisableGeneralOptionsHandler: true, // the site answers OPTIONS *
+		ReadHeaderTimeout:            firstRequestTimeout,
 		ConnState: func(_ net.Conn, state http.ConnState) {
 			if state == http.StateIdle { // the answer may have told what the site is
 				server.IdleTimeout = idleTimeout()
