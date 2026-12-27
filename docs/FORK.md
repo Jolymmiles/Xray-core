@@ -931,10 +931,12 @@ guard it.
   Caddy have the same time; upstream and Hysteria 2.14 have none, so whoever
   kept the connection alive with PINGs could hold streams and requests for ever,
   and told the server from nginx that way. One who is only slow is served, and
-  what belongs to users has no limit. The reset says H3_INTERNAL_ERROR where
-  nginx says H3_GENERAL_PROTOCOL_ERROR, unless no answer has begun. An idle
-  connection that the visitor keeps alive stays open, where nginx closes it
-  after 75 s. The code is shared with the MASQUE inbound
+  the tunnels of users have no limit; a user who asks for the web site has it
+  too, which no Hysteria client does. A `string` with a status 1xx, which
+  Hysteria refuses in its config, no longer sends that ahead of its 200. The
+  reset says H3_INTERNAL_ERROR where nginx says H3_GENERAL_PROTOCOL_ERROR,
+  unless no answer has begun. An idle connection that the visitor keeps alive
+  stays open, where nginx closes it after 75 s. The code is shared with the MASQUE inbound
   (`transport/internet/stall`). Covered by `masquerade_stall_test.go` in
   `transport/internet/hysteria`.
 - The MASQUE inbound can answer strangers as a web site: `masqueSettings.masquerade`
