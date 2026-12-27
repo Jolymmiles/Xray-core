@@ -935,7 +935,9 @@ guard it.
   too, which no Hysteria client does. A `string` with a status 1xx, which
   Hysteria refuses in its config, no longer sends that ahead of its 200. The
   reset says H3_INTERNAL_ERROR where nginx says H3_GENERAL_PROTOCOL_ERROR,
-  unless no answer has begun. An idle connection that the visitor keeps alive
+  unless no answer has begun. Headers with a body under 4096 bytes have 60 s in
+  all. Request headers that are never finished hold their stream while PINGs
+  come, as in Caddy 2.11.9; nginx resets it after 60 s. An idle connection that the visitor keeps alive
   stays open, where nginx closes it after 75 s. When the site does not say how
   long its page is, the answer to a HEAD no longer says 0. The code is shared with the MASQUE inbound
   (`transport/internet/stall`). Covered by `masquerade_stall_test.go` in

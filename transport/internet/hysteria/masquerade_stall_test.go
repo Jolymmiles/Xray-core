@@ -119,6 +119,11 @@ func TestMasqueradeLetsGoOfStalledVisitors(t *testing.T) {
 			http.NewResponseController(w).Flush()
 			<-r.Context().Done()
 		}},
+		{"trailers", http.MethodGet, "", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Trailer", "X-Pad")
+			io.WriteString(w, "page")
+			w.Header().Set("X-Pad", long[:4000])
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var released chan struct{}
@@ -135,7 +140,7 @@ func TestMasqueradeLetsGoOfStalledVisitors(t *testing.T) {
 				case <-time.After(10 * limit):
 					t.Error("the site still serves the visitor")
 				}
-				if took := time.Since(start); tt.name != "answer" && (took < limit || took > limit+10*time.Second) {
+				if took := time.Since(start); tt.name != "answer" && tt.name != "trailers" && (took < limit || took > limit+10*time.Second) {
 					t.Errorf("the site was let go after %v", took)
 				}
 				time.Sleep(2 * limit)
@@ -147,7 +152,11 @@ func TestMasqueradeLetsGoOfStalledVisitors(t *testing.T) {
 					_, err = io.Copy(io.Discard, rsp.Body)
 				}
 				var reset *http3.Error
-				if !errors.As(err, &reset) || !reset.Remote {
+				if tt.name == "trailers" { // quic-go ends the stream in the middle of them
+					if !errors.Is(err, io.ErrUnexpectedEOF) {
+						t.Errorf("the stream ended with %v and %d bytes of trailers", err, len(rsp.Trailer.Get("X-Pad")))
+					}
+				} else if !errors.As(err, &reset) || !reset.Remote {
 					t.Errorf("the stream ended with %v, want a reset", err)
 				}
 			})
