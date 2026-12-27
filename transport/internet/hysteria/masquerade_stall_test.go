@@ -149,7 +149,7 @@ func TestMasqueradeLetsGoOfStalledVisitors(t *testing.T) {
 				if took := time.Since(start); tt.name != "answer" && tt.name != "trailers" && (took < limit || took > limit+10*time.Second) {
 					t.Errorf("the site was let go after %v", took)
 				}
-				time.Sleep(2 * limit)
+				time.Sleep(limit + 10*time.Second) // what the server itself still writes has the same time
 				if err := stream.SetReadDeadline(time.Now().Add(limit)); err != nil {
 					t.Fatal(err)
 				}
