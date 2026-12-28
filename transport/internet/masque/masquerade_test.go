@@ -993,3 +993,32 @@ func TestMasqueradeGuessesNoType(t *testing.T) {
 		require.Equal(t, answer{status: http.StatusOK, length: "4", body: "page"}, ask(t, addr, probe{method: http.MethodGet, path: "/"}), name)
 	}
 }
+
+// A visitor who names no host must not learn the address of the site, which Go's
+// client would name for him.
+func TestMasqueradeNamesNoInnerHost(t *testing.T) {
+	site, last := testSite(t)
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+	for name, want := range map[string]string{"site.example": "site.example", "": "localhost"} {
+		config := clientTLS("h2")
+		config.ServerName = name
+		conn, err := gotls.Dial("tcp", addr, config)
+		require.NoError(t, err)
+		defer conn.Close()
+		peer, _ := newHTTP2ClientPeerOn(t, conn)
+		peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":path", "/")
+		peer.readResponse(1)
+		require.Equal(t, want, last.Load().Host)
+
+		config.NextProtos = []string{"http/1.1"}
+		conn, err = gotls.Dial("tcp", addr, config)
+		require.NoError(t, err)
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n")
+		require.NoError(t, err)
+		_, err = io.ReadAll(conn)
+		require.NoError(t, err)
+		require.Equal(t, want, last.Load().Host)
+	}
+}

@@ -1066,7 +1066,7 @@ guard it.
     left out parameters with `;` or a wrong `%`, which a redirect shows. Both are
     so in upstream and in Hysteria 2.14. A type is no longer guessed for an
     answer without one.
-  - A GET, HEAD or OPTIONS that does not say how long its body is goes to
+  - A GET, HEAD, OPTIONS, MKCOL, MOVE or COPY that does not say how long its body is goes to
     the site without one, as soon as its header is there. Go would wait 200 ms
     for a body, and Caddy behind it answered only when the visitor had ended the
     stream; both answer at once themselves. A POST without its body still waits
@@ -1078,6 +1078,14 @@ guard it.
     Caddy) resets the stream, or ends the connection over HTTP/1.1, for the
     visitor as well (`TestMasqueradeProxyHangsUpAsTheSite`). He got an empty 502,
     as from upstream and Hysteria 2.14. A site that is not there still makes one.
+  - A visitor who names no host (over HTTP/2, or with an empty `Host`) is taken to
+    mean the name of his TLS handshake. Go named the host of the `url`, and a
+    redirect of the site told him that.
+  - Over HTTP/2 to an `https` site all visitors share a connection, which nginx
+    ends for a header above its limits (16 KB for a field, 32 KB in all). Such a
+    request goes over a connection of its own, with HTTP/1.1
+    (`TestMasqueradeProxyKeepsLongHeadersApart`): one visitor could break off the
+    answers of the others.
   - The path reaches the site as the visitor wrote it: Go made `%7C` of a `|`,
     which a redirect shows. Behind an `HTTP_PROXY` it still does.
   - A site over `https` that speaks HTTP/2 sends up to 128 KiB ahead of a visitor,
@@ -1101,7 +1109,9 @@ guard it.
   - With a masquerade an idle visitor is left as a web server leaves one. The
     TLS handshake and the first request have 60 s each (over HTTP/3 the first
     request 75 s; quic-go gives the handshake 10 s at most), and after an answer
-    the connection closes in 75 s, as with nginx. If the site's last `Server`
+    the connection closes in 75 s, as with nginx without a
+    `keepalive_timeout` (the nginx.conf of its own packages has 65 s, which
+    HTTP/1.1 connections handed to it keep). If the site's last `Server`
     header (or the one configured for a `string`) or its `Via` says Caddy, its
     times apply (an answer with neither changes nothing; Caddy with
     `header -Server` is not known as one):

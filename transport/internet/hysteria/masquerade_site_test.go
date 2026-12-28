@@ -1,6 +1,7 @@
 package hysteria
 
 import (
+	"bytes"
 	"context"
 	gotls "crypto/tls"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"github.com/apernet/quic-go/http3"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // dialMasquerade returns a stranger's HTTP/3 connection to a server that
@@ -106,7 +109,7 @@ func TestMasqueradeProxyAnswersAGetBeforeItsStreamEnds(t *testing.T) {
 	}))
 	defer site.Close()
 	conn := dialMasquerade(t, site.URL)
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, "MKCOL", "MOVE", "COPY"} {
 		stream := openRequest(t, conn, httptest.NewRequestWithContext(t.Context(), method, "https://localhost/", nil))
 		rsp, err := stream.ReadResponse()
 		if err != nil {
@@ -250,10 +253,10 @@ func TestMasqueradeProxyTakesLittleAheadOfAVisitor(t *testing.T) {
 // A site that hangs up on a request, as nginx does for "return 444" and Caddy for
 // "abort", has not said 502.
 func TestMasqueradeProxyHangsUpAsTheSite(t *testing.T) {
-	for _, http2 := range []bool{false, true} {
+	for _, overHTTP2 := range []bool{false, true} {
 		site := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
-		site.EnableHTTP2 = http2
-		if http2 {
+		site.EnableHTTP2 = overHTTP2
+		if overHTTP2 {
 			site.StartTLS()
 		} else {
 			site.Start()
@@ -293,5 +296,69 @@ func TestMasqueradeProxyAsksForThePathAsItIs(t *testing.T) {
 				t.Errorf("the site was asked for %q instead of %q", got, base+target)
 			}
 		}
+	}
+}
+
+// A site over HTTP/2 has the requests of all visitors on one connection, which
+// nginx ends for a header above its limit of 16 KB: that of one visitor must not
+// cost the others their answers.
+func TestMasqueradeProxyKeepsLongHeadersApart(t *testing.T) {
+	asked := make(chan [2]string, 4)
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { asked <- [2]string{r.Proto, r.RemoteAddr} }))
+	site.EnableHTTP2 = true
+	site.StartTLS()
+	defer site.Close()
+	conn := dialMasquerade(t, site.URL)
+	long := strings.Repeat("a", 16<<10)
+	for _, tt := range []struct{ path, name, value, proto string }{
+		{"/", "X-A", "1", "HTTP/2.0"},
+		{"/", "X-A", long, "HTTP/1.1"},
+		{"/", "X-" + long, "1", "HTTP/1.1"},
+		{"/" + long, "X-A", "1", "HTTP/1.1"},
+		{"/", "X-A", long[:8<<10], "HTTP/2.0"},
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost"+tt.path, nil)
+		r.Header.Set(tt.name, tt.value)
+		rsp, err := conn.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rsp.Body.Close()
+		if got := <-asked; got[0] != tt.proto {
+			t.Errorf("the site was asked over %s for %d bytes, want %s", got[0], len(tt.path)+len(tt.name)+len(tt.value), tt.proto)
+		}
+	}
+}
+
+// A 304 may name the length of the page that it does not have.
+func TestMasqueradeProxyPassesA304WithALength(t *testing.T) {
+	page := httptest.NewUnstartedServer(nil)
+	page.TLS = &gotls.Config{NextProtos: []string{http2.NextProtoTLS}}
+	page.Config.TLSNextProto = map[string]func(*http.Server, *gotls.Conn, http.Handler){http2.NextProtoTLS: func(_ *http.Server, conn *gotls.Conn, _ http.Handler) {
+		io.ReadFull(conn, make([]byte, len(http2.ClientPreface)))
+		fr := http2.NewFramer(conn, conn)
+		fr.WriteSettings()
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				return
+			}
+			if f, ok := f.(*http2.HeadersFrame); ok {
+				var header bytes.Buffer
+				encoder := hpack.NewEncoder(&header)
+				encoder.WriteField(hpack.HeaderField{Name: ":status", Value: "304"})
+				encoder.WriteField(hpack.HeaderField{Name: "content-length", Value: "50"})
+				fr.WriteHeaders(http2.HeadersFrameParam{StreamID: f.StreamID, BlockFragment: header.Bytes(), EndHeaders: true, EndStream: true})
+			}
+		}
+	}}
+	page.StartTLS()
+	defer page.Close()
+	rsp, err := dialMasquerade(t, page.URL).RoundTrip(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, rsp.Body); err != nil || rsp.StatusCode != http.StatusNotModified {
+		t.Errorf("got %d and %v", rsp.StatusCode, err)
 	}
 }
