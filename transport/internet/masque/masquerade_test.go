@@ -965,13 +965,29 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 				require.Equal(t, http.StatusOK, got.status)
 				require.Equal(t, "page", got.body)
 			}
-			// Go's client would send a GET again, and with an empty body.
-			var length map[string]string
+			// Go's client would send a GET again, and with an empty body. The site has
+			// hung up on it, so nothing is said to the visitor either.
 			if name == "h2" {
-				length = map[string]string{"content-length": "4"} // which the others send on their own
+				peer := dialHTTP2Peer(t, addr)
+				peer.writeHeaders(1, false, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/", "content-length", "4")
+				require.NoError(t, peer.fr.WriteData(1, true, []byte("data")))
+				require.Equal(t, http2.ErrCodeInternal, peer.awaitReset(1))
+				return
 			}
-			got := ask(t, addr, probe{method: http.MethodGet, path: "/", body: "data", header: length})
-			require.Equal(t, http.StatusBadGateway, got.status)
+			var transport http.RoundTripper = &http.Transport{TLSClientConfig: clientTLS("http/1.1"), DisableKeepAlives: true}
+			if name == "h3" {
+				h3 := &http3.Transport{TLSClientConfig: clientTLS("h3")}
+				defer h3.Close()
+				transport = h3
+			}
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr, strings.NewReader("data"))
+			require.NoError(t, err)
+			_, err = transport.RoundTrip(r)
+			require.Error(t, err)
+			if name == "h3" {
+				var reset *http3.Error
+				require.ErrorAs(t, err, &reset)
+			}
 		})
 	}
 }
