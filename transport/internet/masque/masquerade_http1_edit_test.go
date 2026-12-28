@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 )
 
 const forwarded = "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Host: a\r\nX-Forwarded-Proto: https\r\n"
@@ -242,5 +243,40 @@ func TestMasqueradeHTTP1OfAnHTTP2Site(t *testing.T) {
 	for range 2 {
 		require.Equal(t, "HTTP/2.0", askHTTP1(t, addr, []string{"http/1.1"}, probe{method: http.MethodGet, path: "/"}).body)
 		require.Equal(t, "HTTP/2.0", askHTTP3(t, addr, probe{method: http.MethodGet, path: "/"}).body)
+	}
+}
+
+// A site that serves one connection after the other, and knows no protocols.
+func TestMasqueradeHTTP1OfASiteWithOneConnectionAtATime(t *testing.T) {
+	certificate, _ := cert.MustGenerate(nil)
+	pair, err := gotls.X509KeyPair(certificate.ToPEM())
+	require.NoError(t, err)
+	listener, err := gotls.Listen("tcp", "127.0.0.1:0", &gotls.Config{Certificates: []gotls.Certificate{pair}})
+	require.NoError(t, err)
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+				io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage")
+			}
+			conn.Close()
+		}
+	}()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "https://" + listener.Addr().String(), UrlInsecure: true})
+	for range 2 {
+		conn := dialHTTP1(t, addr)
+		conn.SetDeadline(time.Now().Add(siteDialTimeout / 2))
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		require.NoError(t, err)
+		rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		page, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "page", string(page))
+		conn.Close()
 	}
 }

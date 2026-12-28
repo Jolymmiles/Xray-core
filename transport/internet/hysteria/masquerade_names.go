@@ -80,7 +80,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		transport = t.own
 	}
 	rsp, err := transport.RoundTrip(r)
-	if err != nil && transport != t.Transport && (errors.Is(err, errHTTP2Only) || refusesHTTP1(err)) { // nothing was sent
+	if err != nil && transport != t.Transport && (errors.Is(err, ErrHTTP2Only) || refusesHTTP1(err)) { // nothing was sent
 		t.onlyHTTP2.Store(true)
 		transport = t.Transport
 		rsp, err = transport.RoundTrip(r)

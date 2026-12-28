@@ -562,8 +562,8 @@ func validateUnixMasqueradeURL(u *url.URL) error {
 }
 
 const (
+	siteDialTimeout = 30 * time.Second // with the TLS handshake
 	// What a slow site has sent so far does not wait for the rest.
-	siteDialTimeout                    = 30 * time.Second // with the TLS handshake
 	masqueradeProxyFlushInterval       = 10 * time.Millisecond
 	masqueradeProxyBufferSize          = 32 * 1024
 	masqueradeProxyReceiveBuffer       = 128 * 1024

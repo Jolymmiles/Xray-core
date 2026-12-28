@@ -3,6 +3,7 @@ package masque
 import (
 	"bufio"
 	gotls "crypto/tls"
+	"fmt"
 	"io"
 	stdnet "net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 )
 
 // bareSite is a site of which the test sees and says every byte. It serves each
@@ -332,56 +334,79 @@ func TestMasqueradeHTTP1SiteRefusesOnAUnixSocket(t *testing.T) {
 	require.Equal(t, page, string(answer))
 }
 
-// A visitor may end his side of TLS and still wait. nginx looks for the end of TCP only
-// while it works on an answer, and gives none after it.
+// A visitor can end his side of TLS and go on reading. nginx gives him the rest of the
+// answer; without one to give it closes, and does so on an end of TCP in any case.
 func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
-	ended := make(chan struct{})
-	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
-		b := bufio.NewReader(conn)
-		for {
+	const size = 32 << 20 // more than sockets hold
+	ended := make(chan struct{}, 1)
+	serve := func(pause time.Duration) func(stdnet.Conn) {
+		return func(conn stdnet.Conn) {
+			b := bufio.NewReader(conn)
 			r, err := http.ReadRequest(b)
 			if err != nil {
 				return
 			}
-			io.Copy(io.Discard, r.Body)
-			<-ended
-			conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-			if _, err := b.Peek(1); err == io.EOF {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
 				return
 			}
-			conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-			io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage")
+			fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size+8)
+			<-ended
+			conn.Write(make([]byte, size))
+			below := conn
+			if c, ok := conn.(*gotls.Conn); ok {
+				below = c.NetConn()
+				b.Peek(1) // the end of TLS
+			}
+			for range 2 {
+				time.Sleep(pause)
+				below.SetReadDeadline(time.Now().Add(time.Millisecond))
+				if _, err := below.Read(make([]byte, 1)); err == io.EOF {
+					return
+				}
+				io.WriteString(conn, "tail")
+			}
+			below.SetReadDeadline(time.Now().Add(10 * time.Second))
+			if below == conn {
+				conn.Read(make([]byte, 1))
+			}
 		}
-	})
-	for _, masquerade := range []*Masquerade{{}, {UrlXForwarded: true}} {
-		masquerade.Type, masquerade.Url = "proxy", "http://"+site.Addr().String()
+	}
+	plain := "http://" + bareSite(t, "tcp", "127.0.0.1:0", serve(answerPause/4)).Addr().String()
+	certificate, _ := cert.MustGenerate(nil)
+	pair, err := gotls.X509KeyPair(certificate.ToPEM())
+	require.NoError(t, err)
+	secure := "https://" + bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		tlsConn := gotls.Server(conn, &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{"http/1.1"}})
+		defer tlsConn.Close()
+		serve(answerPause * 2)(tlsConn)
+	}).Addr().String()
+	for _, masquerade := range []*Masquerade{{Url: plain}, {Url: plain, UrlXForwarded: true}, {Url: secure, UrlInsecure: true}} {
+		masquerade.Type = "proxy"
 		conn := dialHTTP1(t, listenMasquerade(t, masquerade))
 		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
 		require.NoError(t, err)
+		b := bufio.NewReader(conn)
+		rsp, err := http.ReadResponse(b, nil)
+		require.NoError(t, err)
 		require.NoError(t, conn.CloseWrite())
-		select {
-		case <-ended:
-		default:
-			close(ended)
-		}
-		rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-		require.NoError(t, err)
+		ended <- struct{}{}
+		time.Sleep(answerPause * 2) // the visitor stops, and not the site
 		page, err := io.ReadAll(rsp.Body)
-		require.NoError(t, err)
-		require.Equal(t, "page", string(page))
+		require.NoError(t, err, masquerade.Url)
+		require.Equal(t, "tailtail", string(page[size:]))
 		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, err = conn.Read(make([]byte, 1))
-		require.ErrorIs(t, err, io.EOF) // the site has learnt of it
+		_, err = b.ReadByte()
+		require.ErrorIs(t, err, io.EOF, masquerade.Url)
 
-		for _, half := range []string{"GET / HT", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nbody"} {
+		const upload = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n"
+		for _, half := range []string{"GET / HT", upload, upload + "body", upload + "ab\r\n\r\n", "\r\n\r\n"} {
 			conn = dialHTTP1(t, listenMasquerade(t, masquerade))
 			_, err = io.WriteString(conn, half)
 			require.NoError(t, err)
 			require.NoError(t, conn.CloseWrite())
 			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			io.Copy(io.Discard, conn)
 			_, err = conn.Read(make([]byte, 1))
-			require.ErrorIs(t, err, io.EOF, half)
+			require.ErrorIs(t, err, io.EOF, "%s after %q", masquerade.Url, half)
 		}
 	}
 }

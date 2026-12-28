@@ -8,40 +8,44 @@ import (
 	"sync/atomic"
 )
 
-// errHTTP2Only says that the site does not speak HTTP/1.1.
-var errHTTP2Only = errors.New("the site speaks HTTP/2 only")
+// ErrHTTP2Only says that the site does not speak HTTP/1.1.
+var ErrHTTP2Only = errors.New("the site speaks HTTP/2 only")
 
 // HTTP1Dialer opens connections over TLS for HTTP/1.1.
 type HTTP1Dialer struct {
 	Dial      func(ctx context.Context, network, addr string) (net.Conn, error)
 	Config    *gotls.Config
 	noneNamed atomic.Bool // the site names no protocol, whatever it is offered
+	http2Only atomic.Bool
 }
 
 // DialContext fails if the site has HTTP/2 only. A site in Go does not refuse who offers
 // HTTP/1.1 alone, but names no protocol and hangs up on the request. So does one that
-// knows nothing of protocols, but for the hanging up, so it is asked what it does with
+// knows nothing of protocols, but for the hanging up, so it is asked once more, with
 // HTTP/2 on offer.
 func (d *HTTP1Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d.http2Only.Load() {
+		return nil, ErrHTTP2Only
+	}
 	conn, named, err := d.dial(ctx, network, addr, "http/1.1")
 	if err != nil {
 		if refusesHTTP1(err) {
-			err = errHTTP2Only
+			d.http2Only.Store(true)
+			err = ErrHTTP2Only
 		}
 		return nil, err
 	}
 	if named == "" && !d.noneNamed.Load() {
-		other, named, err := d.dial(ctx, network, addr, "h2", "http/1.1")
-		if err == nil {
-			other.Close()
+		conn.Close() // first: it may take one connection at a time
+		if conn, named, err = d.dial(ctx, network, addr, "h2", "http/1.1"); err != nil {
+			return nil, err
 		}
 		if named == "h2" {
 			conn.Close()
-			return nil, errHTTP2Only
+			d.http2Only.Store(true)
+			return nil, ErrHTTP2Only
 		}
-		if err == nil {
-			d.noneNamed.Store(true)
-		}
+		d.noneNamed.Store(true)
 	}
 	return conn, nil
 }
