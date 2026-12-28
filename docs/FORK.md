@@ -962,8 +962,8 @@ guard it.
     in each answer and Go does not. A site that is not there still makes an
     empty 502. The preface of HTTP/2 becomes a request of HTTP/1.1 on such a
     connection, since Caddy would take it on a port without TLS. The site's
-    `Server` is not looked at there, so what it says is learned over HTTP/2 and
-    HTTP/3 only. A user and password in the `url` are not
+    `Server` and `Via` are read there too, so such an answer can change the idle
+    times as one over HTTP/2 or HTTP/3 does. A user and password in the `url` are not
     sent to the site over any version, as in upstream
     (`TestMasqueradeProxyKeepsThePasswordOfTheURL`). Covered by `masquerade_http1_test.go`.
   - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
