@@ -197,12 +197,24 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		local:      local,
 		tunnels:    make(map[netip.Addr]*serverTunnel),
 	}
-	dev, _, err := wireguard.CreateNetTUN(ctx, local, nil, mtu, s)
+	dev, err := newDevice(ctx, local, mtu, s)
 	if err != nil {
 		return nil, err
 	}
 	s.dev = dev
 	return s, nil
+}
+
+// firstPacketSize is the largest packet that fits a QUIC packet of 1200 bytes with the longest connection ID. A
+// connection over HTTP/3 starts with little more than that and finds out within some round trips whether larger ones
+// arrive. A client that has a larger one to send before that drops it, and what it answers its own system then may be
+// that 1280 bytes fit, so the first request of a tunnel waited for more than three seconds
+const firstPacketSize = 1152
+
+// newDevice returns the stack that takes the connections of the clients
+func newDevice(ctx context.Context, local []netip.Addr, mtu int, s *Server) (tun.Device, error) {
+	dev, _, err := wireguard.CreateNetTUNReceiving(ctx, local, nil, mtu, min(mtu, firstPacketSize), s)
+	return dev, err
 }
 
 func (s *Server) Start() error {

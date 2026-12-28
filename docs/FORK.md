@@ -1156,6 +1156,20 @@ guard it.
   bytes it had acknowledged. Covered by
   `TestTCPSegmentPutTogetherWithSegments` in
   `proxy/tun/fragment_kept_test.go`.
+- The MASQUE inbound asks clients for TCP segments that come in packets of 1152
+  bytes at most (`firstPacketSize` in `proxy/masque/server.go`), where upstream
+  asks for what fits its `mtu`, 1280 by default. A client over HTTP/3 starts
+  with QUIC packets that do not hold 1280 bytes, and connect-ip-go tells the
+  system behind it that 1280 fit even so. The first TLS handshake through a new
+  tunnel, which takes more than one segment, then waited for three
+  retransmissions: 3.38 s at a round trip of 40 ms with Mihomo and PrizrakCore
+  and no `mtu` in their settings, now 0.29 s (medians of seven). The size of
+  the segments of the server is not changed. An upload takes a tenth more
+  packets; for 40 MB the difference in time was within the noise. To an observer
+  the full packets of a client become smaller. A classifier of sizes, times and
+  directions tells a tunnel over HTTP/3 with a web page in it from the page
+  itself, as nginx and Caddy serve it, before the change and after it (AUC 1.00).
+  Covered by `TestServerAsksForSegmentsThatFitTheFirstPackets`.
 - The server side of the `proxy-protocol` TCP mask (upstream's 7daa8e4b)
   reads the PROXY header with the fork's wrapper, the one behind sockopt
   `acceptProxyProtocol` (`internet.AcceptProxyProtocol`), where upstream

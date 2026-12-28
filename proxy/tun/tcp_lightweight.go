@@ -370,7 +370,11 @@ func (c *tcpConn) send(seq uint32, flags byte, options, payload []byte) {
 // sendSyn sends the answer to the SYN of the other side, or the SYN of a connection that is opened from here
 func (c *tcpConn) sendSyn() {
 	options := [12]byte{2, 4}
-	binary.BigEndian.PutUint16(options[2:], uint16(c.stack.mtu-c.ipSize-tcpHeaderSize))
+	most := c.stack.mtu
+	if c.stack.receive != 0 {
+		most = min(most, c.stack.receive)
+	}
+	binary.BigEndian.PutUint16(options[2:], uint16(most-c.ipSize-tcpHeaderSize))
 	n := 4
 	if c.sack {
 		n += copy(options[n:], []byte{1, 1, 4, 2})

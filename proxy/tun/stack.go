@@ -42,6 +42,8 @@ type StackOptions struct {
 	// has come a long way, so its checksums are looked at, nothing but that way limits the windows, and the
 	// segments of TCP carry the times of both sides if the other side has them
 	Remote bool
+	// Receive is the largest packet that the other side is asked to put a segment of TCP in, the MTU if it is zero
+	Receive uint32
 }
 
 // flow is what the packets of one connection have in common, src is the side of the system
@@ -57,6 +59,8 @@ type stack struct {
 	ctx context.Context
 	tun Tun
 	mtu int
+	// receive is the largest packet that a segment of the other side is asked to come in, mtu if it is zero
+	receive int
 	// segmenter is the tun if it takes segments that are larger than its MTU
 	segmenter segmenter
 	// window is the window of every connection
@@ -98,6 +102,7 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		ctx:       ctx,
 		tun:       options.Tun,
 		mtu:       int(options.MTU),
+		receive:   int(options.Receive),
 		window:    tcpWindow,
 		addresses: options.Addresses,
 		verify:    options.Remote,
