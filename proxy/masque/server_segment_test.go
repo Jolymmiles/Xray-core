@@ -170,17 +170,30 @@ func TestServerAsksForSmallSegmentsOverHTTP3Only(t *testing.T) {
 			server := settings(&tls.Config{Certificate: []*tls.Certificate{tls.ParseCertificate(certificate)}}, nil)
 			s := newMTUServer(t, server, 0)
 			require.NoError(t, s.Start())
+			ended := make(chan struct{})
 			port := udp.PickPort()
 			if alpn == "h2" {
 				port = tcp.PickPort()
 			}
-			listener, err := masque.Listen(t.Context(), net.LocalHostIP, port, server, func(ctx context.Context, conn stat.Connection) {
-				s.Process(session.ContextWithInbound(t.Context(), &session.Inbound{}), net.Network_TCP, conn, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			t.Cleanup(cancel)
+			listener, err := masque.Listen(ctx, net.LocalHostIP, port, server, func(ctx context.Context, conn stat.Connection) {
+				if err := s.Process(session.ContextWithInbound(ctx, &session.Inbound{}), net.Network_TCP, conn, nil); err != nil {
+					t.Log("the tunnel ended: ", err)
+				}
+				close(ended)
 			})
 			require.NoError(t, err)
-			t.Cleanup(func() { listener.Close() })
+			t.Cleanup(func() {
+				listener.Close()
+				select {
+				case <-ended:
+				case <-time.After(5 * time.Second):
+					t.Error("the tunnel did not end")
+				}
+			})
 			login := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("u@example.com:p"))}
-			conn, err := masque.Dial(t.Context(), net.TCPDestination(net.LocalHostIP, port), settings(&tls.Config{ServerName: "localhost", PinnedPeerCertSha256: [][]byte{hash[:]}}, login))
+			conn, err := masque.Dial(ctx, net.TCPDestination(net.LocalHostIP, port), settings(&tls.Config{ServerName: "localhost", PinnedPeerCertSha256: [][]byte{hash[:]}}, login))
 			require.NoError(t, err)
 			t.Cleanup(func() { conn.Close() })
 			require.Equal(t, test.most-40, synAnswer(t, conn, "10.13.0.2", "1.1.1.1"))

@@ -219,9 +219,9 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 const firstPacketSize = 1152
 
 // A client on quic-go tries a larger packet when it has something to send and the last try was five round trips ago. It
-// takes one try until 1280 bytes fit, and three if the first is lost
+// takes one try until 1280 bytes fit, and three if the first is lost, which are 18 round trips or nine beats at 500 ms
 const (
-	tunnelBeats = 4
+	tunnelBeats = 10
 	tunnelBeat  = time.Second
 )
 
