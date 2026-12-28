@@ -8,6 +8,7 @@ import (
 	"io"
 	stdnet "net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -519,5 +520,25 @@ func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
 				require.Equal(t, answer, string(got))
 			})
 		})
+	}
+}
+
+// Over HTTP/1.1 a request that does not say how long its body is has one all the same.
+func TestMasqueradeProxyKeepsChunkedBodies(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		fmt.Fprint(w, r.Method, " ", string(body), " ", err)
+	}))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "/base"}) // is asked for each request
+	for _, method := range []string{http.MethodGet, http.MethodOptions, "MKCOL", http.MethodPost} {
+		conn := dialHTTP1(t, addr)
+		_, err := io.WriteString(conn, method+" / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n")
+		require.NoError(t, err)
+		rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		got, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, method+" body <nil>", string(got))
 	}
 }

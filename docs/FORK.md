@@ -1095,11 +1095,17 @@ guard it.
     left out parameters with `;` or a wrong `%`, which a redirect shows. Both are
     so in upstream and in Hysteria 2.14. A type is no longer guessed for an
     answer without one.
-  - A GET, HEAD, OPTIONS, MKCOL, MOVE or COPY that does not say how long its body is goes to
+  - A GET, HEAD, OPTIONS, MKCOL, MOVE or COPY over HTTP/2 or HTTP/3 that does not say
+    how long its body is goes to
     the site without one, as soon as its header is there. Go would wait 200 ms
     for a body, and Caddy behind it answered only when the visitor had ended the
     stream; both answer at once themselves. A POST without its body still waits
-    for a site in Go. A site that reads such bodies does not get them.
+    for a site in Go. A site that reads such bodies does not get them. nginx 1.31.11
+    itself (2026-12-28) answers for a file at once as well, but gives an application
+    the body, and refuses MKCOL, MOVE and COPY of `dav_methods` with 415. Whether a body
+    follows shows only when it comes, and to wait for it, however shortly, would tell
+    this server from nginx for every site. A body in chunks over HTTP/1.1 is passed on
+    (`TestMasqueradeProxyKeepsChunkedBodies`).
   - An upload that breaks off or is malformed after its header resets the stream;
     it was answered with an empty 502, which the site never gives. nginx and Caddy
     often answer it with a page.
