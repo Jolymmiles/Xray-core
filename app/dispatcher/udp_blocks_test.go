@@ -14,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -28,6 +29,8 @@ type portRouter struct {
 	tags  map[net.Port]string
 	err   error // for a port without a tag
 	asked []string
+	// running are those of asked that were asked for a session that has its route
+	running []string
 }
 
 func (r *portRouter) PickRouteTag(ctx routing.Context) (string, string, error) {
@@ -36,6 +39,9 @@ func (r *portRouter) PickRouteTag(ctx routing.Context) (string, string, error) {
 		target = ips[0].String()
 	}
 	r.asked = append(r.asked, fmt.Sprintf("%s:%d %s %s %s %s", target, ctx.GetTargetPort(), ctx.GetNetwork().SystemString(), ctx.GetInboundTag(), ctx.GetUser(), ctx.GetProtocol()))
+	if view, ok := ctx.(*routing_session.Context); ok && view.Running {
+		r.running = append(r.running, r.asked[len(r.asked)-1])
+	}
 	if tag, ok := r.tags[ctx.GetTargetPort()]; ok {
 		return tag, "", nil
 	}
@@ -238,6 +244,10 @@ func TestUDPSessionAsksOncePerDestination(t *testing.T) {
 	want := []string{"192.0.2.1:1000 udp in  stun", "192.0.2.1:29999 udp in  stun", "a.example:5 udp in  stun"}
 	if !slices.Equal(router.asked, want) {
 		t.Errorf("the router was asked %q, want %q", router.asked, want)
+	}
+	// a webhook tells of the first only, see TestWebhookTellsOfASessionOnce
+	if !slices.Equal(router.running, want[1:]) {
+		t.Errorf("asked for a running session: %q, want %q", router.running, want[1:])
 	}
 }
 
@@ -511,7 +521,11 @@ func TestUDPSessionEndsItsLookup(t *testing.T) {
 					}
 				}
 			}()
-			<-client.asked
+			select {
+			case <-client.asked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no lookup")
+			}
 			end()
 			select {
 			case err := <-ended:
