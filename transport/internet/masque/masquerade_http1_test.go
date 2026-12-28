@@ -255,8 +255,11 @@ func TestMasqueradeHTTP1NeverBecomesHTTP2(t *testing.T) {
 	})
 	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
 	for sent, want := range map[string]string{
-		"PRI * HTTP/2.0" + rest:                       "PRI * HTTP/1.1" + rest,
-		"PRI / HTTP/2.0" + rest:                       "PRI / HTTP/2.0" + rest,
+		"PRI * HTTP/2.0" + rest: "PRI * HTTP/1.1" + rest,
+		"PRI / HTTP/2.0" + rest: "PRI / HTTP/2.0" + rest,
+		"PRI * HTTP/2.1" + rest: "PRI * HTTP/2.1" + rest,
+		"PRI * HTTP/2":          "PRI * HTTP/2",
+		"P":                     "P",
 		"GET / HTTP/1.1\r\n\r\nPRI * HTTP/2.0" + rest: "GET / HTTP/1.1\r\n\r\nPRI * HTTP/2.0" + rest,
 	} {
 		for _, step := range []int{1, len(sent)} {
@@ -274,7 +277,7 @@ func TestMasqueradeHTTP1NeverBecomesHTTP2(t *testing.T) {
 // A visitor who has gone, or a listener that has closed, leaves nothing to a site
 // that is still at work and does not look at its connection.
 func TestMasqueradeHTTP1ConnectionDoesNotOutliveItsVisitor(t *testing.T) {
-	for _, how := range []string{"the visitor resets", "the listener closes"} {
+	for _, how := range []string{"the visitor resets", "the listener closes", "the listener closes on an upload"} {
 		t.Run(how, func(t *testing.T) {
 			begun, end := make(chan struct{}, 1), make(chan struct{})
 			defer close(end)
@@ -288,6 +291,11 @@ func TestMasqueradeHTTP1ConnectionDoesNotOutliveItsVisitor(t *testing.T) {
 			_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
 			require.NoError(t, err)
 			receive(t, begun)
+			if how == "the listener closes on an upload" { // which the site does not take
+				conn.SetWriteDeadline(time.Now().Add(time.Second))
+				_, err := conn.Write(make([]byte, 64<<20))
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			}
 			if how == "the visitor resets" {
 				breakOff(conn)
 			} else {

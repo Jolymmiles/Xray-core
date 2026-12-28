@@ -58,7 +58,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	if strings.EqualFold(config.Type, "string") {
 		for name, value := range config.StringHeaders {
 			if strings.EqualFold(name, "Server") {
-				result.learn(value)
+				result.learn(http.Header{"Server": {value}})
 			}
 		}
 	}
@@ -69,7 +69,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		proxy.Transport = connectionTransport{proxy.Transport}
 		proxy.ModifyResponse = func(rsp *http.Response) error {
 			nameConnection(rsp)
-			result.learn(rsp.Header.Get("Server"))
+			result.learn(rsp.Header)
 			return nil
 		}
 		siteError := proxy.ErrorHandler
@@ -142,7 +142,19 @@ type webSite struct {
 	caddy atomic.Bool
 }
 
-func (s *webSite) learn(server string) { s.caddy.Store(strings.HasPrefix(server, "Caddy")) }
+// learn looks at the header of an answer. Caddy leaves its name out of what it has
+// from another server, but for Via. An answer without a name tells nothing.
+func (s *webSite) learn(header http.Header) {
+	server := header.Get("Server")
+	for _, via := range header["Via"] {
+		if strings.HasSuffix(via, " Caddy") {
+			server = "Caddy"
+		}
+	}
+	if server != "" {
+		s.caddy.Store(strings.HasPrefix(server, "Caddy"))
+	}
+}
 
 // idleTimeout returns how long a connection stays open after an answer.
 func (l *Listener) idleTimeout() time.Duration {

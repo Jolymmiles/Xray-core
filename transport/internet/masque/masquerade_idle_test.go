@@ -518,7 +518,7 @@ func TestIdleTimeAfterTheFirstAnswer(t *testing.T) {
 		t.Run(version, func(t *testing.T) {
 			site := new(webSite)
 			site.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				site.learn("Caddy")
+				site.learn(http.Header{"Server": {"Caddy"}})
 				io.WriteString(w, "page")
 			})
 			visit(t, site, func(t *testing.T, conn stdnet.Conn) {
@@ -901,7 +901,7 @@ func TestSiteTurnsOutToBeCaddy(t *testing.T) {
 					}()
 				}
 				start := time.Now()
-				time.AfterFunc(time.Second, func() { site.learn("Caddy") })
+				time.AfterFunc(time.Second, func() { site.learn(http.Header{"Server": {"Caddy"}}) })
 				goAway, windows, settings := false, 0, 0
 				var err error
 				for err == nil {
@@ -1094,4 +1094,28 @@ func TestMasqueTunnelIsKeptAlive(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Caddy names itself in its own answers, and in Via if it has them from another
+// server, whose name is then in Server.
+func TestSiteIsLearnedFromItsHeaders(t *testing.T) {
+	site := &webSite{}
+	for _, tt := range []struct {
+		name  string
+		value string
+		caddy bool
+	}{
+		{"X-Other", "1", false},
+		{"Server", "Caddy", true},
+		{"X-Other", "1", true}, // an answer without a name undoes nothing
+		{"Server", "nginx", false},
+		{"Via", "1.1 Caddy", true},
+		{"Server", "nginx", false},
+	} {
+		header := http.Header{tt.name: {tt.value}}
+		site.learn(header)
+		require.Equal(t, tt.caddy, site.caddy.Load(), "%v", header)
+	}
+	site.learn(http.Header{"Server": {"gunicorn"}, "Via": {"1.0 other", "2.0 Caddy"}})
+	require.True(t, site.caddy.Load())
 }
