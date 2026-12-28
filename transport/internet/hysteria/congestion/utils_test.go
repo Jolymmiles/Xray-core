@@ -7,7 +7,6 @@ import (
 	quiccongestion "github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/bbr"
-	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/brutal"
 )
 
 type shortRTT struct {
@@ -31,13 +30,13 @@ func (s *toldSize) SetMaxDatagramSize(size quiccongestion.ByteCount) {
 // small packet Brutal sent one packet at a time.
 func TestSenderLearnsThePacketSize(t *testing.T) {
 	const small, large = 1200, 1439
-	for name, sender := range map[string]quiccongestion.CongestionControlEx{
-		"BBR":    bbr.NewBbrSender(bbr.DefaultClock{}, small, bbr.ProfileStandard),
-		"Brutal": brutal.NewBrutalSender(1000, false),
+	for name, s := range map[string]*sizedSender{
+		"BBR":    newBBR(small, bbr.ProfileStandard),
+		"Brutal": newBrutal(1000, false),
 	} {
 		t.Run(name, func(t *testing.T) {
-			told := &toldSize{CongestionControlEx: sender}
-			s := &sizedSender{told, small}
+			told := &toldSize{CongestionControlEx: s.CongestionControlEx}
+			s.CongestionControlEx = told
 			s.SetRTTStatsProvider(shortRTT{})
 			now := monotime.Now()
 			s.OnPacketSent(now, 0, 1, large, true)

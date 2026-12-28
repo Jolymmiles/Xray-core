@@ -200,12 +200,19 @@ func TestMasqueradeProxyOptionsAsteriskOfAGoSite(t *testing.T) {
 
 // A site that answers "OPTIONS *" itself says what is allowed, and is not asked again.
 func TestMasqueradeProxyOptionsAsteriskOfASiteThatAnswers(t *testing.T) {
+	for _, allowed := range []string{"GET, OPTIONS", ""} {
+		testOptionsAsteriskOfASiteThatAnswers(t, allowed)
+	}
+}
+
+func testOptionsAsteriskOfASiteThatAnswers(t *testing.T, allowed string) {
+	t.Helper()
 	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.RequestURI != "*" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Allow", "GET, OPTIONS")
+		w.Header().Set("Allow", allowed)
 	}))
 	site.Config.DisableGeneralOptionsHandler = true
 	site.Start()
@@ -217,8 +224,8 @@ func TestMasqueradeProxyOptionsAsteriskOfASiteThatAnswers(t *testing.T) {
 		t.Fatal(err)
 	}
 	rsp.Body.Close()
-	if rsp.StatusCode != http.StatusOK || rsp.Header.Get("Allow") != "GET, OPTIONS" {
-		t.Errorf("got %d with Allow %q, want 200 with that of the site", rsp.StatusCode, rsp.Header.Get("Allow"))
+	if got := rsp.Header["Allow"]; rsp.StatusCode != http.StatusOK || len(got) != 1 || got[0] != allowed {
+		t.Errorf("got %d with Allow %q, want 200 with %q", rsp.StatusCode, got, allowed)
 	}
 }
 
