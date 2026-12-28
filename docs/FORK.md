@@ -970,9 +970,13 @@ guard it.
     gets headers such as `X-Forwarded-For` as the visitor wrote them, so
     it must not trust them from this address: with nginx, set `xForwarded` if it
     has a `set_real_ip_from` for it. A visitor may end his side of TLS
-    but not of TCP. The site can only be told of an end of TCP, which nginx takes for the
-    end of the visitor. It is told when it has said nothing for 200 ms, so a slower
-    application gives him no answer. Otherwise Go's server speaks
+    but not of TCP. The site can only be told of an end of TCP, which nginx takes
+    for the end of the visitor, so both sides are followed to where each message
+    ends (`masquerade_http1_messages.go`), and the site is told as soon as it owes
+    no answer: nginx closes such a connection at once, and does so here too
+    (`TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing`). Where the messages
+    cannot be told apart, it is told when it has said nothing for 200 ms.
+    Otherwise Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
     got the same from nginx 1.31.11 and through the masquerade; when every
@@ -1067,7 +1071,16 @@ guard it.
     as Caddy. With BBR for everyone a visitor had in the median 2.8 MB of a page
     of 4 MB after 0.8 s, against 0.9 from nginx and 1.1 from Caddy, on 20
     emulated paths; without it 1.0 MB from a site in Caddy and 2.4 from one in
-    nginx, with a spread as wide as that of Caddy.
+    nginx, with a spread as wide as that of Caddy. On a path without loss there
+    is no such difference between BBR, quic-go's own and Caddy, and nginx is
+    several times slower than all of them.
+  - BBR and Brutal learn the size of the packets from those that arrive, for
+    MASQUE, Hysteria and XHTTP. quic-go tells it only while path MTU discovery
+    goes on, and a control given after that kept 1280 bytes for packets of 1439:
+    Brutal then sent one packet at a time on a path with a very short round trip,
+    64 datagrams in 1.6 s instead of 0.04 to 0.08 s on loopback. The original
+    Hysteria has the same after a late authentication
+    (`TestSenderLearnsThePacketSize`).
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as

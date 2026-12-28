@@ -380,3 +380,36 @@ func TestCongestionControlIsForTunnels(t *testing.T) {
 		require.Greater(t, load(), 5*time.Second, "a user")
 	})
 }
+
+// It is given once, whatever it is, and also if nobody but users is answered.
+func TestCongestionControlIsGivenOnce(t *testing.T) {
+	given := 0
+	use := useCongestion
+	useCongestion = func(conn *quic.Conn, params *internet.QuicParams) {
+		given++
+		use(conn, params)
+	}
+	defer func() { useCongestion = use }()
+	for name, site := range map[string]http.Handler{"with a site": http.NotFoundHandler(), "without": nil} {
+		t.Run(name, func(t *testing.T) {
+			given = 0
+			visitHTTP3With(t, site, 1<<20, new(internet.QuicParams), func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
+				if site != nil {
+					_, err := askSlowly(t, client, http.MethodGet, "").ReadResponse()
+					require.NoError(t, err)
+					require.Zero(t, given, "a visitor")
+				}
+				for range 2 {
+					tunnel, err := client.OpenRequestStream(t.Context())
+					require.NoError(t, err)
+					require.NoError(t, tunnel.SendRequestHeader(tunnelRequest(t)))
+					answer, err := tunnel.ReadResponse()
+					require.NoError(t, err)
+					require.Equal(t, http.StatusOK, answer.StatusCode)
+					synctest.Wait()
+					require.Equal(t, 1, given)
+				}
+			})
+		})
+	}
+}
