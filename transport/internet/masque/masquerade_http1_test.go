@@ -310,3 +310,20 @@ func TestMasqueradeHTTP1ConnectionDoesNotOutliveItsVisitor(t *testing.T) {
 		})
 	}
 }
+
+// A Unix socket that is closed with a part of the request unread says that it was
+// reset, also if all of the answer has come. nginx closes it so after a 414.
+func TestMasqueradeHTTP1SiteRefusesOnAUnixSocket(t *testing.T) {
+	const page = "HTTP/1.1 414 Request-URI Too Large\r\nConnection: close\r\nContent-Length: 2\r\n\r\nno"
+	socket := filepath.Join(t.TempDir(), "site.sock")
+	bareSite(t, "unix", socket, func(conn stdnet.Conn) {
+		io.ReadFull(conn, make([]byte, 5))
+		io.WriteString(conn, page)
+	})
+	conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "unix://" + socket}))
+	_, err := io.WriteString(conn, "GET /long HTTP/1.1\r\nHost: a\r\n\r\n")
+	require.NoError(t, err)
+	answer, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Equal(t, page, string(answer))
+}
