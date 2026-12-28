@@ -454,8 +454,6 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 				own.TLSClientConfig = &gotls.Config{}
 			}
 			own.TLSClientConfig.NextProtos = []string{"http/1.1"}
-			secure := own.TLSClientConfig.Clone()
-			secure.ServerName = u.Hostname()
 			own.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 				conn, err := dial(ctx, network, addr)
 				if err != nil {
@@ -466,6 +464,8 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 				}
 				ctx, cancel := context.WithTimeout(ctx, own.TLSHandshakeTimeout)
 				defer cancel()
+				secure := own.TLSClientConfig.Clone()
+				secure.ServerName, _, _ = net.SplitHostPort(addr) // of the site, or of a proxy before it
 				tlsConn := gotls.Client(conn, secure)
 				if err := tlsConn.HandshakeContext(ctx); err != nil {
 					conn.Close()

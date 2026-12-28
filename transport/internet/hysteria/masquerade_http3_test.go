@@ -1,13 +1,16 @@
 package hysteria
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	gotls "crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -265,5 +268,56 @@ func TestRefusalLeavesNothingBehind(t *testing.T) {
 	case <-left:
 	case <-time.After(5 * time.Second):
 		t.Error("the site is still asked")
+	}
+}
+
+// The site may be behind a proxy that itself is spoken to over TLS, by its own name.
+func TestMasqueradeOfASiteBehindAProxyOverTLS(t *testing.T) {
+	certificate, _ := cert.MustGenerate(nil, cert.DNSNames("origin.test"))
+	certPEM, keyPEM := certificate.ToPEM()
+	pair, err := gotls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "origin.test:443" {
+			t.Errorf("the proxy is asked for %s %s", r.Method, r.Host)
+			return
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+		site := gotls.Server(conn, &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{"http/1.1"}})
+		if _, err := http.ReadRequest(bufio.NewReader(site)); err == nil {
+			io.WriteString(site, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\npage")
+		}
+	}))
+	defer proxy.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(proxy.Certificate())
+	roots.AppendCertsFromPEM(certPEM)
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usual := http.DefaultTransport
+	defer func() { http.DefaultTransport = usual }()
+	transport := usual.(*http.Transport).Clone()
+	transport.Proxy, transport.TLSClientConfig = http.ProxyURL(proxyURL), &gotls.Config{RootCAs: roots}
+	http.DefaultTransport = transport
+	masquerade, err := NewMasquerade(t.Context(), &Config{MasqType: "proxy", MasqUrl: "https://origin.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, _ := WithAnswerOrder(t.Context())
+	w := httptest.NewRecorder()
+	masquerade.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "page" {
+		t.Errorf("got %d and %q", w.Code, w.Body)
 	}
 }
