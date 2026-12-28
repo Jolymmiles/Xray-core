@@ -974,15 +974,20 @@ guard it.
     the connection as a VLESS fallback does: an HTTP/2 client may ask for a
     tunnel only after the server's SETTINGS allow it, and QUIC has no byte
     stream to hand on. No tunnel begins over HTTP/1.1, so such a connection is
-    handed to the site as it is (`masquerade_http1.go`), if its `url` is `http`
-    without a path and query or a Unix socket, no `HTTP_PROXY` applies to it,
-    and neither `rewriteHost` nor `xForwarded` is set.  The site then sees all
-    a visitor sends, and its own answers, times and ends of connections reach
+    handed to the site as it is (`masquerade_http1.go`), if its `url` has
+    no path and query or is a Unix socket and no `HTTP_PROXY` applies to it. The
+    site then sees all a visitor sends, and its own answers, times and ends of connections reach
     him, a broken one as broken. What this entry says below about CONNECT
-    and time limits then holds for the site and not for Xray. The site also
-    gets headers such as `X-Forwarded-For` as the visitor wrote them, so
-    it must not trust them from this address: with nginx, set `xForwarded` if it
-    has a `set_real_ip_from` for it. Otherwise Go's server speaks
+    and time limits then holds for the site and not for Xray. Without `xForwarded` the
+    site also gets headers such as `X-Forwarded-For` as the visitor wrote them,
+    so it must not trust them from this address: with nginx, set `xForwarded` if
+    it has a `set_real_ip_from` for it. With `xForwarded` or `rewriteHost` those
+    lines and `Host` are changed in each request on its way and nothing else is
+    (`masquerade_http1_edit.go`). When it is not clear where a request ends (two
+    lengths, a length and chunks, an unknown coding), the site gets its header and
+    nothing after it, so that no second request hides in the first. A WebSocket
+    works if it is the first request of its connection. With a path or a query in
+    the `url`, Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
     got the same from nginx 1.31.11 and through the masquerade; when every
@@ -991,9 +996,11 @@ guard it.
     empty 502. The preface of HTTP/2 becomes a request of HTTP/1.1 on such a
     connection, since Caddy would take it on a port without TLS. The site's
     `Server` is not looked at there, so what it says is learned over HTTP/2 and
-    HTTP/3 only. Covered by `masquerade_http1_test.go`.
+    HTTP/3 only. Covered by `masquerade_http1_test.go` and
+    `masquerade_http1_edit_test.go`.
   - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
-    is the site's own; Hysteria's proxy masquerade answers 502. Only the
+    is the site's own, behind Hysteria as well, where it was an empty 502 as in
+    upstream and Hysteria 2.14. Only the
     `User-Agent` goes along, so a mistyped password does not reach the site. A
     2xx of the site becomes 405.
   - For nginx: `set_real_ip_from 127.0.0.1` and
@@ -1022,13 +1029,11 @@ guard it.
     announced both over HTTP/3, Facebook, HAProxy and Wikipedia the first over
     HTTP/2, and Caddy v2.11.9 the first over HTTP/3. nginx announces neither
     over HTTP/2, so SETTINGS that carry them contradict a `Server: nginx`
-    header. The HTTP/2 and HTTP/3 frames and the answers to malformed HTTP are those of Xray and Go, not of
-    the site's server, so a prober that sends malformed requests can tell this
-    listener from nginx. Compared with nginx 1.31.11: pages, 404 and refused
-    tunnels are the same, while nginx answers most malformed HTTP/2 and HTTP/3
-    requests with its 400 page and this listener resets the stream. With
-    `xForwarded`, `rewriteHost` or an `https` site a malformed HTTP/1.1 request,
-    such as one without `Host`, gets the text of Go's server. In front of
+    header. The HTTP/2 and HTTP/3 frames are those of Xray and Go, not of the site's
+    server, so a prober that sends broken frames can tell this listener from
+    nginx. A malformed request gets the site's own 400 page if the site is nginx
+    (see "answers in the way of the site" below), and a reset otherwise, as Caddy
+    does it. In front of
     Caddy v2.11.9, which uses quic-go as well, 59 of 68 HTTP/3 and QUIC probes
     got the same result, against 22 of 68 with nginx. Plain HTTP on the TLS
     port gets a 400 page from nginx and no answer here: Go's own 400 text for
@@ -1130,15 +1135,33 @@ guard it.
     not Go's 4 MiB, which one visitor with a thousand streams that he hardly reads
     could make gigabytes. The `file` type needs a `dir`: without one it showed the
     directory that Xray was started in.
-  - What still tells the masquerade from the site: the order of the header fields
-    (by name over HTTP/2 and over HTTP/1.1 with `xForwarded`, at random over
-    HTTP/3, as in Caddy); no end of a connection after nginx's 1000 requests; and
+  - Over HTTP/2 and HTTP/3 the masquerade answers in the way of the site, here and
+    behind Hysteria (`masquerade_order.go`, `masquerade_refusal.go` and
+    `masquerade_http3.go` in `transport/internet/hysteria`):
+    - The header keeps the order in which the site sent it. Go sorted it by name,
+      and over HTTP/3 it came at random, as no nginx sends it. A site known as
+      Caddy, or whose header Go has written, gets the order of Go, which is
+      Caddy's own. The `Vary` that nginx writes for `gzip_vary` is in lower case
+      over HTTP/3, as nginx takes it from the table of QPACK.
+    - A malformed request gets the 400 page of an nginx site, which is asked for it
+      with `GET *`. Behind Caddy, and all others, the stream is reset.
+    - A site that hangs up resets the stream with the code of nginx's
+      `return 444`, or of Caddy's `abort`. nginx's own 408 and 499 say another.
+    - After nginx's 405 for an upload over HTTP/2 the stream is reset with NO_ERROR,
+      as nginx does it. It does so too after other answers it gives before it has
+      read the upload (`limit_except`, `deny`), which is not done here: whether
+      the site has read it is not known.
+    - Behind Caddy over HTTP/3 an answer without a body names the length 0, and
+      `Alt-Svc` is left out.
+    - What a slow site has sent is passed on after 10 ms at most.
+  - What still tells the masquerade from the site: broken HTTP/2 and HTTP/3 frames; no end of a connection after nginx's 1000 requests; and
     behind Hysteria its QUIC transport parameters. An inbound also takes every
     server name unless `rejectUnknownSni` is set, where nginx may refuse them
     (`ssl_reject_handshake`).
-  - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
-    (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
-    nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose
+  - The HTTP/2 server drops the headers of HTTP/1.1 connections (`Connection`,
+    `Upgrade`, `Transfer-Encoding` and the like) and answers, as nginx did before
+    1.31.0. Behind a later nginx, or one that hides its version, they get its 400
+    page. It resets a request whose
     body does not match its Content-Length or whose headers exceed the
     announced limit; upstream answers those.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
