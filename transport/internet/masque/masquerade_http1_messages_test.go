@@ -69,6 +69,8 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 		"chunks answered late":    {chunked + "4;x=y\r\nbody\r\n0\r\nTrailer: a\r\n\r\n", []part{{time.Second, ok + "page"}}, time.Second},
 		"refused during upload":   {post + "ab", []part{{0, "HTTP/1.1 405 No\r\nContent-Length: 4\r\n\r\npage"}}, 0},
 		"chunked answer":          {get, []part{{0, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\npa\r\n"}, {time.Second, "2\r\nge\r\n0\r\n"}, {time.Second, "\r\n"}}, 2 * time.Second},
+		"version in the path":     {"GET /HTTP/1.1/a HTTP/1.1\r\n\r\n", []part{{time.Second, ok + "page"}}, time.Second},
+		"long path":               {"GET /" + strings.Repeat("a", 5000) + " HTTP/1.1\r\n\r\n", []part{{time.Second, ok + "page"}}, time.Second},
 		"HEAD":                    {head, []part{{0, ok}}, 0},
 		"not modified":            {get, []part{{0, "HTTP/1.1 304 Not Modified\r\nContent-Length: 4\r\n\r\n"}}, 0},
 		"interim answer":          {post + "body", []part{{0, "HTTP/1.1 100 Continue\r\n\r\n"}, {time.Second, ok + "page"}}, time.Second},
