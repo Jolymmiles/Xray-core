@@ -577,6 +577,9 @@ func (c *tcpConn) acknowledge(s segment) {
 		switch {
 		case c.recovering && int32(c.sndUna-c.recover) >= 0:
 			c.recovering = false
+			if c.bbr != nil {
+				c.bbr.recovered(c.sndUna)
+			}
 		case c.recovering:
 			// what was sent again has arrived, and what was sent before it has not: the next segment is lost as well
 			// Or it is still on its way, which the system says if it can: then that is waited for
@@ -660,7 +663,7 @@ func (c *tcpConn) clocked() {
 	d := time.Since(c.timedAt)
 	c.timedAt = time.Time{}
 	if c.bbr != nil {
-		c.bbr.timed(d, time.Now())
+		c.bbr.timed(d, c.retransmits != 0, time.Now())
 	}
 	if c.srtt == 0 {
 		c.srtt, c.rttvar = d, d/2
@@ -668,7 +671,10 @@ func (c *tcpConn) clocked() {
 		c.rttvar += ((c.srtt - d).Abs() - c.rttvar) / 4
 		c.srtt += (d - c.srtt) / 8
 	}
-	c.retransmitTicks = c.answerTicks()
+	if c.retransmits == 0 {
+		// or something after what does not come was timed
+		c.retransmitTicks = c.answerTicks()
+	}
 }
 
 // answerTicks is how many ticks an acknowledgment is waited for as long as nothing was sent again. c.mu is held

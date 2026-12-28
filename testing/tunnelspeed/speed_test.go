@@ -26,6 +26,8 @@ import (
 const (
 	serverIP = "10.9.0.1"
 	clientIP = "10.9.0.2"
+	// siteIP is only on the side of the server: nothing but the tunnel leads there
+	siteIP = "10.10.0.1"
 )
 
 // path is a network namespace behind a path with a delay in one direction and a loss
@@ -83,6 +85,8 @@ func newPath(t *testing.T, rtt time.Duration, loss float64) path {
 		run(t, name, args...)
 	}
 	run(t, "ip", "link", "set", "lo", "up")
+	run(t, "ip", "addr", "add", siteIP+"/32", "dev", "lo")
+	t.Cleanup(func() { exec.Command("ip", "addr", "del", siteIP+"/32", "dev", "lo").Run() })
 	run(t, "ip", "link", "add", "v0", "type", "veth", "peer", "name", "v1", "netns", strconv.Itoa(p.pid))
 	run(t, "ip", "addr", "add", serverIP+"/24", "dev", "v0")
 	run(t, "ip", "link", "set", "v0", "up")
@@ -199,7 +203,7 @@ func measure(t *testing.T, xray string, p path, size int, upload bool) float64 {
 	data := make([]byte, size)
 	rand.Read(data)
 	received := make(chan bool, 1)
-	listener, err := net.Listen("tcp", serverIP+":0")
+	listener, err := net.Listen("tcp", siteIP+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +239,7 @@ func measure(t *testing.T, xray string, p path, size int, upload bool) float64 {
 	start(t, name, args...)
 
 	curl := func(seconds int, args ...string) (string, error) {
-		name, args := p.in("curl", append([]string{"-sS", "-f", "-m", strconv.Itoa(seconds), "-x", "socks5://127.0.0.1:1080"}, args...)...)
+		name, args := p.in("curl", append([]string{"-q", "-sS", "-f", "-m", strconv.Itoa(seconds), "--noproxy", "", "-x", "socks5://127.0.0.1:1080"}, args...)...)
 		out, err := exec.CommandContext(t.Context(), name, args...).CombinedOutput()
 		return string(out), err
 	}

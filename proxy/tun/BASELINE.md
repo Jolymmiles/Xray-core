@@ -32,19 +32,23 @@ Xray to Xray, medians of five in Mbit/s with the lowest and the highest:
 
 | Path | Baseline | Candidate |
 | --- | --- | --- |
-| download, 40 ms | 45 (39 to 69) | 166 (132 to 168) |
-| download, 40 ms, 0.3% lost | 6 (4 to 6) | 94 (91 to 100) |
-| download, 40 ms, 1% lost | 3 (2 to 3) | 73 (68 to 74) |
-| download, 4 ms | 215 (185 to 233) | 1017 (954 to 1035) |
-| upload, 40 ms | 54 (40 to 84) | 160 (149 to 166) |
-| upload, 40 ms, 0.3% lost | 6 (5 to 7) | 91 (77 to 93) |
+| download, 40 ms | 37 (36 to 50) | 167 (161 to 167) |
+| download, 40 ms, 0.3% lost | 5 (5 to 6) | 91 (90 to 94) |
+| download, 40 ms, 1% lost | 2 (2 to 3) | 74 (69 to 75) |
+| download, 4 ms | 178 (175 to 233) | 1012 (706 to 1021) |
+| upload, 40 ms | 63 (48 to 91) | 157 (143 to 168) |
+| upload, 40 ms, 0.3% lost | 5 (4 to 6) | 85 (74 to 94) |
 
 ## Real clients
 
 With the same path, seven runs in random order, medians in Mbit/s with the
 quartiles. Mihomo 1.19.35 and PrizrakCore, both with password login for MASQUE
 added locally. Each process had one CPU, so 4 ms are slower than above. These
-runs and the ones below were made with scripts that are not in the repository.
+runs and the ones below were made with scripts that are not in the repository. They
+are of a state before what is done after a timeout was changed. Run again with
+the last one, 28 times each, two of them had the same speed (MASQUE over HTTP/3
+with Mihomo at 40 ms: 119 and 114, mean 116 both; WireGuard with 0.3% lost: 91
+and 92).
 
 | Tunnel | Path | Baseline | Candidate |
 | --- | --- | --- | --- |
@@ -104,4 +108,11 @@ Time of a download on a new connection at 40 ms, medians of 35 in ms:
   outages, reordering, lost acknowledgments and closed windows, 123 were faster
   than before 30 s after the last trouble, 17 slower, eight of them this kind
   or with segments of 48 bytes. None was stuck.
+- After an outage in the middle of a download (`TestBBRAwayOnLongWay`, in
+  virtual time at 100 Mbit/s) the next 20 MB take 6 s more than the outage at a
+  round trip of 200 ms, where they took 10, and about as long as before at 20
+  Mbit/s and up to 100 ms (between 10% less and 13% more).
+- When the round trip becomes ten times as long just after more was tried, four
+  round trips bring less and the rate is found anew. That was so in 6 of 360
+  runs, with 13 to 14 of 20 Mbit/s for the next 40 MB instead of 16.
 - Without SACK nothing changes, as then BBR is not used.

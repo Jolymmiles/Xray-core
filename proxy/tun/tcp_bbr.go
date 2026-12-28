@@ -3,6 +3,7 @@ package tun
 import (
 	"math"
 	"math/rand/v2"
+	"slices"
 	"time"
 )
 
@@ -92,6 +93,12 @@ type bbr struct {
 	// system says it has. firstAt is when the last of what has arrived was sent, lost how much was sent again
 	delivered, acked, lost uint64
 	deliveredAt, firstAt   time.Duration
+	// had is how much the system had as of the last acknowledgment. It becomes less when the system has dropped some of
+	// what it said it had
+	had uint64
+	// repairs is set from a timeout until all that was sent before it is acknowledged. What is sent again then was lost
+	// before that, and says nothing about the way
+	repairs bool
 	// limited is how much has arrived when the last has that was sent while there was too little to send, or while the
 	// system took too little. idleAt is since when there is nothing to send
 	limited uint64
@@ -127,6 +134,8 @@ type bbr struct {
 	phaseAt    time.Time
 	phaseRound int
 	wait       time.Duration
+	// before is how much could be on the way before bbrProbeRTT
+	before uint32
 
 	// again is what was sent again and may be lost as well, in the order in which it was sent. There is a segment at most
 	// once in it
@@ -189,9 +198,11 @@ func (b *bbr) fits() float64 {
 	return b.takes() * b.rtt.Seconds()
 }
 
-// timed takes how long an acknowledgment took
-func (b *bbr) timed(d time.Duration, now time.Time) {
-	b.patience = 0
+// timed takes how long an acknowledgment took. waiting is set if what is sent again after a timeout has not come
+func (b *bbr) timed(d time.Duration, waiting bool, now time.Time) {
+	if !waiting {
+		b.patience = 0
+	}
 	if b.rtt == 0 || d <= b.rtt || (b.state == bbrProbeRTT || b.restarted) && now.Sub(b.rttAt) > bbrRTTWindow {
 		// the first one after the window counts whatever it is: the way may have become longer. What is sent after a
 		// pause finds no queue of its own, so nothing has to be held back for it
@@ -248,10 +259,12 @@ func (b *bbr) arrived(c *tcpConn, acked uint32, now time.Time) {
 		delivered += uint64(s[1] - s[0])
 	}
 	news, at := uint32(0), now.Sub(tcpStarted)
-	if delivered > b.delivered {
-		news = uint32(delivered - b.delivered)
-		b.delivered, b.deliveredAt = delivered, at
+	if delivered > b.had {
+		news = uint32(delivered - b.had)
+		b.delivered, b.deliveredAt = b.delivered+uint64(news), at
 	}
+	b.had = delivered
+	b.repairs = b.repairs && c.recovering
 	if b.limited != 0 && b.delivered >= b.limited {
 		b.limited = 0
 	}
@@ -454,8 +467,10 @@ func (b *bbr) next(c *tcpConn, news uint32, round, limited bool, now time.Time) 
 	case bbrProbeRTT:
 		if b.phaseAt.IsZero() && flight <= b.little(c)+float64(c.mss) {
 			b.phaseAt, b.phaseRound, b.roundDelivered = now.Add(bbrRTTProbe), b.round, b.delivered
-		} else if !b.phaseAt.IsZero() && b.round > b.phaseRound && now.After(b.phaseAt) {
+		} else if !b.phaseAt.IsZero() && news != 0 && b.round > b.phaseRound && now.After(b.phaseAt) {
+			// what has arrived may have been sent again, which no round counts
 			b.rttAt = now
+			c.cwnd = max(c.cwnd, b.before)
 			b.slowed, b.less = 0, 0
 			if b.filled {
 				b.enter(bbrDown, now)
@@ -468,6 +483,7 @@ func (b *bbr) next(c *tcpConn, news uint32, round, limited bool, now time.Time) 
 	}
 	if b.rtt != 0 && b.rate != 0 && now.Sub(b.rttAt) > bbrRTTWindow {
 		b.enter(bbrProbeRTT, time.Time{})
+		b.before = c.cwnd
 	}
 }
 
@@ -514,9 +530,20 @@ func (b *bbr) window(c *tcpConn, news uint32) {
 // timedOut is called when nothing has arrived for so long that all on the way counts as lost. How long that was says
 // nothing about how fast the way is
 func (b *bbr) timedOut(now time.Time) {
-	b.again, b.flying, b.head = nil, nil, 0
+	b.again, b.flying, b.head, b.before = nil, nil, 0, 0
 	b.firstAt = now.Sub(tcpStarted)
 	b.deliveredAt = b.firstAt
+	b.repairs = true
+	b.count()
+}
+
+// recovered is called when all that was sent before something was lost is acknowledged. What was sent again and is past
+// that may still be on its way
+func (b *bbr) recovered(una uint32) {
+	b.again = slices.DeleteFunc(b.again, func(s sentAgain) bool { return int32(s.end-una) <= 0 })
+	if len(b.again) == 0 {
+		b.stop()
+	}
 }
 
 // stop ends what is still to be sent again
@@ -606,8 +633,11 @@ func (b *bbr) answered(s sentAgain) bool {
 func (b *bbr) repeat(c *tcpConn, start, end uint32, now time.Time) {
 	c.retransmit(start, end)
 	c.paid -= float64(end - start)
-	b.lost += uint64(end - start)
-	if start == c.sndUna {
+	if !b.repairs {
+		b.lost += uint64(end - start)
+	}
+	if start == c.sndUna && c.retransmits == 0 {
+		// after a timeout the timer goes on, as it ends the connection when that one never comes
 		c.stalled = 0
 	}
 	b.again = append(b.again, sentAgain{start, end, now, b.patience})

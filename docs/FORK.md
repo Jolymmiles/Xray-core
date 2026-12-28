@@ -1158,7 +1158,8 @@ guard it.
   `proxy/tun/fragment_kept_test.go`.
 - Through a tunnel (WireGuard in and out without a kernel TUN, and MASQUE in
   and out: `Remote` in `proxy/tun`), the TCP of the userspace stack sends by
-  BBR version 3 (`proxy/tun/tcp_bbr.go`, after draft-ietf-ccwg-bbr-05), where
+  a variant of BBR version 3 (`proxy/tun/tcp_bbr.go`, after
+  draft-ietf-ccwg-bbr-05), where
   upstream halves its window for every loss, takes any segment that overtakes
   another for a loss, and sends a window at once. A client on quic-go holds 32
   datagrams of a tunnel and drops the rest, so that window was halved every
@@ -1179,15 +1180,27 @@ guard it.
     more could have been sent, not whenever everything is sent: a relay always
     waits a little for the next piece;
   - what was sent again is sent once more when its answer is late, each time
-    after twice as long, and only while anything arrives. Otherwise it is left
-    to the retransmission timer, which gives up as before.
+    after twice as long, up to 64 times, and only while anything arrives.
+    Otherwise it is left to the retransmission timer, which gives up as before;
+  - a loss counts when it is sent again. From a retransmission timeout until all
+    that was sent before it is acknowledged none counts, as that says nothing
+    about the path. The window of before is not restored after a loss or a
+    timeout, only after the round trip was looked for;
+  - left out as nothing got worse without them, neither the tests nor 310 random
+    paths: the limit that startup takes from its losses, and the lower bound of
+    the time that a rate is measured over;
+  - simpler, and not compared with the draft: the window has room for 3 ms more
+    instead of a measured one for acknowledgments that come late and together,
+    and the round trip is looked for after 10 s, as long as the shortest one
+    counts, instead of 5.
 
-  What an observer sees: the bytes of a packet are made as before. 32 segments
-  instead of ten are sent before the first answer, packets are spread evenly
-  instead of coming in bursts, more of them are on the way, and fewer are sent
-  twice. When the client is gone, about as little is sent as before, until the
-  connection ends. Nobody without the key of a peer or the login of a user
-  reaches this TCP, so it answers no probe.
+  What an observer sees: the bytes of a packet are made as before. Before the
+  first answer up to 32 segments are sent instead of ten, if the client takes
+  as many. At most ten of them, or what is sent in a millisecond, go at once,
+  where a whole window did. More packets are on the way. When the client is
+  gone, about as little is sent as before, until the connection ends. Nobody
+  without the key of a peer or the login of a user reaches this TCP, so it
+  answers no probe.
   Whether that tells more to a passive classifier was looked at for MASQUE only,
   as every WireGuard packet names its type in the clear. A random forest over
   sizes and times (120 page loads per kind, 12 sites, 40 ms, no loss, folds by
@@ -1195,9 +1208,8 @@ guard it.
   1.00 both before and after. Before and after are told from each other with
   0.72 to 0.91 over HTTP/3 and 0.87 to 0.97 over HTTP/2, where two series of the
   same build have 0.52 to 0.76. nDPI 6.0 gives the same protocol, risks and JA4
-  for both. So this neither hides a tunnel from such a classifier nor gives
-  away one that was hidden from it. Other sites, paths and classifiers were not
-  looked at.
+  for both. So over this sample the tunnel was as easy to find before as after.
+  That says nothing of single flows, nor of other sites, paths and classifiers.
   Covered by the `TestBBR*` tests in `proxy/tun/tcp_bbr_test.go`, which play a
   path in the time of `testing/synctest`: random loss, reordering, short
   queues, queues of others, a path that becomes slower or faster or is gone for
