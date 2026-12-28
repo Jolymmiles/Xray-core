@@ -1075,10 +1075,30 @@ guard it.
     The masquerade answered, tunnels of Mihomo and PrizrakCore worked over
     HTTP/3 and HTTP/2, and one of each lived through 200 s of silence. With the
     clients' default `mtu` of 1280 the first request over HTTP/3 took 3.4 to
-    3.6 s in 4 of 6 tunnels: their QUIC packets start too small for a full
-    packet inside. `mtu: 1200` in the client avoids it (0.4 s). A tunnel over
+    3.6 s in 4 of 6 tunnels. Their QUIC packets start at 1242 bytes, which
+    leaves 1203 for a packet inside, and the client's connect-ip-go tells its
+    TCP that 1280 fit whatever the real limit is. So a segment of 1280, such as
+    the first of a long ClientHello, is only sent again after 1 and 2 s, until
+    path MTU discovery has raised the limit. With the real limit in that ICMP
+    message the same request took 0.34 s instead of 3.38 (6 of 6, 40 ms RTT).
+    `mtu: 1200` in the client avoids it (0.4 s). A tunnel over
     HTTP/3 was slower than over HTTP/2 (28 to 35 against 75 Mbit/s down), as on
     an emulated path without loss; the cause is not known. No network with a
+    censor was tested.
+  - Both again on 2026-12-28, with the answers in the way of the site: 120
+    loads each of the same sites from nginx, Caddy and the masquerades of this
+    listener and of Hysteria before either. nDPI took all of them and the 600
+    tunnels for QUIC or TLS, and named the same risks for a page from the
+    masquerade as for one straight from the site. The random forest still told
+    every page of a masquerade over HTTP/3 from one of nginx or Caddy, by the
+    sizes of the packets, and every tunnel from a page; two runs of the same
+    server it could not tell apart (AUC 0.44 to 0.56). Packets that carry only
+    the headers of an answer are gone: 0.3% of the server's packets had 60 to
+    200 bytes, against 2.2% before and 0.2% from nginx. Over the internet (40 ms
+    RTT, nginx 1.31.11 and Caddy on the same server), 127 of 128 requests over
+    HTTP/1.1, 118 over HTTP/2 and 107 over HTTP/3 were answered as by nginx, the
+    order of the headers included, as on the bench (127, 118, 106), and the
+    tunnels of both clients worked over MASQUE and Hysteria. No network with a
     censor was tested.
   - The congestion control of the inbound (BBR unless `quicParams` names
     another) is given to a connection when its first tunnel opens, as Hysteria
