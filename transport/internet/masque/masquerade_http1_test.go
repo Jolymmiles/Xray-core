@@ -3,6 +3,7 @@ package masque
 import (
 	"bufio"
 	gotls "crypto/tls"
+	"fmt"
 	"io"
 	stdnet "net"
 	"net/http"
@@ -326,4 +327,60 @@ func TestMasqueradeHTTP1SiteRefusesOnAUnixSocket(t *testing.T) {
 	answer, err := io.ReadAll(conn)
 	require.NoError(t, err)
 	require.Equal(t, page, string(answer))
+}
+
+// A visitor can end his side of TLS and go on reading. nginx gives him the rest of the
+// answer; without one to give it closes, and does so on an end of TCP in any case.
+func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
+	const size = 32 << 20 // more than sockets hold
+	ended := make(chan struct{}, 1)
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		r, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return
+		}
+		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size+8)
+		<-ended
+		conn.Write(make([]byte, size))
+		for range 2 {
+			time.Sleep(answerPause / 4)
+			conn.SetReadDeadline(time.Now().Add(time.Millisecond))
+			if _, err := conn.Read(make([]byte, 1)); err == io.EOF {
+				return
+			}
+			io.WriteString(conn, "tail")
+		}
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		conn.Read(make([]byte, 1))
+	})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
+	conn := dialHTTP1(t, addr)
+	_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+	require.NoError(t, err)
+	b := bufio.NewReader(conn)
+	rsp, err := http.ReadResponse(b, nil)
+	require.NoError(t, err)
+	require.NoError(t, conn.CloseWrite())
+	ended <- struct{}{}
+	time.Sleep(answerPause * 2) // the visitor stops, and not the site
+	page, err := io.ReadAll(rsp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "tailtail", string(page[size:]))
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = b.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+
+	const upload = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n"
+	for _, half := range []string{"GET / HT", upload, upload + "ab\r\n\r\n", "\r\n\r\n"} {
+		conn = dialHTTP1(t, addr)
+		_, err = io.WriteString(conn, half)
+		require.NoError(t, err)
+		require.NoError(t, conn.CloseWrite())
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = conn.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF, "after %q", half)
+	}
 }
