@@ -2,10 +2,13 @@ package masque
 
 import (
 	"context"
+	go_errors "errors"
 	"io"
+	stdnet "net"
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -80,7 +83,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 		}
 		closeWrite(site) // which may have its answer under way, also if it takes no more
 	}()
-	if _, err := io.Copy(conn, site); err != nil {
+	if _, err := io.Copy(conn, site); err != nil && !closedEarly(err) {
 		breakOff(conn) // or a part of the answer would look whole
 		<-sent
 		return true
@@ -89,6 +92,13 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	closeWrite(conn)
 	<-sent // the site reads on for a while, or has closed
 	return true
+}
+
+// closedEarly reports whether err says that the site has closed its Unix socket before
+// it had read all. What it wrote has come all the same: these sockets have no reset.
+func closedEarly(err error) bool {
+	var opErr *stdnet.OpError
+	return go_errors.As(err, &opErr) && opErr.Net == "unix" && go_errors.Is(err, syscall.ECONNRESET)
 }
 
 // failingReader keeps the error of a read, apart from the end.
