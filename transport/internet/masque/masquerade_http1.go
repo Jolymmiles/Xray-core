@@ -16,6 +16,7 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet/stall"
 )
 
 const (
@@ -180,7 +181,7 @@ func (w *uploadWriter) check() {
 
 // siteConn is a connection to the site. It notes when the site last took something,
 // also in the middle of a write: a site that reads slowly may need long for one. How
-// much was taken shows only when a write returns, so each has stallStep.
+// much was taken shows only when a write returns, so each has stall.Step.
 type siteConn struct {
 	net.Conn
 	taken atomic.Int64 // when the step began in which it did
@@ -202,7 +203,7 @@ func (c *siteConn) SetWriteDeadline(t time.Time) error {
 func (c *siteConn) step() (last bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	deadline := time.Now().Add(stallStep)
+	deadline := time.Now().Add(stall.Step)
 	if last = !c.end.IsZero() && c.end.Before(deadline); last {
 		deadline = c.end
 	}

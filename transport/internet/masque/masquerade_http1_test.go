@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/transport/internet/stall"
 )
 
 // bareSite is a site of which the test sees and says every byte. It serves each
@@ -511,7 +512,7 @@ func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
 				}()
 				if stops {
 					<-handed
-					require.InDelta(t, siteStallTimeout, time.Since(receive(t, stopped)), float64(stallStep))
+					require.InDelta(t, siteStallTimeout, time.Since(receive(t, stopped)), float64(stall.Step))
 					return
 				}
 				got := make([]byte, len(answer))
