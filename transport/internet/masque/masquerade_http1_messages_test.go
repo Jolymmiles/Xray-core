@@ -91,6 +91,11 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 				visitor, conn := stdnet.Pipe()
 				_, tcp := stdnet.Pipe()
 				told := make(chan struct{})
+				t.Cleanup(func() {
+					for _, end := range []stdnet.Conn{siteEnd, atSite, visitor, conn, tcp} {
+						end.Close()
+					}
+				})
 				s := &webSite{dial: func(context.Context) (stdnet.Conn, error) { return &toldSite{siteEnd, told}, nil }}
 				go func() {
 					defer atSite.Close()
@@ -101,7 +106,10 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 						time.Sleep(part.after)
 						io.WriteString(atSite, part.says)
 					}
-					<-told
+					select {
+					case <-told:
+					case <-t.Context().Done():
+					}
 				}()
 				answer := make(chan string, 1)
 				go func() {
@@ -110,14 +118,18 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 				}()
 				start := time.Now()
 				go s.handHTTP1(t.Context(), &endedTLS{conn, strings.NewReader(tt.said), tcp})
-				<-told
+				select {
+				case <-told:
+				case <-time.After(time.Minute): // longer than any site here takes
+					t.Fatal("the site does not hear that the visitor has ended")
+				}
 				assert.GreaterOrEqual(t, time.Since(start), tt.after)
 				assert.LessOrEqual(t, time.Since(start), tt.after+max(0, min(tt.after%time.Second, answerPause/2)))
 				var want strings.Builder
 				for _, part := range tt.site {
 					want.WriteString(part.says)
 				}
-				assert.Equal(t, want.String(), <-answer)
+				assert.Equal(t, want.String(), receive(t, answer))
 			})
 		})
 	}
