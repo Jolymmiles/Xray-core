@@ -438,3 +438,29 @@ func TestMasqueradeHoldsNothingBack(t *testing.T) {
 		}
 	}
 }
+
+// nginx names what its gzip_vary says with an entry of QPACK's static table, which
+// is in lower case. What the application says it passes on.
+func TestAnswerOrderSpellsVaryAsNginx(t *testing.T) {
+	own := []string{"Server", "Date", "Content-Type", "Transfer-Encoding", "Connection", "Vary", "Etag"}
+	application := []string{"Server", "Date", "Content-Type", "Transfer-Encoding", "Connection", "Etag", "Vary"}
+	for _, tt := range []struct {
+		names         []string
+		server, value string
+		major         int
+		want          string
+	}{
+		{own, "nginx", "Accept-Encoding", 3, "accept-encoding"},
+		{nil, "nginx", "Accept-Encoding", 3, "accept-encoding"}, // the site was asked over HTTP/2
+		{own, "nginx", "Accept-Encoding", 2, "Accept-Encoding"},
+		{own, "nginx", "Accept-Encoding, Cookie", 3, "Accept-Encoding, Cookie"},
+		{application, "nginx", "Accept-Encoding", 3, "Accept-Encoding"},
+		{own, "Apache", "Accept-Encoding", 3, "Accept-Encoding"},
+	} {
+		header := http.Header{"Server": {tt.server}, "Date": {"d"}, "Content-Type": {"t"}, "Vary": {tt.value}, "Etag": {"e"}}
+		got := (&AnswerOrder{names: tt.names}).Fields(header, tt.major)
+		if !slices.Contains(got, HeaderField{"Vary", tt.want}) {
+			t.Errorf("%v: %v", tt, got)
+		}
+	}
+}

@@ -57,11 +57,16 @@ func (o *AnswerOrder) Fields(header http.Header, major int) []HeaderField {
 		}
 		names = goOrder(names, header)
 	}
+	lowerVary := major == 3 && !caddy && isNginx(header.Get("Server")) && varyByNginx(names)
 	fields := make([]HeaderField, 0, len(header)+2)
 	taken := make(map[string]int, len(header))
 	for _, name := range names {
 		if i := taken[name]; i < len(header[name]) {
-			fields = append(fields, HeaderField{name, header[name][i]})
+			value := header[name][i]
+			if lowerVary && name == "Vary" && i == 0 && value == "Accept-Encoding" {
+				value = "accept-encoding"
+			}
+			fields = append(fields, HeaderField{name, value})
 			taken[name]++
 		}
 	}
@@ -71,6 +76,24 @@ func (o *AnswerOrder) Fields(header http.Header, major int) []HeaderField {
 		}
 	}
 	return fields
+}
+
+// varyByNginx reports whether Vary comes from the gzip_vary of nginx, which writes it
+// after what else it says itself. Over HTTP/3 it takes the entry of the static table
+// of QPACK for it, in lower case; what an application says stays as it is.
+func varyByNginx(names []string) bool {
+	for _, name := range names {
+		switch name {
+		case "Vary":
+			return true
+		case "Connection", "Keep-Alive", "Transfer-Encoding":
+		default:
+			if !slices.Contains(nginxOrder, name) {
+				return false
+			}
+		}
+	}
+	return false
 }
 
 // repeat returns each of names as often as header has it.
