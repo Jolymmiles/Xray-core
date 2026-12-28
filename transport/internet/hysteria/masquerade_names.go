@@ -35,8 +35,9 @@ import (
 //     Go would wait 200 ms for one, and a site in Go then reads it before it
 //     answers, while web servers answer such a request when they have its header.
 //   - It tells in which order the header has come. Go does not do so over HTTP/2, so a
-//     site over TLS is asked over HTTP/1.1 for it, unless it has HTTP/2 only.
-//   - It sends a request with a long header over a connection of its own.
+//     site over TLS is asked over HTTP/1.1 for it, unless it has HTTP/2 only or the request
+//     a long line, which nginx takes over HTTP/2 only.
+//   - It sends a request with a header longer than that over a connection of its own.
 //   - It asks for a page if net/http answered "OPTIONS *" in place of a site that
 //     would get it over HTTP/3.
 type siteTransport struct {
@@ -75,7 +76,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body, r.GetBody = body, body.again
 	}
 	transport := t.Transport
-	if t.own != nil && !t.onlyHTTP2.Load() && (order != nil || longHeader(r)) {
+	if t.own != nil && !t.onlyHTTP2.Load() && overHTTP1(r, order != nil) {
 		transport = t.own
 	}
 	rsp, err := transport.RoundTrip(r)
@@ -141,20 +142,26 @@ func refusesHTTP1(err error) bool {
 // before, and that the request cannot be sent again.
 var errSiteHungUp = errors.New("the site hung up, and the body cannot be sent again")
 
-// longHeader reports whether r may break the limits that nginx has by default for a
-// header over HTTP/2: 16 KB for a field and 32 KB in all. It then closes the
-// connection, on which the requests of all visitors are.
-func longHeader(r *http.Request) bool {
-	const field, all = 15 << 10, 28 << 10
-	total := len(r.URL.RequestURI())
-	long := total > field
+// headerSize returns the length of the longest line in the header of r, and of all.
+func headerSize(r *http.Request) (longest, total int) {
+	longest = len(r.Method) + len(r.URL.RequestURI()) + len("  HTTP/1.1")
+	total = longest
 	for name, values := range r.Header {
 		for _, value := range values {
-			long = long || len(name) > field || len(value) > field
+			longest = max(longest, len(name)+len(value)+len(": "))
 			total += len(name) + len(value) + 32
 		}
 	}
-	return long || total > all
+	return longest, total
+}
+
+// overHTTP1 reports whether a site that speaks both is asked over HTTP/1.1: if the
+// order of its header is wanted, unless nginx would refuse a line over 8 KB there, or
+// if r may break the limits it has by default over HTTP/2, 16 KB for a field and 32 KB
+// in all. It then closes the connection, on which the requests of all visitors are.
+func overHTTP1(r *http.Request, ordered bool) bool {
+	longest, total := headerSize(r)
+	return longest > 15<<10 || total > 28<<10 || ordered && longest < 8<<10-2
 }
 
 // errVisitorBody says that a request failed because of what the visitor sent.

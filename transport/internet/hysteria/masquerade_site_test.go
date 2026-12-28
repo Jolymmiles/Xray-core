@@ -333,11 +333,13 @@ func TestMasqueradeProxyAsksASiteOverTLSWithHTTP1(t *testing.T) {
 	defer site.Close()
 	conn := dialMasquerade(t, site.URL)
 	long := strings.Repeat("a", 16<<10)
-	for _, tt := range []struct{ path, name, value string }{
-		{"/", "X-A", "1"},
-		{"/", "X-A", long},
-		{"/", "X-" + long, "1"},
-		{"/" + long, "X-A", "1"},
+	for _, tt := range []struct{ path, name, value, proto string }{
+		{"/", "X-A", "1", "HTTP/1.1"},
+		{"/", "X-A", long, "HTTP/1.1"},
+		{"/", "X-" + long, "1", "HTTP/1.1"},
+		{"/" + long, "X-A", "1", "HTTP/1.1"},
+		{"/", "X-A", long[:9<<10], "HTTP/2.0"}, // over HTTP/1.1 nginx takes 8 KB
+		{"/" + long[:9<<10], "X-A", "1", "HTTP/2.0"},
 	} {
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost"+tt.path, nil)
 		r.Header.Set(tt.name, tt.value)
@@ -346,7 +348,7 @@ func TestMasqueradeProxyAsksASiteOverTLSWithHTTP1(t *testing.T) {
 			t.Fatal(err)
 		}
 		rsp.Body.Close()
-		if got := <-asked; got[0] != "HTTP/1.1" {
+		if got := <-asked; got[0] != tt.proto {
 			t.Errorf("the site was asked over %s for %d bytes", got[0], len(tt.path)+len(tt.name)+len(tt.value))
 		}
 	}

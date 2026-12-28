@@ -1126,8 +1126,9 @@ guard it.
     mean the name of his TLS handshake. Go named the host of the `url`, and a
     redirect of the site told him that.
   - An `https` site is asked over HTTP/1.1, whose header has an order that Go tells
-    (`TestMasqueradeOfASiteOverTLS`). Only one that refuses it is asked over HTTP/2
-    (`TestMasqueradeOfAnHTTP2Site`): there all visitors share a connection, which nginx
+    (`TestMasqueradeOfASiteOverTLS`). Over HTTP/2 is asked only one that
+    refuses it (`TestMasqueradeOfAnHTTP2Site`), and for a line of 8 to 15 KB, which nginx
+    takes over HTTP/2 only (`TestMasqueradeProxyAsksASiteOverTLSWithHTTP1`): there all visitors share a connection, which nginx
     ends for a header above its limits (16 KB for a field, 32 KB in all), so that one
     visitor could break off the answers of the others, and the order of an nginx site
     is guessed from what it sends first.
