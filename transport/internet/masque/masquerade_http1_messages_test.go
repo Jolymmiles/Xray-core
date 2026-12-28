@@ -9,7 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/assert"
 )
 
 // endedTLS is the connection of a visitor who has said something and ended his side of
@@ -108,13 +108,13 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 				start := time.Now()
 				go s.handHTTP1(t.Context(), &endedTLS{conn, strings.NewReader(tt.said), tcp})
 				<-told
-				require.GreaterOrEqual(t, time.Since(start), tt.after)
-				require.LessOrEqual(t, time.Since(start), tt.after+max(0, min(tt.after%time.Second, answerPause/2)))
+				assert.GreaterOrEqual(t, time.Since(start), tt.after)
+				assert.LessOrEqual(t, time.Since(start), tt.after+max(0, min(tt.after%time.Second, answerPause/2)))
 				var want strings.Builder
 				for _, part := range tt.site {
 					want.WriteString(part.says)
 				}
-				require.Equal(t, want.String(), <-answer)
+				assert.Equal(t, want.String(), <-answer)
 			})
 		})
 	}
