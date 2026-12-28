@@ -67,6 +67,17 @@ func openRequest(t *testing.T, conn *http3.ClientConn, r *http.Request) *http3.R
 	return stream
 }
 
+// receive takes what comes on ch, within the time a test may wait.
+func receive[T any](t *testing.T, ch <-chan T) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal("nothing came for 10 seconds")
+	}
+	return v
+}
+
 // The site is asked for what the visitor asked for: Go's client would ask for
 // gzip on its own and unpack the answer, which then has no length, and
 // ReverseProxy sorts a query and leaves out what Go cannot parse.
@@ -93,7 +104,7 @@ func TestMasqueradeProxyAsksWhatTheVisitorAsked(t *testing.T) {
 				t.Fatal(err)
 			}
 			rsp.Body.Close()
-			got := <-asked
+			got := receive(t, asked)
 			if got.RequestURI != uri || got.Header.Get("Accept-Encoding") != encoding {
 				t.Errorf("the site was asked for %q with the encoding %q, want %q and %q", got.RequestURI, got.Header.Get("Accept-Encoding"), uri, encoding)
 			}
@@ -120,7 +131,7 @@ func TestMasqueradeProxyAnswersAGetBeforeItsStreamEnds(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", method, err)
 		}
-		if length := <-bodies; rsp.StatusCode != http.StatusOK || length != 0 {
+		if length := receive(t, bodies); rsp.StatusCode != http.StatusOK || length != 0 {
 			t.Errorf("%s got %d for a body of %d", method, rsp.StatusCode, length)
 		}
 		select {
@@ -142,7 +153,7 @@ func TestMasqueradeProxyAnswersAGetBeforeItsStreamEnds(t *testing.T) {
 			t.Fatal(err)
 		}
 		rsp.Body.Close()
-		if length := <-bodies; length != want {
+		if length := receive(t, bodies); length != want {
 			t.Errorf("a body with the length %d has the length %d at the site", announced, length)
 		}
 	}
@@ -184,6 +195,30 @@ func TestMasqueradeProxyOptionsAsteriskOfAGoSite(t *testing.T) {
 		if rsp.StatusCode != http.StatusNotFound || rsp.Header.Get("Server") != "Caddy" {
 			t.Errorf("got %d from %q, want 404 from Caddy", rsp.StatusCode, rsp.Header.Get("Server"))
 		}
+	}
+}
+
+// A site that answers "OPTIONS *" itself says what is allowed, and is not asked again.
+func TestMasqueradeProxyOptionsAsteriskOfASiteThatAnswers(t *testing.T) {
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI != "*" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Allow", "GET, OPTIONS")
+	}))
+	site.Config.DisableGeneralOptionsHandler = true
+	site.Start()
+	defer site.Close()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "https://localhost/", nil)
+	r.URL.Path = "*"
+	rsp, err := dialMasquerade(t, site.URL).RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsp.Body.Close()
+	if rsp.StatusCode != http.StatusOK || rsp.Header.Get("Allow") != "GET, OPTIONS" {
+		t.Errorf("got %d with Allow %q, want 200 with that of the site", rsp.StatusCode, rsp.Header.Get("Allow"))
 	}
 }
 
@@ -315,7 +350,7 @@ func TestMasqueradeProxyAsksForThePathAsItIs(t *testing.T) {
 				t.Fatal(err)
 			}
 			rsp.Body.Close()
-			if got := <-asked; got != base+target {
+			if got := receive(t, asked); got != base+target {
 				t.Errorf("the site was asked for %q instead of %q", got, base+target)
 			}
 		}
@@ -349,8 +384,8 @@ func TestMasqueradeProxyAsksASiteOverTLSWithHTTP1(t *testing.T) {
 			t.Fatal(err)
 		}
 		rsp.Body.Close()
-		if got := <-asked; got[0] != tt.proto {
-			t.Errorf("the site was asked over %s for %d bytes", got[0], len(tt.path)+len(tt.name)+len(tt.value))
+		if got := receive(t, asked); got[0] != tt.proto {
+			t.Errorf("the site was asked over %s for %d bytes, want %s", got[0], len(tt.path)+len(tt.name)+len(tt.value), tt.proto)
 		}
 	}
 }

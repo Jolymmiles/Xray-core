@@ -190,9 +190,10 @@ func keepPath(pr *httputil.ProxyRequest, site *url.URL, proxy func(*http.Request
 	pr.Out.URL.Opaque = path
 }
 
-// answeredByGo reports whether net/http itself answered an "OPTIONS *".
+// answeredByGo reports whether net/http itself answered an "OPTIONS *", which it does
+// without saying what is allowed.
 func answeredByGo(r *http.Request, rsp *http.Response) bool {
-	return r.Method == http.MethodOptions && r.URL.Path == "*" &&
+	return r.Method == http.MethodOptions && r.URL.Path == "*" && rsp.Header.Get("Allow") == "" &&
 		rsp.StatusCode == http.StatusOK && rsp.ContentLength == 0 && rsp.Header.Get("Server") == ""
 }
 

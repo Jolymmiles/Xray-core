@@ -1088,24 +1088,28 @@ guard it.
   - Both again on 2026-12-28, with the answers in the way of the site: 120
     loads each of the same sites from nginx, Caddy and the masquerades of this
     listener and of Hysteria before either. nDPI took all of them and the 600
-    tunnels for QUIC or TLS, and named the same risks for a page from the
-    masquerade as for one straight from the site. The random forest still told
-    every page of a masquerade over HTTP/3 from one of nginx or Caddy, by the
-    sizes of the packets, and every tunnel from a page; two runs of the same
-    server it could not tell apart (AUC 0.44 to 0.56). Packets that carry only
-    the headers of an answer are gone: 0.3% of the server's packets had 60 to
-    200 bytes, against 2.2% before and 0.2% from nginx. Over the internet (40 ms
-    RTT, nginx 1.31.11 and Caddy on the same server), 127 of 128 requests over
-    HTTP/1.1, 118 over HTTP/2 and 107 over HTTP/3 were answered as by nginx, the
-    order of the headers included, as on the bench (127, 118, 106), and the
-    tunnels of both clients worked over MASQUE and Hysteria. No network with a
-    censor was tested.
-  - The congestion control of the inbound (BBR unless `quicParams` names
-    another) is given to a connection when its first tunnel opens, as Hysteria
-    does after the authentication. Until then it has the one of quic-go, as
-    Caddy: with BBR for everyone, visitors got large pages about three times as
-    fast as from nginx and Caddy on the same emulated path
-    (`TestCongestionControlIsForTunnels`).
+    tunnels for QUIC or TLS, and named for a page from the masquerade the one
+    risk it named for a page straight from the site (over HTTP/2 for all but one
+    or two of 240 connections). With the same three features the random forest
+    still told the pages of every masquerade over HTTP/3 from those of nginx and
+    Caddy (AUC 1.0, at most one error in 240), and the tunnels from the pages;
+    the packets of nginx start at 1200 bytes and those of Hysteria at 1280. Two
+    runs of the same server it could not tell apart (AUC 0.44 to 0.56). Packets
+    of 60 to 200 bytes, which the headers of an answer without its body make, were
+    0.3% of what the server sent, against 2.2% before and 0.2% from nginx. Over
+    the internet (one server with nginx 1.31.11, Caddy and the inbounds, 40 ms),
+    127 of 128 requests over HTTP/1.1, 118 over HTTP/2 and 107 over HTTP/3 were
+    answered as by nginx, the order of the headers over HTTP/1.1 and HTTP/2
+    included, and the tunnels of both clients worked over MASQUE and Hysteria. No
+    network with a censor was tested.
+  - The congestion control of the inbound (BBR unless `quicParams` names `reno`
+    or `force-brutal`) is given to a connection when its first tunnel opens, as
+    Hysteria does after the authentication
+    (`TestCongestionControlIsForTunnels`). Until then it has the one of quic-go,
+    as Caddy. With BBR for everyone a visitor had in the median 2.8 MB of a page
+    of 4 MB after 0.8 s, against 0.9 from nginx and 1.1 from Caddy, on 20
+    emulated paths; without it 1.0 MB from a site in Caddy and 2.4 from one in
+    nginx, with a spread as wide as that of Caddy.
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
@@ -1215,7 +1219,11 @@ guard it.
     announced limit; upstream answers those.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
     takes no data for 60 s, is disconnected, as by nginx. An upload that the
-    site leaves unread has 60 s in all, after which the connection closes.
+    site leaves unread has 60 s in all, after which the connection closes. Where
+    the connection is handed to the site this is up to the site, but if it
+    neither takes more of an upload nor says anything for 5 minutes, both
+    connections are broken off: nobody reads from the visitor then, who may be
+    gone (`TestMasqueradeHTTP1StuckUploadEnds`).
   - With a masquerade an idle visitor is left as a web server leaves one. The
     TLS handshake and the first request have 60 s each (over HTTP/3 the first
     request 75 s; quic-go gives the handshake 10 s at most), and after an answer
