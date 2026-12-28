@@ -221,8 +221,14 @@ func measure(t *testing.T, xray string, p path, size int, upload bool) float64 {
 			received <- err == nil && bytes.Equal(got, data)
 		}
 	})}
-	go site.Serve(listener)
-	t.Cleanup(func() { site.Close() })
+	served := make(chan error, 1)
+	go func() { served <- site.Serve(listener) }()
+	t.Cleanup(func() {
+		site.Close()
+		if err := <-served; err != http.ErrServerClosed {
+			t.Error("the site: ", err)
+		}
+	})
 
 	dir := t.TempDir()
 	serverKey, serverPublic := newKey(t)
