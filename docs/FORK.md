@@ -1213,7 +1213,7 @@ guard it.
   for both. So over this sample the tunnel was as easy to find before as after.
   That says nothing of single flows, nor of other sites, paths and classifiers.
   Covered by the `TestBBR*` tests in `proxy/tun/tcp_bbr_test.go`, which play a
-  path in the time of `testing/synctest`: random loss, reordering, short
+  path in the virtual time of `synctest`: random loss, reordering, short
   queues, queues of others, a path that becomes slower or faster or is gone for
   a while, pauses, slow sites and receivers, and several connections on one
   narrow path. `TestWireGuardSpeed` in `testing/tunnelspeed` measures it between
