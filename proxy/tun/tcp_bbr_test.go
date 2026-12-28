@@ -1172,7 +1172,7 @@ func TestBBRNarrowAfterAway(t *testing.T) {
 		d := w.send(t, c, 3e6) - away
 		w.mu.Lock()
 		// 1350 to 1860 in 300 runs, as the way is thought to be fast at first. If nothing that is sent again counts it
-		// is more than 4000
+		// is about 4000 mostly
 		if lost := w.lost - after; lost > 2500 || d > 5500*time.Millisecond {
 			t.Error(lost, " segments were lost in ", d)
 		} else {
@@ -1180,6 +1180,32 @@ func TestBBRNarrowAfterAway(t *testing.T) {
 		}
 		w.mu.Unlock()
 		w.finish(t, c)
+	})
+}
+
+// The timer of the connection starts anew when the segment that is waited for is sent again, but not for ever
+func TestBBRRepeatHoldsTheTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+		w.lose = func(int) bool { return true }
+		if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 4*wayMSS))); err != nil {
+			t.Fatal(err)
+		}
+		c.mu.Lock()
+		for _, test := range []struct {
+			segment            uint32
+			times, retransmits int
+			stalled            int
+		}{{0, 0, 0, 0}, {0, bbrTries - 1, 0, 0}, {0, bbrTries, 0, 2}, {0, 0, 1, 2}, {1, 0, 0, 2}} {
+			c.stalled, c.retransmits = 2, test.retransmits
+			at := c.sndUna + test.segment*wayMSS
+			if c.bbr.repeat(c, at, at+wayMSS, test.times, time.Now()); int(c.stalled) != test.stalled {
+				t.Error(test, ": ", c.stalled)
+			}
+		}
+		c.retransmits = 0
+		c.mu.Unlock()
+		w.stack.Close()
 	})
 }
 

@@ -116,6 +116,10 @@ Time of a download on a new connection at 40 ms, medians of 35 in ms:
   before is lost until that is noticed: of 3 MB after an outage of a second, from
   100 to 10 Mbit/s with a queue of 30 packets, about 1500 packets, and 1300 to
   2700 on nine such paths.
+- What is lost again after a timeout counts, so a path that loses 30% and more for
+  good, which has many of them, is used less than if it did not: 3 MB take 1.2 to
+  2 times as long, in virtual time. Up to 20% there is no difference, and without
+  BBR it takes longer still.
 - When the round trip becomes ten times as long just after more was tried, four
   round trips bring less and the rate is found anew. That was so in 6 of 360
   runs, with 13 to 14 of 20 Mbit/s for the next 40 MB instead of 16.
