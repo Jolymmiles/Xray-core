@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
@@ -94,5 +95,52 @@ func TestHTTP1DialerGivesUpASilentSite(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("still waits for the handshake")
+	}
+}
+
+// What a site speaks can change while the listener stays.
+func TestHTTP1DialerForgetsTheProtocolOfTheSite(t *testing.T) {
+	certificate, _ := cert.MustGenerate(nil)
+	pair, err := gotls.X509KeyPair(certificate.ToPEM())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		before, after []string
+		err           error // after the change
+	}{
+		"HTTP/2 to HTTP/1.1": {[]string{"h2"}, []string{"h2", "http/1.1"}, nil},
+		"others to HTTP/1.1": {[]string{"a"}, []string{"http/1.1"}, nil},
+		"none to HTTP/2":     {nil, []string{"h2"}, ErrHTTP2Only},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				protocols := c.before
+				dialer := &HTTP1Dialer{Config: &gotls.Config{InsecureSkipVerify: true}, Dial: func(context.Context, string, string) (net.Conn, error) {
+					conn, atSite := net.Pipe()
+					config := &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: protocols}
+					go func() {
+						defer atSite.Close()
+						gotls.Server(atSite, config).Read(make([]byte, 1)) // until the client is done
+					}()
+					return conn, nil
+				}}
+				dial := func() error {
+					conn, err := dialer.DialContext(t.Context(), "tcp", "site.example:443")
+					if err == nil {
+						conn.Close()
+					}
+					return err
+				}
+				if err := dial(); errors.Is(err, c.err) {
+					t.Fatalf("got the error %v before the change", err)
+				}
+				protocols = c.after
+				time.Sleep(protocolMemory)
+				if err := dial(); !errors.Is(err, c.err) {
+					t.Errorf("got the error %v after the change, want %v", err, c.err)
+				}
+			})
+		})
 	}
 }

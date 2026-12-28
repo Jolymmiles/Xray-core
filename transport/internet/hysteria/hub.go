@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -492,7 +491,7 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 					pr.SetXForwarded()
 				}
 			},
-			Transport:     siteTransport{Transport: transport, own: own, onlyHTTP2: new(atomic.Bool)},
+			Transport:     siteTransport{Transport: transport, own: own, onlyHTTP2: new(recently)},
 			FlushInterval: masqueradeProxyFlushInterval,
 			BufferPool:    newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

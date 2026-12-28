@@ -1185,6 +1185,9 @@ guard it.
     is guessed from what it sends first.
   - The path reaches the site as the visitor wrote it: Go made `%7C` of a `|`,
     which a redirect shows. Behind an `HTTP_PROXY` it still does.
+    That a site speaks HTTP/2 only, or names no protocol, is remembered for a
+    minute, so for as long after a change of the site its HTTP/1.1 visitors can
+    get Go's own answers, or none (`TestHTTP1DialerForgetsTheProtocolOfTheSite`).
   - What Go refuses in a request over HTTP/1.1 and web servers over HTTP/3 do not is
     not asked of the site, or the visitor would get an error of Go: a `Trailer` that
     names `Content-Length` (an empty 502), an `Expect` other than `100-continue` (a

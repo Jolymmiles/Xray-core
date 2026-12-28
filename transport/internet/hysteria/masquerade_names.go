@@ -43,7 +43,7 @@ import (
 type siteTransport struct {
 	*http.Transport
 	own       *http.Transport // over HTTP/1.1 to a site that may be asked over HTTP/2, or nil
-	onlyHTTP2 *atomic.Bool    // the site has refused HTTP/1.1, or nil without own
+	onlyHTTP2 *recently       // the site has refused HTTP/1.1, or nil without own
 }
 
 func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -76,12 +76,12 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body, r.GetBody = body, body.again
 	}
 	transport := t.Transport
-	if t.own != nil && !t.onlyHTTP2.Load() && overHTTP1(r, order != nil) {
+	if t.own != nil && !t.onlyHTTP2.is() && overHTTP1(r, order != nil) {
 		transport = t.own
 	}
 	rsp, err := transport.RoundTrip(r)
 	if err != nil && transport != t.Transport && (errors.Is(err, ErrHTTP2Only) || refusesHTTP1(err)) { // nothing was sent
-		t.onlyHTTP2.Store(true)
+		t.onlyHTTP2.found()
 		transport = t.Transport
 		rsp, err = transport.RoundTrip(r)
 	}
