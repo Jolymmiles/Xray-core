@@ -950,7 +950,10 @@ guard it.
     ends (`masquerade_http1_messages.go`), and the site is told as soon as it owes
     no answer: nginx closes such a connection at once, and does so here too
     (`TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing`). Where the messages
-    cannot be told apart, it is told when it has said nothing for 200 ms.
+    cannot be told apart, it is told when it has said nothing for 200 ms. A site
+    known as Caddy is told at once: Caddy gives up its answer on the end of TLS
+    as well, with a 499 of its own. Before the first answer the site is taken for
+    nginx.
     Otherwise Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,

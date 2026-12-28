@@ -79,7 +79,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	defer site.Close()
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { site.Close() })() // which may take nothing more
-	said := new(exchange)
+	said := newExchange(s.learn)
 	answered := &answerReader{Reader: site, said: said, settled: make(chan struct{}, 1)}
 	sent := make(chan struct{})
 	go func() {
@@ -91,7 +91,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 			breakOff(site) // or a part of an upload would look whole
 			return
 		}
-		awaitEndOfTCP(conn, answered)
+		s.awaitEndOfTCP(conn, answered)
 		closeWrite(site) // which may have its answer under way, also if it takes no more
 	}()
 	if _, err := io.Copy(conn, answered); err != nil && !closedEarly(err) {
@@ -111,7 +111,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 type answerReader struct {
 	io.Reader
 	said    *exchange
-	settled chan struct{} // gets a value when the site owes no answer, or it is unclear
+	settled chan struct{} // gets a value when the site has said more
 	asked   atomic.Int64  // when the Read that still waits began, or 0
 }
 
@@ -125,7 +125,7 @@ func (r *answerReader) Read(p []byte) (int, error) {
 
 func (r *answerReader) note(p []byte) {
 	r.said.answered(p)
-	if r.said.owes() != owesAnswer {
+	if len(p) > 0 {
 		select {
 		case r.settled <- struct{}{}:
 		default:
@@ -180,9 +180,10 @@ func (w *uploadWriter) check() {
 // can only be told of an end of TCP, on which nginx leaves an answer it has not sent or
 // not yet got, so it hears of it when it owes nothing more. If that is unclear, it does
 // when it has been silent for answerPause.
-func awaitEndOfTCP(conn net.Conn, answered *answerReader) {
+// Caddy, as every server in Go, gives up its answer on either end, and hears at once.
+func (s *webSite) awaitEndOfTCP(conn net.Conn, answered *answerReader) {
 	c, ok := conn.(interface{ NetConn() net.Conn })
-	if !ok || answered.said.owes() == owesNothing {
+	if !ok || answered.said.owes() == owesNothing || s.caddy.Load() {
 		return
 	}
 	ended := make(chan struct{})
@@ -198,7 +199,7 @@ func awaitEndOfTCP(conn net.Conn, answered *answerReader) {
 		case <-ended:
 			return
 		case <-answered.settled:
-			if answered.said.owes() == owesNothing {
+			if answered.said.owes() == owesNothing || s.caddy.Load() {
 				return
 			}
 		case now := <-ticker.C:

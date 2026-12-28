@@ -23,11 +23,16 @@ const maxPendingRequests = 1000
 // exchange follows what a visitor and the site say to each other over HTTP/1.1, as far
 // as it takes to know whether an answer is still to come. It changes nothing.
 type exchange struct {
+	learn    func(header http.Header) // gets what an answer says of the server
 	mu       sync.Mutex
 	requests messageReader
 	answers  messageReader
 	pending  []string // the methods of the requests without an answer, the last maybe not whole
 	switched bool     // to another protocol
+}
+
+func newExchange(learn func(header http.Header)) *exchange {
+	return &exchange{learn: learn, answers: messageReader{server: make(http.Header)}}
 }
 
 // asked takes what the visitor says, before the site gets it.
@@ -45,6 +50,10 @@ func (e *exchange) answered(p []byte) {
 	defer e.mu.Unlock()
 	if !e.switched {
 		e.answers.read(p, e.beginAnswer)
+		const version = "HTTP/1."
+		if line := e.answers.line; e.answers.at == atStart && string(line[:min(len(line), len(version))]) != version[:min(len(line), len(version))] {
+			e.answers.at = atUnclear // as an answer to HTTP/0.9, which has no lines of its own
+		}
 	}
 }
 
@@ -70,7 +79,13 @@ func (e *exchange) owes() debt {
 }
 
 func (e *exchange) beginRequest(m *messageReader) {
-	method, _, _ := strings.Cut(m.start, " ")
+	method, target, _ := strings.Cut(m.start, " ")
+	if m.at == atUnclear {
+		if method == http.MethodGet && target != "" && !strings.Contains(target, " ") {
+			e.pending = append(e.pending, method) // of HTTP/0.9, the last of its connection
+		}
+		return
+	}
 	if len(e.pending) == maxPendingRequests || m.chunked && m.length >= 0 {
 		m.at = atUnclear
 		return
@@ -80,6 +95,9 @@ func (e *exchange) beginRequest(m *messageReader) {
 }
 
 func (e *exchange) beginAnswer(m *messageReader) {
+	if m.at == atUnclear {
+		return
+	}
 	_, rest, _ := strings.Cut(m.start, " ")
 	status, err := strconv.Atoi(rest[:min(3, len(rest))])
 	if err != nil {
@@ -90,6 +108,7 @@ func (e *exchange) beginAnswer(m *messageReader) {
 		m.at = atStart
 		return
 	}
+	e.learn(m.server)
 	var method string // none if the site speaks first, as after a timeout
 	if len(e.pending) > 0 {
 		method, e.pending = e.pending[0], e.pending[1:]
@@ -123,7 +142,8 @@ type messageReader struct {
 	start   string // the first line of the message
 	length  int64  // of its body, or -1
 	chunked bool
-	left    int64 // of the body or the chunk, or -1 for the rest of the connection
+	server  http.Header // of an answer, the fields that tell the server; nil for requests
+	left    int64       // of the body or the chunk, or -1 for the rest of the connection
 }
 
 // maxKeptLine is more than any line has of what is looked at. The start of a request
@@ -135,7 +155,7 @@ func (m *messageReader) inBody() bool {
 }
 
 // read takes the next part. begin is called after the header of each message and says
-// what follows it.
+// what follows it, or, with atUnclear, after a first line that is none of HTTP/1.
 func (m *messageReader) read(p []byte, begin func(*messageReader)) {
 	for len(p) > 0 && m.at != atUnclear {
 		if m.at == atBody || m.at == atChunk {
@@ -187,8 +207,10 @@ func (m *messageReader) takeLine(line string, begin func(*messageReader)) {
 		case line == "":
 		case strings.HasPrefix(line, "HTTP/1.") || strings.Contains(line, " HTTP/1."): // an answer, or a request
 			m.at, m.start, m.length, m.chunked = atFields, line, -1, false
+			clear(m.server)
 		default:
-			m.at = atUnclear
+			m.at, m.start = atUnclear, line
+			begin(m)
 		}
 	case atFields:
 		if line == "" {
@@ -211,6 +233,10 @@ func (m *messageReader) takeLine(line string, begin func(*messageReader)) {
 				return
 			}
 			m.chunked = true
+		case "server", "via", "alt-svc":
+			if m.server != nil {
+				m.server.Add(name, value)
+			}
 		}
 	case atChunkSize:
 		digits, _, _ := strings.Cut(line, ";")
