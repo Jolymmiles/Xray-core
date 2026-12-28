@@ -1161,10 +1161,19 @@ guard it.
     - Behind Caddy over HTTP/3 an answer without a body names the length 0, and
       `Alt-Svc` is left out.
     - What a slow site has sent is passed on after 10 ms at most.
-  - What still tells the masquerade from the site: broken HTTP/2 and HTTP/3 frames; no end of a connection after nginx's 1000 requests; and
-    behind Hysteria its QUIC transport parameters. An inbound also takes every
+  - What still tells the masquerade from the site: broken HTTP/2 and HTTP/3 frames;
+    no end of a connection after nginx's 1000 requests, nor after each answer with
+    `keepalive_timeout 0`; an answer with `add_trailer` without its Content-Length
+    from a plain port, as HTTP/1.1 chunks it; and behind Hysteria its QUIC transport
+    parameters. An inbound also takes every
     server name unless `rejectUnknownSni` is set, where nginx may refuse them
     (`ssl_reject_handshake`).
+  - Compared on 2026-12-28 on loopback, each request once to the site itself and once
+    through both masquerades: nginx 1.31.11 with 28 settings (compression, error
+    pages, security headers, redirects, `auth_basic`, `return 444`, `sub_filter`,
+    proxied applications and others), nginx 1.30.9, 1.28.3 and 1.26.3 with one, and
+    Caddy v2.11.9 with some 40 Caddyfiles, over plain, Unix and `https` urls. Tunnels of
+    Mihomo and PrizrakCore ran beside 124 kinds of malformed HTTP/3 requests.
   - The HTTP/2 server drops the headers of HTTP/1.1 connections (`Connection`,
     `Upgrade`, `Transfer-Encoding` and the like) and answers, as nginx did before
     1.31.0. Behind a later nginx, or one that hides its version, they get its 400
