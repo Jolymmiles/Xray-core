@@ -24,6 +24,9 @@ const (
 	// How long the site may be silent before it hears that a visitor has ended his side
 	// of TLS.
 	answerPause = 200 * time.Millisecond
+	// How long the site may neither take an upload nor say anything. nginx gives up
+	// an application after 60 s and then answers, which it has to be left the time for.
+	siteStallTimeout = 5 * time.Minute
 )
 
 // siteDialer returns what connects to the site of a masquerade that can be handed
@@ -81,7 +84,8 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	go func() {
 		defer close(sent)
 		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}}
-		io.Copy(site, visitor)
+		upload := newUploadWriter(site, answered)
+		io.Copy(upload, visitor)
 		if visitor.err != nil {
 			breakOff(site) // or a part of an upload would look whole
 			return
@@ -91,10 +95,12 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	}()
 	if _, err := io.Copy(conn, answered); err != nil && !closedEarly(err) {
 		breakOff(conn) // or a part of the answer would look whole
+		breakOff(site) // which may take nothing more of an upload
 		<-sent
 		return true
 	}
 	conn.SetReadDeadline(time.Now().Add(lingerTimeout))
+	site.SetWriteDeadline(time.Now().Add(lingerTimeout)) // it may read no more
 	closeWrite(conn)
 	<-sent // the site reads on for a while, or has closed
 	return true
@@ -110,6 +116,48 @@ func (r *answerReader) Read(p []byte) (int, error) {
 	r.asked.Store(time.Now().UnixNano())
 	defer r.asked.Store(0)
 	return r.Reader.Read(p)
+}
+
+// uploadWriter breaks off a site that takes nothing of an upload for siteStallTimeout
+// while an answer has been waited for as long. Nobody reads from the visitor then, so
+// it does not show when he is gone.
+type uploadWriter struct {
+	site     net.Conn
+	answered *answerReader
+	began    atomic.Int64 // when the Write that still waits began, or 0
+	timer    *time.Timer
+}
+
+func newUploadWriter(site net.Conn, answered *answerReader) *uploadWriter {
+	w := &uploadWriter{site: site, answered: answered}
+	w.timer = time.AfterFunc(siteStallTimeout, w.check)
+	w.timer.Stop()
+	return w
+}
+
+func (w *uploadWriter) Write(p []byte) (int, error) {
+	w.began.Store(time.Now().UnixNano())
+	w.timer.Reset(siteStallTimeout)
+	n, err := w.site.Write(p)
+	w.began.Store(0)
+	w.timer.Stop()
+	return n, err
+}
+
+func (w *uploadWriter) check() {
+	began, asked := w.began.Load(), w.answered.asked.Load()
+	if began == 0 {
+		return
+	}
+	left := siteStallTimeout
+	if asked != 0 { // or the visitor has not taken all of the answer yet
+		left -= time.Duration(time.Now().UnixNano() - max(began, asked))
+	}
+	if left <= 0 {
+		breakOff(w.site)
+		return
+	}
+	w.timer.Reset(left)
 }
 
 // awaitEndOfTCP is for a visitor who has ended his side of TLS, but may not have ended

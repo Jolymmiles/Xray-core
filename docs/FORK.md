@@ -1118,7 +1118,10 @@ guard it.
     body does not match its Content-Length or whose headers exceed the
     announced limit; upstream answers those.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
-    takes no data for 60 s, is disconnected, as by nginx. An upload that the
+    takes no data for 60 s, is disconnected, as by nginx. If the site takes no
+    more of an upload and says nothing either, both connections are broken off
+    after 5 minutes: nobody reads from the visitor then, who may be gone
+    (`TestMasqueradeHTTP1StuckUploadEnds`). An upload that the
     site leaves unread has 60 s in all, after which the connection closes.
   - With a masquerade an idle visitor is left as a web server leaves one. The
     TLS handshake and the first request have 60 s each (over HTTP/3 the first

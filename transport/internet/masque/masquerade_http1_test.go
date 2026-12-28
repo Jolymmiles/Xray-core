@@ -2,6 +2,7 @@ package masque
 
 import (
 	"bufio"
+	"context"
 	gotls "crypto/tls"
 	"fmt"
 	"io"
@@ -11,7 +12,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -383,4 +386,92 @@ func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
 		_, err = conn.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF, "after %q", half)
 	}
+}
+
+// handInBubble hands a visitor's connection to a site that is the other end of a
+// pipe, where every write waits for its reader, and returns the visitor's end.
+func handInBubble(t *testing.T, site func(conn stdnet.Conn)) (visitor stdnet.Conn, handed <-chan struct{}) {
+	t.Helper()
+	siteEnd, atSite := stdnet.Pipe()
+	visitor, conn := stdnet.Pipe()
+	var served sync.WaitGroup
+	t.Cleanup(func() {
+		for _, end := range []stdnet.Conn{siteEnd, atSite, visitor, conn} {
+			end.Close()
+		}
+		served.Wait()
+	})
+	s := &webSite{dial: func(context.Context) (stdnet.Conn, error) { return siteEnd, nil }}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handHTTP1(t.Context(), conn)
+	}()
+	served.Go(func() { site(atSite) })
+	return visitor, done
+}
+
+const uploadHeader = "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000\r\n\r\n"
+
+// A site that takes no more of an upload and says nothing would hold the
+// connection for ever: nobody reads from the visitor, who may be gone.
+func TestMasqueradeHTTP1StuckUploadEnds(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		visitor, handed := handInBubble(t, func(conn stdnet.Conn) { io.ReadFull(conn, make([]byte, 10)) })
+		go io.WriteString(visitor, uploadHeader)
+		synctest.Wait()
+		visitor.Close()
+		select {
+		case <-handed:
+		case <-time.After(time.Hour):
+			t.Error("the connection is still held")
+		}
+	})
+}
+
+// The answer of a site that leaves the upload unread goes on for as long as it takes.
+func TestMasqueradeHTTP1LongAnswerBesideAnUploadLeftUnread(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		const parts = 60
+		visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, 10))
+			for range parts {
+				time.Sleep(time.Minute)
+				io.WriteString(conn, "part")
+			}
+			conn.Close()
+		})
+		go io.WriteString(visitor, uploadHeader)
+		got := make([]byte, parts*len("part"))
+		_, err := io.ReadFull(visitor, got)
+		require.NoError(t, err)
+		receive(t, handed)
+	})
+}
+
+// A visitor who leaves in the middle of the answer takes his unread upload with him.
+func TestMasqueradeHTTP1UploadLeftUnreadEndsWithItsVisitor(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, 10))
+			for {
+				if _, err := io.WriteString(conn, "part"); err != nil {
+					return
+				}
+				time.Sleep(time.Second)
+			}
+		})
+		go io.WriteString(visitor, uploadHeader)
+		_, err := io.ReadFull(visitor, make([]byte, 4))
+		require.NoError(t, err)
+		visitor.Close()
+		select {
+		case <-handed:
+		case <-time.After(10 * time.Second):
+			t.Error("the connection is still held")
+		}
+	})
 }
