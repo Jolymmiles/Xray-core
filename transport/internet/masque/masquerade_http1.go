@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,6 +21,9 @@ const (
 	// How long a visitor may go on sending after the answer that ended his
 	// connection, as nginx has it. Closing at once could cost him the answer.
 	lingerTimeout = 5 * time.Second
+	// How long the site may be silent before it hears that a visitor has ended his side
+	// of TLS.
+	answerPause = 200 * time.Millisecond
 )
 
 // siteDialer returns what connects to the site of a masquerade that can be handed
@@ -72,6 +76,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	defer site.Close()
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { site.Close() })() // which may take nothing more
+	answered := &answerReader{Reader: site}
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
@@ -81,9 +86,10 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 			breakOff(site) // or a part of an upload would look whole
 			return
 		}
+		awaitEndOfTCP(conn, answered)
 		closeWrite(site) // which may have its answer under way, also if it takes no more
 	}()
-	if _, err := io.Copy(conn, site); err != nil && !closedEarly(err) {
+	if _, err := io.Copy(conn, answered); err != nil && !closedEarly(err) {
 		breakOff(conn) // or a part of the answer would look whole
 		<-sent
 		return true
@@ -92,6 +98,49 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	closeWrite(conn)
 	<-sent // the site reads on for a while, or has closed
 	return true
+}
+
+// answerReader notes when it waits for the site.
+type answerReader struct {
+	io.Reader
+	asked atomic.Int64 // when the Read that still waits began, or 0
+}
+
+func (r *answerReader) Read(p []byte) (int, error) {
+	r.asked.Store(time.Now().UnixNano())
+	defer r.asked.Store(0)
+	return r.Reader.Read(p)
+}
+
+// awaitEndOfTCP is for a visitor who has ended his side of TLS, but may not have ended
+// that of TCP. nginx then closes when it has answered him. The site here has no TLS and
+// can only be told of an end of TCP, on which nginx leaves an answer it has not sent or
+// not yet got, so it hears of it when it has nothing to say.
+func awaitEndOfTCP(conn net.Conn, answered *answerReader) {
+	c, ok := conn.(interface{ NetConn() net.Conn })
+	if !ok {
+		return
+	}
+	ended := make(chan struct{})
+	go func() { // until the connection is closed
+		defer close(ended)
+		io.Copy(io.Discard, c.NetConn())
+	}()
+	ticker := time.NewTicker(answerPause / 4)
+	defer ticker.Stop()
+	start := time.Now()
+	for {
+		select {
+		case <-ended:
+			return
+		case now := <-ticker.C:
+			// While the visitor takes nothing the site is not asked.
+			asked := answered.asked.Load()
+			if asked != 0 && now.Sub(start) >= answerPause && now.UnixNano()-asked >= int64(answerPause) {
+				return
+			}
+		}
+	}
 }
 
 // closedEarly reports whether err says that the site has closed its Unix socket before

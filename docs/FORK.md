@@ -969,7 +969,10 @@ guard it.
     and time limits then holds for the site and not for Xray. The site also
     gets headers such as `X-Forwarded-For` as the visitor wrote them, so
     it must not trust them from this address: with nginx, set `xForwarded` if it
-    has a `set_real_ip_from` for it. Otherwise Go's server speaks
+    has a `set_real_ip_from` for it. A visitor may end his side of TLS
+    but not of TCP. The site can only be told of an end of TCP, which nginx takes for the
+    end of the visitor. It is told when it has said nothing for 200 ms, so a slower
+    application gives him no answer. Otherwise Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
     got the same from nginx 1.31.11 and through the masquerade; when every
