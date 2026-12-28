@@ -495,7 +495,12 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 			FlushInterval: masqueradeProxyFlushInterval,
 			BufferPool:    newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-				if goerrors.Is(err, errVisitorBody) {
+				if goerrors.Is(err, errMalformedBody) && r.ProtoMajor == 1 { // as a web server; what follows cannot be read
+					w.Header().Set("Connection", "close")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if goerrors.Is(err, errVisitorBody) || goerrors.Is(err, errMalformedBody) {
 					panic(http.ErrAbortHandler) // the site did not fail
 				}
 				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")

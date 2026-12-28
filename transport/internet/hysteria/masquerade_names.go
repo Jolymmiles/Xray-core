@@ -88,6 +88,9 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if err != nil {
 		if body != nil && body.failed.Load() {
+			if body.malformed.Load() {
+				return nil, errMalformedBody
+			}
 			return nil, fmt.Errorf("%w: %w", errVisitorBody, err)
 		}
 		return nil, err
@@ -162,6 +165,9 @@ func overHTTP1(r *http.Request, ordered bool) bool {
 // errVisitorBody says that a request failed because of what the visitor sent.
 var errVisitorBody = errors.New("the body of the request failed")
 
+// errMalformedBody says that the visitor is there, but his body cannot be understood.
+var errMalformedBody = errors.New("the body of the request is malformed")
+
 // hungUp reports whether the site has closed the connection, or reset the stream,
 // instead of an answer. If it is not there, or says what is none, it has not.
 func hungUp(err error) bool {
@@ -234,6 +240,8 @@ type visitorBody struct {
 	begun  atomic.Bool // a Read was called
 	empty  atomic.Bool // it has ended without anything in it
 	failed atomic.Bool // it has not come as announced
+	// malformed is set beside failed if what came is not what a body in chunks is
+	malformed atomic.Bool
 }
 
 func (b *visitorBody) Read(p []byte) (int, error) {
@@ -243,6 +251,10 @@ func (b *visitorBody) Read(p []byte) (int, error) {
 	if err == io.EOF {
 		b.empty.Store(!b.some)
 	} else if err != nil {
+		_, broken := errors.AsType[net.Error](err)
+		if !broken && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, http.ErrBodyReadAfterClose) {
+			b.malformed.Store(true)
+		}
 		b.failed.Store(true)
 	}
 	return n, err
