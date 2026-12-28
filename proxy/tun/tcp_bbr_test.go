@@ -993,9 +993,12 @@ func TestBBRLessOnTheWay(t *testing.T) {
 // Rates are measured anew after a timeout: how long that was says nothing about the way
 func TestBBRMeasuresAnewAfterTimeout(t *testing.T) {
 	now := time.Now()
-	b := &bbr{firstAt: 1, deliveredAt: 1}
+	b := &bbr{firstAt: 1, deliveredAt: 1, lost: 50000, delivered: 900000}
 	if b.timedOut(now); b.firstAt != now.Sub(tcpStarted) || b.deliveredAt != b.firstAt {
 		t.Error("the time without an answer counts")
+	}
+	if b.countedLost != b.lost || b.countedArrived != b.delivered {
+		t.Error("what was lost before counts")
 	}
 }
 
@@ -1075,27 +1078,31 @@ func (n *narrowed) WritePacket(header, payload []byte) error {
 // A segment that never comes, while small ones after it do, is sent less and less often, and ends the connection when
 // that would have ended it without them
 func TestBBRSegmentThatNeverComes(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
-		w.send(t, c, 1e6)
-		n := &narrowed{way: w}
-		c.mu.Lock()
-		c.stack.tun = n
-		c.mu.Unlock()
-		start := time.Now()
-		err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, wayMSS)))
-		for err == nil && time.Since(start) < 20*time.Minute {
-			time.Sleep(100 * time.Millisecond)
-			err = c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 100)))
-		}
-		if d := time.Since(start); d > 6*time.Minute || n.sent.Load() > 200 {
-			t.Error("it was sent ", n.sent.Load(), " times in ", d)
-		} else {
-			t.Log("it was sent ", n.sent.Load(), " times in ", d)
-		}
-		w.stack.Close()
-		time.Sleep(time.Minute)
-	})
+	for _, delay := range []time.Duration{500 * time.Microsecond, 20 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, c := newWay(t, 100, delay, 1000)
+				w.send(t, c, 1e6)
+				n := &narrowed{way: w}
+				c.mu.Lock()
+				c.stack.tun = n
+				c.mu.Unlock()
+				start := time.Now()
+				err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, wayMSS)))
+				for err == nil && time.Since(start) < 20*time.Minute {
+					time.Sleep(30 * time.Millisecond)
+					err = c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 20)))
+				}
+				if d := time.Since(start); err == nil || d > 5*time.Minute || n.sent.Load() > 800 {
+					t.Error("it was sent ", n.sent.Load(), " times in ", d, ", and then: ", err)
+				} else {
+					t.Log("it was sent ", n.sent.Load(), " times in ", d)
+				}
+				w.stack.Close()
+				time.Sleep(time.Minute)
+			})
+		})
+	}
 }
 
 // A connection that waits for something to send keeps nothing of what was sent again
@@ -1111,6 +1118,137 @@ func TestBBRForgetsWhatHasArrived(t *testing.T) {
 		}
 		c.mu.Unlock()
 		w.finish(t, c)
+	})
+}
+
+// What can be on the way is kept from before the shortest round trip is looked for, unless a timeout comes in between
+func TestBBRProbeRTTKeepsTheWindow(t *testing.T) {
+	now := time.Now()
+	c := &tcpConn{mss: wayMSS, srtt: 100 * time.Millisecond, cwnd: 500000, window: 1 << 20}
+	b := &bbr{state: bbrCruise, rate: 5e6, rtt: 100 * time.Millisecond, rttAt: now.Add(-bbrRTTWindow - 1), phaseAt: now, wait: bbrWait}
+	if b.next(c, 0, false, false, now); b.state != bbrProbeRTT || b.before != 500000 {
+		t.Error("state ", b.state, ", ", b.before, " is kept")
+	}
+	if b.timedOut(now); b.before != 0 {
+		t.Error("the window from before a timeout is kept")
+	}
+}
+
+// What arrives of what was sent before little was on the way does not end the look for the shortest round trip
+func TestBBRProbeRTTLastsARoundTrip(t *testing.T) {
+	now := time.Now()
+	c := &tcpConn{mss: wayMSS, srtt: 400 * time.Millisecond, cwnd: 10000, window: 1 << 20, sndNxt: 3000}
+	b := &bbr{state: bbrProbeRTT, filled: true, rate: 1e6, rtt: 40 * time.Millisecond, roundAt: now.Add(-500 * time.Millisecond), round: 1, delivered: 3000, acked: 3000, had: 3000}
+	b.next(c, 0, false, false, now)
+	c.sndUna = 1000
+	if b.arrived(c, 1000, now.Add(bbrRTTProbe+1)); b.state != bbrProbeRTT {
+		t.Error("it ended before a round trip had passed")
+	}
+	// what has arrived since may have been sent again, which only the time tells
+	c.sndUna = 2000
+	if b.arrived(c, 1000, now.Add(601*time.Millisecond)); b.state == bbrProbeRTT {
+		t.Error("it did not end")
+	}
+}
+
+// What is lost of what was sent since a timeout, also of what was sent again, says that the way has become narrower
+func TestBBRNarrowAfterAway(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1500)
+		w.send(t, c, 10e6)
+		const away = time.Second
+		back := time.Now().Add(away)
+		after := 0
+		w.mu.Lock()
+		w.rate, w.queue = 10e6/8, 30*wayMSS
+		w.lose = func(int) bool {
+			if time.Now().Before(back) {
+				after = w.lost + 1
+				return true
+			}
+			return false
+		}
+		w.mu.Unlock()
+		d := w.send(t, c, 3e6) - away
+		w.mu.Lock()
+		// 1350 to 1860 in 300 runs, as the way is thought to be fast at first. If nothing that is sent again counts it
+		// is more than 4000
+		if lost := w.lost - after; lost > 2500 || d > 5500*time.Millisecond {
+			t.Error(lost, " segments were lost in ", d)
+		} else {
+			t.Log(lost, " segments were lost in ", d)
+		}
+		w.mu.Unlock()
+		w.finish(t, c)
+	})
+}
+
+// Only the first repetition of what was sent before a timeout says nothing about the way of now
+func TestBBRCountsLossesAfterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+		w.lose = func(int) bool { return true }
+		if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 4*wayMSS))); err != nil {
+			t.Fatal(err)
+		}
+		c.mu.Lock()
+		b, start := c.bbr, c.sndUna
+		c.recover = start + 2*wayMSS
+		for _, test := range []struct {
+			name    string
+			repairs bool
+			segment uint32
+			times   int
+			lost    uint64
+		}{
+			{"no timeout", false, 0, 0, wayMSS},
+			{"sent before the timeout", true, 0, 0, 0},
+			{"sent again after the timeout", true, 0, 1, wayMSS},
+			{"the last before the timeout", true, 1, 0, 0},
+			{"sent after the timeout", true, 2, 0, wayMSS},
+		} {
+			b.repairs, b.lost = test.repairs, 0
+			at := start + test.segment*wayMSS
+			if b.repeat(c, at, at+wayMSS, test.times, time.Now()); b.lost != test.lost {
+				t.Error(test.name, ": ", b.lost, " bytes count as lost")
+			}
+		}
+		c.mu.Unlock()
+		w.stack.Close()
+	})
+}
+
+// What was sent again and is past the end of recovery is forgotten when it has arrived, though no recovery ends then
+func TestBBRForgetsWhatHasArrivedLater(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+		w.lose = func(int) bool { return true }
+		send := func(n int) {
+			if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, n))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// ack is what is acknowledged, and that the system has from start to end past that
+		ack := func(una, start, end uint32) {
+			options := []byte(nil)
+			if end != 0 {
+				options = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32([]byte{1, 1, 5, 10}, w.first+start), w.first+end)
+			}
+			w.stack.Input(w.segment(tcpAck, w.first+una, options))
+		}
+		send(4000)
+		ack(0, 1000, 4000)
+		send(2000)
+		ack(0, 5000, 6000)
+		send(1000)
+		ack(4000, 5000, 6000)
+		ack(7000, 0, 0)
+		c.mu.Lock()
+		if n := len(c.bbr.again); c.sndUna != c.sndNxt || n != 0 {
+			t.Error(c.sndNxt-c.sndUna, " bytes are on the way, ", n, " segments are waited for")
+		}
+		c.mu.Unlock()
+		w.stack.Close()
 	})
 }
 
@@ -1188,7 +1326,7 @@ func TestBBRProbeRTT(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
 		var little time.Duration
-		probes, was := 0, false
+		probes, was, most := 0, false, 0.0
 		stop := make(chan struct{})
 		go func() {
 			for {
@@ -1200,7 +1338,12 @@ func TestBBRProbeRTT(t *testing.T) {
 				c.mu.Lock()
 				is := c.bbr.state == bbrProbeRTT
 				soon := c.bbr.state == bbrCruise && time.Since(c.bbr.rttAt) > bbrRTTWindow-w.delay/2
-				low := float64(c.flight()) <= c.bbr.takes()*c.srtt.Seconds()/2+wayMSS
+				if !is {
+					most = 0
+				}
+				// the round trip is measured shorter while it lasts, and what is on the way follows only when some of it arrives
+				most = max(most, c.bbr.takes()*c.srtt.Seconds()/2+wayMSS)
+				low := float64(c.flight()) <= most
 				c.mu.Unlock()
 				if soon {
 					// the answers to what is on the way then come late

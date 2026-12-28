@@ -59,6 +59,8 @@ const (
 	bbrUnderRounds = 4
 	// bbrPatience is how often the time that an answer to what was sent again has can double
 	bbrPatience = 6
+	// bbrTries is how often the segment that is waited for is sent again before the timer of the connection counts as well
+	bbrTries = 3
 	// bbrKept is of how much that was sent an idle connection keeps the room for what was known then
 	bbrKept = 64
 	// bbrUnknown is how long a round trip takes as long as none was timed
@@ -96,8 +98,8 @@ type bbr struct {
 	// had is how much the system had as of the last acknowledgment. It becomes less when the system has dropped some of
 	// what it said it had
 	had uint64
-	// repairs is set from a timeout until all that was sent before it is acknowledged. What is sent again then was lost
-	// before that, and says nothing about the way
+	// repairs is set from a timeout until all that was sent before it is acknowledged. What of that is sent again for the
+	// first time then was lost before, and says nothing about the way
 	repairs bool
 	// limited is how much has arrived when the last has that was sent while there was too little to send, or while the
 	// system took too little. idleAt is since when there is nothing to send
@@ -158,8 +160,9 @@ type flown struct {
 type sentAgain struct {
 	start, end uint32
 	at         time.Time
-	// patience is how long its answer is waited for, as many times twice as long as usual
-	patience int
+	// patience is how long its answer is waited for, as many times twice as long as usual, times how often it was sent
+	// again since the last timeout
+	patience, times int
 }
 
 // pacing is how fast it is sent
@@ -466,7 +469,7 @@ func (b *bbr) next(c *tcpConn, news uint32, round, limited bool, now time.Time) 
 		}
 	case bbrProbeRTT:
 		if b.phaseAt.IsZero() && flight <= b.little(c)+float64(c.mss) {
-			b.phaseAt, b.phaseRound, b.roundDelivered = now.Add(bbrRTTProbe), b.round, b.delivered
+			b.phaseAt, b.phaseRound, b.roundDelivered, b.roundAt = now.Add(bbrRTTProbe), b.round, b.delivered, now
 		} else if !b.phaseAt.IsZero() && news != 0 && b.round > b.phaseRound && now.After(b.phaseAt) {
 			// what has arrived may have been sent again, which no round counts
 			b.rttAt = now
@@ -537,8 +540,8 @@ func (b *bbr) timedOut(now time.Time) {
 	b.count()
 }
 
-// recovered is called when all that was sent before something was lost is acknowledged. What was sent again and is past
-// that may still be on its way
+// recovered is called for what is acknowledged when all is that was sent before something was lost. What was sent again
+// and is past that may still be on its way
 func (b *bbr) recovered(una uint32) {
 	b.again = slices.DeleteFunc(b.again, func(s sentAgain) bool { return int32(s.end-una) <= 0 })
 	if len(b.again) == 0 {
@@ -585,7 +588,7 @@ func (b *bbr) resend(c *tcpConn, now time.Time) {
 				b.again[0].start = end
 			}
 			b.patience = min(max(b.patience, sent.patience+1), bbrPatience)
-			b.repeat(c, start, end, now)
+			b.repeat(c, start, end, sent.times, now)
 			continue
 		}
 		start, end := c.hole(c.resent)
@@ -602,7 +605,7 @@ func (b *bbr) resend(c *tcpConn, now time.Time) {
 			}
 		}
 		c.resent = start + min(end-start, mss)
-		b.repeat(c, start, c.resent, now)
+		b.repeat(c, start, c.resent, 0, now)
 	}
 	if wait == 0 && len(b.again) != 0 && b.answered(b.again[0]) {
 		wait = max(answer<<b.again[0].patience-now.Sub(b.again[0].at), 0)
@@ -629,16 +632,16 @@ func (b *bbr) answered(s sentAgain) bool {
 	return b.deliveredAt > s.at.Sub(tcpStarted)
 }
 
-// repeat sends a segment again
-func (b *bbr) repeat(c *tcpConn, start, end uint32, now time.Time) {
+// repeat sends a segment again, times is how often it was since the last timeout
+func (b *bbr) repeat(c *tcpConn, start, end uint32, times int, now time.Time) {
 	c.retransmit(start, end)
 	c.paid -= float64(end - start)
-	if !b.repairs {
+	if !b.repairs || times != 0 || int32(end-c.recover) > 0 {
 		b.lost += uint64(end - start)
 	}
-	if start == c.sndUna && c.retransmits == 0 {
-		// after a timeout the timer goes on, as it ends the connection when that one never comes
+	if start == c.sndUna && times < bbrTries && c.retransmits == 0 {
+		// after that, and after a timeout, the timer goes on, as it ends the connection when that one never comes
 		c.stalled = 0
 	}
-	b.again = append(b.again, sentAgain{start, end, now, b.patience})
+	b.again = append(b.again, sentAgain{start, end, now, b.patience, times + 1})
 }

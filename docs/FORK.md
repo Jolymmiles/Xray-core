@@ -1181,11 +1181,13 @@ guard it.
     waits a little for the next piece;
   - what was sent again is sent once more when its answer is late, each time
     after twice as long, up to 64 times, and only while anything arrives.
-    Otherwise it is left to the retransmission timer, which gives up as before;
-  - a loss counts when it is sent again. From a retransmission timeout until all
-    that was sent before it is acknowledged none counts, as that says nothing
-    about the path. The window of before is not restored after a loss or a
-    timeout, only after the round trip was looked for;
+    Otherwise, and when the one that is waited for was sent again three times,
+    the retransmission timer runs as well, which gives up as before;
+  - a loss counts when it is sent again. What was sent before a retransmission
+    timeout does not count when it is sent again for the first time after it, as
+    that says nothing about the path of now. The window of before is not
+    restored after a loss or a timeout, only after the round trip was looked
+    for;
   - left out as nothing got worse without them, neither the tests nor 310 random
     paths: the limit that startup takes from its losses, and the lower bound of
     the time that a rate is measured over;

@@ -112,6 +112,10 @@ Time of a download on a new connection at 40 ms, medians of 35 in ms:
   virtual time at 100 Mbit/s) the next 20 MB take 6 s more than the outage at a
   round trip of 200 ms, where they took 10, and about as long as before at 20
   Mbit/s and up to 100 ms (between 10% less and 13% more).
+- When the path has become narrower during an outage, what is sent at the rate of
+  before is lost until that is noticed: of 3 MB after an outage of a second, from
+  100 to 10 Mbit/s with a queue of 30 packets, about 1500 packets, and 1300 to
+  2700 on nine such paths.
 - When the round trip becomes ten times as long just after more was tried, four
   round trips bring less and the rate is found anew. That was so in 6 of 360
   runs, with 13 to 14 of 20 Mbit/s for the next 40 MB instead of 16.

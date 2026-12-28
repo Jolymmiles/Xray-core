@@ -577,9 +577,6 @@ func (c *tcpConn) acknowledge(s segment) {
 		switch {
 		case c.recovering && int32(c.sndUna-c.recover) >= 0:
 			c.recovering = false
-			if c.bbr != nil {
-				c.bbr.recovered(c.sndUna)
-			}
 		case c.recovering:
 			// what was sent again has arrived, and what was sent before it has not: the next segment is lost as well
 			// Or it is still on its way, which the system says if it can: then that is waited for
@@ -587,6 +584,9 @@ func (c *tcpConn) acknowledge(s segment) {
 				c.lost = end
 			}
 			c.headAt = time.Now()
+		}
+		if c.bbr != nil && !c.recovering && len(c.bbr.again) != 0 {
+			c.bbr.recovered(c.sndUna)
 		}
 		// the way takes more if what it was given has arrived, as long as it was given about as much as it takes
 		if c.bbr == nil && sent >= c.cwnd/2 {

@@ -86,7 +86,11 @@ func newPath(t *testing.T, rtt time.Duration, loss float64) path {
 	}
 	run(t, "ip", "link", "set", "lo", "up")
 	run(t, "ip", "addr", "add", siteIP+"/32", "dev", "lo")
-	t.Cleanup(func() { exec.Command("ip", "addr", "del", siteIP+"/32", "dev", "lo").Run() })
+	t.Cleanup(func() {
+		if out, err := exec.Command("ip", "addr", "del", siteIP+"/32", "dev", "lo").CombinedOutput(); err != nil {
+			t.Error("the address of the site is still there: ", err, ": ", string(out))
+		}
+	})
 	run(t, "ip", "link", "add", "v0", "type", "veth", "peer", "name", "v1", "netns", strconv.Itoa(p.pid))
 	run(t, "ip", "addr", "add", serverIP+"/24", "dev", "v0")
 	run(t, "ip", "link", "set", "v0", "up")
@@ -264,8 +268,13 @@ func measure(t *testing.T, xray string, p path, size int, upload bool) float64 {
 		t.Fatal(err, ": ", out)
 	}
 	if upload {
-		if !<-received {
-			t.Fatal("something else has come")
+		select {
+		case same := <-received:
+			if !same {
+				t.Fatal("something else has come")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("nothing has come")
 		}
 	} else if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, data) {
 		t.Fatal("something else has come: ", err)
