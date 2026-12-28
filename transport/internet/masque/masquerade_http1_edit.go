@@ -269,7 +269,7 @@ func (c *editedCopy) field(line, text string, f *requestFraming) (string, bool) 
 			line = "Host: " + c.editor.host + line[len(text):]
 		}
 	case "content-length":
-		if f.length != "" || value == "" || strings.Trim(value, "0123456789") != "" {
+		if f.length != "" && f.length != value || value == "" || strings.Trim(value, "0123456789") != "" {
 			f.unclear = true
 		}
 		f.length = value
