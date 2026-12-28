@@ -731,15 +731,16 @@ guard it.
     destinations. Without a default outbound what no rule applies to is dropped,
     as such a session is refused. Webhooks tell of the session only.
   - Asking about a domain can wait for a DNS answer, as the route of a session
-    does, and holds up this session meanwhile, also a read with a timeout.
+    does, and holds up this session meanwhile, also a read with a timeout. The
+    end of the session ends the wait, and the datagram is dropped.
   - No reply tells a client that a datagram was dropped, as with a blocked
     session. Nothing changes for who has not logged in, or on the wire.
   - `TestUDPSessionKeepsToBlockRules`, `TestUDPSessionAsksOncePerDestination`,
     `TestUDPSessionBoundsItsDecisions`,
     `TestUDPSessionIsJudgedByWhereItsDatagramsGo`,
     `TestUDPSessionKeepsItsFirstDestination`,
-    `TestUDPSessionLeavesReleasedDatagramsAlone` (`app/dispatcher`),
-    `TestWebhookTellsOfASessionOnce` (`app/router`) and
+    `TestUDPSessionLeavesReleasedDatagramsAlone`, `TestUDPSessionEndsItsLookup`
+    (`app/dispatcher`), `TestWebhookTellsOfASessionOnce` (`app/router`) and
     `TestUDPBlockRuleProcessMatrix` (`common/singmux`) guard it.
     `BenchmarkUDPSessionBlockRules`: 19 ns and no allocation for a datagram to
     the destination of the one before, 36 ns in turn to 16.

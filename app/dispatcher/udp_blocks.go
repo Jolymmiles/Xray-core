@@ -56,7 +56,7 @@ type udpBlockReader struct {
 	buf.Reader
 	ctx   context.Context
 	d     *DefaultDispatcher
-	route udpRoute
+	route routing_session.Context // asks for one more destination of the session
 
 	first udpTarget // the route of the session is that of this one
 	// asked and sent are the hosts of the first datagram as the client named it
@@ -67,12 +67,6 @@ type udpBlockReader struct {
 	last   udpTarget // passes
 	passes map[udpTarget]bool
 }
-
-// udpRoute asks for the route of one more destination of a session.
-type udpRoute struct{ routing_session.Context }
-
-// IsRunningSession keeps the router from telling a webhook of a new session.
-func (*udpRoute) IsRunningSession() bool { return true }
 
 // udpBlockTimeoutReader is a udpBlockReader of a buf.TimeoutReader.
 type udpBlockTimeoutReader struct{ udpBlockReader }
@@ -86,7 +80,7 @@ func (d *DefaultDispatcher) blockUDPTargets(ctx context.Context, reader buf.Read
 		Reader: reader,
 		ctx:    ctx,
 		d:      d,
-		route:  udpRoute{routing_session.Context{Ctx: ctx, Inbound: session.InboundFromContext(ctx), Content: &sniffed}},
+		route:  routing_session.Context{Ctx: ctx, Inbound: session.InboundFromContext(ctx), Content: &sniffed, Running: true},
 		first:  first,
 		asked:  udpTargetOf(ob.OriginalTarget),
 		sent:   first,
@@ -173,6 +167,9 @@ func (r *udpBlockReader) pass(target udpTarget) bool {
 func (r *udpBlockReader) blocked(destination net.Destination) bool {
 	r.route.Outbound = &session.Outbound{OriginalTarget: destination, Target: destination}
 	tag, rule, err := r.d.pickRouteTag(&r.route)
+	if r.ctx.Err() != nil {
+		return true // the session is over, and a lookup that it ended told the rules nothing
+	}
 	var handler outbound.Handler
 	if err == nil {
 		handler = r.d.ohm.GetHandler(tag)

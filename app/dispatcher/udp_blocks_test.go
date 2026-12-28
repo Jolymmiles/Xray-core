@@ -10,11 +10,14 @@ import (
 	"testing"
 	"time"
 
+	dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 )
@@ -455,5 +458,69 @@ func TestUDPSessionLeavesReleasedDatagramsAlone(t *testing.T) {
 		if mb, dropped := r.drop(mb); !dropped || len(mb) != 0 {
 			t.Fatal("a blocked datagram passed")
 		}
+	}
+}
+
+// waitingDNS answers no lookup before its context or the test ends.
+type waitingDNS struct {
+	asked   chan struct{}
+	testEnd <-chan struct{}
+}
+
+func (c waitingDNS) LookupIP(ctx context.Context, _ string, _ dns.IPOption) ([]net.IP, uint32, error) {
+	c.asked <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	case <-c.testEnd:
+		return nil, 0, errors.New("the test is over")
+	}
+}
+
+// The end of a session ends the lookup that a new destination waits for, and
+// does not pass the datagram whose rules it left unasked.
+func TestUDPSessionEndsItsLookup(t *testing.T) {
+	for _, strategy := range []router.Config_DomainStrategy{router.Config_IpIfNonMatch, router.Config_IpOnDemand} {
+		t.Run(strategy.String(), func(t *testing.T) {
+			ipRules, err := geodata.ParseIPRules([]string{"203.0.113.0/24"})
+			common.Must(err)
+			client := waitingDNS{asked: make(chan struct{}, 1), testEnd: t.Context().Done()}
+			r := new(router.Router)
+			common.Must(r.Init(context.Background(), &router.Config{
+				DomainStrategy: strategy,
+				Rule:           []*router.RoutingRule{{TargetTag: &router.RoutingRule_Tag{Tag: "block"}, Ip: ipRules}},
+			}, client, nil, nil))
+			direct := new(captureOutbound)
+			d := new(DefaultDispatcher)
+			d.init(&portOutbounds{handlers: map[string]outbound.Handler{"block": new(blockingOutbound)}, fallback: direct}, r, &policy.Instance{}, nil, nil)
+			source := &datagramSource{batches: []buf.MultiBuffer{datagramsTo("blocked.example:1000")}, end: io.EOF}
+			ctx, end := context.WithCancel(context.Background())
+			defer end()
+			if err := d.DispatchLink(ctx, udpDestination("192.0.2.1:1000"), &buf.Link{Reader: source, Writer: buf.Discard}); err != nil {
+				t.Fatal(err)
+			}
+			passed, ended := 0, make(chan error, 1)
+			go func() {
+				for {
+					mb, err := direct.reader.ReadMultiBuffer()
+					passed += len(mb)
+					buf.ReleaseMulti(mb)
+					if err != nil {
+						ended <- err
+						return
+					}
+				}
+			}()
+			<-client.asked
+			end()
+			select {
+			case err := <-ended:
+				if err != io.EOF || passed != 0 {
+					t.Errorf("%d datagrams passed unasked, and the session ended with %v", passed, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("the lookup outlived the session")
+			}
+		})
 	}
 }

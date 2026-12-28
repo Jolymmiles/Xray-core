@@ -10,6 +10,7 @@ import (
 	dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -149,8 +150,8 @@ func (r *Router) PickRouteTag(ctx routing.Context) (outboundTag string, ruleTag 
 // destination of a session. A client can name one in every datagram, and a
 // webhook, which starts a request, tells of sessions only.
 func isRunningSession(ctx routing.Context) bool {
-	running, ok := ctx.(interface{ IsRunningSession() bool })
-	return ok && running.IsRunningSession()
+	view, ok := ctx.(*routing_session.Context)
+	return ok && view.Running
 }
 
 // AddRule implements routing.Router.

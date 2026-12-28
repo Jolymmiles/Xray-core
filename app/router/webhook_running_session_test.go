@@ -13,11 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/session"
 )
 
-// runningSession asks where one more destination of a session is to go.
-type runningSession struct{ routing_session.Context }
-
-func (*runningSession) IsRunningSession() bool { return true }
-
 // A webhook tells of sessions. A client can name a new destination in every
 // datagram of one, and each would start a request.
 func TestWebhookTellsOfASessionOnce(t *testing.T) {
@@ -34,7 +29,9 @@ func TestWebhookTellsOfASessionOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := routing_session.Context{Ctx: context.Background(), Outbound: &session.Outbound{Target: net.UDPDestination(net.ParseAddress("192.0.2.1"), 53)}}
-	for _, ctx := range []routing.Context{&view, &runningSession{view}} {
+	running := view
+	running.Running = true // asks where one more destination of a session is to go
+	for _, ctx := range []routing.Context{&view, &running} {
 		if _, err := router.PickRoute(ctx); err != nil {
 			t.Fatal(err)
 		}

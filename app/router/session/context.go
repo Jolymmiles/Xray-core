@@ -15,6 +15,10 @@ type Context struct {
 	Inbound  *session.Inbound
 	Outbound *session.Outbound
 	Content  *session.Content
+
+	// Running marks a route asked for one more destination of a session, not for
+	// a new session.
+	Running bool
 }
 
 // GetInboundTag implements routing.Context.
