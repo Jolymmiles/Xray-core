@@ -148,6 +148,7 @@ func newQUICUpload(b *testing.B) quicConn {
 	if err != nil {
 		b.Fatal(err)
 	}
+	b.Cleanup(func() { client.CloseWithError(0, "") })
 	sender, err := client.OpenStreamSync(ctx)
 	if err != nil {
 		b.Fatal(err)
@@ -161,7 +162,7 @@ func newQUICUpload(b *testing.B) quicConn {
 			}
 		}
 	}()
-	b.Cleanup(func() {
+	b.Cleanup(func() { // before the one above
 		client.CloseWithError(0, "")
 		<-stopped
 	})
