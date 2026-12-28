@@ -1131,6 +1131,11 @@ guard it.
     answers of the others.
   - The path reaches the site as the visitor wrote it: Go made `%7C` of a `|`,
     which a redirect shows. Behind an `HTTP_PROXY` it still does.
+  - What Go refuses in a request over HTTP/1.1 and web servers over HTTP/3 do not is
+    not asked of the site, or the visitor would get an error of Go: a `Trailer` that
+    names `Content-Length` (an empty 502), an `Expect` other than `100-continue` (a
+    417 of a site in Go), a space in the path, which goes as `%20`
+    (`TestMasqueradeProxyAsksNothingGoRefuses`).
   - A site over `https` that speaks HTTP/2 sends up to 128 KiB ahead of a visitor,
     not Go's 4 MiB, which one visitor with a thousand streams that he hardly reads
     could make gigabytes. The `file` type needs a `dir`: without one it showed the

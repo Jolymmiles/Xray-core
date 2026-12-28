@@ -63,6 +63,10 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			r.Body, r.ContentLength = nil, 0
 		}
 	}
+	if !strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
+		r.Header.Del("Expect") // Go answers any other with a 417, over HTTP/1.1 only
+	}
+	maps.DeleteFunc(r.Trailer, func(name string, _ []string) bool { return !httpguts.ValidTrailerHeader(name) }) // Go sends no request with these
 	var body *visitorBody
 	if r.Body != nil && r.Body != http.NoBody && r.GetBody == nil {
 		body = &visitorBody{ReadCloser: r.Body}
@@ -156,7 +160,7 @@ func hungUp(err error) bool {
 func keepPath(pr *httputil.ProxyRequest, site *url.URL, proxy func(*http.Request) (*url.URL, error)) {
 	path, _, _ := strings.Cut(pr.In.RequestURI, "?")
 	path = strings.TrimSuffix(site.EscapedPath(), "/") + path
-	if path == pr.Out.URL.EscapedPath() || !strings.HasPrefix(pr.In.RequestURI, "/") || strings.HasPrefix(path, "//") {
+	if path == pr.Out.URL.EscapedPath() || strings.Contains(path, " ") || !strings.HasPrefix(pr.In.RequestURI, "/") || strings.HasPrefix(path, "//") {
 		return
 	}
 	if proxy != nil {
