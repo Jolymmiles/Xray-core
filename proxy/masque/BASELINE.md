@@ -49,6 +49,25 @@ Mihomo had 67 instead of 99 and PrizrakCore 74 instead of 96, and between 0 and 
 less at 20 to 100 Mbit/s. An upload that begins in the first seconds of a tunnel
 still has that.
 
+## Passive classifier
+
+A random forest over sizes, times and directions of packets, HTTP/3, the same 12
+sites loaded ten times each over a tunnel of the baseline, over one whose
+connections are all asked for 1152 bytes, and directly from nginx and Caddy.
+40 ms, no loss, folds by site.
+
+| Told apart | AUC, whole flow | AUC, packets 21 to 120 |
+| --- | --- | --- |
+| Baseline and small segments, Mihomo | 1.00 | 1.00 |
+| Baseline and small segments, PrizrakCore | 1.00 | 1.00 |
+| Baseline and nginx, small segments and nginx | 1.00 each | 1.00 each |
+| Baseline and Caddy, small segments and Caddy | 1.00 each | 1.00 each |
+
+What tells the first two apart is the client's packets of 1100 to 1210 bytes. A
+tunnel is told from a page mostly by how many packets the client sends (46 to 51%
+of all, 21% to nginx) and by the sizes of the server's. After its first seconds a
+tunnel is one of the baseline.
+
 ## Limits
 
 - Nothing here is a path of the real internet, and none has an MTU below 1500.
