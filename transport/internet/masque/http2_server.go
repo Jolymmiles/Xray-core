@@ -42,6 +42,10 @@ var (
 
 type connAddrsKey struct{}
 
+// tunnelCongestionKey holds a func() that gives a connection over HTTP/3 the
+// congestion control of a tunnel.
+type tunnelCongestionKey struct{}
+
 type connAddrs struct {
 	local  net.Addr
 	remote net.Addr
