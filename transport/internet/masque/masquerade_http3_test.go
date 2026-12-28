@@ -33,12 +33,20 @@ import (
 // of a stream before it has read it.
 func visitHTTP3(t *testing.T, masquerade http.Handler, window uint64, do func(t *testing.T, conn *quic.Conn, client *http3.ClientConn)) {
 	t.Helper()
+	visitHTTP3With(t, masquerade, window, &internet.QuicParams{}, do)
+}
+
+func visitHTTP3With(t *testing.T, masquerade http.Handler, window uint64, params *internet.QuicParams, do func(t *testing.T, conn *quic.Conn, client *http3.ClientConn)) {
+	t.Helper()
 	certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	certPEM, keyPEM := certificate.ToPEM()
 	pair, err := gotls.X509KeyPair(certPEM, keyPEM)
 	require.NoError(t, err)
 	captureLogs(t)
 	synctest.Test(t, func(t *testing.T) {
+		// A bubble starts in the year 2000, and Brutal cannot count seconds
+		// from before the start of the process.
+		time.Sleep(100 * 365 * 24 * time.Hour)
 		network := &simnet.Simnet{Router: &simnet.PerfectRouter{}}
 		link := simnet.NodeBiDiLinkSettings{Latency: 10 * time.Millisecond}
 		server, visitor := &stdnet.UDPAddr{IP: stdnet.IPv4(1, 0, 0, 1), Port: 443}, &stdnet.UDPAddr{IP: stdnet.IPv4(1, 0, 0, 2), Port: 1}
@@ -62,7 +70,7 @@ func visitHTTP3(t *testing.T, masquerade http.Handler, window uint64, do func(t 
 				assert.NoError(t, err)
 			}()
 		}
-		require.NoError(t, l.serveHTTP3(&gotls.Config{Certificates: []gotls.Certificate{pair}}, &quic.Config{EnableDatagrams: true, MaxIdleTimeout: 30 * time.Second}, &internet.QuicParams{}))
+		require.NoError(t, l.serveHTTP3(&gotls.Config{Certificates: []gotls.Certificate{pair}}, &quic.Config{EnableDatagrams: true, MaxIdleTimeout: 30 * time.Second}, params))
 
 		transport := &quic.Transport{Conn: visitorConn}
 		defer transport.Close()
@@ -335,4 +343,40 @@ func TestHTTP3VisitorIsWatchedToTheEnd(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r = r.WithContext(context.WithValue(r.Context(), visitorIdleKey{}, &visitorIdle{left: true, over: true, timer: time.NewTimer(time.Hour)}))
 	require.PanicsWithValue(t, http.ErrAbortHandler, func() { l.ServeHTTP(httptest.NewRecorder(), r) })
+}
+
+// The configured congestion control is for tunnels. A visitor is sent the site
+// at the speed any other server on quic-go would send it with.
+func TestCongestionControlIsForTunnels(t *testing.T) {
+	const size, rate = 1 << 20, 100_000 // over ten seconds at the configured speed
+	site := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(make([]byte, size)) })
+	params := &internet.QuicParams{Congestion: "force-brutal", BrutalUp: rate}
+	visitHTTP3With(t, site, 8<<20, params, func(t *testing.T, _ *quic.Conn, client *http3.ClientConn) {
+		load := func() time.Duration {
+			start := time.Now()
+			stream := askSlowly(t, client, http.MethodGet, "")
+			answer, err := stream.ReadResponse()
+			require.NoError(t, err)
+			n, err := io.Copy(io.Discard, answer.Body)
+			require.NoError(t, err)
+			require.EqualValues(t, size, n)
+			return time.Since(start)
+		}
+		require.Less(t, load(), 2*time.Second, "a visitor")
+
+		refused := askSlowly(t, client, http.MethodConnect, "")
+		answer, err := refused.ReadResponse()
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, answer.Body)
+		require.NoError(t, err)
+		require.Less(t, load(), 2*time.Second, "a visitor whose tunnel was refused")
+
+		tunnel, err := client.OpenRequestStream(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, tunnel.SendRequestHeader(tunnelRequest(t)))
+		answer, err = tunnel.ReadResponse()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, answer.StatusCode)
+		require.Greater(t, load(), 5*time.Second, "a user")
+	})
 }

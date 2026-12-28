@@ -1080,6 +1080,12 @@ guard it.
     HTTP/3 was slower than over HTTP/2 (28 to 35 against 75 Mbit/s down), as on
     an emulated path without loss; the cause is not known. No network with a
     censor was tested.
+  - The congestion control of the inbound (BBR unless `quicParams` names
+    another) is given to a connection when its first tunnel opens, as Hysteria
+    does after the authentication. Until then it has the one of quic-go, as
+    Caddy: with BBR for everyone, visitors got large pages about three times as
+    fast as from nginx and Caddy on the same emulated path
+    (`TestCongestionControlIsForTunnels`).
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
