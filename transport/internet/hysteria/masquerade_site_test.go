@@ -326,3 +326,37 @@ func TestMasqueradeProxyKeepsLongHeadersApart(t *testing.T) {
 		}
 	}
 }
+
+// What Go's client or a site in Go refuses in a request, and web servers over HTTP/3
+// do not, is not asked of the site: the visitor would get an error of Go.
+func TestMasqueradeProxyAsksNothingGoRefuses(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Uri", r.RequestURI)
+		w.Header().Set("Expected", r.Header.Get("Expect"))
+	}))
+	defer site.Close()
+	conn := dialMasquerade(t, site.URL)
+	for _, tt := range []struct{ method, target, name, value, uri string }{
+		{http.MethodPost, "/", "Trailer", "Content-Length", "/"},
+		{http.MethodPost, "/", "Trailer", "Transfer-Encoding, X-Sum", "/"},
+		{http.MethodGet, "/", "Expect", "foo", "/"},
+		{http.MethodGet, "/a b|", "X-A", "1", "/a%20b%7C"},
+	} {
+		var body io.Reader
+		if tt.method == http.MethodPost {
+			body = io.MultiReader(strings.NewReader("body")) // of a length that is not known
+		}
+		r := httptest.NewRequestWithContext(t.Context(), tt.method, "https://localhost/", body)
+		r.URL.Opaque = tt.target
+		r.Header.Set(tt.name, tt.value)
+		rsp, err := conn.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rsp.Body.Close()
+		if rsp.StatusCode != http.StatusOK || rsp.Header.Get("Uri") != tt.uri || rsp.Header.Get("Expected") != "" {
+			t.Errorf("%v: got %d and %v", tt, rsp.StatusCode, rsp.Header)
+		}
+	}
+}
