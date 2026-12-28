@@ -1182,6 +1182,14 @@ guard it.
   - A visitor who names no host (over HTTP/2, or with an empty `Host`) is taken to
     mean the name of his TLS handshake. Go named the host of the `url`, and a
     redirect of the site told him that.
+  - On 2026-12-28 some 55 requests over HTTP/1.1 whose visitor ends TLS but not TCP
+    got the answers and ends of nginx 1.31.11 and of Caddy v2.11.9, but for these:
+    before nginx with `xForwarded`, a request with a length and chunks has its
+    400 at once and the end of the connection after 5 s. Before Caddy the end comes
+    at once where Caddy waits for 0.5 s (a body it leaves unread, a line that is
+    too long), the preface of HTTP/2 gets a 400 in place of a 404, and garbage of
+    less than 24 bytes nothing if the site has no TLS, in place of a 400. nginx
+    mostly ends TCP alone, where Go ends TLS first.
   - An `https` site is asked over HTTP/1.1, whose header has an order that Go tells
     (`TestMasqueradeOfASiteOverTLS`). Over HTTP/2 is asked only one that
     refuses it or, as one in Go does, names no protocol for it (`masquerade_dial.go`) (`TestMasqueradeOfAnHTTP2Site`), and for a line of 8 to 15 KB, which nginx
