@@ -47,7 +47,13 @@ func (a wireAnswer) get(name string) string {
 
 // askRaw sends fields as they are, which no HTTP client does. What follows them
 // is left out of the stream.
-func askRaw(t *testing.T, conn *quic.Conn, end bool, fields ...string) (answer wireAnswer) {
+func askRaw(t *testing.T, conn *quic.Conn, end bool, fields ...string) wireAnswer {
+	t.Helper()
+	return askRawAfter(t, conn, nil, end, fields...)
+}
+
+// askRawAfter is askRaw with other frames ahead of the request.
+func askRawAfter(t *testing.T, conn *quic.Conn, frames []byte, end bool, fields ...string) (answer wireAnswer) {
 	t.Helper()
 	stream, err := conn.OpenStreamSync(t.Context())
 	if err != nil {
@@ -58,7 +64,7 @@ func askRaw(t *testing.T, conn *quic.Conn, end bool, fields ...string) (answer w
 	for i := 0; i < len(fields); i += 2 {
 		request = append(request, qpack.HeaderField{Name: fields[i], Value: fields[i+1]})
 	}
-	if _, err := stream.Write(appendHeadersFrame(nil, request)); err != nil {
+	if _, err := stream.Write(appendHeadersFrame(frames, request)); err != nil {
 		t.Fatal(err)
 	}
 	if end {
@@ -523,6 +529,18 @@ func TestMasqueradeSurvivesABrokenAnswerToAMalformedRequest(t *testing.T) {
 		var reset *quic.StreamError
 		if got := askRaw(t, conn, true, fields...); !errors.As(got.err, &reset) {
 			t.Errorf("%v: got %v and %v, want a reset", fields, got.header, got.err)
+		}
+	}
+}
+
+// A frame of an unknown type may come ahead of a request. That of a tunnel is one for
+// whoever has no password.
+func TestMasqueradeAnswersBehindAnUnknownFrame(t *testing.T) {
+	conn := dialMasqueradeQUIC(t, refusingSite(t, "nginx"))
+	for _, kind := range []uint64{0x21, uint64(FrameTypeTCPRequest)} {
+		frame := append(quicvarint.Append(quicvarint.Append(nil, kind), 3), "abc"...)
+		if got := askRawAfter(t, conn, frame, true, get("/")...); got.err != nil || got.get(":status") != "200" || got.body != "page" {
+			t.Errorf("%#x: got %v and %v", kind, got.header, got.err)
 		}
 	}
 }

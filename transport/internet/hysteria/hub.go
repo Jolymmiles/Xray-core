@@ -162,12 +162,12 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 	if err != nil {
 		return false, nil
 	}
-	if ft == frameTypeHeaders {
-		h.requests.Add(stream)
-	}
 	h.Lock()
 	auth, user := h.auth, h.user
 	h.Unlock()
+	if ft != frameTypeData && (!auth || ft != FrameTypeTCPRequest) {
+		h.requests.Add(stream) // a request may come behind a frame http3 does not know, but not behind DATA
+	}
 	if !auth {
 		if ft != frameTypeHeaders || !strings.EqualFold(h.config.MasqType, "proxy") {
 			return false, nil
