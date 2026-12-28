@@ -293,9 +293,16 @@ func TestMasqueradeResetsAsTheSite(t *testing.T) {
 		hungUp  http2.ErrCode
 	}{"nginx": {true, http2.ErrCodeProtocol}, "Caddy": {false, http2.ErrCodeInternal}} {
 		t.Run(server, func(t *testing.T) {
-			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: rawSite(t, map[string]string{
-				"file": "HTTP/1.1 405 Not Allowed\r\nServer: " + server + "\r\nAlt-Svc: h3=\":443\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage",
-			})})
+			// It answers when it has the body, so the visitor's stream has ended by then.
+			site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+				r, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil || r.URL.Path != "/file" {
+					return
+				}
+				io.Copy(io.Discard, r.Body)
+				io.WriteString(conn, "HTTP/1.1 405 Not Allowed\r\nServer: "+server+"\r\nAlt-Svc: h3=\":443\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage")
+			})
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
 			peer := dialHTTP2Peer(t, addr)
 			peer.writeHeaders(1, false, ":method", "POST", ":scheme", "https", ":authority", "site.example", ":path", "/file", "content-length", "4")
 			require.NoError(t, peer.fr.WriteData(1, true, []byte("data")))

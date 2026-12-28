@@ -1189,6 +1189,9 @@ guard it.
       with `GET *`. A GET or HEAD with the headers of HTTP/1.1 connections gets its
       page without them if the site says it is nginx before 1.31.0, as those serve it
       (a request with a body over HTTP/3 still gets the 400). Behind Caddy, and all others, the stream is reset.
+      The answer to a malformed HEAD over HTTP/2 carries the page if the request has
+      a field that the framer of golang.org/x/net refuses, such as a name in upper
+      case: it does not tell the method then, and nginx sends the header only.
     - A site that hangs up resets the stream with the code of nginx's
       `return 444`, or of Caddy's `abort`. nginx's own 408 and 499 say another.
     - After nginx's 405 for an upload over HTTP/2 the stream is reset with NO_ERROR,
