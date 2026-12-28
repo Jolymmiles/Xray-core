@@ -268,7 +268,7 @@ func TestMasqueradeProxyHangsUpAsTheSite(t *testing.T) {
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
 			rsp, err := conn.RoundTrip(httptest.NewRequestWithContext(t.Context(), method, "https://localhost/", nil))
 			var reset *http3.Error
-			if !errors.As(err, &reset) || !reset.Remote {
+			if !errors.As(err, &reset) || !reset.Remote || reset.ErrorCode != http3.ErrCodeGeneralProtocolError {
 				t.Errorf("%s: got %v and %v, want a reset", method, rsp, err)
 			}
 		}

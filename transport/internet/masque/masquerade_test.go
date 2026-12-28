@@ -971,7 +971,7 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 				peer := dialHTTP2Peer(t, addr)
 				peer.writeHeaders(1, false, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/", "content-length", "4")
 				require.NoError(t, peer.fr.WriteData(1, true, []byte("data")))
-				require.Equal(t, http2.ErrCodeInternal, peer.awaitReset(1))
+				require.Equal(t, http2.ErrCodeProtocol, peer.awaitReset(1))
 				return
 			}
 			var transport http.RoundTripper = &http.Transport{TLSClientConfig: clientTLS("http/1.1"), DisableKeepAlives: true}

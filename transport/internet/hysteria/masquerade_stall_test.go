@@ -193,6 +193,7 @@ func siteOverPipe(t *testing.T, site http.Handler) http.Handler {
 		go http.Serve(&onePipe{conn: server}, site)
 		return client, nil
 	}}}
+	proxy.FlushInterval = 0 // its timer waits for a mutex beside a stalled write, with the same effect as:
 	// The log starts a goroutine that would keep the clock of the bubble still.
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) { w.WriteHeader(http.StatusBadGateway) }
 	return proxy

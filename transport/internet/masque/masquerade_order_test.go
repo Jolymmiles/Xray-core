@@ -30,7 +30,7 @@ func namedSite(t *testing.T, server string) string {
 	if !strings.HasPrefix(server, "nginx") {
 		refusal = page("404 Not Found", "")
 	}
-	return rawSite(t, map[string]string{"": page("200 OK", "page"), "*": refusal})
+	return rawSite(t, map[string]string{"": page("200 OK", "page"), "*": refusal, DefaultPath[1:]: page("405 Method Not Allowed", "")})
 }
 
 // readAnswer returns the names of the header in their order, the header and the
@@ -232,4 +232,35 @@ func TestMasqueradeOfAStringRefusesNothing(t *testing.T) {
 	names, _, body, _ := peer.readAnswer(3)
 	require.Equal(t, []string{":status", "server", "date", "content-type", "content-length"}, names)
 	require.Equal(t, "page", body)
+}
+
+// nginx refuses a POST for a file when it has the header, and says so also if the
+// body is there by then. A site that hangs up is one that does "return 444", or
+// "abort" if it is Caddy.
+func TestMasqueradeResetsAsTheSite(t *testing.T) {
+	for server, want := range map[string]struct {
+		refused bool
+		hungUp  http2.ErrCode
+	}{"nginx": {true, http2.ErrCodeProtocol}, "Caddy": {false, http2.ErrCodeInternal}} {
+		t.Run(server, func(t *testing.T) {
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: rawSite(t, map[string]string{
+				"file": "HTTP/1.1 405 Not Allowed\r\nServer: " + server + "\r\nAlt-Svc: h3=\":443\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage",
+			})})
+			peer := dialHTTP2Peer(t, addr)
+			peer.writeHeaders(1, false, ":method", "POST", ":scheme", "https", ":authority", "site.example", ":path", "/file", "content-length", "4")
+			require.NoError(t, peer.fr.WriteData(1, true, []byte("data")))
+			names, _, body, _ := peer.readAnswer(1)
+			require.Equal(t, "page", body)
+			require.Contains(t, names, "alt-svc")
+			if want.refused {
+				reset, ok := peer.readFrame().(*http2.RSTStreamFrame)
+				require.True(t, ok)
+				require.Equal(t, http2.ErrCodeNo, reset.ErrCode)
+			}
+			peer.writeHeaders(3, true, ":method", "GET", ":scheme", "https", ":authority", "site.example", ":path", "/none")
+			_, header, _, reset := peer.readAnswer(3)
+			require.Nil(t, header)
+			require.Equal(t, want.hungUp, reset.ErrCode)
+		})
+	}
 }

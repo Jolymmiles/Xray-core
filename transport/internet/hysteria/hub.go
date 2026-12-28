@@ -162,7 +162,7 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			return false, nil
 		}
 		state := h.conn.ConnectionState().TLS
-		return h.requests.Refuse(stream, true, h.conn.RemoteAddr().String(), &state, h.masqHandler), nil
+		return h.requests.Refuse(stream, h.conn.RemoteAddr().String(), &state, h.masqHandler), nil
 	}
 
 	switch ft {
@@ -195,6 +195,7 @@ type Listener struct {
 	validator   *account.Validator
 	config      *Config
 	masqHandler http.Handler
+	requests    RequestStreams
 	quicParams  *internet.QuicParams
 	addConn     internet.ConnHandler
 
@@ -210,13 +211,23 @@ type Listener struct {
 func (l *Listener) handleClient(conn *quic.Conn) {
 	clientCtx, cancel := xctx.ContextWithParents(l.ctx, conn.Context())
 	defer cancel()
-	requests := &RequestStreams{}
+	site := l.masqHandler
+	if proxy, ok := site.(*httputil.ReverseProxy); ok {
+		connect := ConnectProxy(proxy)
+		site = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodConnect {
+				connect.ServeHTTP(w, r)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		})
+	}
 	handler := &httpHandler{
 		ctx:         clientCtx,
 		validator:   l.validator,
 		config:      l.config,
-		requests:    requests,
-		masqHandler: requests.Order(stall.LimitHTTP3(l.masqHandler)),
+		requests:    &l.requests,
+		masqHandler: l.requests.Order(stall.LimitHTTP3(site)),
 		quicParams:  l.quicParams,
 		addConn:     l.addConn,
 		conn:        conn,
@@ -434,15 +445,16 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 					pr.SetXForwarded()
 				}
 			},
-			Transport:  siteTransport{transport},
-			BufferPool: newMasqueradeProxyBufferPool(),
+			Transport:     siteTransport{transport},
+			FlushInterval: masqueradeProxyFlushInterval,
+			BufferPool:    newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				if goerrors.Is(err, errVisitorBody) {
 					panic(http.ErrAbortHandler) // the site did not fail
 				}
 				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")
 				if hungUp(err) {
-					panic(http.ErrAbortHandler)
+					HangUp(w)
 				}
 				w.WriteHeader(http.StatusBadGateway)
 			},
@@ -504,6 +516,8 @@ func validateUnixMasqueradeURL(u *url.URL) error {
 }
 
 const (
+	// What a slow site has sent so far does not wait for the rest.
+	masqueradeProxyFlushInterval       = 10 * time.Millisecond
 	masqueradeProxyBufferSize          = 32 * 1024
 	masqueradeProxyReceiveBuffer       = 128 * 1024
 	masqueradeProxyMaxIdleConnections  = 100

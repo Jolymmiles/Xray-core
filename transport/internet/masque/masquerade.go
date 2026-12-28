@@ -82,14 +82,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			w.Header().Set("Content-Length", "0")
 			siteError(w, r, err)
 		}
-		connect = &httputil.ReverseProxy{
-			Rewrite:        proxy.Rewrite,
-			Transport:      connectTransport{proxy.Transport},
-			BufferPool:     proxy.BufferPool,
-			ErrorLog:       proxy.ErrorLog,
-			ModifyResponse: proxy.ModifyResponse,
-			ErrorHandler:   proxy.ErrorHandler,
-		}
+		connect = hysteria.ConnectProxy(proxy)
 	}
 	result.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !proxied && r.ProtoMajor >= 2 {
@@ -119,21 +112,10 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			site.ServeHTTP(w, r)
 			return
 		}
-		if proxied && r.ProtoMajor >= 2 {
-			fields := []hysteria.HeaderField{{Name: ":authority", Value: r.Host}, {Name: "user-agent", Value: r.UserAgent()}}
-			if served, _ := hysteria.ServeRefusal(ctx, w, fields, r.ProtoMajor, r.RemoteAddr, r.TLS, site); served {
-				return
-			}
-		}
 		// What belongs to the tunnel stays here, a mistyped password above all.
 		r.Header = http.Header{"User-Agent": r.Header["User-Agent"]}
 		r.Body = http.NoBody
 		r.ContentLength = 0
-		if proxied {
-			// ReverseProxy refuses CONNECT itself, with an empty 502. The site is
-			// asked instead: connectTransport puts the method back.
-			r.Method = http.MethodGet
-		}
 		connect.ServeHTTP(w, r)
 	})
 	result.Handler = result.requests.Order(stall.LimitHTTP3(result.Handler))
@@ -149,17 +131,10 @@ type webSite struct {
 	caddy    atomic.Bool
 }
 
-// learn looks at the header of an answer. Caddy leaves its name out of what it has
-// from another server, but for Via. An answer without a name tells nothing.
+// learn looks at the header of an answer.
 func (s *webSite) learn(header http.Header) {
-	server := header.Get("Server")
-	for _, via := range header["Via"] {
-		if strings.HasSuffix(via, " Caddy") {
-			server = "Caddy"
-		}
-	}
-	if server != "" {
-		s.caddy.Store(strings.HasPrefix(server, "Caddy"))
+	if caddy, known := hysteria.IsCaddy(header); known {
+		s.caddy.Store(caddy)
 	}
 }
 
@@ -427,28 +402,6 @@ func (w *pageWriter) finish() {
 	}
 }
 
-// connectTransport sends its requests as CONNECT.
-type connectTransport struct {
-	http.RoundTripper
-}
-
-func (t connectTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	r.Method = http.MethodConnect
-	rsp, err := t.RoundTripper.RoundTrip(r)
-	if err != nil || rsp.StatusCode < 200 || rsp.StatusCode > 299 {
-		return rsp, err
-	}
-	// To whoever asked, a 2xx is an open tunnel.
-	rsp.Body.Close()
-	body := http.StatusText(http.StatusMethodNotAllowed) + "\n"
-	rsp.StatusCode = http.StatusMethodNotAllowed
-	rsp.Header = http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "Date": rsp.Header["Date"], "Server": rsp.Header["Server"]}
-	rsp.Body = io.NopCloser(strings.NewReader(body))
-	rsp.ContentLength = int64(len(body))
-	return rsp, nil
-}
-
 func connectionState(conn net.Conn) *gotls.ConnectionState {
 	if conn, ok := conn.(interface{ ConnectionState() gotls.ConnectionState }); ok {
 		state := conn.ConnectionState()
@@ -534,7 +487,7 @@ func (l *Listener) dispatchHTTP3(_ http3.FrameType, stream *quic.Stream, err err
 		return false, nil
 	}
 	state := visitor.conn.ConnectionState().TLS
-	return site.requests.Refuse(stream, false, visitor.conn.RemoteAddr().String(), &state, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return site.requests.Refuse(stream, visitor.conn.RemoteAddr().String(), &state, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer visitor.idle.end()
 		if !visitor.idle.begin() {
 			panic(http.ErrAbortHandler)

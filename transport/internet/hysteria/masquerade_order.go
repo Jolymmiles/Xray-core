@@ -45,13 +45,13 @@ func (o *AnswerOrder) Fields(header http.Header, major int) []HeaderField {
 	if o != nil {
 		names = o.names
 	}
-	server := header.Get("Server")
+	caddy, _ := IsCaddy(header)
 	switch {
-	case isNginx(server):
+	case !caddy && isNginx(header.Get("Server")):
 		if len(names) == 0 {
 			names = repeat(nginxOrder, header)
 		}
-	case len(names) == 0 || strings.HasPrefix(server, "Caddy") || madeByGo(names):
+	case len(names) == 0 || caddy || madeByGo(names):
 		if major == 3 {
 			return nil
 		}
@@ -192,4 +192,34 @@ func (c *headRecorder) names() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.fields
+}
+
+// IsCaddy reports whether the header of an answer comes from Caddy, if it tells.
+// Caddy leaves its name out of what it has from another server, but for Via.
+func IsCaddy(header http.Header) (caddy, known bool) {
+	for _, via := range header["Via"] {
+		if strings.HasSuffix(via, " Caddy") {
+			return true, true
+		}
+	}
+	server := header.Get("Server")
+	return strings.HasPrefix(server, "Caddy"), server != ""
+}
+
+// HangUp ends an answer that has not begun as the site did, which has closed its
+// connection: nginx resets the stream of "return 444" as one with a protocol
+// error, Caddy that of "abort" with an internal one, as every server in Go.
+func HangUp(w http.ResponseWriter) {
+	for w != nil {
+		if stream, ok := w.(interface{ HangUp() }); ok {
+			stream.HangUp()
+			break
+		}
+		wrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		w = wrapper.Unwrap()
+	}
+	panic(http.ErrAbortHandler)
 }

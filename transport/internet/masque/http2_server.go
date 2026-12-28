@@ -95,22 +95,24 @@ type http2ServerStream struct {
 	out    *connectip.StreamBuffer
 	sent   chan struct{}
 
-	sendWindow  int64
-	recvWindow  int64
-	recvUnacked int64
-	recv        bytes.Buffer
-	recvEnd     bool
-	bodyLeft    int64 // what Content-Length still promises, or -1
-	head        bool  // the request was a HEAD
-	wroteHeader bool
-	headersOnly bool                  // the answer ended with its headers
-	connect     bool                  // the request was a CONNECT
-	tunnel      bool                  // and the answer opened it
-	malformed   bool                  // the request was, and the site has no page for it
-	order       *hysteria.AnswerOrder // nil without a masquerade
-	stalled     bool                  // the visitor took nothing for stallTimeout
-	sentEnd     bool
-	resetErr    error
+	sendWindow    int64
+	recvWindow    int64
+	recvUnacked   int64
+	recv          bytes.Buffer
+	recvEnd       bool
+	bodyLeft      int64 // what Content-Length still promises, or -1
+	head          bool  // the request was a HEAD
+	wroteHeader   bool
+	headersOnly   bool                  // the answer ended with its headers
+	connect       bool                  // the request was a CONNECT
+	tunnel        bool                  // and the answer opened it
+	protocolError bool                  // the reset of the stream names one, not one of the server
+	openBody      bool                  // the header did not end the request
+	notAllowed    bool                  // the answer is the 405 of nginx
+	order         *hysteria.AnswerOrder // nil without a masquerade
+	stalled       bool                  // the visitor took nothing for stallTimeout
+	sentEnd       bool
+	resetErr      error
 }
 
 // serveHTTP2 serves one connection. idleTimeout is nil without a masquerade.
@@ -499,6 +501,7 @@ func (c *http2ServerConn) openStream(id uint32, ended bool, f *http2.MetaHeaders
 		sent:       make(chan struct{}),
 		recvWindow: http2StreamWindow,
 		recvEnd:    ended,
+		openBody:   !ended,
 		bodyLeft:   req.ContentLength,
 	}
 	if c.site {
@@ -558,7 +561,7 @@ func (c *http2ServerConn) refusal(f *http2.MetaHeadersFrame, req *http.Request) 
 		switch {
 		case served:
 		case req == nil:
-			w.(*http2ResponseWriter).st.malformed = true
+			w.(*http2ResponseWriter).st.protocolError = true
 			panic(http.ErrAbortHandler)
 		case connection != "" && (server == "" || strings.HasPrefix(server, "Caddy")):
 			// So does every server in Go, which names itself no more than this.
@@ -801,11 +804,12 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request, 
 	// Unless the client ended the stream already, or the headers the answer.
 	aborted = (aborted || st.stalled) && st.resetErr == nil && !st.headersOnly
 	code := http2.ErrCodeInternal
-	if st.stalled || st.malformed {
+	if st.stalled || st.protocolError {
 		code = http2.ErrCodeProtocol // as nginx
 	}
 	finish := !aborted && st.resetErr == nil && !st.sentEnd && c.err == nil
-	refuse := finish && !st.recvEnd
+	// nginx refuses the method for a file as soon as it has the header.
+	refuse := finish && (!st.recvEnd || st.openBody && st.notAllowed)
 	st.sentEnd = true
 	if st.resetErr == nil {
 		st.resetErr = errHTTP2StreamClosed // ends a read of the body the handler left behind
@@ -907,6 +911,7 @@ func (st *http2ServerStream) writeHeader(code int) {
 	fields := sortedFields(header)
 	if st.order != nil {
 		fields = st.order.Fields(header, 2)
+		st.notAllowed = code == http.StatusMethodNotAllowed && strings.HasPrefix(header.Get("Server"), "nginx")
 	}
 
 	if err := c.write(func(fr *http2.Framer) error {
@@ -1092,6 +1097,9 @@ func (w *http2ResponseWriter) Write(p []byte) (int, error) {
 	}
 	return w.st.out.Write(p)
 }
+
+// HangUp has the stream reset when the handler gives up as nginx does.
+func (w *http2ResponseWriter) HangUp() { w.st.protocolError = w.st.c.site && !w.st.c.siteIsCaddy() }
 
 func (w *http2ResponseWriter) Flush() { w.WriteHeader(http.StatusOK) }
 

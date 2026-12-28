@@ -73,7 +73,8 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		return nil, err
 	}
-	if _, http3Visitor := r.Context().Value(http3.ServerContextKey).(*http3.Server); http3Visitor && answeredByGo(r, rsp) {
+	_, http3Visitor := r.Context().Value(http3.ServerContextKey).(*http3.Server)
+	if http3Visitor && answeredByGo(r, rsp) {
 		rsp.Body.Close()
 		r = r.Clone(r.Context())
 		r.URL.Path = "/*"
@@ -85,7 +86,15 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if conn := site.Load(); conn != nil {
 		order.names = conn.names()
 	}
-	if rsp.ContentLength < 0 {
+	if caddy, _ := IsCaddy(rsp.Header); caddy {
+		if http3Visitor {
+			rsp.Header.Del("Alt-Svc") // Caddy announces HTTP/3 to the others only
+			_, named := rsp.Header["Content-Length"]
+			if !named && (r.Method == http.MethodHead || !bodyAllowed(rsp.StatusCode)) {
+				rsp.Header.Set("Content-Length", "0") // as its quic-go does for an answer without a body
+			}
+		}
+	} else if rsp.ContentLength < 0 {
 		stall.LengthUnknown(r.Context())
 	}
 	maps.DeleteFunc(rsp.Header, malformed)

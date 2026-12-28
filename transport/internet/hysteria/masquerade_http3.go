@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -34,7 +35,8 @@ const (
 // writes a header in random order, so an answer whose order is known is written
 // here.
 type RequestStreams struct {
-	streams sync.Map // the context of a *quic.Stream to the stream
+	streams sync.Map    // the context of a *quic.Stream to the stream
+	caddy   atomic.Bool // the site is one
 }
 
 // Add is called for a stream before http3 gets it.
@@ -45,10 +47,11 @@ func (s *RequestStreams) Add(stream *quic.Stream) {
 }
 
 // Refuse answers the request on stream if it is one that nginx refuses and the
-// site is nginx. Otherwise it leaves the stream to http3 as it was.
-func (s *RequestStreams) Refuse(stream *quic.Stream, connect bool, remote string, state *gotls.ConnectionState, site http.Handler) bool {
+// site is nginx. Otherwise, and for a CONNECT, it leaves the stream to
+// http3 as it was.
+func (s *RequestStreams) Refuse(stream *quic.Stream, remote string, state *gotls.ConnectionState, site http.Handler) bool {
 	fields := peekRequest(stream)
-	if fields == nil || !connect && slices.Contains(fields, HeaderField{":method", http.MethodConnect}) {
+	if fields == nil || slices.Contains(fields, HeaderField{":method", http.MethodConnect}) {
 		return false
 	}
 	if !RefusedByNginx(fields) && ConnectionField(fields) == "" {
@@ -131,6 +134,7 @@ type http3Answer struct {
 	head    bool // the request was a HEAD
 	served  bool // the handler has returned and not panicked
 	over    bool // the stream was reset
+	hungUp  bool // the site has closed its connection instead of an answer
 
 	status   int
 	length   int64 // the Content-Length, or -1
@@ -155,6 +159,9 @@ func (w *http3Answer) WriteHeader(status int) {
 		}
 		w.http3.WriteHeader(status) // refuses it
 		return
+	}
+	if caddy, known := IsCaddy(w.header); known && w.streams != nil {
+		w.streams.caddy.Store(caddy)
 	}
 	if w.http3 != nil {
 		w.takeOver()
@@ -364,8 +371,23 @@ func (w *http3Answer) Reset(code http3.ErrCode) bool {
 	return true
 }
 
+// HangUp has the stream reset when the handler gives up.
+func (w *http3Answer) HangUp() {
+	w.hungUp = w.status == 0 && (w.streams == nil || !w.streams.caddy.Load())
+}
+
 // finish is deferred by who made the answer. http3 ends its own.
 func (w *http3Answer) finish() {
+	if w.hungUp && !w.served {
+		if stream, err := w.HTTPStream(); err == nil {
+			if p := recover(); p != http.ErrAbortHandler {
+				panic(p)
+			}
+			stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError))
+			stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeGeneralProtocolError))
+		}
+		return
+	}
 	if w.stream == nil || w.over {
 		return
 	}

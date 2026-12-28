@@ -112,7 +112,8 @@ func get(path string, more ...string) []string {
 	return append([]string{":method", "GET", ":scheme", "https", ":authority", "localhost", ":path", path}, more...)
 }
 
-// writtenSite answers a request with what answer returns, piece by piece.
+// writtenSite answers a request with what answer returns, piece by piece, or hangs
+// up if that is nothing.
 func writtenSite(t *testing.T, answer func(r *http.Request) []string) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -133,7 +134,11 @@ func writtenSite(t *testing.T, answer func(r *http.Request) []string) string {
 					if err != nil {
 						return
 					}
-					for _, piece := range answer(r) {
+					pieces := answer(r)
+					if pieces == nil {
+						return
+					}
+					for _, piece := range pieces {
 						if _, err := io.WriteString(conn, piece); err != nil {
 							return
 						}
@@ -318,7 +323,11 @@ func TestMasqueradeRefusesAsTheSite(t *testing.T) {
 						continue
 					}
 					var reset *quic.StreamError
-					if name != "connect" && name != "extended" && (!errors.As(got.err, &reset) || reset.ErrorCode != quic.StreamErrorCode(http3.ErrCodeMessageError)) {
+					if name == "connect" || name == "extended" { // the site takes any method, and a 200 would be a tunnel
+						if got.err != nil || got.get(":status") != "405" || got.get("server") != server {
+							t.Errorf("%s: got %v and %v, want 405", name, got.header, got.err)
+						}
+					} else if !errors.As(got.err, &reset) || reset.ErrorCode != quic.StreamErrorCode(http3.ErrCodeMessageError) {
 						t.Errorf("%s: got %v and %v, want a reset", name, got.header, got.err)
 					}
 				}
@@ -360,6 +369,72 @@ func TestRefusesConnectionFields(t *testing.T) {
 	} {
 		if got := refusesConnectionFields(server); got != want {
 			t.Errorf("%q: got %v", server, got)
+		}
+	}
+}
+
+// What Caddy itself does differently over HTTP/3 than over HTTP/1.1, or than
+// nginx: an answer without a body has the length 0 if the site names none, HTTP/3 is not announced,
+// and "abort" is an internal error.
+func TestMasqueradeOfCaddyOverHTTP3(t *testing.T) {
+	for _, named := range []string{"Server: Caddy\r\n", "Via: 1.1 Caddy\r\nServer: gunicorn\r\n", "Server: nginx\r\n", "X-Other: 1\r\n"} {
+		caddy := strings.Contains(named, "Caddy")
+		conn := dialMasqueradeQUIC(t, writtenSite(t, func(r *http.Request) []string {
+			if r.URL.Path == "/abort" {
+				return nil
+			}
+			if r.URL.Path == "/204" {
+				return []string{"HTTP/1.1 204 No Content\r\nConnection: close\r\n" + named + "\r\n"}
+			}
+			return []string{"HTTP/1.1 404 Not Found\r\nConnection: close\r\nAlt-Svc: h3=\":443\"\r\n" + named + "\r\n"}
+		}))
+		got := askRaw(t, conn, true, append([]string{":method", "HEAD"}, get("/")[2:]...)...)
+		length, announced, code := "", `h3=":443"`, http3.ErrCodeGeneralProtocolError
+		if caddy {
+			length, announced, code = "0", "", http3.ErrCodeInternalError
+		}
+		if got.err != nil || got.get("content-length") != length || got.get("alt-svc") != announced {
+			t.Errorf("%q: HEAD got %v and %v", named, got.header, got.err)
+		}
+		if got = askRaw(t, conn, true, get("/204")...); got.err != nil || got.get("content-length") != length {
+			t.Errorf("%q: 204 got %v and %v", named, got.header, got.err)
+		}
+		got = askRaw(t, conn, true, get("/abort")...)
+		var reset *quic.StreamError
+		if !errors.As(got.err, &reset) || reset.ErrorCode != quic.StreamErrorCode(code) {
+			t.Errorf("%q: a site that hung up made %v and %v", named, got.header, got.err)
+		}
+	}
+}
+
+// What a slow site has sent so far reaches the visitor before the rest.
+func TestMasqueradeHoldsNothingBack(t *testing.T) {
+	for _, server := range []string{"nginx", "Caddy"} {
+		next := make(chan struct{})
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Server", server)
+			w.Header().Set("Content-Length", "2")
+			for _, part := range []string{"", "a", "b"} {
+				io.WriteString(w, part)
+				http.NewResponseController(w).Flush()
+				<-next
+			}
+		}))
+		defer site.Close()
+		stream := openRequest(t, dialMasquerade(t, site.URL), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
+		rsp, err := stream.ReadResponse()
+		next <- struct{}{}
+		if err != nil {
+			t.Fatalf("%s: the header is held back: %v", server, err)
+		}
+		_, err = io.ReadFull(rsp.Body, make([]byte, 1))
+		next <- struct{}{}
+		if err != nil {
+			t.Errorf("%s: the page is held back: %v", server, err)
+		}
+		next <- struct{}{}
+		if rest, err := io.ReadAll(rsp.Body); err != nil || string(rest) != "b" {
+			t.Errorf("%s: the page ends with %q and %v", server, rest, err)
 		}
 	}
 }
