@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -153,7 +154,7 @@ func ServeRefusal(ctx context.Context, w http.ResponseWriter, fields []HeaderFie
 		}
 	}
 	refuses := isNginx
-	if major == 2 && !RefusedByNginx(fields) {
+	if !RefusedByNginx(fields) && (major == 2 || withoutBody(fields)) {
 		refuses = refusesConnectionFields
 	}
 	refusal := &refusalWriter{ResponseWriter: w, refuses: refuses}
@@ -174,9 +175,46 @@ func ServeRefusal(ctx context.Context, w http.ResponseWriter, fields []HeaderFie
 	return refusal.passed, w.Header().Get("Server")
 }
 
+func withoutBody(fields []HeaderField) bool {
+	return slices.Contains(fields, HeaderField{":method", http.MethodGet}) || slices.Contains(fields, HeaderField{":method", http.MethodHead})
+}
+
+// withoutConnectionFields returns the request of these fields, which has no body, as
+// nginx before 1.31.0 takes it.
+func withoutConnectionFields(ctx context.Context, fields []HeaderField, remote string, state *gotls.ConnectionState) (*http.Request, error) {
+	r := &http.Request{ProtoMajor: 3, Proto: "HTTP/3.0", Header: make(http.Header), Body: http.NoBody, RemoteAddr: remote, TLS: state}
+	var cookies []string
+	for _, f := range fields {
+		switch f.Name {
+		case ":method":
+			r.Method = f.Value
+		case ":path":
+			r.RequestURI = f.Value
+			var err error
+			if r.URL, err = url.ParseRequestURI(f.Value); err != nil {
+				return nil, err
+			}
+		case ":authority", "host":
+			r.Host = f.Value
+		case "cookie":
+			cookies = append(cookies, f.Value)
+		default:
+			if f.Name != "" && f.Name[0] != ':' && ConnectionField([]HeaderField{f}) == "" {
+				if !httpguts.ValidHeaderFieldValue(f.Value) {
+					return nil, http.ErrNotSupported
+				}
+				r.Header.Add(f.Name, f.Value)
+			}
+		}
+	}
+	if len(cookies) > 0 {
+		r.Header.Set("Cookie", strings.Join(cookies, "; "))
+	}
+	return r.WithContext(ctx), nil
+}
+
 // refusesConnectionFields reports whether nginx of this name refuses a request over
-// HTTP/2 for the fields that only HTTP/1.1 has. It does since 1.31.0. Over HTTP/3
-// the alternative is the reset of http3, which no nginx sends.
+// HTTP/2 or HTTP/3 for the fields that only HTTP/1.1 has. It does since 1.31.0.
 func refusesConnectionFields(server string) bool {
 	if !isNginx(server) {
 		return false

@@ -1144,7 +1144,9 @@ guard it.
       Caddy's own. The `Vary` that nginx writes for `gzip_vary` is in lower case
       over HTTP/3, as nginx takes it from the table of QPACK.
     - A malformed request gets the 400 page of an nginx site, which is asked for it
-      with `GET *`. Behind Caddy, and all others, the stream is reset.
+      with `GET *`. A GET or HEAD with the headers of HTTP/1.1 connections gets its
+      page without them if the site says it is nginx before 1.31.0, as those serve it
+      (a request with a body over HTTP/3 still gets the 400). Behind Caddy, and all others, the stream is reset.
     - A site that hangs up resets the stream with the code of nginx's
       `return 444`, or of Caddy's `abort`. nginx's own 408 and 499 say another.
     - After nginx's 405 for an upload over HTTP/2 the stream is reset with NO_ERROR,

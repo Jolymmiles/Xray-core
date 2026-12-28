@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/apernet/quic-go/http3"
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/quic-go/qpack"
+	xerrors "github.com/xtls/xray-core/common/errors"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -49,7 +51,7 @@ func (s *RequestStreams) Add(stream *quic.Stream) {
 // Refuse answers the request on stream if it is one that nginx refuses and the
 // site is nginx. Otherwise, and for a CONNECT, it leaves the stream to
 // http3 as it was.
-func (s *RequestStreams) Refuse(stream *quic.Stream, remote string, state *gotls.ConnectionState, site http.Handler) bool {
+func (s *RequestStreams) Refuse(stream *quic.Stream, remote string, state *gotls.ConnectionState, site http.Handler) (handled bool) {
 	fields := peekRequest(stream)
 	if fields == nil || slices.Contains(fields, HeaderField{":method", http.MethodConnect}) {
 		return false
@@ -58,12 +60,40 @@ func (s *RequestStreams) Refuse(stream *quic.Stream, remote string, state *gotls
 		return false
 	}
 	answer := &http3Answer{header: make(http.Header), stream: stream, head: slices.Contains(fields, HeaderField{":method", http.MethodHead})}
+	defer func() {
+		if p := recover(); p != nil { // http3 does so for its own handlers, and this is none
+			if p != http.ErrAbortHandler {
+				xerrors.LogError(stream.Context(), "panic serving ", remote, " over HTTP/3: ", p, "\n", string(debug.Stack()))
+			}
+			handled = true
+		}
+	}()
 	defer answer.finish()
-	if served, _ := ServeRefusal(stream.Context(), answer, fields, 3, remote, state, site); !served {
+	served, server := ServeRefusal(stream.Context(), answer, fields, 3, remote, state, site)
+	if !served {
 		stream.SetDeadline(time.Time{})
+		if isNginx(server) && s.serveWithout(answer, fields, remote, state, site) {
+			return true
+		}
 		answer.stream = nil
 		return false
 	}
+	answer.served = true
+	return true
+}
+
+// serveWithout answers a request that only fields of HTTP/1.1 keep http3 from, as nginx
+// before 1.31.0 does. What an upload would be is not looked at: its answer is the 400
+// page.
+func (s *RequestStreams) serveWithout(answer *http3Answer, fields []HeaderField, remote string, state *gotls.ConnectionState, site http.Handler) bool {
+	ctx, cancel := context.WithCancel(answer.stream.Context())
+	defer cancel()
+	r, err := withoutConnectionFields(ctx, fields, remote, state)
+	if err != nil || !withoutBody(fields) {
+		return false
+	}
+	answer.header["Content-Type"] = nil // as for any other request
+	site.ServeHTTP(answer, r)
 	answer.served = true
 	return true
 }
@@ -109,6 +139,11 @@ func (s *RequestStreams) Order(site http.Handler) http.Handler {
 		}
 		ctx, order := WithAnswerOrder(r.Context())
 		r = r.WithContext(ctx)
+		if answer, ok := w.(*http3Answer); ok {
+			answer.order = order
+			site.ServeHTTP(w, r)
+			return
+		}
 		if refusal, ok := w.(*refusalWriter); ok {
 			if answer, ok := refusal.ResponseWriter.(*http3Answer); ok {
 				answer.order = order

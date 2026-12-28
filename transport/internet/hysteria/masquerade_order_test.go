@@ -113,7 +113,7 @@ func get(path string, more ...string) []string {
 }
 
 // writtenSite answers a request with what answer returns, piece by piece, or hangs
-// up if that is nothing.
+// up if that is nothing or there is an empty piece.
 func writtenSite(t *testing.T, answer func(r *http.Request) []string) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -139,7 +139,7 @@ func writtenSite(t *testing.T, answer func(r *http.Request) []string) string {
 						return
 					}
 					for _, piece := range pieces {
-						if _, err := io.WriteString(conn, piece); err != nil {
+						if _, err := io.WriteString(conn, piece); err != nil || piece == "" {
 							return
 						}
 					}
@@ -461,6 +461,68 @@ func TestAnswerOrderSpellsVaryAsNginx(t *testing.T) {
 		got := (&AnswerOrder{names: tt.names}).Fields(header, tt.major)
 		if !slices.Contains(got, HeaderField{"Vary", tt.want}) {
 			t.Errorf("%v: %v", tt, got)
+		}
+	}
+}
+
+// nginx before 1.31.0 answers a request in spite of the fields that only HTTP/1.1
+// has. The site does not get them.
+func TestMasqueradeServesConnectionFieldsAsOldNginx(t *testing.T) {
+	for server, serves := range map[string]bool{"nginx/1.30.9": true, "nginx/1.31.11": false} {
+		asked := make(chan http.Header, 10)
+		conn := dialMasqueradeQUIC(t, writtenSite(t, func(r *http.Request) []string {
+			status, page := "200 OK", "page"
+			if r.RequestURI == "*" {
+				status, page = "400 Bad Request", "no"
+			} else {
+				asked <- r.Header
+			}
+			answer := "HTTP/1.1 " + status + "\r\nServer: " + server + "\r\nETag: \"1\"\r\nContent-Length: " + strconv.Itoa(len(page)) + "\r\nAccept-Ranges: bytes\r\n\r\n"
+			if r.Method == http.MethodHead {
+				page = ""
+			}
+			return []string{answer + page}
+		}))
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, field := range [][]string{{"connection", "close"}, {"te", "gzip"}, {"upgrade", "websocket"}, {"transfer-encoding", "chunked"}} {
+				got := askRaw(t, conn, true, append([]string{":method", method}, get("/a|b?c=d", append(field, "cookie", "a=1", "cookie", "b=2", "x-kept", "1")...)[2:]...)...)
+				if !serves {
+					if got.err != nil || got.get(":status") != "400" {
+						t.Errorf("%s %s: got %v and %v", server, field[0], got.header, got.err)
+					}
+					continue
+				}
+				if want := []string{":status", "server", "etag", "content-length", "accept-ranges", "date"}; got.err != nil || got.get(":status") != "200" || !slices.Equal(got.names(), want) || (got.body == "page") != (method == http.MethodGet) {
+					t.Errorf("%s %s: got %v, %q and %v", method, field[0], got.header, got.body, got.err)
+					continue
+				}
+				if header := <-asked; header.Get(field[0]) != "" || header.Get("Cookie") != "a=1; b=2" || header.Get("X-Kept") != "1" {
+					t.Errorf("%s: the site got %v", field[0], header)
+				}
+			}
+		}
+		if got := askRaw(t, conn, false, append([]string{":method", "POST"}, get("/", "connection", "close")[2:]...)...); got.err != nil || got.get(":status") != "400" {
+			t.Errorf("%s: an upload got %v and %v", server, got.header, got.err)
+		}
+	}
+}
+
+// These requests are answered outside of http3, which would keep an answer that
+// breaks off from ending the process.
+func TestMasqueradeSurvivesABrokenAnswerToAMalformedRequest(t *testing.T) {
+	conn := dialMasqueradeQUIC(t, writtenSite(t, func(r *http.Request) []string {
+		if r.RequestURI == "*" && r.Header.Get("User-Agent") != "whole" {
+			return []string{"HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nConnection: close\r\nContent-Length: 10000\r\n\r\npart", ""}
+		}
+		if r.RequestURI == "*" {
+			return []string{"HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nContent-Length: 0\r\n\r\n"}
+		}
+		return []string{"HTTP/1.1 200 OK\r\nServer: nginx/1.30.9\r\nConnection: close\r\nContent-Length: 10000\r\n\r\npart", ""}
+	}))
+	for _, fields := range [][]string{get("/%zz"), get("/", "connection", "close", "user-agent", "whole")} {
+		var reset *quic.StreamError
+		if got := askRaw(t, conn, true, fields...); !errors.As(got.err, &reset) {
+			t.Errorf("%v: got %v and %v, want a reset", fields, got.header, got.err)
 		}
 	}
 }
