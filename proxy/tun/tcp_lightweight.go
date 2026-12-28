@@ -194,7 +194,8 @@ type tcpConn struct {
 	// cwnd is how much the way to the system takes at once, as far as that is known: it grows while what is sent
 	// arrives, by as much as arrives below ssthresh, and is cut when something is lost
 	cwnd, ssthresh uint32
-	// bbr is how much is sent through a tunnel instead of cwnd as above, nil if the tun is no tunnel
+	// bbr is how much is sent through a tunnel instead of cwnd as above, nil if the tun is no tunnel,
+	// or if the system does not say what it has past what is lost, without which it is not known how fast that arrives
 	bbr *bbr
 	// paid is how many bytes can be sent at once as of paidAt, see pace. It is below zero after more than that
 	paid   float64
@@ -236,9 +237,6 @@ func newTCPConn(s *stack, f flow) *tcpConn {
 		timedAt:         time.Now(),
 		retransmitTicks: tcpRetransmitTicks,
 	}
-	if s.remote {
-		c.bbr = new(bbr)
-	}
 	c.readable.L = &c.mu
 	c.writable.L = &c.mu
 	c.ipSize = putIPHeader(c.ip[:], protoTCP, f.dst.Addr(), f.src.Addr())
@@ -272,7 +270,8 @@ func (c *tcpConn) synchronize(syn segment) {
 	}
 	c.mss = max(c.mss, tcpSmallest)
 	c.cwnd = tcpStart * uint32(c.mss)
-	if c.bbr != nil {
+	if c.bbr = nil; c.stack.remote && c.sack {
+		c.bbr = new(bbr)
 		c.cwnd = bbrStart * uint32(c.mss)
 	}
 }
@@ -558,6 +557,10 @@ func (c *tcpConn) acknowledge(s segment) {
 	if acked != 0 {
 		c.sndUna = s.ack
 		c.dupAcks, c.stalled, c.retransmits = 0, 0, 0
+		if c.bbr != nil {
+			// the way is back: what is lost now is not waited for as long as while it was gone
+			c.retransmitTicks = min(c.retransmitTicks, max(tcpRetransmitTicksOpen, c.answerTicks()))
+		}
 		c.release()
 		n := 0
 		for n < len(c.sacked) && int32(c.sacked[n][0]-c.sndUna) <= 0 {
@@ -577,7 +580,7 @@ func (c *tcpConn) acknowledge(s segment) {
 		case c.recovering:
 			// what was sent again has arrived, and what was sent before it has not: the next segment is lost as well
 			// Or it is still on its way, which the system says if it can: then that is waited for
-			if end := c.sndUna + min(uint32(c.mss), c.recover-c.sndUna); int32(end-c.lost) > 0 && (c.bbr == nil || !c.sack) {
+			if end := c.sndUna + min(uint32(c.mss), c.recover-c.sndUna); int32(end-c.lost) > 0 && c.bbr == nil {
 				c.lost = end
 			}
 			c.headAt = time.Now()
@@ -741,9 +744,9 @@ func (c *tcpConn) pace() time.Duration {
 	if c.bbr == nil {
 		return 0
 	}
-	rate := max(c.bbr.pacing(c), 1)
+	rate, most := c.paying()
 	now := time.Now()
-	c.paid = min(c.paid+rate*now.Sub(c.paidAt).Seconds(), max(float64(tcpStart*c.mss), rate*tcpPace.Seconds()))
+	c.paid = min(c.paid+rate*now.Sub(c.paidAt).Seconds(), most)
 	c.paidAt = now
 	if c.paid > 0 {
 		return 0
@@ -751,16 +754,20 @@ func (c *tcpConn) pace() time.Duration {
 	return min(max(time.Duration(-c.paid/rate*float64(time.Second)), tcpPace/2), tcpTick)
 }
 
+// paying returns how fast paid grows, and the most that it can be. c.mu is held
+func (c *tcpConn) paying() (float64, float64) {
+	rate := c.bbr.pacing(c)
+	return rate, max(float64(tcpStart*c.mss), rate*tcpPace.Seconds())
+}
+
 // congested is called when something is lost: the way to the system takes half of what it was given,
 // and what is lost is sent again from sndUna. c.mu is held
 func (c *tcpConn) congested() {
+	// with bbr this goes on where the last one has ended: what that has sent again is still on its way
 	if c.bbr == nil {
 		c.ssthresh = max(min(c.cwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))
 		c.cwnd = c.ssthresh
 		c.resent = c.sndUna
-	} else if c.resent == c.sndUna {
-		// otherwise this goes on where the last one has ended: what that has sent again is still on its way
-		c.bbr.again = nil
 	}
 	c.recovering, c.recover = true, c.sndNxt
 	c.timedAt, c.headAt = time.Time{}, time.Time{}
@@ -1105,6 +1112,9 @@ func (c *tcpConn) tick() {
 				// It takes half of what it took before the loss, not half of that again if the loss was seen already
 				ssthresh, recovering := c.ssthresh, c.recovering
 				c.resent = c.sndUna
+				if c.bbr != nil {
+					c.bbr.timedOut(time.Now())
+				}
 				c.congested()
 				if recovering {
 					c.ssthresh = ssthresh
@@ -1145,6 +1155,9 @@ func (c *tcpConn) abort(err error) {
 	c.err = err
 	if c.timer != nil {
 		c.timer.Stop()
+	}
+	if c.bbr != nil {
+		c.bbr.stop()
 	}
 	if c.opened != nil {
 		close(c.opened)

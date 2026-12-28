@@ -340,20 +340,22 @@ func TestBBRLastSegments(t *testing.T) {
 	}
 }
 
+// busiest is the most of what was sent at these times in a millisecond
+func busiest(at []time.Time) (most int) {
+	for i, j := 0, 0; j < len(at); j++ {
+		for at[j].Sub(at[i]) >= time.Millisecond {
+			i++
+		}
+		most = max(most, j-i+1)
+	}
+	return
+}
+
 // What a connection may send at once does not all go at once, and what it has sent before never makes it wait for long
 func TestBBRPace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
 		w.send(t, c, 20e6)
-		busiest := func(at []time.Time) (most int) {
-			for i, j := 0, 0; j < len(at); j++ {
-				for at[j].Sub(at[i]) >= time.Millisecond {
-					i++
-				}
-				most = max(most, j-i+1)
-			}
-			return
-		}
 		// 100 Mbit/s are 12.5 segments in a millisecond, three times as many while it is not known what the way takes,
 		// and what was not sent in one can be sent in the next
 		w.mu.Lock()
@@ -414,21 +416,16 @@ func TestBBRWayChanges(t *testing.T) {
 	})
 }
 
-// A system without SACK only says up to where it has everything, and then much at once. That is not a faster way
+// A system without SACK does not say what has arrived past what is lost, so what is sent to it is held back as without
+// a tunnel
 func TestBBRWithoutSACK(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w, c := newWayOptions(t, 20, 20*time.Millisecond, 1000, []byte{2, 4, wayMSS >> 8, wayMSS & 0xff, 3, 3, 7, 1})
+		if c.bbr != nil || c.cwnd != tcpStart*wayMSS {
+			t.Error("it is sent by what is not known")
+		}
 		w.lose = func(n int) bool { return n%500 == 499 }
-		if got := 20e6 * 8 / 1e6 / w.send(t, c, 20e6).Seconds(); got < 10 {
-			t.Errorf("%.1f of 20 Mbit/s", got)
-		} else {
-			t.Logf("%.1f of 20 Mbit/s", got)
-		}
-		c.mu.Lock()
-		if got := c.bbr.rate * 8 / 1e6; got > 20*bbrUpGain {
-			t.Errorf("a way of 20 Mbit/s is taken for one of %.1f", got)
-		}
-		c.mu.Unlock()
+		w.send(t, c, 5e6)
 		w.finish(t, c)
 	})
 }
@@ -550,20 +547,429 @@ func TestBBRAfterPause(t *testing.T) {
 
 // A system that takes little for a while does not say that the way takes no more
 func TestBBRSystemSlow(t *testing.T) {
+	for _, segments := range []int{4, 25} {
+		t.Run(fmt.Sprint(segments, " segments"), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+				before := w.send(t, c, 20e6)
+				w.mu.Lock()
+				w.window = uint16(segments*wayMSS/128 + 1)
+				w.mu.Unlock()
+				w.send(t, c, segments*2e5)
+				w.mu.Lock()
+				w.window = 0
+				w.mu.Unlock()
+				if d := w.send(t, c, 20e6); d > before*5/4 {
+					t.Error("20 MB took ", d, " when the system took more again, and ", before, " before")
+				} else {
+					t.Log("20 MB took ", d, " when the system took more again, and ", before, " before")
+				}
+				w.finish(t, c)
+			})
+		})
+	}
+}
+
+// When nothing arrives anymore after something was lost, the connection ends, and until then little is sent
+func TestBBRWayGone(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(fmt.Sprint("closed=", closed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, c := newWay(t, 100, 5*time.Millisecond, 1000)
+				w.send(t, c, 1e6)
+				w.mu.Lock()
+				first := w.sent
+				w.lose = func(n int) bool { return n == first || n > first+20 }
+				w.mu.Unlock()
+				start := time.Now()
+				if closed {
+					if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 1e5))); err != nil {
+						t.Fatal(err)
+					}
+					c.Close()
+				} else {
+					late := time.AfterFunc(2*time.Duration(tcpGiveUpTicks)*tcpTick, func() {
+						t.Error("it still writes")
+						c.mu.Lock()
+						defer c.mu.Unlock()
+						c.abort(errTCPTimeout)
+					})
+					for c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 1e5))) == nil {
+					}
+					late.Stop()
+				}
+				for {
+					c.mu.Lock()
+					err := c.err
+					c.mu.Unlock()
+					if err != nil {
+						break
+					}
+					if time.Since(start) > 2*time.Duration(tcpGiveUpTicks)*tcpTick {
+						t.Error("it is still there")
+						break
+					}
+					time.Sleep(time.Second)
+				}
+				c.mu.Lock()
+				if timer := c.bbr.timer; timer != nil && timer.Stop() || c.bbr.again != nil {
+					t.Error("something would still be sent again")
+				}
+				c.mu.Unlock()
+				w.mu.Lock()
+				if n := w.sent - first; n > 1000 {
+					t.Error(n, " segments were sent")
+				}
+				w.mu.Unlock()
+				w.stack.Close()
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+// What is lost before a round trip was timed is sent again only when an answer had the time to come
+func TestBBRNothingTimed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 100*time.Millisecond, 1000)
+		c.mu.Lock()
+		// as when the answer to its first segment was sent twice
+		c.srtt, c.rttvar, c.timedAt = 0, 0, time.Now()
+		c.timed = c.sndUna
+		c.mu.Unlock()
+		w.lose = func(n int) bool { return n == 0 }
+		w.send(t, c, 1e4)
+		w.mu.Lock()
+		if w.sent > 12 {
+			t.Error(w.sent, " segments were sent for 10")
+		}
+		w.mu.Unlock()
+		w.finish(t, c)
+	})
+}
+
+// What is lost at once is not sent again at once
+func TestBBRManyLost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
-		before := w.send(t, c, 20e6)
+		w.send(t, c, 20e6)
 		w.mu.Lock()
-		w.window = 200
+		first := w.sent
+		// 250 segments fit the way
+		w.lose = func(n int) bool { return n >= first+100 && n < first+500 && n%50 != 49 }
 		w.mu.Unlock()
+		w.send(t, c, 2e6)
+		w.mu.Lock()
+		if most := busiest(w.at[first:]); most > 35 {
+			t.Error(most, " segments in a millisecond")
+		}
+		w.mu.Unlock()
+		w.finish(t, c)
+	})
+}
+
+// Neither is what was sent again, when the first answer after a while says that all of it had the time to arrive
+func TestBBRManyLostAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
 		w.send(t, c, 5e6)
 		w.mu.Lock()
-		w.window = 0
+		w.lose = func(int) bool { return true }
 		w.mu.Unlock()
-		if d := w.send(t, c, 20e6); d > before*5/4 {
-			t.Error("20 MB took ", d, " when the system took more again, and ", before, " before")
-		} else {
-			t.Log("20 MB took ", d, " when the system took more again, and ", before, " before")
+		if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 2e5))); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		c.mu.Lock()
+		c.recovering, c.recover, c.lost, c.resent = true, c.sndNxt, c.sndNxt, c.sndNxt
+		c.bbr.deliveredAt = now.Sub(tcpStarted)
+		for seq := c.sndUna; int32(c.sndNxt-seq) > 0; seq += wayMSS {
+			c.bbr.again = append(c.bbr.again, sentAgain{start: seq, end: min(seq+wayMSS, c.sndNxt), at: now.Add(-time.Second)})
+		}
+		w.mu.Lock()
+		before := w.sent
+		w.mu.Unlock()
+		c.bbr.resend(c, now)
+		w.mu.Lock()
+		if n := w.sent - before; n == 0 || n > 35 {
+			t.Error(n, " segments were sent again at once")
+		}
+		w.lose = nil
+		w.mu.Unlock()
+		c.mu.Unlock()
+		w.finish(t, c)
+	})
+}
+
+// What is lost soon after nothing has arrived for long is not waited for as long as that has taken
+func TestBBRLostAfterAway(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+		w.send(t, c, 5e6)
+		away := time.Now()
+		w.mu.Lock()
+		w.lose = func(int) bool {
+			d := time.Since(away)
+			return d < 40*time.Second
+		}
+		w.mu.Unlock()
+		go c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 5e6)))
+		for {
+			time.Sleep(time.Millisecond)
+			w.mu.Lock()
+			if w.next != w.end && time.Since(away) > 40*time.Second && int32(w.next-w.first) > 5e6 {
+				break
+			}
+			w.mu.Unlock()
+		}
+		// it has just come through, and is lost once more
+		back := time.Now()
+		w.lose = func(int) bool { return time.Since(back) < 100*time.Millisecond }
+		end := w.first + 10e6
+		w.mu.Unlock()
+		for {
+			w.mu.Lock()
+			next := w.next
+			w.mu.Unlock()
+			if int32(next-end) >= 0 {
+				break
+			}
+			if time.Since(back) > 5*time.Second {
+				t.Fatal(end-next, " bytes have not come")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		w.finish(t, c)
+	})
+}
+
+// A site that needs some time for every piece does not hold back what waits longer than that to be sent: then it is known
+// how fast the way is, and startup ends before it loses anything
+func TestBBRPiecesFasterThanWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 20, 20*time.Millisecond, 1000)
+		for range 500 {
+			if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, buf.Size))); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		c.mu.Lock()
+		if !c.bbr.filled || c.bbr.limited != 0 {
+			t.Error("the way does not count as full")
+		}
+		c.mu.Unlock()
+		w.finish(t, c)
+	})
+}
+
+// Once it is known again how long the way is, what is lost is not waited for longer than that takes
+func TestBBRTimedAgain(t *testing.T) {
+	b := &bbr{patience: 3}
+	if b.timed(time.Millisecond, time.Now()); b.patience != 0 {
+		t.Error("it waits ", b.patience, " times twice as long")
+	}
+}
+
+// It is never sent slower than what can always be on the way
+func TestBBRLeastPace(t *testing.T) {
+	c := &tcpConn{mss: wayMSS, srtt: 200 * time.Millisecond}
+	b := &bbr{state: bbrDown, rate: 10}
+	if got := b.pacing(c); got < bbrLeast*wayMSS/0.2-1 {
+		t.Error(got, " bytes in a second")
+	}
+}
+
+// What the system held back is not counted together with what it did not
+func TestBBRHeldBackAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &tcpConn{mss: wayMSS, cwnd: 1e6, sndWnd: 1e6}
+		b := new(bbr)
+		now := time.Now()
+		c.sndNxt = 1000
+		b.sent(c, 1000, now)
+		c.sndNxt, c.sndWnd = 2000, 2500
+		b.sent(c, 1000, now)
+		if len(b.flying) != 2 || b.flying[0].limited || !b.flying[1].limited {
+			t.Error(b.flying)
+		}
+	})
+}
+
+// When too much is lost though not more was tried, it is sent as fast as it arrives, but not less than bbrBeta of what
+// was sent before at once
+func TestBBRSlower(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		state        int
+		tried        bool
+		lost         uint64
+		best         float64
+		slowed, less float64
+	}{
+		{"a tenth lost", bbrCruise, false, 50000, 9e6, 9e6, 450000},
+		{"half lost", bbrCruise, false, 250000, 5e6, 7e6, 450000},
+		{"a hundredth lost", bbrCruise, false, 5000, 9e6, 0, 0},
+		{"more was tried", bbrDown, true, 50000, 9e6, 0, 0},
+		{"others are asked for room", bbrRefill, false, 50000, 9e6, 0, 0},
+	} {
+		c := &tcpConn{mss: wayMSS, cwnd: 500000}
+		b := &bbr{state: test.state, tried: test.tried, rate: 10e6, best: test.best, lost: test.lost, delivered: 450000}
+		if b.slower(c); b.slowed != test.slowed || b.less != test.less {
+			t.Error(test.name, ": ", b.slowed, " and ", b.less, ", and not ", test.slowed, " and ", test.less)
+		}
+	}
+}
+
+// More is tried after some seconds, but not after a few round trips only, and after many of them in any case
+func TestBBRTriesMore(t *testing.T) {
+	now := time.Now()
+	for _, test := range []struct {
+		rounds int
+		after  time.Duration
+		slowed float64
+		want   int
+	}{
+		{bbrSlowed - 1, time.Minute, 0, bbrCruise},
+		{bbrSlowed, 2 * bbrWait, 0, bbrRefill},
+		{bbrRounds - 1, time.Second, 0, bbrCruise},
+		{bbrRounds, time.Second, 0, bbrRefill},
+		{bbrSlowed - 1, time.Second, 4e6, bbrCruise},
+		{bbrSlowed, time.Second, 4e6, bbrRefill},
+	} {
+		c := &tcpConn{mss: wayMSS}
+		b := &bbr{state: bbrCruise, rate: 5e6, slowed: test.slowed, rtt: 100 * time.Millisecond, rttAt: now, wait: bbrWait, round: test.rounds, phaseAt: now.Add(-test.after)}
+		if b.next(c, 0, true, false, now); b.state != test.want {
+			t.Error(test.rounds, " rounds in ", test.after, ": state ", b.state, ", and not ", test.want)
+		}
+	}
+}
+
+// The time for which little is on the way begins when that is so
+func TestBBRProbeRTTBegins(t *testing.T) {
+	now := time.Now()
+	c := &tcpConn{mss: wayMSS, srtt: 100 * time.Millisecond, sndNxt: 300000}
+	b := &bbr{state: bbrProbeRTT, rate: 5e6, rtt: 100 * time.Millisecond}
+	if b.next(c, 0, true, false, now); !b.phaseAt.IsZero() {
+		t.Error("it began while much was on the way")
+	}
+	c.sndUna = 50000
+	if b.next(c, 0, true, false, now); !b.phaseAt.Equal(now.Add(bbrRTTProbe)) {
+		t.Error("it did not begin when little was")
+	}
+}
+
+// Some room below what was too much is left to others, except while more is tried
+func TestBBRRoom(t *testing.T) {
+	for state, want := range map[int]uint32{bbrDown: 85000, bbrCruise: 85000, bbrRefill: 100000, bbrUp: 100000} {
+		c := &tcpConn{mss: wayMSS, cwnd: 200000, window: 1 << 20, srtt: 40 * time.Millisecond}
+		b := &bbr{state: state, rate: 5e6, rtt: 40 * time.Millisecond, most: 100000}
+		if b.window(c, 0); c.cwnd != want {
+			t.Error("state ", state, ": ", c.cwnd, " can be on the way, and not ", want)
+		}
+	}
+}
+
+// When nothing has arrived for a while from the start on, that does not make the way slow for longer, and what is sent
+// again while it is does not fill a narrow one
+func TestBBRAwayAtStart(t *testing.T) {
+	for _, test := range []struct {
+		mbit  float64
+		delay time.Duration
+		away  time.Duration
+		size  int
+		most  time.Duration
+	}{
+		{50, 20 * time.Millisecond, 10 * time.Second, 5e6, 3 * time.Second},
+		{50, 20 * time.Millisecond, 25 * time.Second, 5e6, 4 * time.Second},
+		{50, 300 * time.Millisecond, 10 * time.Second, 5e6, 60 * time.Second},
+		{0.3, 2 * time.Millisecond, time.Second, 3e5, 12 * time.Second},
+		{2, 200 * time.Microsecond, time.Second, 3e5, 5 * time.Second},
+	} {
+		t.Run(fmt.Sprint(test.mbit, " Mbit/s ", test.delay, " away ", test.away), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, c := newWay(t, test.mbit, test.delay, 2000)
+				back := time.Now().Add(test.away)
+				w.lose = func(int) bool { return time.Now().Before(back) }
+				d := w.send(t, c, test.size) - test.away
+				w.mu.Lock()
+				if d > test.most || w.sent > 2*test.size/wayMSS {
+					t.Error("it took ", d, " longer, and ", w.sent, " segments for ", test.size/wayMSS)
+				} else {
+					t.Log("it took ", d, " longer, and ", w.sent, " segments for ", test.size/wayMSS)
+				}
+				w.mu.Unlock()
+				w.finish(t, c)
+			})
+		})
+	}
+}
+
+// A site that has less to send than the way takes does not say how fast that is, however short its pauses are
+func TestBBRSlowSite(t *testing.T) {
+	for _, pause := range []time.Duration{time.Millisecond, 4 * time.Millisecond, 10 * time.Millisecond, 50 * time.Millisecond} {
+		t.Run(pause.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+				w.send(t, c, 20e6)
+				before := w.send(t, c, 5e6)
+				// 4 Mbit/s
+				for start := time.Now(); time.Since(start) < 20*time.Second; time.Sleep(pause) {
+					if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, int(pause.Seconds()*4e6/8)))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if d := w.send(t, c, 5e6); d > before*5/4 {
+					t.Error("5 MB took ", d, ", and ", before, " before")
+				}
+				w.finish(t, c)
+			})
+		})
+	}
+}
+
+// The shortest round trip is looked for while little is on the way, however late that is
+func TestBBRProbeRTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+		var little time.Duration
+		probes, was := 0, false
+		stop := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(time.Millisecond):
+				}
+				c.mu.Lock()
+				is := c.bbr.state == bbrProbeRTT
+				soon := c.bbr.state == bbrCruise && time.Since(c.bbr.rttAt) > bbrRTTWindow-w.delay/2
+				low := float64(c.flight()) <= c.bbr.takes()*c.srtt.Seconds()/2+wayMSS
+				c.mu.Unlock()
+				if soon {
+					// the answers to what is on the way then come late
+					w.mu.Lock()
+					w.held = time.Now().Add(300 * time.Millisecond)
+					w.mu.Unlock()
+				}
+				switch {
+				case is && !was:
+					probes++
+					little = 0
+				case was && !is && little < bbrRTTProbe*3/4:
+					t.Error("little was on the way for ", little)
+				}
+				if low {
+					little += time.Millisecond
+				}
+				was = is
+			}
+		}()
+		w.send(t, c, 300e6)
+		close(stop)
+		if probes == 0 {
+			t.Error("it was not looked for")
 		}
 		w.finish(t, c)
 	})
@@ -674,6 +1080,7 @@ func TestBBROnlyThroughTunnels(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := newTCPConn(s.(*stack), flow{src: waySystem, dst: waySite})
+		c.synchronize(segment{options: []byte{4, 2}})
 		if (c.bbr != nil) != remote {
 			t.Error("remote ", remote, ": bbr ", c.bbr)
 		}

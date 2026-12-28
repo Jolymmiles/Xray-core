@@ -56,6 +56,8 @@ const (
 	// bbrUnder is how much of what is thought to arrive has to, or the way has become slower after bbrUnderRounds
 	bbrUnder       = 0.6
 	bbrUnderRounds = 4
+	// bbrPatience is how often the time that an answer to what was sent again has can double
+	bbrPatience = 6
 	// bbrKept is of how much that was sent an idle connection keeps the room for what was known then
 	bbrKept = 64
 	// bbrUnknown is how long a round trip takes as long as none was timed
@@ -91,10 +93,11 @@ type bbr struct {
 	delivered, acked, lost uint64
 	deliveredAt, firstAt   time.Duration
 	// limited is how much has arrived when the last has that was sent while there was too little to send, or while the
-	// system took too little. idleAt is
-	// since when there is nothing to send
+	// system took too little. idleAt is since when there is nothing to send
 	limited uint64
 	idleAt  time.Time
+	// idle is for how long there was nothing to send in this round trip when there could have been
+	idle time.Duration
 	// restarted is set from when something is sent while nothing is on the way until something has arrived
 	restarted bool
 
@@ -119,8 +122,8 @@ type bbr struct {
 	// rtt is the shortest round trip, as of rttAt
 	rtt   time.Duration
 	rttAt time.Time
-	// phaseAt is when the state began, or when bbrProbeRTT ends, phaseRound the round of then, and wait how long it is
-	// until more is tried
+	// phaseAt is when the state began, or when bbrProbeRTT ends, which is not known until little enough is on the way.
+	// phaseRound is the round of then, and wait how long it is until more is tried
 	phaseAt    time.Time
 	phaseRound int
 	wait       time.Duration
@@ -129,6 +132,9 @@ type bbr struct {
 	// once in it
 	again []sentAgain
 	timer *time.Timer
+	// patience is that of what is sent again now. It grows when an answer did not come, as the way may have become longer,
+	// which no answer to what was sent more than once says, until another round trip is timed (Karn's algorithm)
+	patience int
 }
 
 // flown is what was sent at once, and what was known then
@@ -143,6 +149,8 @@ type flown struct {
 type sentAgain struct {
 	start, end uint32
 	at         time.Time
+	// patience is how long its answer is waited for, as many times twice as long as usual
+	patience int
 }
 
 // pacing is how fast it is sent
@@ -165,7 +173,7 @@ func (b *bbr) pacing(c *tcpConn) float64 {
 	case bbrUp:
 		gain = bbrUpGain
 	}
-	return gain * bbrMargin * b.takes()
+	return max(gain*bbrMargin*b.takes(), bbrLeast*float64(c.mss)/max(c.srtt, bbrUnknown).Seconds())
 }
 
 // takes is how fast the way takes what is sent
@@ -183,6 +191,7 @@ func (b *bbr) fits() float64 {
 
 // timed takes how long an acknowledgment took
 func (b *bbr) timed(d time.Duration, now time.Time) {
+	b.patience = 0
 	if b.rtt == 0 || d <= b.rtt || (b.state == bbrProbeRTT || b.restarted) && now.Sub(b.rttAt) > bbrRTTWindow {
 		// the first one after the window counts whatever it is: the way may have become longer. What is sent after a
 		// pause finds no queue of its own, so nothing has to be held back for it
@@ -192,7 +201,19 @@ func (b *bbr) timed(d time.Duration, now time.Time) {
 
 // written is called when there is something to send again
 func (b *bbr) written(c *tcpConn, now time.Time) {
-	if !b.idleAt.IsZero() && c.space() > 0 && now.Sub(b.idleAt) > max(tcpPace, b.rtt/8) {
+	if b.idleAt.IsZero() {
+		return
+	}
+	pause := now.Sub(b.idleAt)
+	if float64(c.space()) <= b.takes()*min(pause, c.srtt/2).Seconds()+2*float64(c.mss) {
+		// there is only as much room as what has arrived in the meantime has left, and before that there was none
+		return
+	}
+	// as long as what it could have sent since then can still go at once, nothing is missed
+	rate, most := c.paying()
+	missed := now.Sub(c.paidAt) - time.Duration((most-c.paid)/rate*float64(time.Second))
+	b.idle += max(min(missed, pause), 0)
+	if b.idle > max(tcpPace, b.rtt/8) {
 		b.limited = b.delivered + uint64(c.flight()) + 1
 	}
 }
@@ -207,7 +228,7 @@ func (b *bbr) sent(c *tcpConn, n uint32, now time.Time) {
 		b.limited = b.delivered + uint64(flight)
 	}
 	if len(b.flying) > b.head {
-		if f := &b.flying[len(b.flying)-1]; at-f.at < tcpPace/4 && f.delivered == b.delivered && f.lost == b.lost {
+		if f := &b.flying[len(b.flying)-1]; at-f.at < tcpPace/4 && f.delivered == b.delivered && f.lost == b.lost && f.limited == (b.limited != 0) {
 			f.end, f.flight = c.sndNxt, flight
 			return
 		}
@@ -225,10 +246,6 @@ func (b *bbr) arrived(c *tcpConn, acked uint32, now time.Time) {
 	delivered := b.acked
 	for _, s := range c.sacked {
 		delivered += uint64(s[1] - s[0])
-	}
-	if !c.sack {
-		// it repeats itself for every segment that comes after one that has not
-		delivered += min(uint64(c.dupAcks)*uint64(c.mss), uint64(c.sndNxt-c.sndUna))
 	}
 	news, at := uint32(0), now.Sub(tcpStarted)
 	if delivered > b.delivered {
@@ -255,7 +272,7 @@ func (b *bbr) arrived(c *tcpConn, acked uint32, now time.Time) {
 	rate, round := 0.0, false
 	if came {
 		b.firstAt = last.at
-		if d := max(last.at-last.firstAt, at-last.deliveredAt); d >= b.rtt && d > 0 {
+		if d := max(last.at-last.firstAt, at-last.deliveredAt); d > 0 {
 			rate = float64(b.delivered-last.delivered) / d.Seconds()
 		}
 		if last.delivered >= b.roundDelivered {
@@ -297,6 +314,7 @@ func (b *bbr) arrived(c *tcpConn, acked uint32, now time.Time) {
 	}
 	if round || late {
 		b.round++
+		b.idle = 0
 		b.roundDelivered, b.roundAt, b.begun, b.best = b.delivered, now, b.delivered, 0
 	}
 	b.next(c, news, round, last.limited, now)
@@ -336,7 +354,6 @@ func (b *bbr) lossy(c *tcpConn, last flown, now time.Time) {
 	}
 	switch {
 	case b.state == bbrStartup:
-		b.most = max(b.fits(), float64(b.delivered-last.delivered))
 		b.filled = true
 	case b.tried:
 		b.tried = false
@@ -435,7 +452,9 @@ func (b *bbr) next(c *tcpConn, news uint32, round, limited bool, now time.Time) 
 			b.enter(bbrDown, now)
 		}
 	case bbrProbeRTT:
-		if now.After(b.phaseAt) {
+		if b.phaseAt.IsZero() && flight <= b.little(c)+float64(c.mss) {
+			b.phaseAt, b.phaseRound, b.roundDelivered = now.Add(bbrRTTProbe), b.round, b.delivered
+		} else if !b.phaseAt.IsZero() && b.round > b.phaseRound && now.After(b.phaseAt) {
 			b.rttAt = now
 			b.slowed, b.less = 0, 0
 			if b.filled {
@@ -448,8 +467,13 @@ func (b *bbr) next(c *tcpConn, news uint32, round, limited bool, now time.Time) 
 		return
 	}
 	if b.rtt != 0 && b.rate != 0 && now.Sub(b.rttAt) > bbrRTTWindow {
-		b.enter(bbrProbeRTT, now.Add(bbrRTTProbe+max(b.rtt, c.srtt)))
+		b.enter(bbrProbeRTT, time.Time{})
 	}
+}
+
+// little is how much is on the way while the shortest round trip is looked for
+func (b *bbr) little(c *tcpConn) float64 {
+	return max(b.takes()*c.srtt.Seconds()/2, bbrLeast*float64(c.mss))
 }
 
 // window sets how much can be on the way, news is how much has arrived now
@@ -470,7 +494,7 @@ func (b *bbr) window(c *tcpConn, news uint32) {
 		// what it started with is not too much
 		cwnd = min(cwnd, max(target, bbrStart*mss))
 	case bbrProbeRTT:
-		cwnd = min(float64(c.cwnd), b.takes()*c.srtt.Seconds()/2)
+		cwnd = min(float64(c.cwnd), b.little(c))
 	default:
 		cwnd = min(cwnd, target)
 	}
@@ -487,14 +511,33 @@ func (b *bbr) window(c *tcpConn, news uint32) {
 	c.cwnd = uint32(min(max(cwnd, bbrLeast*mss), float64(c.window)))
 }
 
+// timedOut is called when nothing has arrived for so long that all on the way counts as lost. How long that was says
+// nothing about how fast the way is
+func (b *bbr) timedOut(now time.Time) {
+	b.again, b.flying, b.head = nil, nil, 0
+	b.firstAt = now.Sub(tcpStarted)
+	b.deliveredAt = b.firstAt
+}
+
+// stop ends what is still to be sent again
+func (b *bbr) stop() {
+	b.again = nil
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+}
+
 // resend sends again what is lost, and what of that has not come when an answer had the time to. It does not send all of
 // that at once either, and goes on when it is time for more
 func (b *bbr) resend(c *tcpConn, now time.Time) {
 	mss := uint32(c.mss)
 	answer := c.srtt + max(c.srtt/4, 4*c.rttvar, tcpPace)
+	if c.srtt == 0 {
+		answer = tcpRetransmitTicks * tcpTick
+	}
 	wait := time.Duration(0)
 	for {
-		if len(b.again) != 0 && now.Sub(b.again[0].at) >= answer {
+		if len(b.again) != 0 && b.answered(b.again[0]) && now.Sub(b.again[0].at) >= answer<<b.again[0].patience {
 			sent := b.again[0]
 			from := sent.start
 			if int32(from-c.sndUna) < 0 {
@@ -514,6 +557,7 @@ func (b *bbr) resend(c *tcpConn, now time.Time) {
 			} else {
 				b.again[0].start = end
 			}
+			b.patience = min(max(b.patience, sent.patience+1), bbrPatience)
 			b.repeat(c, start, end, now)
 			continue
 		}
@@ -533,8 +577,8 @@ func (b *bbr) resend(c *tcpConn, now time.Time) {
 		c.resent = start + min(end-start, mss)
 		b.repeat(c, start, c.resent, now)
 	}
-	if wait == 0 && len(b.again) != 0 {
-		wait = answer - now.Sub(b.again[0].at)
+	if wait == 0 && len(b.again) != 0 && b.answered(b.again[0]) {
+		wait = max(answer<<b.again[0].patience-now.Sub(b.again[0].at), 0)
 	}
 	if wait == 0 {
 		return
@@ -552,6 +596,12 @@ func (b *bbr) resend(c *tcpConn, now time.Time) {
 	}
 }
 
+// answered returns whether something has arrived since that was sent. If nothing has, the way may be gone: then it is the
+// timer of the connection that tries, less and less often, and gives up
+func (b *bbr) answered(s sentAgain) bool {
+	return b.deliveredAt > s.at.Sub(tcpStarted)
+}
+
 // repeat sends a segment again
 func (b *bbr) repeat(c *tcpConn, start, end uint32, now time.Time) {
 	c.retransmit(start, end)
@@ -560,5 +610,5 @@ func (b *bbr) repeat(c *tcpConn, start, end uint32, now time.Time) {
 	if start == c.sndUna {
 		c.stalled = 0
 	}
-	b.again = append(b.again, sentAgain{start, end, now})
+	b.again = append(b.again, sentAgain{start, end, now, b.patience})
 }
