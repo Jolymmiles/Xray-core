@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"io"
 	"net/http"
 	"net/url"
@@ -20,36 +21,49 @@ const (
 )
 
 // siteDialer returns what connects to the site of a masquerade that can be handed
-// the connections of HTTP/1.1 visitors as they are, or nil: when the requests
-// have to be changed on their way, or the site is reached over TLS or a proxy.
-func siteDialer(config *Masquerade) func(context.Context) (net.Conn, error) {
-	if !strings.EqualFold(config.Type, "proxy") || config.UrlRewriteHost || config.UrlXForwarded {
-		return nil
+// the connections of HTTP/1.1 visitors, or nil if it is reached over a proxy or has
+// its pages under a path or a query. host is the one of its url.
+func siteDialer(config *Masquerade) (dial func(context.Context) (net.Conn, error), host string) {
+	if !strings.EqualFold(config.Type, "proxy") {
+		return nil, ""
 	}
 	u, err := url.Parse(config.Url)
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	network, address := "unix", u.Path
+	network, address, host := "unix", u.Path, "localhost"
+	var tlsConfig *gotls.Config
 	switch u.Scheme {
 	case "", "unix":
-	case "http":
-		if strings.TrimSuffix(u.Path, "/") != "" || u.RawQuery != "" {
-			return nil
+	case "http", "https":
+		if strings.TrimSuffix(u.Path, "/") != "" || u.RawQuery != "" || u.ForceQuery {
+			return nil, ""
 		}
 		if proxy, err := http.ProxyFromEnvironment(&http.Request{URL: u}); proxy != nil || err != nil {
-			return nil
+			return nil, ""
 		}
 		port := u.Port()
 		if port == "" {
-			port = "80"
+			port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+		}
+		host = u.Host
+		if u.Scheme == "https" { // a site for HTTP/2 only is asked for each request
+			tlsConfig = &gotls.Config{ServerName: u.Hostname(), NextProtos: []string{"http/1.1"}, InsecureSkipVerify: config.UrlInsecure}
 		}
 		network, address = "tcp", net.JoinHostPort(u.Hostname(), port)
 	default:
-		return nil
+		return nil, ""
 	}
 	dialer := &net.Dialer{Timeout: siteDialTimeout}
-	return func(ctx context.Context) (net.Conn, error) { return dialer.DialContext(ctx, network, address) }
+	if tlsConfig != nil {
+		secure := &gotls.Dialer{NetDialer: dialer, Config: tlsConfig}
+		return func(ctx context.Context) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, siteDialTimeout)
+			defer cancel()
+			return secure.DialContext(ctx, network, address)
+		}, host
+	}
+	return func(ctx context.Context) (net.Conn, error) { return dialer.DialContext(ctx, network, address) }, host
 }
 
 // handHTTP1 hands the connection of a visitor to the site, which says all there
@@ -69,18 +83,24 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	defer site.Close()
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { site.Close() })() // which may take nothing more
+	answered := &answerReader{Reader: site, begun: make(chan struct{})}
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
 		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}}
-		io.Copy(site, visitor)
+		err := s.pass(site, visitor, conn, answered.switched)
 		if visitor.err != nil {
 			breakOff(site) // or a part of an upload would look whole
 			return
 		}
+		if err == errUnclearRequest {
+			io.Copy(io.Discard, conn) // until the site has refused it
+		}
 		closeWrite(site) // which may have its answer under way, also if it takes no more
 	}()
-	if _, err := io.Copy(conn, site); err != nil {
+	_, err = io.Copy(conn, answered)
+	answered.finish()
+	if err != nil {
 		breakOff(conn) // or a part of the answer would look whole
 		<-sent
 		return true
@@ -89,6 +109,57 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	closeWrite(conn)
 	<-sent // the site reads on for a while, or has closed
 	return true
+}
+
+// pass sends the site what the visitor says.
+func (s *webSite) pass(site io.Writer, visitor io.Reader, conn net.Conn, switched func() bool) error {
+	if !s.forwarded && s.host == "" {
+		_, err := io.Copy(site, visitor)
+		return err
+	}
+	editor := requestEditor{host: s.host}
+	if s.forwarded {
+		host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+		if err != nil {
+			host = "unknown"
+		}
+		editor.forwardedFor = host
+	}
+	return editor.copy(site, visitor, switched)
+}
+
+// answerReader looks at the beginning of what the site says.
+type answerReader struct {
+	io.Reader
+	begun  chan struct{} // closed when enough has come, or no more will
+	status []byte
+	done   bool
+}
+
+const switchingProtocols = "HTTP/1.1 101"
+
+func (r *answerReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if !r.done {
+		r.status = append(r.status, p[:min(n, len(switchingProtocols)-len(r.status))]...)
+		if len(r.status) == len(switchingProtocols) || err != nil {
+			r.finish()
+		}
+	}
+	return n, err
+}
+
+// finish is called by who reads.
+func (r *answerReader) finish() {
+	if !r.done {
+		r.done = true
+		close(r.begun)
+	}
+}
+
+func (r *answerReader) switched() bool {
+	<-r.begun
+	return string(r.status) == switchingProtocols
 }
 
 // failingReader keeps the error of a read, apart from the end.

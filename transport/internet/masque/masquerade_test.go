@@ -319,7 +319,7 @@ func TestMasqueradeAnswersAsTheSite(t *testing.T) {
 // the visitor's own forwarding headers would put there.
 func TestMasqueradeRequestAtTheSite(t *testing.T) {
 	site, last := testSite(t)
-	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "?", UrlXForwarded: true})
 	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
 	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
 		t.Run(name, func(t *testing.T) {
@@ -704,7 +704,7 @@ func TestMasqueradeNeverMakesUpAPage(t *testing.T) {
 	defer site.CloseClientConnections() // ends a request that a failure left there
 
 	t.Run("half-closed", func(t *testing.T) {
-		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "?", UrlXForwarded: true})
 		conn, err := gotls.Dial("tcp", addr, clientTLS("http/1.1"))
 		require.NoError(t, err)
 		defer conn.Close()
@@ -959,7 +959,7 @@ func TestMasqueradeAsksAgainAfterTheSiteHungUp(t *testing.T) {
 	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
 	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
 		t.Run(name, func(t *testing.T) {
-			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + l.Addr().String(), UrlXForwarded: true})
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + l.Addr().String() + "?", UrlXForwarded: true})
 			for range 3 {
 				got := ask(t, addr, probe{method: http.MethodGet, path: "/"})
 				require.Equal(t, http.StatusOK, got.status)
@@ -1019,7 +1019,7 @@ func TestMasqueradeGuessesNoType(t *testing.T) {
 		io.WriteString(w, "page")
 	}))
 	defer site.Close()
-	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "?", UrlXForwarded: true})
 	overHTTP1 := func(t *testing.T, addr string, p probe) answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) }
 	for name, ask := range map[string]func(*testing.T, string, probe) answer{"h3": askHTTP3, "h2": askHTTP2, "http/1.1": overHTTP1} {
 		require.Equal(t, answer{status: http.StatusOK, length: "4", body: "page"}, ask(t, addr, probe{method: http.MethodGet, path: "/"}), name)
@@ -1030,7 +1030,7 @@ func TestMasqueradeGuessesNoType(t *testing.T) {
 // client would name for him.
 func TestMasqueradeNamesNoInnerHost(t *testing.T) {
 	site, last := testSite(t)
-	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "?", UrlXForwarded: true})
 	for name, want := range map[string]string{"site.example": "site.example", "": "localhost"} {
 		config := clientTLS("h2")
 		config.ServerName = name

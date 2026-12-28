@@ -223,7 +223,7 @@ func TestMasqueradeHTTP1NamesTheConnectionAsTheSite(t *testing.T) {
 			}
 		}
 	})
-	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String(), UrlXForwarded: true})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String() + "?", UrlXForwarded: true})
 	for path, want := range map[string]string{"/keep-alive": "keep-alive", "/close": "close", "/": ""} {
 		conn := dialHTTP1(t, addr)
 		_, err := io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: a\r\n\r\n")
@@ -277,7 +277,7 @@ func TestMasqueradeHTTP1NeverBecomesHTTP2(t *testing.T) {
 // A visitor who has gone, or a listener that has closed, leaves nothing to a site
 // that is still at work and does not look at its connection.
 func TestMasqueradeHTTP1ConnectionDoesNotOutliveItsVisitor(t *testing.T) {
-	for _, how := range []string{"the visitor resets", "the listener closes", "the listener closes on an upload"} {
+	for _, how := range []string{"the visitor resets", "the listener closes", "the listener closes on an upload", "the visitor resets an upgrade"} {
 		t.Run(how, func(t *testing.T) {
 			begun, end := make(chan struct{}, 1), make(chan struct{})
 			defer close(end)
@@ -286,9 +286,13 @@ func TestMasqueradeHTTP1ConnectionDoesNotOutliveItsVisitor(t *testing.T) {
 				begun <- struct{}{}
 				<-end
 			})
-			listener, addr := newMasqueradeListener(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
+			request, edited := "GET / HTTP/1.1\r\nHost: a\r\n\r\n", how == "the visitor resets an upgrade"
+			if edited {
+				request = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: x\r\n\r\n"
+			}
+			listener, addr := newMasqueradeListener(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String(), UrlXForwarded: edited})
 			conn := dialHTTP1(t, addr)
-			_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+			_, err := io.WriteString(conn, request)
 			require.NoError(t, err)
 			receive(t, begun)
 			if how == "the listener closes on an upload" { // which the site does not take
@@ -296,7 +300,7 @@ func TestMasqueradeHTTP1ConnectionDoesNotOutliveItsVisitor(t *testing.T) {
 				_, err := conn.Write(make([]byte, 64<<20))
 				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 			}
-			if how == "the visitor resets" {
+			if strings.HasPrefix(how, "the visitor") {
 				breakOff(conn)
 			} else {
 				listener.Close()

@@ -325,7 +325,7 @@ func TestMasqueradePassesA304WithALength(t *testing.T) {
 	}}
 	page.StartTLS()
 	defer page.Close()
-	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: page.URL, UrlInsecure: true, UrlXForwarded: true})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: page.URL + "?", UrlInsecure: true, UrlXForwarded: true})
 	want := answer{status: http.StatusNotModified, length: "50"}
 	p := probe{method: http.MethodGet, path: "/"}
 	require.Equal(t, want, askHTTP3(t, addr, p))

@@ -82,7 +82,7 @@ func TestMasqueradeLeavesOutMalformedNames(t *testing.T) {
 		// ReverseProxy compares the number of trailers with the number announced.
 		"announced": answer + "Trailer: Bad Name\r\n" + body + "Bad Name: a\r\nX-Sum: 1\r\n\r\n",
 		"both":      answer + "Bad Name: a\r\n" + body + "Bad Name: a\r\nX-Sum: 1\r\n\r\n",
-	})})
+	}) + "?"})
 	h1 := &http.Transport{TLSClientConfig: clientTLS("http/1.1")}
 	h2 := &http2.Transport{TLSClientConfig: clientTLS("h2")}
 	h3 := &http3.Transport{TLSClientConfig: clientTLS("h3")}

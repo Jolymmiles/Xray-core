@@ -52,7 +52,12 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
-	result := &webSite{dial: siteDialer(config)}
+	result := &webSite{forwarded: config.UrlXForwarded}
+	dial, host := siteDialer(config)
+	result.dial = dial
+	if config.UrlRewriteHost {
+		result.host = host
+	}
 	if strings.EqualFold(config.Type, "string") {
 		for name, value := range config.StringHeaders {
 			if strings.EqualFold(name, "Server") {
@@ -125,10 +130,12 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 // webSite is a masquerade that remembers which server the site says it is.
 type webSite struct {
 	http.Handler
-	dial     func(context.Context) (net.Conn, error) // nil if the site is only asked, by Handler
-	proxy    http.Handler                            // to the site, or nil if there is none
-	requests hysteria.RequestStreams
-	caddy    atomic.Bool
+	dial      func(context.Context) (net.Conn, error) // nil if the site is only asked, by Handler
+	forwarded bool                                    // the site wants to know who asks
+	host      string                                  // the site is asked for it in place of the one the visitor names, or ""
+	proxy     http.Handler                            // to the site, or nil if there is none
+	requests  hysteria.RequestStreams
+	caddy     atomic.Bool
 }
 
 // learn looks at the header of an answer.
