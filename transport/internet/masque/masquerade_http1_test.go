@@ -353,7 +353,11 @@ func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
 				return
 			}
 			fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size+8)
-			<-ended
+			select {
+			case <-ended:
+			case <-t.Context().Done():
+				return
+			}
 			conn.Write(make([]byte, size))
 			below := conn
 			if c, ok := conn.(*gotls.Conn); ok {
@@ -374,7 +378,7 @@ func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
 			}
 		}
 	}
-	plain := "http://" + bareSite(t, "tcp", "127.0.0.1:0", serve(answerPause/4)).Addr().String()
+	plain := "http://" + bareSite(t, "tcp", "127.0.0.1:0", serve(answerPause*2)).Addr().String()
 	certificate, _ := cert.MustGenerate(nil)
 	pair, err := gotls.X509KeyPair(certificate.ToPEM())
 	require.NoError(t, err)

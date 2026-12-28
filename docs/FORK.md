@@ -990,8 +990,12 @@ guard it.
     Apache can do, does not work with them: requests would go on unseen. A malformed
     `Host` is mended by `rewriteHost`, where nginx has a 400. A visitor who ends his side of TLS
     but not of TCP has that passed on to a site over TLS. A site without TLS can only be
-    told of an end of TCP, which nginx takes for the end of the visitor. It is told when it
-    has said nothing for 200 ms, so a slower application gives him no answer. With a path or a query in
+    told of an end of TCP, which nginx takes for the end of the visitor, so both
+    sides are followed to where each message ends (`masquerade_http1_messages.go`),
+    and the site is told as soon as it owes no answer: nginx closes such a
+    connection at once, and does so here too
+    (`TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing`). Where the messages cannot
+    be told apart, it is told when it has said nothing for 200 ms. With a path or a query in
     the `url`, Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
@@ -1091,12 +1095,16 @@ guard it.
     tunnels for QUIC or TLS, and named for a page from the masquerade the one
     risk it named for a page straight from the site (over HTTP/2 for all but one
     or two of 240 connections). With the same three features the random forest
-    still told the pages of every masquerade over HTTP/3 from those of nginx and
-    Caddy (AUC 1.0, at most one error in 240), and the tunnels from the pages;
-    the packets of nginx start at 1200 bytes and those of Hysteria at 1280. Two
-    runs of the same server it could not tell apart (AUC 0.44 to 0.56). Packets
-    of 60 to 200 bytes, which the headers of an answer without its body make, were
-    0.3% of what the server sent, against 2.2% before and 0.2% from nginx. Over
+    still told the pages of every masquerade from those of nginx and Caddy, over
+    HTTP/3 and HTTP/2 alike (AUC 0.997 to 1.0), and the tunnels from the pages,
+    also after the change of the congestion control below. The sizes of the
+    packets differ (those of nginx start at 1200 bytes, those of Hysteria at
+    1280), but which feature told them was not measured. Two runs of the same
+    server it could not tell apart (AUC 0.44 to 0.56). Packets of 60 to 200
+    bytes, which the headers of an answer without its body make, were 0.3% of
+    what this listener sent before nginx, against 2.2% before the change and 0.2%
+    from nginx; they were 1.6% from Hysteria before nginx (3.4% before the
+    change) and 1.6% from this listener before Caddy, which itself has 2.3%. Over
     the internet (one server with nginx 1.31.11, Caddy and the inbounds, 40 ms),
     127 of 128 requests over HTTP/1.1, 118 over HTTP/2 and 107 over HTTP/3 were
     answered as by nginx, the order of the headers over HTTP/1.1 and HTTP/2
@@ -1109,7 +1117,16 @@ guard it.
     as Caddy. With BBR for everyone a visitor had in the median 2.8 MB of a page
     of 4 MB after 0.8 s, against 0.9 from nginx and 1.1 from Caddy, on 20
     emulated paths; without it 1.0 MB from a site in Caddy and 2.4 from one in
-    nginx, with a spread as wide as that of Caddy.
+    nginx, with a spread as wide as that of Caddy. On a path without loss there
+    is no such difference between BBR, quic-go's own and Caddy, and nginx is
+    several times slower than all of them.
+  - BBR and Brutal learn the size of the packets from those that arrive, for
+    MASQUE, Hysteria and XHTTP. quic-go tells it only while path MTU discovery
+    goes on, and a control given after that kept 1280 bytes for packets of 1439:
+    Brutal then sent one packet at a time on a path with a very short round trip,
+    64 datagrams in 1.6 s instead of 0.04 to 0.08 s on loopback. The original
+    Hysteria has the same after a late authentication
+    (`TestSenderLearnsThePacketSize`).
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as

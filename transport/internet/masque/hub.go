@@ -134,6 +134,17 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 	return l.serveHTTP3(tlsConfig.GetTLSConfig(), quicConfig, quicParams)
 }
 
+// useCongestion gives a connection the configured congestion control. Tests replace it.
+var useCongestion = func(conn *quic.Conn, quicParams *internet.QuicParams) {
+	switch quicParams.Congestion {
+	case "reno":
+	case "", "bbr", "brutal":
+		congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
+	case "force-brutal":
+		congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
+	}
+}
+
 // serveHTTP3 serves what comes to pktConn.
 func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config, quicParams *internet.QuicParams) error {
 	var resetKey *quic.StatelessResetKey
@@ -159,13 +170,7 @@ func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config
 			// Only a tunnel takes it, as in Hysteria: a site that sends its pages
 			// with BBR or Brutal is told from one that does not.
 			ctx = context.WithValue(ctx, tunnelCongestionKey{}, sync.OnceFunc(func() {
-				switch quicParams.Congestion {
-				case "reno":
-				case "", "bbr", "brutal":
-					congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
-				case "force-brutal":
-					congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
-				}
+				useCongestion(conn, quicParams)
 			}))
 			ctx = context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
 			if l.masquerade != nil {
