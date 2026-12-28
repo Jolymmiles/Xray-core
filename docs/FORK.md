@@ -1143,7 +1143,8 @@ guard it.
     the connection is handed to the site this is up to the site, but if it
     neither takes more of an upload nor says anything for 5 minutes, both
     connections are broken off: nobody reads from the visitor then, who may be
-    gone (`TestMasqueradeHTTP1StuckUploadEnds`).
+    gone (`TestMasqueradeHTTP1StuckUploadEnds`). A site that is only slow gets all
+    of it (`TestMasqueradeHTTP1SlowUploadGoesOn`).
   - With a masquerade an idle visitor is left as a web server leaves one. The
     TLS handshake and the first request have 60 s each (over HTTP/3 the first
     request 75 s; quic-go gives the handshake 10 s at most), and after an answer

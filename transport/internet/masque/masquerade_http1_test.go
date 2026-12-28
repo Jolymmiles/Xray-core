@@ -477,3 +477,47 @@ func TestMasqueradeHTTP1UploadLeftUnreadEndsWithItsVisitor(t *testing.T) {
 		}
 	})
 }
+
+// A site that reads slowly gets all of the upload, however long that takes. It is let
+// go only when it takes nothing more.
+func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
+	for name, stops := range map[string]bool{"to the end": false, "until it stops": true} {
+		t.Run(name, func(t *testing.T) {
+			captureLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				const pause, answer = 20 * time.Second, "HTTP/1.1 200 OK\r\n\r\n"
+				body := make([]byte, 40<<10) // more than goes into one write
+				stopped := make(chan time.Time, 1)
+				visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
+					for left := len(uploadHeader) + len(body); left > 0; {
+						time.Sleep(pause)
+						n, err := conn.Read(make([]byte, min(left, 1<<10)))
+						if left -= n; err != nil {
+							t.Errorf("the upload broke off with %d bytes left: %v", left, err)
+							return
+						}
+						if stops && left < 20<<10 {
+							stopped <- time.Now()
+							return
+						}
+					}
+					io.WriteString(conn, answer)
+					conn.Close()
+				})
+				go func() {
+					io.WriteString(visitor, uploadHeader)
+					visitor.Write(body)
+				}()
+				if stops {
+					<-handed
+					require.InDelta(t, siteStallTimeout, time.Since(receive(t, stopped)), float64(stallStep))
+					return
+				}
+				got := make([]byte, len(answer))
+				_, err := io.ReadFull(visitor, got)
+				require.NoError(t, err)
+				require.Equal(t, answer, string(got))
+			})
+		})
+	}
+}
