@@ -283,3 +283,17 @@ func TestHTTP2ServerAbortAfterHeadersStopsUpload(t *testing.T) {
 		}
 	}
 }
+
+// A status below 100 is none. Go refuses to send one, and a site can say it.
+func TestHTTP2ServerRefusesAStatusThatIsNone(t *testing.T) {
+	for _, status := range []int{0, 99, 1000} {
+		peer, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			io.WriteString(w, "page")
+		}))
+		peer.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", "site.example", ":path", "/")
+		reset, ok := peer.readFrame().(*http2.RSTStreamFrame)
+		require.True(t, ok)
+		require.Equal(t, http2.ErrCodeInternal, reset.ErrCode)
+	}
+}

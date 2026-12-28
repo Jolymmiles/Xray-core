@@ -68,6 +68,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	}
 	defer site.Close()
 	defer conn.Close()
+	defer context.AfterFunc(ctx, func() { site.Close() })() // which may take nothing more
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
@@ -109,21 +110,33 @@ func (r *failingReader) Read(p []byte) (int, error) {
 // connection for HTTP/1.1, it does not.
 type prefaceReader struct {
 	io.Reader
-	read int // as much of the preface
+	held []byte // the beginning of the connection, while it can be a preface
+	done bool
+	err  error // that came with held
 }
 
 func (r *prefaceReader) Read(p []byte) (int, error) {
 	const preface, instead = "PRI * HTTP/2.0", "PRI * HTTP/1.1"
-	n, err := r.Reader.Read(p)
-	for i := 0; i < n && r.read < len(preface); i++ {
-		if p[i] != preface[r.read] {
-			r.read = len(preface)
-			break
+	for !r.done {
+		start := make([]byte, len(preface)-len(r.held))
+		n, err := r.Reader.Read(start)
+		r.held, r.err = append(r.held, start[:n]...), err
+		if string(r.held) == preface {
+			r.held = []byte(instead)
+		} else if err == nil && strings.HasPrefix(preface, string(r.held)) {
+			continue
 		}
-		p[i] = instead[r.read]
-		r.read++
+		r.done = true
 	}
-	return n, err
+	if len(r.held) > 0 {
+		n := copy(p, r.held)
+		r.held = r.held[n:]
+		return n, nil
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	return r.Reader.Read(p)
 }
 
 // breakOff closes a connection as one that failed: without the alert that ends a

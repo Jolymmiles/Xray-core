@@ -426,6 +426,7 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 				if pr.In.URL.Path == "*" { // of the server as a whole, which SetURL makes "/*"
 					pr.Out.URL.Path, pr.Out.URL.RawPath, pr.Out.URL.RawQuery = "*", "", pr.In.URL.RawQuery
 				}
+				keepPath(pr, u, transport.Proxy)
 				if !config.MasqUrlRewriteHost {
 					pr.Out.Host = pr.In.Host
 				}
@@ -440,6 +441,9 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 					panic(http.ErrAbortHandler) // the site did not fail
 				}
 				errors.LogErrorInner(ctx, err, "HTTP reverse proxy error")
+				if hungUp(err) {
+					panic(http.ErrAbortHandler)
+				}
 				w.WriteHeader(http.StatusBadGateway)
 			},
 		}

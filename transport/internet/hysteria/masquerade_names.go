@@ -6,13 +6,18 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/http/httputil"
+	"net/url"
+	"strings"
 	"sync/atomic"
 
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/transport/internet/stall"
 	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/http2"
 )
 
 // siteTransport carries the requests of visitors to the site.
@@ -52,7 +57,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if r.ContentLength <= 0 {
 		switch r.Method {
-		case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodDelete:
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
 			r.Body, r.ContentLength = nil, 0
 		}
 	}
@@ -72,6 +77,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		rsp.Body.Close()
 		r = r.Clone(r.Context())
 		r.URL.Path = "/*"
+		r.Body, r.GetBody, r.ContentLength = nil, nil, 0 // it has been read
 		if rsp, err = t.Transport.RoundTrip(r); err != nil {
 			return nil, err
 		}
@@ -90,8 +96,41 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return rsp, nil
 }
 
+// errSiteHungUp says that the site has closed a connection that it had left open
+// before, and that the request cannot be sent again.
+var errSiteHungUp = errors.New("the site hung up, and the body cannot be sent again")
+
 // errVisitorBody says that a request failed because of what the visitor sent.
 var errVisitorBody = errors.New("the body of the request failed")
+
+// hungUp reports whether the site has closed the connection, or reset the stream,
+// instead of an answer. If it is not there, or says what is none, it has not.
+func hungUp(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, errSiteHungUp) {
+		return true
+	}
+	if op, ok := errors.AsType[*net.OpError](err); ok {
+		return op.Op == "read" || op.Op == "write"
+	}
+	_, ok := errors.AsType[http2.StreamError](err)
+	return ok
+}
+
+// keepPath asks the site for the path as the visitor has written it. url.URL
+// writes some characters in another way.
+func keepPath(pr *httputil.ProxyRequest, site *url.URL, proxy func(*http.Request) (*url.URL, error)) {
+	path, _, _ := strings.Cut(pr.In.RequestURI, "?")
+	path = strings.TrimSuffix(site.EscapedPath(), "/") + path
+	if path == pr.Out.URL.EscapedPath() || !strings.HasPrefix(pr.In.RequestURI, "/") || strings.HasPrefix(path, "//") {
+		return
+	}
+	if proxy != nil {
+		if via, err := proxy(pr.Out); via != nil || err != nil {
+			return // which needs the whole URL
+		}
+	}
+	pr.Out.URL.Opaque = path
+}
 
 // answeredByGo reports whether net/http itself answered an "OPTIONS *".
 func answeredByGo(r *http.Request, rsp *http.Response) bool {
@@ -164,5 +203,5 @@ func (b *visitorBody) again() (io.ReadCloser, error) {
 	case b.empty.Load():
 		return http.NoBody, nil
 	}
-	return nil, errors.New("the body cannot be sent again")
+	return nil, errSiteHungUp
 }

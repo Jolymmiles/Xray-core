@@ -1073,6 +1073,9 @@ func bodyAllowed(status int) bool {
 func (w *http2ResponseWriter) Header() http.Header { return w.st.header }
 
 func (w *http2ResponseWriter) WriteHeader(code int) {
+	if code < 100 || code > 999 {
+		panic(http.ErrAbortHandler) // no server in Go sends it
+	}
 	if w.status == 0 && code >= http.StatusOK {
 		w.status = code
 	}

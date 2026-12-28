@@ -111,7 +111,7 @@ func TestMasqueradeProxyAnswersAGetBeforeItsStreamEnds(t *testing.T) {
 	}))
 	defer site.Close()
 	conn := dialMasquerade(t, site.URL)
-	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodDelete} {
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 		stream := openRequest(t, conn, httptest.NewRequestWithContext(t.Context(), method, "https://localhost/", nil))
 		rsp, err := stream.ReadResponse()
 		if err != nil {
@@ -130,15 +130,18 @@ func TestMasqueradeProxyAnswersAGetBeforeItsStreamEnds(t *testing.T) {
 			t.Errorf("%s: the server ends the request with %v", method, err)
 		}
 	}
-	// A body that was announced is passed on.
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "https://localhost/", strings.NewReader("body"))
-	rsp, err := conn.RoundTrip(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rsp.Body.Close()
-	if length := <-bodies; length != 4 {
-		t.Errorf("the announced body has the length %d at the site", length)
+	// Another method has a body, whether it says how long it is or not.
+	for announced, want := range map[int64]int64{4: 4, -1: -1} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "https://localhost/", strings.NewReader("body"))
+		r.ContentLength = announced
+		rsp, err := conn.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rsp.Body.Close()
+		if length := <-bodies; length != want {
+			t.Errorf("a body with the length %d has the length %d at the site", announced, length)
+		}
 	}
 }
 
@@ -154,7 +157,7 @@ func TestMasqueradeProxyResetsAMalformedUpload(t *testing.T) {
 	r.ContentLength = 5
 	rsp, err := dialMasquerade(t, site.URL).RoundTrip(r)
 	var reset *http3.Error
-	if !errors.As(err, &reset) {
+	if !errors.As(err, &reset) || !reset.Remote || reset.ErrorCode != http3.ErrCodeInternalError {
 		t.Fatalf("got the answer %v and %v, want a reset", rsp, err)
 	}
 }
@@ -167,15 +170,17 @@ func TestMasqueradeProxyOptionsAsteriskOfAGoSite(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer site.Close()
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "https://localhost/", nil)
-	r.URL.Path = "*"
-	rsp, err := dialMasquerade(t, site.URL).RoundTrip(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rsp.Body.Close()
-	if rsp.StatusCode != http.StatusNotFound || rsp.Header.Get("Server") != "Caddy" {
-		t.Errorf("got %d from %q, want 404 from Caddy", rsp.StatusCode, rsp.Header.Get("Server"))
+	for _, body := range []string{"", "body"} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "https://localhost/", strings.NewReader(body))
+		r.URL.Path = "*"
+		rsp, err := dialMasquerade(t, site.URL).RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rsp.Body.Close()
+		if rsp.StatusCode != http.StatusNotFound || rsp.Header.Get("Server") != "Caddy" {
+			t.Errorf("got %d from %q, want 404 from Caddy", rsp.StatusCode, rsp.Header.Get("Server"))
+		}
 	}
 }
 
@@ -239,10 +244,59 @@ func TestMasqueradeProxyTakesLittleAheadOfAVisitor(t *testing.T) {
 	// The window of the visitor takes 64 KiB.
 	select {
 	case n := <-written:
-		if n > 512<<10 {
+		if n < 64<<10 || n > 320<<10 {
 			t.Errorf("%d KiB of the answer were taken for a visitor who does not read", n>>10)
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("the site still writes")
+	}
+}
+
+// A site that hangs up on a request, as nginx does for "return 444" and Caddy for
+// "abort", has not said 502.
+func TestMasqueradeProxyHangsUpAsTheSite(t *testing.T) {
+	for _, http2 := range []bool{false, true} {
+		site := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+		site.EnableHTTP2 = http2
+		if http2 {
+			site.StartTLS()
+		} else {
+			site.Start()
+		}
+		defer site.Close()
+		conn := dialMasquerade(t, site.URL)
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			rsp, err := conn.RoundTrip(httptest.NewRequestWithContext(t.Context(), method, "https://localhost/", nil))
+			var reset *http3.Error
+			if !errors.As(err, &reset) || !reset.Remote {
+				t.Errorf("%s: got %v and %v, want a reset", method, rsp, err)
+			}
+		}
+	}
+}
+
+// Go writes some characters of a path in another way than the visitor did, which
+// a redirect of the site shows.
+func TestMasqueradeProxyAsksForThePathAsItIs(t *testing.T) {
+	asked := make(chan string, 1)
+	site := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { asked <- r.RequestURI }))
+	defer site.Close()
+	for base, conn := range map[string]*http3.ClientConn{"": dialMasquerade(t, site.URL), "/base": dialMasquerade(t, site.URL+"/base/")} {
+		for _, target := range []string{`/a|b"^{}?c=|`, "/%7Ea/%2f~", "//a|b", "/a#b", "/", "/?"} {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil)
+			r.URL.Opaque = target // as it is
+			if strings.HasPrefix(target, "//") {
+				r.URL.Opaque, r.URL.Path = "", "//a%7Cb" // Go has no way to ask for it
+				target = "//a%257Cb"
+			}
+			rsp, err := conn.RoundTrip(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rsp.Body.Close()
+			if got := <-asked; got != base+target {
+				t.Errorf("the site was asked for %q instead of %q", got, base+target)
+			}
+		}
 	}
 }
