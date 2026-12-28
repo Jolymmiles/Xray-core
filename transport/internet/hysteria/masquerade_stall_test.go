@@ -275,18 +275,24 @@ func TestMasqueradeRefusesAStatusThatIsNone(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer site.Close()
+			said := make(chan error, 1) // or the visitor would get a reset for another reason
 			go func() {
 				conn, err := site.Accept()
 				if err != nil {
+					said <- err
 					return
 				}
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(5 * time.Second))
-				if _, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
-					io.WriteString(conn, "HTTP/1.1 099 No\r\nServer: "+server+"\r\nContent-Length: 4\r\n\r\npage")
+				if _, err = http.ReadRequest(bufio.NewReader(conn)); err == nil {
+					_, err = io.WriteString(conn, "HTTP/1.1 099 No\r\nServer: "+server+"\r\nContent-Length: 4\r\n\r\npage")
 				}
+				said <- err
 			}()
 			rsp, err := dialMasquerade(t, "http://"+site.Addr().String()).RoundTrip(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://localhost/", nil))
+			if err := receive(t, said); err != nil {
+				t.Fatalf("the site did not answer: %v", err)
+			}
 			var reset *http3.Error
 			if !errors.As(err, &reset) {
 				t.Errorf("got %v and %v, want a reset", rsp, err)

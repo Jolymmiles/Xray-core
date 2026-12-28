@@ -80,10 +80,11 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 		"two requests":            {get + "\r\n" + head, []part{{0, ok + "page"}, {time.Second, ok}}, time.Second},
 		"one and a half":          {get + "GET", []part{{time.Second, ok + "page"}}, time.Second},
 		"another protocol":        {get, []part{{0, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\nhello"}}, 0},
+		"the same length twice":   {"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody", []part{{time.Second, ok + "page"}}, time.Second},
 		"two lengths":             {"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", nil, answerPause},
 		"unclear after a request": {get + "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n", []part{{time.Second, ok + "page"}}, time.Second + answerPause},
 		"unclear answer":          {get, []part{{0, "page\r\n"}}, answerPause},
-		"unclear while edited":    {get + "POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", []part{{time.Second, ok + "page"}}, time.Second + answerPause},
+		"unclear while edited":    {get + "POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n", []part{{time.Second, ok + "page"}}, time.Second + answerPause},
 	} {
 		edited := name == "unclear while edited"
 		t.Run(name, func(t *testing.T) {
@@ -93,6 +94,11 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 				visitor, conn := stdnet.Pipe()
 				_, tcp := stdnet.Pipe()
 				told := make(chan struct{})
+				t.Cleanup(func() {
+					for _, end := range []stdnet.Conn{siteEnd, atSite, visitor, conn, tcp} {
+						end.Close()
+					}
+				})
 				s := &webSite{forwarded: edited, dial: func(context.Context) (stdnet.Conn, error) { return &toldSite{siteEnd, told}, nil }}
 				go func() {
 					defer atSite.Close()
@@ -106,7 +112,10 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 						time.Sleep(part.after)
 						io.WriteString(atSite, part.says)
 					}
-					<-told
+					select {
+					case <-told:
+					case <-t.Context().Done():
+					}
 				}()
 				answer := make(chan string, 1)
 				go func() {
@@ -115,14 +124,18 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 				}()
 				start := time.Now()
 				go s.handHTTP1(t.Context(), &endedTLS{conn, strings.NewReader(tt.said), tcp})
-				<-told
+				select {
+				case <-told:
+				case <-time.After(time.Minute): // longer than any site here takes
+					t.Fatal("the site does not hear that the visitor has ended")
+				}
 				assert.GreaterOrEqual(t, time.Since(start), tt.after)
 				assert.LessOrEqual(t, time.Since(start), tt.after+max(0, min(tt.after%time.Second, answerPause/2)))
 				var want strings.Builder
 				for _, part := range tt.site {
 					want.WriteString(part.says)
 				}
-				assert.Equal(t, want.String(), <-answer)
+				assert.Equal(t, want.String(), receive(t, answer))
 			})
 		})
 	}

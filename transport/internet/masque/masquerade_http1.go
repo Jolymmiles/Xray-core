@@ -8,7 +8,9 @@ import (
 	stdnet "net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
+	"github.com/xtls/xray-core/transport/internet/stall"
 )
 
 const (
@@ -67,7 +70,13 @@ func siteDialer(config *Masquerade) (dial func(context.Context) (net.Conn, error
 	}
 	dialer := &net.Dialer{Timeout: siteDialTimeout}
 	if tlsConfig != nil {
-		secure := &hysteria.HTTP1Dialer{Dial: dialer.DialContext, Config: tlsConfig}
+		secure := &hysteria.HTTP1Dialer{Config: tlsConfig, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &siteConn{Conn: conn}, nil
+		}}
 		return func(ctx context.Context) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, siteDialTimeout)
 			defer cancel()
@@ -84,12 +93,17 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	if s.dial == nil {
 		return false
 	}
-	site, err := s.dial(ctx)
+	dialed, err := s.dial(ctx)
 	if err != nil {
 		if ctx.Err() == nil && err != hysteria.ErrHTTP2Only {
 			errors.LogErrorInner(ctx, err, "MASQUE: the masqueraded site is not there")
 		}
 		return false
+	}
+	site, under := dialed, siteConnOf(dialed)
+	if under == nil {
+		under = &siteConn{Conn: dialed}
+		site = under
 	}
 	defer site.Close()
 	defer conn.Close()
@@ -100,7 +114,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	go func() {
 		defer close(sent)
 		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}, said: said}
-		upload := newUploadWriter(site, answered)
+		upload := newUploadWriter(site, under, answered)
 		err := s.pass(upload, visitor, conn, func() (switched bool) {
 			upload.wait(func() { switched = answered.switched() })
 			return switched
@@ -204,13 +218,14 @@ func (r *answerReader) note(p []byte) {
 // it does not show when he is gone.
 type uploadWriter struct {
 	site     net.Conn
+	under    *siteConn // site, or what lies under its TLS
 	answered *answerReader
 	began    atomic.Int64 // when the Write that still waits began, or 0
 	timer    *time.Timer
 }
 
-func newUploadWriter(site net.Conn, answered *answerReader) *uploadWriter {
-	w := &uploadWriter{site: site, answered: answered}
+func newUploadWriter(site net.Conn, under *siteConn, answered *answerReader) *uploadWriter {
+	w := &uploadWriter{site: site, under: under, answered: answered}
 	w.timer = time.AfterFunc(siteStallTimeout, w.check)
 	w.timer.Stop()
 	return w
@@ -237,7 +252,7 @@ func (w *uploadWriter) check() {
 	}
 	left := siteStallTimeout
 	if asked != 0 { // or the visitor has not taken all of the answer yet
-		left -= time.Duration(time.Now().UnixNano() - max(began, asked))
+		left -= time.Duration(time.Now().UnixNano() - max(began, asked, w.under.taken.Load()))
 	}
 	if left <= 0 {
 		breakOff(w.site)
@@ -251,6 +266,68 @@ func (w *uploadWriter) check() {
 func closedEarly(err error) bool {
 	var opErr *stdnet.OpError
 	return go_errors.As(err, &opErr) && opErr.Net == "unix" && go_errors.Is(err, syscall.ECONNRESET)
+}
+
+// siteConn is a connection to the site, under its TLS if it has that: TLS cannot go on
+// after a deadline. It notes when the site last took something, also in the middle of a
+// write: a site that reads slowly may need long for one. How much was taken shows only
+// when a write returns, so each has stall.Step.
+type siteConn struct {
+	net.Conn
+	taken atomic.Int64 // when the step began in which it did
+
+	mu  sync.Mutex
+	end time.Time // the write deadline that was set from above
+}
+
+func (c *siteConn) NetConn() net.Conn { return c.Conn }
+
+// siteConnOf returns the siteConn that conn runs over, or nil.
+func siteConnOf(conn net.Conn) *siteConn {
+	for {
+		switch c := conn.(type) {
+		case *siteConn:
+			return c
+		case interface{ NetConn() net.Conn }:
+			conn = c.NetConn()
+		default:
+			return nil
+		}
+	}
+}
+
+func (c *siteConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.end = t
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// step gives a write its time and reports whether there is none after it.
+func (c *siteConn) step() (last bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deadline := time.Now().Add(stall.Step)
+	if last = !c.end.IsZero() && c.end.Before(deadline); last {
+		deadline = c.end
+	}
+	c.Conn.SetWriteDeadline(deadline)
+	return last
+}
+
+func (c *siteConn) Write(p []byte) (written int, err error) {
+	for {
+		begun := time.Now()
+		last := c.step()
+		n, err := c.Conn.Write(p[written:])
+		written += n
+		if n > 0 {
+			c.taken.Store(begun.UnixNano()) // or later
+		}
+		if written == len(p) || last || !go_errors.Is(err, os.ErrDeadlineExceeded) {
+			return written, err
+		}
+	}
 }
 
 // awaitEndOfTCP is for a visitor who has ended his side of TLS, but may not have ended

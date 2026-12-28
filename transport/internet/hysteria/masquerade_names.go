@@ -31,7 +31,8 @@ import (
 //     his would hold up all others.
 //   - It lets a request whose body turned out to be empty be sent again when the
 //     site has hung up on it. HTTP/3 does not say beforehand that there is none.
-//   - It leaves out the body of a GET and the like that has not said how long it is.
+//   - It leaves out the body of a GET and the like that has not said how long it is,
+//     unless it came in chunks over HTTP/1.1, where one without a body says so.
 //     Go would wait 200 ms for one, and a site in Go then reads it before it
 //     answers, while web servers answer such a request when they have its header.
 //   - It tells in which order the header has come. Go does not do so over HTTP/2, so a
@@ -60,7 +61,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			site.Store(conn)
 		}}))
 	}
-	if r.ContentLength <= 0 {
+	if r.ContentLength <= 0 && len(r.TransferEncoding) == 0 {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions, "MKCOL", "MOVE", "COPY":
 			r.Body, r.ContentLength = nil, 0
