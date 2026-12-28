@@ -1035,12 +1035,14 @@ guard it.
     HTTP/3 was slower than over HTTP/2 (28 to 35 against 75 Mbit/s down), as on
     an emulated path without loss; the cause is not known. No network with a
     censor was tested.
-  - The congestion control of the inbound (BBR unless `quicParams` names
-    another) is given to a connection when its first tunnel opens, as Hysteria
-    does after the authentication. Until then it has the one of quic-go, as
-    Caddy: with BBR for everyone, visitors got large pages about three times as
-    fast as from nginx and Caddy on the same emulated path
-    (`TestCongestionControlIsForTunnels`).
+  - The congestion control of the inbound (BBR unless `quicParams` names `reno`
+    or `force-brutal`) is given to a connection when its first tunnel opens, as
+    Hysteria does after the authentication
+    (`TestCongestionControlIsForTunnels`). Until then it has the one of quic-go,
+    as Caddy. With BBR for everyone a visitor had in the median 2.8 MB of a page
+    of 4 MB after 0.8 s, against 0.9 from nginx and 1.1 from Caddy, on 20
+    emulated paths; without it 1.0 MB from a site in Caddy and 2.4 from one in
+    nginx, with a spread as wide as that of Caddy.
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
     them), an answer without a body (HEAD, 204, 304) ends with its headers, as
@@ -1118,11 +1120,12 @@ guard it.
     body does not match its Content-Length or whose headers exceed the
     announced limit; upstream answers those.
   - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
-    takes no data for 60 s, is disconnected, as by nginx. If the site takes no
-    more of an upload and says nothing either, both connections are broken off
-    after 5 minutes: nobody reads from the visitor then, who may be gone
-    (`TestMasqueradeHTTP1StuckUploadEnds`). An upload that the
-    site leaves unread has 60 s in all, after which the connection closes.
+    takes no data for 60 s, is disconnected, as by nginx. An upload that the
+    site leaves unread has 60 s in all, after which the connection closes. Where
+    the connection is handed to the site this is up to the site, but if it
+    neither takes more of an upload nor says anything for 5 minutes, both
+    connections are broken off: nobody reads from the visitor then, who may be
+    gone (`TestMasqueradeHTTP1StuckUploadEnds`).
   - With a masquerade an idle visitor is left as a web server leaves one. The
     TLS handshake and the first request have 60 s each (over HTTP/3 the first
     request 75 s; quic-go gives the handshake 10 s at most), and after an answer
