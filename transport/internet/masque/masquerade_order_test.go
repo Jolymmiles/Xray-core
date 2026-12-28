@@ -299,7 +299,9 @@ func TestMasqueradeResetsAsTheSite(t *testing.T) {
 				if err != nil || r.URL.Path != "/file" {
 					return
 				}
-				io.Copy(io.Discard, r.Body)
+				if body, err := io.ReadAll(r.Body); err != nil || string(body) != "data" {
+					t.Errorf("the site got %q, %v", body, err)
+				}
 				io.WriteString(conn, "HTTP/1.1 405 Not Allowed\r\nServer: "+server+"\r\nAlt-Svc: h3=\":443\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage")
 			})
 			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
