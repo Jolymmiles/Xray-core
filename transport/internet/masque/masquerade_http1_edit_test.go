@@ -189,7 +189,7 @@ func TestMasqueradeHTTP1UploadsWithAnUpgrade(t *testing.T) {
 		conn := dialHTTP1(t, addr)
 		conn.SetDeadline(time.Now().Add(3 * time.Second))
 		b := bufio.NewReader(conn)
-		_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n"+body)
+		_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+body)
 		require.NoError(t, err)
 		for range 2 {
 			rsp, err := http.ReadResponse(b, nil)
@@ -200,5 +200,47 @@ func TestMasqueradeHTTP1UploadsWithAnUpgrade(t *testing.T) {
 			_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody")
 			require.NoError(t, err)
 		}
+	}
+}
+
+// Requests that go on in another protocol would not be looked at.
+func TestMasqueradeHTTP1HidesNoRequestsInAnUpgrade(t *testing.T) {
+	const switched = "HTTP/1.1 101 Switching Protocols\r\n\r\n"
+	const hidden = "GET /hidden HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 1\r\n\r\n"
+	for _, to := range []string{"h2c", "websocket, H2C", "TLS/1.0"} {
+		got := make(chan string, 1)
+		site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+			b := bufio.NewReader(conn)
+			if _, err := http.ReadRequest(b); err != nil {
+				return
+			}
+			io.WriteString(conn, switched)
+			if r, err := http.ReadRequest(b); err == nil {
+				got <- r.Header.Get("X-Forwarded-For")
+			}
+		})
+		conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String(), UrlXForwarded: true}))
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: "+to+"\r\n\r\n")
+		require.NoError(t, err)
+		_, err = io.ReadFull(conn, make([]byte, len(switched)))
+		require.NoError(t, err)
+		_, err = io.WriteString(conn, hidden)
+		require.NoError(t, err)
+		require.Equal(t, "127.0.0.1", receive(t, got), to)
+	}
+}
+
+// A site in Go with HTTP/2 only takes who offers HTTP/1.1, and hangs up on the request.
+func TestMasqueradeHTTP1OfAnHTTP2Site(t *testing.T) {
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, r.Proto) }))
+	site.Config.Protocols = new(http.Protocols)
+	site.Config.Protocols.SetHTTP2(true)
+	site.TLS = &gotls.Config{NextProtos: []string{"h2"}}
+	site.StartTLS()
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlInsecure: true})
+	for range 2 {
+		require.Equal(t, "HTTP/2.0", askHTTP1(t, addr, []string{"http/1.1"}, probe{method: http.MethodGet, path: "/"}).body)
+		require.Equal(t, "HTTP/2.0", askHTTP3(t, addr, probe{method: http.MethodGet, path: "/"}).body)
 	}
 }

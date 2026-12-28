@@ -454,24 +454,21 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 				own.TLSClientConfig = &gotls.Config{}
 			}
 			own.TLSClientConfig.NextProtos = []string{"http/1.1"}
-			own.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			secure := &HTTP1Dialer{Config: own.TLSClientConfig.Clone(), Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				conn, err := dial(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
 				if conn, ok := conn.(*net.TCPConn); ok {
 					conn.SetReadBuffer(masqueradeProxyReceiveBuffer) // or Linux takes megabytes as well
 				}
-				ctx, cancel := context.WithTimeout(ctx, own.TLSHandshakeTimeout)
+				return conn, err
+			}}
+			own.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				ctx, cancel := context.WithTimeout(ctx, siteDialTimeout)
 				defer cancel()
-				secure := own.TLSClientConfig.Clone()
-				secure.ServerName, _, _ = net.SplitHostPort(addr) // of the site, or of a proxy before it
-				tlsConn := gotls.Client(conn, secure)
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
-					conn.Close()
+				conn, err := secure.DialContext(ctx, network, addr)
+				if err != nil {
 					return nil, err
 				}
-				return &headRecorder{Conn: tlsConn}, nil
+				return &headRecorder{Conn: conn}, nil
 			}
 		}
 		masqHandler = &httputil.ReverseProxy{
@@ -566,6 +563,7 @@ func validateUnixMasqueradeURL(u *url.URL) error {
 
 const (
 	// What a slow site has sent so far does not wait for the rest.
+	siteDialTimeout                    = 30 * time.Second // with the TLS handshake
 	masqueradeProxyFlushInterval       = 10 * time.Millisecond
 	masqueradeProxyBufferSize          = 32 * 1024
 	masqueradeProxyReceiveBuffer       = 128 * 1024

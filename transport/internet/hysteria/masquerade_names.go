@@ -80,7 +80,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		transport = t.own
 	}
 	rsp, err := transport.RoundTrip(r)
-	if err != nil && transport != t.Transport && refusesHTTP1(err) { // nothing was sent
+	if err != nil && transport != t.Transport && (errors.Is(err, errHTTP2Only) || refusesHTTP1(err)) { // nothing was sent
 		t.onlyHTTP2.Store(true)
 		transport = t.Transport
 		rsp, err = transport.RoundTrip(r)
@@ -130,12 +130,6 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		rsp.Body = &trailedBody{ReadCloser: rsp.Body, ended: func() { maps.DeleteFunc(rsp.Trailer, malformed) }}
 	}
 	return rsp, nil
-}
-
-// refusesHTTP1 reports whether a site over TLS has said that it does not speak HTTP/1.1.
-func refusesHTTP1(err error) bool {
-	op, ok := errors.AsType[*net.OpError](err)
-	return ok && op.Op == "remote error" && op.Err != nil && op.Err.Error() == "tls: no application protocol" // whose type crypto/tls keeps to itself
 }
 
 // errSiteHungUp says that the site has closed a connection that it had left open

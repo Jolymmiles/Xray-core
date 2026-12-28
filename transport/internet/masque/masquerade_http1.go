@@ -15,6 +15,7 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet/hysteria"
 )
 
 const (
@@ -55,7 +56,7 @@ func siteDialer(config *Masquerade) (dial func(context.Context) (net.Conn, error
 		}
 		host = u.Host
 		if u.Scheme == "https" { // a site for HTTP/2 only is asked for each request
-			tlsConfig = &gotls.Config{ServerName: u.Hostname(), NextProtos: []string{"http/1.1"}, InsecureSkipVerify: config.UrlInsecure}
+			tlsConfig = &gotls.Config{InsecureSkipVerify: config.UrlInsecure}
 		}
 		network, address = "tcp", net.JoinHostPort(u.Hostname(), port)
 	default:
@@ -63,7 +64,7 @@ func siteDialer(config *Masquerade) (dial func(context.Context) (net.Conn, error
 	}
 	dialer := &net.Dialer{Timeout: siteDialTimeout}
 	if tlsConfig != nil {
-		secure := &gotls.Dialer{NetDialer: dialer, Config: tlsConfig}
+		secure := &hysteria.HTTP1Dialer{Dial: dialer.DialContext, Config: tlsConfig}
 		return func(ctx context.Context) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, siteDialTimeout)
 			defer cancel()

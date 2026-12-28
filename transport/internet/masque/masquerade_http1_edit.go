@@ -33,6 +33,7 @@ type requestFraming struct {
 	chunked bool
 	unclear bool
 	upgrade bool
+	other   bool // than an upgrade that hides no requests
 }
 
 // copy returns nil at the end of r. switched reports whether the site has left
@@ -78,7 +79,7 @@ func (c *editedCopy) requests(switched func() bool) error {
 		if err != nil {
 			return err
 		}
-		if first && framing.upgrade && switched != nil { // the site may want the body before it answers
+		if first && framing.upgrade && !framing.other && switched != nil { // the site may want the body before it answers
 			if err := c.fill(); err != nil { // a visitor who leaves is not waited for
 				return err
 			}
@@ -277,6 +278,9 @@ func (c *editedCopy) field(line, text string, f *requestFraming) (string, bool) 
 		f.chunked = true
 	case "upgrade":
 		f.upgrade = true
+		// Apache can switch to these, and requests would go on where nobody looks at them.
+		to := lowerASCII(value)
+		f.other = f.other || strings.Contains(to, "h2c") || strings.Contains(to, "tls") || strings.Contains(to, "http")
 	}
 	return line, false
 }

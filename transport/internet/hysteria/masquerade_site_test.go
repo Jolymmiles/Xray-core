@@ -329,6 +329,7 @@ func TestMasqueradeProxyAsksASiteOverTLSWithHTTP1(t *testing.T) {
 	asked := make(chan [2]string, 4)
 	site := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { asked <- [2]string{r.Proto, r.RemoteAddr} }))
 	site.EnableHTTP2 = true
+	site.TLS = &gotls.Config{NextProtos: []string{"h2", "http/1.1"}} // as nginx; httptest names h2 only
 	site.StartTLS()
 	defer site.Close()
 	conn := dialMasquerade(t, site.URL)

@@ -986,7 +986,9 @@ guard it.
     (`masquerade_http1_edit.go`). When it is not clear where a request ends (two
     lengths, a length and chunks, an unknown coding), the site gets its header and
     nothing after it, so that no second request hides in the first. A WebSocket
-    works if it is the first request of its connection. A visitor who ends his side of TLS
+    works if it is the first request of its connection. An upgrade to `h2c` or TLS, which
+    Apache can do, does not work with them: requests would go on unseen. A malformed
+    `Host` is mended by `rewriteHost`, where nginx has a 400. A visitor who ends his side of TLS
     but not of TCP gets the answer to a request without a body, as from nginx, unless
     the site stops for 200 ms in it. An upload is not told from a part of one: after it a
     slow application of nginx gives him none. With a path or a query in
@@ -1129,7 +1131,7 @@ guard it.
     redirect of the site told him that.
   - An `https` site is asked over HTTP/1.1, whose header has an order that Go tells
     (`TestMasqueradeOfASiteOverTLS`). Over HTTP/2 is asked only one that
-    refuses it (`TestMasqueradeOfAnHTTP2Site`), and for a line of 8 to 15 KB, which nginx
+    refuses it or, as one in Go does, names no protocol for it (`masquerade_dial.go`) (`TestMasqueradeOfAnHTTP2Site`), and for a line of 8 to 15 KB, which nginx
     takes over HTTP/2 only (`TestMasqueradeProxyAsksASiteOverTLSWithHTTP1`): there all visitors share a connection, which nginx
     ends for a header above its limits (16 KB for a field, 32 KB in all), so that one
     visitor could break off the answers of the others, and the order of an nginx site
