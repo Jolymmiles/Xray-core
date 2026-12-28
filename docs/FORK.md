@@ -965,6 +965,17 @@ guard it.
     redirects. WebSockets of the site work over HTTP/1.1 only. The `url` may
     name a Unix socket (`unix:///run/site.sock` or `/run/site.sock`); nginx
     then needs `set_real_ip_from unix:`.
+  - Limits and schemes of the site's plain port apply. nginx takes headers of
+    32 KB in all over HTTP/2 and HTTP/3, but over HTTP/1.1 none above 8 KB:
+    `large_client_header_buffers 4 32k` keeps a long cookie or path from a 400 or
+    414. An application that makes its redirects from the scheme sees `http`:
+    set `X-Forwarded-Proto` to `https` for it in the site's config, or
+    `xForwarded` here and trust it there (Caddy: `trusted_proxies`, or
+    `trusted_proxies_unix`).
+  - For Caddy: it announces HTTP/3 in `Alt-Svc` over TLS only, so a plain site
+    needs `header Alt-Svc "h3=\":443\"; ma=2592000"` for that. It refuses an
+    unknown server name with alert 80 (`internal_error`), which
+    `rejectUnknownSni` makes 112, as nginx has it.
   - Camouflage: this is about an active prober that completes TLS and sends
     HTTP requests with no password. It does not hide that the server offers
     tunnels: its SETTINGS carry ENABLE_CONNECT_PROTOCOL and, over HTTP/3,
@@ -1055,7 +1066,7 @@ guard it.
     left out parameters with `;` or a wrong `%`, which a redirect shows. Both are
     so in upstream and in Hysteria 2.14. A type is no longer guessed for an
     answer without one.
-  - A GET, HEAD, OPTIONS or DELETE that does not say how long its body is goes to
+  - A GET, HEAD or OPTIONS that does not say how long its body is goes to
     the site without one, as soon as its header is there. Go would wait 200 ms
     for a body, and Caddy behind it answered only when the visitor had ended the
     stream; both answer at once themselves. A POST without its body still waits
@@ -1063,6 +1074,12 @@ guard it.
   - An upload that breaks off or is malformed after its header resets the stream;
     it was answered with an empty 502, which the site never gives. nginx and Caddy
     often answer it with a page.
+  - A site that hangs up without an answer (`return 444` of nginx, `abort` of
+    Caddy) resets the stream, or ends the connection over HTTP/1.1, for the
+    visitor as well (`TestMasqueradeProxyHangsUpAsTheSite`). He got an empty 502,
+    as from upstream and Hysteria 2.14. A site that is not there still makes one.
+  - The path reaches the site as the visitor wrote it: Go made `%7C` of a `|`,
+    which a redirect shows. Behind an `HTTP_PROXY` it still does.
   - A site over `https` that speaks HTTP/2 sends up to 128 KiB ahead of a visitor,
     not Go's 4 MiB, which one visitor with a thousand streams that he hardly reads
     could make gigabytes. The `file` type needs a `dir`: without one it showed the
@@ -1085,7 +1102,9 @@ guard it.
     TLS handshake and the first request have 60 s each (over HTTP/3 the first
     request 75 s; quic-go gives the handshake 10 s at most), and after an answer
     the connection closes in 75 s, as with nginx. If the site's last `Server`
-    header (or the one configured for a `string`) says Caddy, its times apply:
+    header (or the one configured for a `string`) or its `Via` says Caddy, its
+    times apply (an answer with neither changes nothing; Caddy with
+    `header -Server` is not known as one):
     10 s for the HTTP/2 preface, then 5 minutes, also after an answer and over
     HTTP/3. Until the site has answered once after a start, it is taken for
     nginx; connections that are open then change over within 10 s, those over
