@@ -183,9 +183,9 @@ func (m *messageReader) keep(p []byte) {
 func (m *messageReader) takeLine(line string, begin func(*messageReader)) {
 	switch m.at {
 	case atStart:
-		switch version := strings.Index(line, "HTTP/1."); {
+		switch {
 		case line == "":
-		case version == 0 || version > 0 && line[version-1] == ' ': // an answer, or a request
+		case strings.HasPrefix(line, "HTTP/1.") || strings.Contains(line, " HTTP/1."): // an answer, or a request
 			m.at, m.start, m.length, m.chunked = atFields, line, -1, false
 		default:
 			m.at = atUnclear

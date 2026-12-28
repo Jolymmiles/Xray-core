@@ -426,11 +426,9 @@ func TestMasqueradeHTTP1StuckUploadEnds(t *testing.T) {
 		go io.WriteString(visitor, uploadHeader)
 		synctest.Wait()
 		visitor.Close()
-		select {
-		case <-handed:
-		case <-time.After(time.Hour):
-			t.Error("the connection is still held")
-		}
+		start := time.Now()
+		<-handed
+		require.Equal(t, 5*time.Minute, time.Since(start))
 	})
 }
 
