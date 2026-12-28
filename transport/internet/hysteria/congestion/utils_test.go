@@ -32,16 +32,21 @@ func TestSenderLearnsThePacketSize(t *testing.T) {
 	const small, large = 1200, 1439
 	for name, s := range map[string]*sizedSender{
 		"BBR":    newBBR(small, bbr.ProfileStandard),
-		"Brutal": newBrutal(1000, false),
+		"Brutal": newBrutal(small, 1000, false),
 	} {
 		t.Run(name, func(t *testing.T) {
 			told := &toldSize{CongestionControlEx: s.CongestionControlEx}
 			s.CongestionControlEx = told
 			s.SetRTTStatsProvider(shortRTT{})
+			if window := s.GetCongestionWindow(); name == "Brutal" && window != small {
+				t.Errorf("the smallest window is %d at first, want %d", window, small)
+			}
 			now := monotime.Now()
 			s.OnPacketSent(now, 0, 1, large, true)
 			s.OnCongestionEventEx(large, now.Add(time.Millisecond), []quiccongestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: large, ReceivedTime: now}}, nil)
-			if window := s.GetCongestionWindow(); told.size != large || window < large {
+			if window := s.GetCongestionWindow(); name == "Brutal" && window != large {
+				t.Errorf("the smallest window is %d, want %d", window, large)
+			} else if told.size != large || window < large {
 				t.Errorf("the size is %d and the window %d, want %d", told.size, window, large)
 			}
 			s.SetMaxDatagramSize(small) // BBR panics if it hears of it
