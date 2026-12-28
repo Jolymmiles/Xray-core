@@ -5,6 +5,8 @@ import (
 	gotls "crypto/tls"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -143,4 +145,32 @@ func TestHTTP1DialerForgetsTheProtocolOfTheSite(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A request for a site that has HTTP/2 only tries HTTP/1.1 again after a while, and not
+// each time.
+func TestSiteTransportForgetsTheProtocolOfTheSite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		over := func(asked *int, err error) *http.Transport {
+			return &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+				*asked++
+				return nil, err
+			}}
+		}
+		var http1, http2 int
+		site := siteTransport{Transport: over(&http2, errors.New("not there")), own: over(&http1, ErrHTTP2Only), onlyHTTP2: new(recently)}
+		r := httptest.NewRequestWithContext(context.WithValue(t.Context(), answerOrderKey{}, new(AnswerOrder)), http.MethodGet, "https://site.example/", nil)
+		for i, want := range []int{1, 1, 2} {
+			if i == 2 {
+				time.Sleep(protocolMemory)
+			}
+			if rsp, err := site.RoundTrip(r); err == nil {
+				rsp.Body.Close()
+				t.Fatal("got an answer")
+			}
+			if http1 != want || http2 != i+1 {
+				t.Errorf("request %d: %d over HTTP/1.1 and %d over HTTP/2, want %d and %d", i, http1, http2, want, i+1)
+			}
+		}
+	})
 }
