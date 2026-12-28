@@ -141,7 +141,9 @@ func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config
 		resetKey = &quic.StatelessResetKey{}
 		common.Must2(rand.Read(resetKey[:]))
 	}
-	l.transport = &quic.Transport{Conn: l.pktConn, DisableGSO: quicParams.DisableGSO, StatelessResetKey: resetKey}
+	l.transport = &quic.Transport{Conn: l.pktConn, DisableGSO: quicParams.DisableGSO, StatelessResetKey: resetKey, ConnContext: func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
+		return context.WithValue(ctx, http3VisitorKey{}, &http3Visitor{}), nil // its streams inherit it
+	}}
 
 	gotlsConfig.NextProtos = []string{http3.NextProtoH3}
 	var err error
@@ -150,8 +152,9 @@ func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config
 		return err
 	}
 	l.quicServer = &http3.Server{
-		Handler:         l,
-		EnableDatagrams: true,
+		Handler:          l,
+		EnableDatagrams:  true,
+		StreamDispatcher: l.dispatchHTTP3,
 		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 			switch quicParams.Congestion {
 			case "reno":
@@ -165,6 +168,9 @@ func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config
 				idle := newVisitorIdle(func(bool) time.Duration { return l.idleTimeout() }, func() { conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), l.idleReason()) })
 				context.AfterFunc(conn.Context(), idle.stop)
 				ctx = context.WithValue(ctx, visitorIdleKey{}, idle)
+				if visitor, ok := ctx.Value(http3VisitorKey{}).(*http3Visitor); ok {
+					visitor.conn, visitor.idle = conn, idle
+				}
 			}
 			return ctx
 		},

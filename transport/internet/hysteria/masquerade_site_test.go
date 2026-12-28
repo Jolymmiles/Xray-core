@@ -22,6 +22,11 @@ import (
 // masquerades as the site at url.
 func dialMasquerade(t *testing.T, url string) *http3.ClientConn {
 	t.Helper()
+	return (&http3.Transport{DisableCompression: true}).NewClientConn(dialMasqueradeQUIC(t, url))
+}
+
+func dialMasqueradeQUIC(t *testing.T, url string) *quic.Conn {
+	t.Helper()
 	settings := hysteriaTestSettings(t)
 	settings.ProtocolSettings = &Config{Auth: "test", MasqType: "proxy", MasqUrl: url, MasqUrlInsecure: true}
 	port := reserveHysteriaUDPPort(t)
@@ -42,7 +47,7 @@ func dialMasquerade(t *testing.T, url string) *http3.ClientConn {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.CloseWithError(0, "") })
-	return (&http3.Transport{DisableCompression: true}).NewClientConn(conn)
+	return conn
 }
 
 // openRequest sends the header of a request and leaves its stream open.

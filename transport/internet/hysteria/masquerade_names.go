@@ -29,6 +29,7 @@ import (
 //   - It leaves out the body of a GET and the like that has not said how long it is.
 //     Go would wait 200 ms for one, and a site in Go then reads it before it
 //     answers, while web servers answer such a request when they have its header.
+//   - It tells in which order the header has come.
 //   - It asks for a page if net/http answered "OPTIONS *" in place of a site that
 //     would get it over HTTP/3.
 type siteTransport struct {
@@ -38,6 +39,17 @@ type siteTransport struct {
 func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	malformed := func(name string, _ []string) bool { return !httpguts.ValidHeaderFieldName(name) }
 	r = r.WithContext(untracedContext{r.Context()})
+	var site atomic.Pointer[headRecorder]
+	order, _ := r.Context().Value(answerOrderKey{}).(*AnswerOrder)
+	if order != nil {
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			conn, _ := info.Conn.(*headRecorder) // over TLS it is another
+			if conn != nil {
+				conn.start()
+			}
+			site.Store(conn)
+		}}))
+	}
 	if r.ContentLength <= 0 {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodDelete:
@@ -63,6 +75,9 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		if rsp, err = t.Transport.RoundTrip(r); err != nil {
 			return nil, err
 		}
+	}
+	if conn := site.Load(); conn != nil {
+		order.names = conn.names()
 	}
 	if rsp.ContentLength < 0 {
 		stall.LengthUnknown(r.Context())

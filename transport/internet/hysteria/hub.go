@@ -37,6 +37,7 @@ type httpHandler struct {
 	validator   *account.Validator
 	config      *Config
 	masqHandler http.Handler
+	requests    *RequestStreams
 	quicParams  *internet.QuicParams
 	addConn     internet.ConnHandler
 	conn        *quic.Conn
@@ -150,11 +151,18 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 	if err != nil {
 		return false, nil
 	}
+	if ft == frameTypeHeaders {
+		h.requests.Add(stream)
+	}
 	h.Lock()
 	auth, user := h.auth, h.user
 	h.Unlock()
 	if !auth {
-		return false, nil
+		if ft != frameTypeHeaders || !strings.EqualFold(h.config.MasqType, "proxy") {
+			return false, nil
+		}
+		state := h.conn.ConnectionState().TLS
+		return h.requests.Refuse(stream, true, h.conn.RemoteAddr().String(), &state, h.masqHandler), nil
 	}
 
 	switch ft {
@@ -202,11 +210,13 @@ type Listener struct {
 func (l *Listener) handleClient(conn *quic.Conn) {
 	clientCtx, cancel := xctx.ContextWithParents(l.ctx, conn.Context())
 	defer cancel()
+	requests := &RequestStreams{}
 	handler := &httpHandler{
 		ctx:         clientCtx,
 		validator:   l.validator,
 		config:      l.config,
-		masqHandler: stall.LimitHTTP3(l.masqHandler),
+		requests:    requests,
+		masqHandler: requests.Order(stall.LimitHTTP3(l.masqHandler)),
 		quicParams:  l.quicParams,
 		addConn:     l.addConn,
 		conn:        conn,
@@ -400,6 +410,14 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 			transport.MaxIdleConnsPerHost = masqueradeProxyMaxIdleConnsPerHost
 		default:
 			return nil, errors.New("unknown masquerade proxy scheme")
+		}
+		dial := transport.DialContext
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &headRecorder{Conn: conn}, nil
 		}
 		masqHandler = &httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {

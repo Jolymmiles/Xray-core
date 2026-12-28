@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/hysteria"
 	"github.com/xtls/xray-core/transport/internet/stall"
@@ -61,6 +63,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	connect := site
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
+		result.proxy = result.requests.Order(stall.LimitHTTP3(proxy))
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
 		proxy.Transport = connectionTransport{proxy.Transport}
 		proxy.ModifyResponse = func(rsp *http.Response) error {
@@ -116,6 +119,12 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 			site.ServeHTTP(w, r)
 			return
 		}
+		if proxied && r.ProtoMajor >= 2 {
+			fields := []hysteria.HeaderField{{Name: ":authority", Value: r.Host}, {Name: "user-agent", Value: r.UserAgent()}}
+			if served, _ := hysteria.ServeRefusal(ctx, w, fields, r.ProtoMajor, r.RemoteAddr, r.TLS, site); served {
+				return
+			}
+		}
 		// What belongs to the tunnel stays here, a mistyped password above all.
 		r.Header = http.Header{"User-Agent": r.Header["User-Agent"]}
 		r.Body = http.NoBody
@@ -127,15 +136,17 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 		}
 		connect.ServeHTTP(w, r)
 	})
-	result.Handler = stall.LimitHTTP3(result.Handler)
+	result.Handler = result.requests.Order(stall.LimitHTTP3(result.Handler))
 	return result, nil
 }
 
 // webSite is a masquerade that remembers which server the site says it is.
 type webSite struct {
 	http.Handler
-	dial  func(context.Context) (net.Conn, error) // nil if the site is only asked, by Handler
-	caddy atomic.Bool
+	dial     func(context.Context) (net.Conn, error) // nil if the site is only asked, by Handler
+	proxy    http.Handler                            // to the site, or nil if there is none
+	requests hysteria.RequestStreams
+	caddy    atomic.Bool
 }
 
 func (s *webSite) learn(server string) { s.caddy.Store(strings.HasPrefix(server, "Caddy")) }
@@ -490,3 +501,44 @@ func (l *oneConnListener) Accept() (net.Conn, error) {
 
 func (l *oneConnListener) Close() error   { return nil }
 func (l *oneConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+// http3Visitor is what a stream knows of its connection.
+type http3Visitor struct {
+	conn *quic.Conn
+	idle *visitorIdle
+}
+
+type http3VisitorKey struct{}
+
+// dispatchHTTP3 answers what nginx refuses, before http3 resets it.
+func (l *Listener) dispatchHTTP3(_ http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+	site, ok := l.masquerade.(*webSite)
+	if err != nil || !ok || site.proxy == nil {
+		return false, nil
+	}
+	site.requests.Add(stream)
+	visitor, ok := stream.Context().Value(http3VisitorKey{}).(*http3Visitor)
+	if !ok || visitor.conn == nil || l.siteIsCaddy() {
+		return false, nil
+	}
+	state := visitor.conn.ConnectionState().TLS
+	return site.requests.Refuse(stream, false, visitor.conn.RemoteAddr().String(), &state, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer visitor.idle.end()
+		if !visitor.idle.begin() {
+			panic(http.ErrAbortHandler)
+		}
+		site.proxy.ServeHTTP(w, r)
+	})), nil
+}
+
+// refuse is hysteria.ServeRefusal for a visitor over HTTP/2.
+func (l *Listener) refuse(ctx context.Context, w http.ResponseWriter, fields []hysteria.HeaderField, remote string, state *gotls.ConnectionState) (served bool, server string) {
+	if l.siteIsCaddy() {
+		return false, "Caddy"
+	}
+	site, ok := l.masquerade.(*webSite)
+	if !ok || site.proxy == nil {
+		return false, "unknown"
+	}
+	return hysteria.ServeRefusal(ctx, w, fields, 2, remote, state, site.proxy)
+}

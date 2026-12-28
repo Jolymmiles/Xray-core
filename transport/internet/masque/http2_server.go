@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	go_errors "errors"
+	"fmt"
 	"io"
 	"maps"
 	"math"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	xerrors "github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/transport/internet/hysteria"
 	"github.com/xtls/xray-core/transport/internet/masque/connectip"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
@@ -101,10 +103,12 @@ type http2ServerStream struct {
 	bodyLeft    int64 // what Content-Length still promises, or -1
 	head        bool  // the request was a HEAD
 	wroteHeader bool
-	headersOnly bool // the answer ended with its headers
-	connect     bool // the request was a CONNECT
-	tunnel      bool // and the answer opened it
-	stalled     bool // the visitor took nothing for stallTimeout
+	headersOnly bool                  // the answer ended with its headers
+	connect     bool                  // the request was a CONNECT
+	tunnel      bool                  // and the answer opened it
+	malformed   bool                  // the request was, and the site has no page for it
+	order       *hysteria.AnswerOrder // nil without a masquerade
+	stalled     bool                  // the visitor took nothing for stallTimeout
 	sentEnd     bool
 	resetErr    error
 }
@@ -296,10 +300,23 @@ func (c *http2ServerConn) keepAlive() {
 
 func (c *http2ServerConn) readLoop() {
 	for {
-		f, err := c.fr.ReadFrame()
+		fh, err := c.fr.ReadFrameHeader()
+		var f http2.Frame
+		if err == nil {
+			f, err = c.fr.ReadFrameForHeader(fh)
+		}
 		if err != nil {
 			var streamErr http2.StreamError
 			if go_errors.As(err, &streamErr) {
+				if fh.Type == http2.FrameHeaders && c.site {
+					c.lastFrame.Store(time.Now().UnixNano())
+					if handled, err := c.handleMalformed(fh); err != nil {
+						c.failRead(err)
+						return
+					} else if handled {
+						continue
+					}
+				}
 				if err := c.resetStream(streamErr); err != nil {
 					c.fail(err)
 					return
@@ -418,23 +435,44 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 		c.mu.Unlock()
 		return http2.ConnectionError(http2.ErrCodeProtocol)
 	}
+	return c.openStream(f.StreamID, f.StreamEnded(), f)
+}
+
+// handleMalformed takes a request that did not get past the framer. It reports
+// false if there is none that could be answered.
+func (c *http2ServerConn) handleMalformed(fh http2.FrameHeader) (bool, error) {
+	c.mu.Lock()
+	if fh.StreamID%2 == 0 || fh.StreamID <= c.lastStreamID {
+		c.mu.Unlock()
+		return false, nil
+	}
+	return true, c.openStream(fh.StreamID, fh.Flags.Has(http2.FlagHeadersEndStream), nil)
+}
+
+// openStream is called with c.mu held, and unlocks it. f is nil if the framer
+// has refused the header.
+func (c *http2ServerConn) openStream(id uint32, ended bool, f *http2.MetaHeadersFrame) error {
 	if c.idle != nil && !c.idle.begin() {
 		c.idle.end()
 		c.mu.Unlock()
 		return nil // the GOAWAY says that this stream was not looked at
 	}
-	c.lastStreamID = f.StreamID
+	c.lastStreamID = id
 	code := http2.ErrCodeRefusedStream
 	refused := len(c.streams) >= http2MaxConcurrentStreams
 	var req *http.Request
+	var serve http.HandlerFunc
 	if !refused {
-		var err error
-		if req, err = newHTTP2Request(f); err != nil {
+		err := errHTTP2BadRequest
+		if f != nil {
+			req, err = newHTTP2Request(f)
+		}
+		if serve = c.refusal(f, req); serve == nil && err != nil {
 			code, refused = http2.ErrCodeProtocol, true
 		}
 	}
-	if refused && !f.StreamEnded() {
-		c.cut(f.StreamID)
+	if refused && !ended {
+		c.cut(id)
 	}
 	c.mu.Unlock()
 
@@ -443,22 +481,28 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 			c.idle.end()
 		}
 		return c.write(func(fr *http2.Framer) error {
-			return fr.WriteRSTStream(f.StreamID, code)
+			return fr.WriteRSTStream(id, code)
 		})
+	}
+	if req == nil {
+		req = &http.Request{Method: http.MethodGet, URL: &url.URL{}, Header: make(http.Header), ContentLength: -1}
 	}
 
 	ctx, cancel := context.WithCancel(c.ctx)
 	st := &http2ServerStream{
 		c:          c,
-		id:         f.StreamID,
+		id:         id,
 		ctx:        ctx,
 		cancel:     cancel,
 		header:     make(http.Header),
 		out:        connectip.NewStreamBuffer(),
 		sent:       make(chan struct{}),
 		recvWindow: http2StreamWindow,
-		recvEnd:    f.StreamEnded(),
+		recvEnd:    ended,
 		bodyLeft:   req.ContentLength,
+	}
+	if c.site {
+		ctx, st.order = hysteria.WithAnswerOrder(ctx)
 	}
 	req = req.WithContext(ctx)
 	req.RemoteAddr = c.conn.RemoteAddr().String()
@@ -481,11 +525,54 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 		return err
 	}
 	st.sendWindow = c.initialWindow
-	c.streams[f.StreamID] = st
+	c.streams[id] = st
 	c.mu.Unlock()
 
-	go c.serveStream(st, req)
+	if serve == nil {
+		serve = c.handler.ServeHTTP
+	}
+	go c.serveStream(st, req, serve)
 	return nil
+}
+
+// refusal returns the handler of a request that some web server refuses with a
+// page, or nil for any other. req is nil if the header is malformed for Go as
+// well; f is nil if its fields are not known.
+func (c *http2ServerConn) refusal(f *http2.MetaHeadersFrame, req *http.Request) http.HandlerFunc {
+	l, ok := c.handler.(*Listener)
+	if !c.site || !ok {
+		return nil
+	}
+	var fields []hysteria.HeaderField
+	if f != nil {
+		for _, hf := range f.Fields {
+			fields = append(fields, hysteria.HeaderField{Name: hf.Name, Value: hf.Value})
+		}
+	}
+	connection := hysteria.ConnectionField(fields)
+	if req != nil && (req.Method == http.MethodConnect || connection == "" && !hysteria.RefusedByNginx(fields)) {
+		return nil
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		served, server := l.refuse(r.Context(), w, fields, r.RemoteAddr, r.TLS)
+		switch {
+		case served:
+		case req == nil:
+			w.(*http2ResponseWriter).st.malformed = true
+			panic(http.ErrAbortHandler)
+		case connection != "" && (server == "" || strings.HasPrefix(server, "Caddy")):
+			// So does every server in Go, which names itself no more than this.
+			reason := fmt.Sprintf("request header %q is not valid in HTTP/2", connection)
+			if connection == "Te" {
+				reason = `request header "TE" may only be "trailers" in HTTP/2`
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(reason)+1))
+			w.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
+			http.Error(w, reason, http.StatusBadRequest)
+		default:
+			l.ServeHTTP(w, r)
+		}
+	}
 }
 
 // cut notes, with c.mu held, that frames of the stream may still be under way.
@@ -699,11 +786,11 @@ func (c *http2ServerConn) abortStream(id uint32, err error, reset bool) {
 	}
 }
 
-func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) {
+func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request, serve http.HandlerFunc) {
 	st.head = req.Method == http.MethodHead
 	st.connect = req.Method == http.MethodConnect
 	go st.sendLoop()
-	aborted := c.runHandler(&http2ResponseWriter{st: st}, req)
+	aborted := c.runHandler(serve, &http2ResponseWriter{st: st}, req)
 	if !aborted {
 		st.writeHeader(http.StatusOK)
 	}
@@ -714,7 +801,7 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 	// Unless the client ended the stream already, or the headers the answer.
 	aborted = (aborted || st.stalled) && st.resetErr == nil && !st.headersOnly
 	code := http2.ErrCodeInternal
-	if st.stalled {
+	if st.stalled || st.malformed {
 		code = http2.ErrCodeProtocol // as nginx
 	}
 	finish := !aborted && st.resetErr == nil && !st.sentEnd && c.err == nil
@@ -761,7 +848,7 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 			switch {
 			case st.headersOnly:
 			case len(trailers) > 0:
-				err = c.writeHeaderBlock(fr, st.id, 0, trailers, true)
+				err = c.writeHeaderBlock(fr, st.id, 0, sortedFields(trailers), true)
 			default:
 				err = fr.WriteData(st.id, true, nil)
 			}
@@ -780,7 +867,7 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 
 // runHandler reports whether the handler gave up its answer. A handler ends it
 // with http.ErrAbortHandler; any other panic is a bug, but only of this stream.
-func (c *http2ServerConn) runHandler(w http.ResponseWriter, req *http.Request) (aborted bool) {
+func (c *http2ServerConn) runHandler(serve http.HandlerFunc, w http.ResponseWriter, req *http.Request) (aborted bool) {
 	defer func() {
 		if p := recover(); p != nil {
 			aborted = true
@@ -789,7 +876,7 @@ func (c *http2ServerConn) runHandler(w http.ResponseWriter, req *http.Request) (
 			}
 		}
 	}()
-	c.handler.ServeHTTP(w, req)
+	serve(w, req)
 	return false
 }
 
@@ -817,9 +904,13 @@ func (st *http2ServerStream) writeHeader(code int) {
 	maps.DeleteFunc(header, func(k string, _ []string) bool {
 		return strings.HasPrefix(k, http.TrailerPrefix) // follows the body
 	})
+	fields := sortedFields(header)
+	if st.order != nil {
+		fields = st.order.Fields(header, 2)
+	}
 
 	if err := c.write(func(fr *http2.Framer) error {
-		return c.writeHeaderBlock(fr, st.id, code, header, st.headersOnly)
+		return c.writeHeaderBlock(fr, st.id, code, fields, st.headersOnly)
 	}); err != nil {
 		c.fail(err)
 	}
@@ -854,8 +945,17 @@ func (st *http2ServerStream) trailers() http.Header {
 	return trailers
 }
 
+func sortedFields(header http.Header) (fields []hysteria.HeaderField) {
+	for _, name := range slices.Sorted(maps.Keys(header)) {
+		for _, value := range header[name] {
+			fields = append(fields, hysteria.HeaderField{Name: name, Value: value})
+		}
+	}
+	return fields
+}
+
 // writeHeaderBlock writes a header block, or the trailers if code is 0.
-func (c *http2ServerConn) writeHeaderBlock(fr *http2.Framer, id uint32, code int, header http.Header, endStream bool) error {
+func (c *http2ServerConn) writeHeaderBlock(fr *http2.Framer, id uint32, code int, fields []hysteria.HeaderField, endStream bool) error {
 	c.mu.Lock()
 	maxFrameSize := int(c.maxFrameSize)
 	c.mu.Unlock()
@@ -863,15 +963,13 @@ func (c *http2ServerConn) writeHeaderBlock(fr *http2.Framer, id uint32, code int
 	if code != 0 {
 		c.henc.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(code)})
 	}
-	for _, k := range slices.Sorted(maps.Keys(header)) {
-		name := strings.ToLower(k)
+	for _, f := range fields {
+		name := strings.ToLower(f.Name)
 		switch name {
 		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
 			continue
 		}
-		for _, v := range header[k] {
-			c.henc.WriteField(hpack.HeaderField{Name: name, Value: v})
-		}
+		c.henc.WriteField(hpack.HeaderField{Name: name, Value: f.Value})
 	}
 	block := c.hbuf.Bytes()
 	for first := true; first || len(block) > 0; first = false {
