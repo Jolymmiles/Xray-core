@@ -987,8 +987,9 @@ guard it.
     lengths, a length and chunks, an unknown coding), the site gets its header and
     nothing after it, so that no second request hides in the first. A WebSocket
     works if it is the first request of its connection. A visitor who ends his side of TLS
-    but not of TCP still gets his answer, as from nginx, unless it has begun or is a
-    second one. With a path or a query in
+    but not of TCP gets the answer to a request without a body, as from nginx, unless
+    the site stops for 200 ms in it. An upload is not told from a part of one: after it a
+    slow application of nginx gives him none. With a path or a query in
     the `url`, Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,

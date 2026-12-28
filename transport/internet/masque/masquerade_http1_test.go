@@ -339,9 +339,11 @@ func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
 	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
 		b := bufio.NewReader(conn)
 		for {
-			if _, err := http.ReadRequest(b); err != nil {
+			r, err := http.ReadRequest(b)
+			if err != nil {
 				return
 			}
+			io.Copy(io.Discard, r.Body)
 			<-ended
 			conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 			if _, err := b.Peek(1); err == io.EOF {
@@ -367,9 +369,20 @@ func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
 		page, err := io.ReadAll(rsp.Body)
 		require.NoError(t, err)
 		require.Equal(t, "page", string(page))
-		closeWrite(conn)
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		_, err = conn.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF) // the site has learnt of it
+
+		for _, half := range []string{"GET / HT", "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nbody"} {
+			conn = dialHTTP1(t, listenMasquerade(t, masquerade))
+			_, err = io.WriteString(conn, half)
+			require.NoError(t, err)
+			require.NoError(t, conn.CloseWrite())
+			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			io.Copy(io.Discard, conn)
+			_, err = conn.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF, half)
+		}
 	}
 }
 

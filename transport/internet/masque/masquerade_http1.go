@@ -22,6 +22,9 @@ const (
 	// How long a visitor may go on sending after the answer that ended his
 	// connection, as nginx has it. Closing at once could cost him the answer.
 	lingerTimeout = 5 * time.Second
+	// How long the site may be silent before its answer counts as whole, for a visitor who
+	// has ended his side of TLS.
+	answerPause = 200 * time.Millisecond
 )
 
 // siteDialer returns what connects to the site of a masquerade that can be handed
@@ -87,7 +90,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	defer site.Close()
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { site.Close() })() // which may take nothing more
-	answered := &answerReader{Reader: site, begun: make(chan struct{})}
+	answered := &answerReader{Reader: site, begun: make(chan struct{}), spoke: make(chan struct{}, 1)}
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
@@ -99,8 +102,8 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 		}
 		if err == errUnclearRequest {
 			io.Copy(io.Discard, conn) // until the site has refused it
-		} else if err == nil && answered.awaited.Load() {
-			awaitEndOfTCP(conn)
+		} else if err == nil && string(visitor.last) == "\r\n\r\n" {
+			answered.await(conn)
 		}
 		closeWrite(site) // which may have its answer under way, also if it takes no more
 	}()
@@ -140,6 +143,7 @@ type answerReader struct {
 	io.Reader
 	begun   chan struct{} // closed when enough has come, or no more will
 	awaited atomic.Bool   // the visitor has said something since
+	spoke   chan struct{} // gets one when the site has said something, or ends
 	status  []byte
 	done    bool
 }
@@ -150,6 +154,10 @@ func (r *answerReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if n > 0 {
 		r.awaited.Store(false)
+	}
+	select {
+	case r.spoke <- struct{}{}:
+	default:
 	}
 	if !r.done {
 		r.status = append(r.status, p[:min(n, len(switchingProtocols)-len(r.status))]...)
@@ -180,20 +188,44 @@ func closedEarly(err error) bool {
 	return go_errors.As(err, &opErr) && opErr.Net == "unix" && go_errors.Is(err, syscall.ECONNRESET)
 }
 
-// awaitEndOfTCP waits until the visitor has ended the connection and not only his side
-// of TLS, which nginx does not look at before it has answered. To a site that waits for
-// its application the end of TCP says that nobody wants the answer.
-func awaitEndOfTCP(conn net.Conn) {
-	if c, ok := conn.(interface{ NetConn() net.Conn }); ok {
+// await lets a visitor who has ended his side of TLS, but not of TCP, have the answer
+// to his last request. nginx looks for the end of TCP only while it waits for its
+// application, and then gives none; it closes when the answer is out.
+func (r *answerReader) await(conn net.Conn) {
+	c, ok := conn.(interface{ NetConn() net.Conn })
+	if !ok {
+		return
+	}
+	select {
+	case <-r.spoke: // to an earlier request, unless awaited says otherwise
+	default:
+	}
+	if !r.awaited.Load() {
+		return
+	}
+	ended := make(chan struct{})
+	go func() { // until the connection is closed
+		defer close(ended)
 		io.Copy(io.Discard, c.NetConn())
+	}()
+	for quiet := (<-chan time.Time)(nil); ; {
+		select {
+		case <-ended:
+			return
+		case <-quiet:
+			return
+		case <-r.spoke:
+			quiet = time.After(answerPause)
+		}
 	}
 }
 
-// failingReader keeps the error of a read, apart from the end, and notes in waits that
-// something was read.
+// failingReader keeps the error of a read, apart from the end, and the last bytes, and
+// notes in waits that something was read.
 type failingReader struct {
 	io.Reader
 	waits *atomic.Bool
+	last  []byte // up to four
 	err   error
 }
 
@@ -201,6 +233,8 @@ func (r *failingReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if n > 0 {
 		r.waits.Store(true)
+		r.last = append(r.last, p[max(0, n-4):n]...)
+		r.last = r.last[max(0, len(r.last)-4):]
 	}
 	if err != nil && err != io.EOF {
 		r.err = err
