@@ -1124,8 +1124,8 @@ guard it.
     MASQUE, Hysteria and XHTTP. quic-go tells it only while path MTU discovery
     goes on, and a control given after that kept 1280 bytes for packets of 1439:
     Brutal then sent one packet at a time on a path with a very short round trip,
-    64 datagrams in 1.6 s instead of 0.04 to 0.08 s on loopback. The original
-    Hysteria has the same after a late authentication
+    64 datagrams in 1.6 s instead of 0.04 to 0.08 s on loopback. The code of the
+    original Hysteria does the same after a late authentication (read, not run)
     (`TestSenderLearnsThePacketSize`).
   - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
     HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
