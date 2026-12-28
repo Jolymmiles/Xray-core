@@ -53,6 +53,7 @@ type editedCopy struct {
 	w      *bufio.Writer
 	out    io.Writer // under w
 	host   string    // in the first line of the request at work, which counts more than the field
+	ends   []byte    // the last bytes of that line
 }
 
 func (c *editedCopy) requests(switched func() bool) error {
@@ -65,7 +66,7 @@ func (c *editedCopy) requests(switched func() bool) error {
 			return err
 		}
 		switch {
-		case framing.unclear || framing.chunked && framing.length != "":
+		case framing.unclear || framing.chunked && framing.length != "" && !c.chunksCount():
 			return errUnclearRequest
 		case framing.chunked:
 			err = c.chunks()
@@ -94,6 +95,15 @@ func (c *editedCopy) requests(switched func() bool) error {
 	}
 }
 
+// chunksCount reports whether servers have to leave out a length beside chunks (RFC 9112,
+// 6.3) or refuse the request. Before HTTP/1.1 there were no chunks, and Go takes the length.
+func (c *editedCopy) chunksCount() bool {
+	return string(bytes.TrimRight(c.ends, "\r\n")) == http1Version
+}
+
+// http1Version is how the first line of a request ends.
+const http1Version = " HTTP/1.1"
+
 // fill waits for more of the visitor. What he has sent does not wait with it.
 func (c *editedCopy) fill() error {
 	if c.r.Buffered() == 0 {
@@ -109,7 +119,7 @@ func (c *editedCopy) fill() error {
 // names a host waits for its end.
 func (c *editedCopy) startLine() error {
 	var held []byte // until it is clear what is asked for
-	c.host = ""
+	c.host, c.ends = "", c.ends[:0]
 	for empty, asked := true, false; ; {
 		if err := c.fill(); err != nil {
 			c.w.Write(held)
@@ -141,6 +151,9 @@ func (c *editedCopy) startLine() error {
 		if _, err := c.w.Write(part); err != nil {
 			return err
 		}
+		const enough = len(http1Version + "\r\n")
+		c.ends = append(c.ends, part[max(0, len(part)-enough):]...)
+		c.ends = c.ends[max(0, len(c.ends)-enough):]
 		c.r.Discard(taken)
 		if end >= 0 && !empty {
 			return nil

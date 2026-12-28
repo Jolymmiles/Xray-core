@@ -984,8 +984,12 @@ guard it.
     lines and `Host` are changed in each request on its way, with `rewriteHost` a whole
     URL in the first line as well, and nothing else is
     (`masquerade_http1_edit.go`). When it is not clear where a request ends (two
-    lengths, a length and chunks, an unknown coding), the site gets its header and
-    nothing after it, so that no second request hides in the first. A WebSocket
+    different lengths, a folded one, an unknown coding, a length and chunks in
+    HTTP/1.0), the site gets its header and
+    nothing after it, so that no second request hides in the first. nginx refuses
+    these at once; a site in Go takes some of them, and the visitor then waits for its
+    answer. With a length and chunks in HTTP/1.1 the chunks count, as RFC 9112 has it:
+    nginx answers 400, and Go and Caddy the request. A WebSocket
     works if it is the first request of its connection. An upgrade to `h2c` or TLS, which
     Apache can do, does not work with them: requests would go on unseen. A malformed
     `Host` is mended by `rewriteHost`, where nginx has a 400. A visitor who ends his side of TLS
