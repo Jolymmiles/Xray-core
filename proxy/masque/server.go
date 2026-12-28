@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
 	"github.com/xtls/xray-core/app/routing"
@@ -62,6 +64,11 @@ type serverTunnel struct {
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
+
+	// beats is in how many times of tunnelBeat something has come from the client, up to tunnelBeats, beatAt when the
+	// last of them began
+	beats  atomic.Int32
+	beatAt time.Time
 }
 
 func newServerTunnel(conn stat.Connection, user *protocol.MemoryUser) *serverTunnel {
@@ -197,7 +204,7 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		local:      local,
 		tunnels:    make(map[netip.Addr]*serverTunnel),
 	}
-	dev, err := newDevice(ctx, local, mtu, s)
+	dev, _, err := wireguard.CreateNetTUNReceiving(ctx, local, nil, mtu, s.receive, s)
 	if err != nil {
 		return nil, err
 	}
@@ -205,16 +212,36 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 	return s, nil
 }
 
-// firstPacketSize is the largest packet that fits a QUIC packet of 1200 bytes with the longest connection ID. A
-// connection over HTTP/3 starts with little more than that and finds out within some round trips whether larger ones
-// arrive. A client that has a larger one to send before that drops it, and what it answers its own system then may be
-// that 1280 bytes fit, so the first request of a tunnel waited for more than three seconds
+// firstPacketSize is what fits a QUIC packet of 1200 bytes with the longest connection ID, as a multiple of 16. A
+// connection over HTTP/3 starts with little more than that and finds out whether larger ones arrive. A client that has a
+// larger one to send before that drops it, and what it answers its own system then may be that 1280 bytes fit, so the
+// first request of a tunnel waited for more than three seconds
 const firstPacketSize = 1152
 
-// newDevice returns the stack that takes the connections of the clients
-func newDevice(ctx context.Context, local []netip.Addr, mtu int, s *Server) (tun.Device, error) {
-	dev, _, err := wireguard.CreateNetTUNReceiving(ctx, local, nil, mtu, min(mtu, firstPacketSize), s)
-	return dev, err
+// A client on quic-go tries a larger packet when it has something to send and the last try was five round trips ago. It
+// takes one try until 1280 bytes fit, and three if the first is lost
+const (
+	tunnelBeats = 4
+	tunnelBeat  = time.Second
+)
+
+// heard is called for every packet of the client
+func (t *serverTunnel) heard() {
+	if t.beats.Load() >= tunnelBeats {
+		return
+	}
+	if now := time.Now(); now.Sub(t.beatAt) >= tunnelBeat {
+		t.beatAt = now
+		t.beats.Add(1)
+	}
+}
+
+// receive returns in how large a packet a client is asked to put a segment of TCP
+func (s *Server) receive(addr netip.Addr) int {
+	if t := s.lookup(addr); t != nil && t.beats.Load() >= tunnelBeats {
+		return s.mtu
+	}
+	return firstPacketSize
 }
 
 func (s *Server) Start() error {
@@ -327,6 +354,10 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		return errors.New("MASQUE: failed to accept the tunnel").Base(err)
 	}
 	t.ipConn = ipConn
+	if sconn.Request().ProtoMajor != 3 {
+		// a stream takes packets of any size
+		t.beats.Store(tunnelBeats)
+	}
 	if !s.register(t) {
 		return errors.New("MASQUE: server closed")
 	}
@@ -450,6 +481,7 @@ func (s *Server) readFromTunnel(t *serverTunnel) error {
 			}
 			return err
 		}
+		t.heard()
 		dst, ok := packetDestination(b[:n])
 		if !ok || dst.IsLinkLocalUnicast() || dst.IsMulticast() {
 			continue

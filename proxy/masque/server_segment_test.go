@@ -1,16 +1,36 @@
 package masque
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"io"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core/runtime"
+	"github.com/xtls/xray-core/testing/servers/tcp"
+	"github.com/xtls/xray-core/testing/servers/udp"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/masque"
+	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-// synAnswer sends a SYN to the device of a server and returns the largest segment that the answer asks for
-func synAnswer(t *testing.T, s *Server, src, dst string) int {
+// synPort is the port of the last SYN, as every one is to open a connection of its own
+var synPort atomic.Uint32
+
+// synAnswer writes a SYN and returns the largest segment that the answer asks for
+func synAnswer(t *testing.T, conn io.ReadWriter, src, dst string) int {
 	t.Helper()
 	packet, pseudo := ipPacket(src, dst), uint32(6+24)
 	header := len(packet)
@@ -30,24 +50,30 @@ func synAnswer(t *testing.T, s *Server, src, dst string) int {
 		pseudo = uint32(sum(packet[8:40], pseudo))
 	}
 	segment := packet[header:]
-	binary.BigEndian.PutUint16(segment, 1234)
+	binary.BigEndian.PutUint16(segment, uint16(synPort.Add(1)))
 	binary.BigEndian.PutUint16(segment[2:], 443)
 	segment[12], segment[13] = 6<<4, 2
 	binary.BigEndian.PutUint16(segment[14:], 65535)
 	copy(segment[20:], []byte{2, 4, 1440 >> 8, 1440 & 0xff})
 	binary.BigEndian.PutUint16(segment[16:], ^sum(segment, pseudo))
 
-	answer := make(chan []byte, 1)
+	type result struct {
+		b   []byte
+		err error
+	}
+	answer := make(chan result, 1)
 	go func() {
-		b, sizes := make([]byte, 2000), []int{0}
-		if _, err := s.dev.Read([][]byte{b}, sizes, 0); err == nil {
-			answer <- b[:sizes[0]]
-		}
+		b := make([]byte, 2000)
+		n, err := conn.Read(b)
+		answer <- result{b[:n], err}
 	}()
-	_, err := s.dev.Write([][]byte{packet}, 0)
+	_, err := conn.Write(packet)
 	require.NoError(t, err)
 	select {
-	case b := <-answer:
+	case r := <-answer:
+		require.NoError(t, r.err)
+		b := r.b
+		require.GreaterOrEqual(t, len(b), header+24)
 		require.Equal(t, byte(2|16), b[header+13], "not a SYN-ACK")
 		require.Equal(t, []byte{2, 4}, b[header+20:header+22])
 		return int(binary.BigEndian.Uint16(b[header+22:]))
@@ -67,21 +93,99 @@ func sum(b []byte, s uint32) uint16 {
 	return uint16(s)
 }
 
+// device is the end of the stack of a server that its tunnels are on
+type device struct{ *Server }
+
+func (d device) Read(b []byte) (int, error) {
+	sizes := []int{0}
+	_, err := d.dev.Read([][]byte{b}, sizes, 0)
+	return sizes[0], err
+}
+
+func (d device) Write(b []byte) (int, error) { return d.dev.Write([][]byte{b}, 0) }
+
+func newMTUServer(t *testing.T, stream *internet.MemoryStreamConfig, mtu uint32) *Server {
+	t.Helper()
+	ctx := runtime.ContextWithInstance(t.Context(), &runtime.Instance{})
+	ctx = proxyman.ContextWithHandler(ctx, &proxyman.AlwaysOnInboundHandler{StreamSettings: stream})
+	s, err := NewServer(ctx, &ServerConfig{
+		Mtu:     mtu,
+		Address: []string{"10.13.0.1/24", "fd00::1/64"},
+		Users:   []*protocol.User{{Email: "u@example.com", Account: serial.ToTypedMessage(&Account{Password: "p"})}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
 // A QUIC connection starts with packets of 1200 bytes at least and finds out later whether larger ones arrive. Until
 // then the client drops what does not fit, so the segments of its first request have to
 func TestServerAsksForSegmentsThatFitTheFirstPackets(t *testing.T) {
 	// one byte of flags, an ID of 20 bytes, four of the number and 16 of the seal, and the head of the datagram
 	const fits = 1200 - 1 - 20 - 4 - 16 - 3 - 2
-	local := []netip.Addr{netip.MustParseAddr("10.13.0.1"), netip.MustParseAddr("fd00::1")}
-	for _, mtu := range []int{1280, 1400, 1000} {
-		s := new(Server)
-		dev, err := newDevice(t.Context(), local, mtu, s)
+	require.LessOrEqual(t, firstPacketSize, fits)
+	for mtu, most := range map[uint32]int{0: 1280, 1280: 1280, 1400: 1400} {
+		s := newMTUServer(t, &internet.MemoryStreamConfig{ProtocolSettings: &masque.Config{}, SecuritySettings: &tls.Config{}}, mtu)
+		tunnel := newServerTunnel(newFakeTunnelConn(), nil)
+		tunnel.addrs = []netip.Addr{netip.MustParseAddr("10.13.0.2"), netip.MustParseAddr("fd00::2")}
+		require.True(t, s.register(tunnel))
+		asked := func(most int) {
+			t.Helper()
+			require.Equal(t, most-40, synAnswer(t, device{s}, "10.13.0.2", "1.1.1.1"))
+			require.Equal(t, most-60, synAnswer(t, device{s}, "fd00::2", "2606:4700:4700::1111"))
+		}
+		asked(firstPacketSize)
+		// packets that come together are one beat of the tunnel
+		for range tunnelBeats - 1 {
+			tunnel.heard()
+			tunnel.heard()
+			asked(firstPacketSize)
+			tunnel.beatAt = tunnel.beatAt.Add(-tunnelBeat)
+		}
+		tunnel.heard()
+		asked(most)
+		own, err := s.dev.MTU()
 		require.NoError(t, err)
-		s.dev = dev
-		most := min(fits, mtu)
-		require.LessOrEqual(t, synAnswer(t, s, "10.13.0.2", "1.1.1.1"), most-40)
-		require.Greater(t, synAnswer(t, s, "10.13.0.2", "1.1.1.2"), most-40-16)
-		require.LessOrEqual(t, synAnswer(t, s, "fd00::2", "2606:4700:4700::1111"), most-60)
-		require.NoError(t, dev.Close())
+		require.Equal(t, most, own)
+	}
+}
+
+// Over HTTP/2 a packet of any size arrives from the start
+func TestServerAsksForSmallSegmentsOverHTTP3Only(t *testing.T) {
+	certificate, hash := cert.MustGenerate(nil, cert.CommonName("localhost"), cert.DNSNames("localhost"))
+	for _, test := range []struct {
+		alpn  string
+		most  int
+		beats int32
+	}{{"h3", firstPacketSize, 1}, {"h2", 1280, tunnelBeats}} {
+		alpn := test.alpn
+		t.Run(alpn, func(t *testing.T) {
+			settings := func(config *tls.Config, headers map[string]string) *internet.MemoryStreamConfig {
+				config.NextProtocol = []string{alpn}
+				return &internet.MemoryStreamConfig{
+					ProtocolName: "masque", ProtocolSettings: &masque.Config{Path: masque.DefaultPath, Headers: headers},
+					SecurityType: "tls", SecuritySettings: config,
+				}
+			}
+			server := settings(&tls.Config{Certificate: []*tls.Certificate{tls.ParseCertificate(certificate)}}, nil)
+			s := newMTUServer(t, server, 0)
+			require.NoError(t, s.Start())
+			port := udp.PickPort()
+			if alpn == "h2" {
+				port = tcp.PickPort()
+			}
+			listener, err := masque.Listen(t.Context(), net.LocalHostIP, port, server, func(ctx context.Context, conn stat.Connection) {
+				s.Process(session.ContextWithInbound(t.Context(), &session.Inbound{}), net.Network_TCP, conn, nil)
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { listener.Close() })
+			login := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("u@example.com:p"))}
+			conn, err := masque.Dial(t.Context(), net.TCPDestination(net.LocalHostIP, port), settings(&tls.Config{ServerName: "localhost", PinnedPeerCertSha256: [][]byte{hash[:]}}, login))
+			require.NoError(t, err)
+			t.Cleanup(func() { conn.Close() })
+			require.Equal(t, test.most-40, synAnswer(t, conn, "10.13.0.2", "1.1.1.1"))
+			// the SYN was the first that came
+			require.Equal(t, test.beats, s.lookup(netip.MustParseAddr("10.13.0.2")).beats.Load())
+		})
 	}
 }

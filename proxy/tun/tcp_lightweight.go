@@ -130,6 +130,8 @@ type tcpConn struct {
 	ipSize int
 	// mss is the largest payload of a segment that is sent
 	mss int
+	// asked is what StackOptions.Receive returned
+	asked int
 	// window is tcpWindow or tcpLargeWindow
 	window int32
 	// sndShift and rcvShift are the window scale of what the system and we advertise
@@ -371,8 +373,8 @@ func (c *tcpConn) send(seq uint32, flags byte, options, payload []byte) {
 func (c *tcpConn) sendSyn() {
 	options := [12]byte{2, 4}
 	most := c.stack.mtu
-	if c.stack.receive != 0 {
-		most = min(most, c.stack.receive)
+	if c.asked > c.ipSize+tcpHeaderSize {
+		most = min(most, c.asked)
 	}
 	binary.BigEndian.PutUint16(options[2:], uint16(most-c.ipSize-tcpHeaderSize))
 	n := 4
