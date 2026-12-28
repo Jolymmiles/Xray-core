@@ -912,6 +912,10 @@ guard it.
   `TestCanceledDialGetsNoConnection` and
   `TestRejectedAuthenticationClosesWithProtocolError` in
   `transport/internet/hysteria/dial_cancel_test.go`.
+- A Hysteria inbound writes the buffers it has in hand to the stream as one, up
+  to 64 KiB, where upstream writes each buffer of 8 KiB; a write to a QUIC
+  stream waits until its data is in packets. `proxy/hysteria/BASELINE.md`
+  holds the measurements. Covered by `TestServerWritesBuffersTogether`.
 - From Hysteria 2.14.1 (apernet/hysteria#1744) the string and file
   masquerades answer CONNECT with 405 Method Not Allowed, as a web server
   that is no forward proxy does; their 200 read as an open tunnel to a

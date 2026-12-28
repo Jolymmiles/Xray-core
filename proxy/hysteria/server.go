@@ -2,6 +2,8 @@ package hysteria
 
 import (
 	"context"
+	goerrors "errors"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -124,7 +126,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		sessionPolicy := s.policyForLevel(inbound.User.Level)
 
 		common.Must(conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)))
-		request, err := readServerTCPRequest(conn)
+		dest, err := readServerDestination(conn)
 		if err != nil {
 			log.Record(&log.AccessMessage{
 				From:   conn.RemoteAddr(),
@@ -134,17 +136,8 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			})
 			return errors.New("failed to create request from: ", conn.RemoteAddr()).Base(err)
 		}
-		defer releaseServerTCPRequest(request)
 		common.Must(conn.SetReadDeadline(time.Time{}))
 
-		dest := request.destination
-		// Dispatchers and asynchronous logs may retain the destination after
-		// this request's parsing storage returns to its pool.
-		if dest.Address.Family().IsDomain() {
-			dest.Address = net.DomainAddress(strings.Clone(dest.Address.Domain()))
-		} else {
-			dest.Address = net.IPAddress(dest.Address.IP())
-		}
 		from, to := net.FormatAccessEndpointsFromAddr(conn.RemoteAddr(), dest)
 		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
 			FromString: from,
@@ -162,10 +155,63 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 		// Like the UDP link, these stay reachable after Process returns.
 		return dispatcher.DispatchLink(ctx, dest, &buf.Link{
-			Reader: buf.NewReader(conn),
+			Reader: newServerStreamReader(conn, iConn),
 			Writer: newServerStreamWriter(conn),
 		})
 	}
+}
+
+// streamBlockSize is what the reader of a TCP outbound hands on at once: eight
+// buffers. A stream is written in blocks of it.
+const streamBlockSize = 64 << 10
+
+// uploadBlockSize is what is read of a stream at most. A block stays in buffers
+// while the target takes it, and more than this was not measurably faster.
+const uploadBlockSize = 32 << 10
+
+var streamBlockPool = sync.Pool{New: func() any { return new([streamBlockSize]byte) }}
+
+type peeker interface {
+	Peek(p []byte) (int, error)
+}
+
+// serverStreamReader is the link reader of a Hysteria TCP stream. The target gets
+// what one read brings in one write, so it reads a block at once and copies it
+// into buffers.
+type serverStreamReader struct {
+	conn   net.Conn
+	stream peeker
+	first  [1]byte
+}
+
+// newServerStreamReader reads from conn, which may count what passes through
+// stream below it.
+func newServerStreamReader(conn, stream net.Conn) buf.Reader {
+	if stream, ok := stream.(peeker); ok {
+		return &serverStreamReader{conn: conn, stream: stream}
+	}
+	return buf.NewReader(conn)
+}
+
+func (r *serverStreamReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	// Wait without a block: a stream can stay silent for hours. A deadline that
+	// passed may be gone when Read looks. How the stream ended Read has to see
+	// itself, or QUIC keeps the stream.
+	if _, err := r.stream.Peek(r.first[:]); goerrors.Is(err, os.ErrDeadlineExceeded) {
+		return nil, err
+	}
+	block := streamBlockPool.Get().(*[streamBlockSize]byte)
+	defer streamBlockPool.Put(block)
+	n, err := r.conn.Read(block[:uploadBlockSize])
+	if n == 0 {
+		return nil, err
+	}
+	return buf.MergeBytes(make(buf.MultiBuffer, 0, (n+buf.Size-1)/buf.Size), block[:n]), err
+}
+
+// Interrupt implements common.Interruptible.
+func (r *serverStreamReader) Interrupt() {
+	common.Interrupt(r.conn)
 }
 
 // serverStreamWriter is the link writer of a Hysteria TCP stream. Mux.Cool
@@ -175,17 +221,51 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 type serverStreamWriter struct {
 	sync.Mutex
 	writer buf.Writer
+	conn   stat.Connection
 }
 
 func newServerStreamWriter(conn stat.Connection) *serverStreamWriter {
-	return &serverStreamWriter{writer: buf.NewWriter(conn)}
+	return &serverStreamWriter{writer: buf.NewWriter(conn), conn: conn}
 }
 
-// WriteMultiBuffer implements buf.Writer.
+// WriteMultiBuffer implements buf.Writer. A write to a QUIC stream waits until
+// its data is in packets, so several buffers go to the stream as one.
 func (w *serverStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	w.Lock()
 	defer w.Unlock()
-	return w.writer.WriteMultiBuffer(mb)
+	if len(mb) < 2 {
+		return w.writer.WriteMultiBuffer(mb)
+	}
+	joined := streamBlockPool.Get().(*[streamBlockSize]byte)
+	defer streamBlockPool.Put(joined)
+	for !mb.IsEmpty() {
+		var n int
+		mb, n = buf.SplitBytes(mb, joined[:])
+		if _, err := w.conn.Write(joined[:n]); err != nil {
+			buf.ReleaseMulti(mb)
+			return err
+		}
+	}
+	buf.ReleaseMulti(mb)
+	return nil
+}
+
+// readServerDestination reads a TCP request. The parsing storage goes back to
+// its pool here, not when the connection ends hours later, so the destination
+// is a copy.
+func readServerDestination(conn net.Conn) (net.Destination, error) {
+	request, err := readServerTCPRequest(conn)
+	if err != nil {
+		return net.Destination{}, err
+	}
+	defer releaseServerTCPRequest(request)
+	dest := request.destination
+	if dest.Address.Family().IsDomain() {
+		dest.Address = net.DomainAddress(strings.Clone(dest.Address.Domain()))
+	} else {
+		dest.Address = net.IPAddress(dest.Address.IP())
+	}
+	return dest, nil
 }
 
 func (s *Server) policyForLevel(level uint32) policy.Session {
