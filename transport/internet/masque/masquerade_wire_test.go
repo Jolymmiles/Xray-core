@@ -2,11 +2,14 @@ package masque
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	gotls "crypto/tls"
 	"errors"
 	"io"
 	stdnet "net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -296,4 +299,36 @@ func TestHTTP2ServerRefusesAStatusThatIsNone(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, http2.ErrCodeInternal, reset.ErrCode)
 	}
+}
+
+// A 304 may name the length of the page that it does not have.
+func TestMasqueradePassesA304WithALength(t *testing.T) {
+	page := httptest.NewUnstartedServer(nil)
+	page.TLS = &gotls.Config{NextProtos: []string{http2.NextProtoTLS}}
+	page.Config.TLSNextProto = map[string]func(*http.Server, *gotls.Conn, http.Handler){http2.NextProtoTLS: func(_ *http.Server, conn *gotls.Conn, _ http.Handler) {
+		io.ReadFull(conn, make([]byte, len(http2.ClientPreface)))
+		fr := http2.NewFramer(conn, conn)
+		fr.WriteSettings()
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				return
+			}
+			if f, ok := f.(*http2.HeadersFrame); ok {
+				var header bytes.Buffer
+				encoder := hpack.NewEncoder(&header)
+				encoder.WriteField(hpack.HeaderField{Name: ":status", Value: "304"})
+				encoder.WriteField(hpack.HeaderField{Name: "content-length", Value: "50"})
+				fr.WriteHeaders(http2.HeadersFrameParam{StreamID: f.StreamID, BlockFragment: header.Bytes(), EndHeaders: true, EndStream: true})
+			}
+		}
+	}}
+	page.StartTLS()
+	defer page.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: page.URL, UrlInsecure: true, UrlXForwarded: true})
+	want := answer{status: http.StatusNotModified, length: "50"}
+	p := probe{method: http.MethodGet, path: "/"}
+	require.Equal(t, want, askHTTP3(t, addr, p))
+	require.Equal(t, want, askHTTP2(t, addr, p))
+	require.Equal(t, http.StatusNotModified, askHTTP1(t, addr, []string{"http/1.1"}, p).status) // Go leaves out the length there
 }

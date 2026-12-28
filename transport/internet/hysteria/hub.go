@@ -430,6 +430,16 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 			}
 			return &headRecorder{Conn: conn}, nil
 		}
+		var own *http.Transport
+		if u.Scheme == "https" {
+			own = transport.Clone()
+			own.Protocols = new(http.Protocols)
+			own.Protocols.SetHTTP1(true)
+			own.TLSNextProto = nil // the clone of one that has been set up for HTTP/2
+			if own.TLSClientConfig != nil {
+				own.TLSClientConfig.NextProtos = nil
+			}
+		}
 		masqHandler = &httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.Out.URL.RawQuery = pr.In.URL.RawQuery // without what Go cannot parse until here
@@ -440,12 +450,18 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 				keepPath(pr, u, transport.Proxy)
 				if !config.MasqUrlRewriteHost {
 					pr.Out.Host = pr.In.Host
+					if pr.Out.Host == "" { // or Go names the site's own address
+						pr.Out.Host = "localhost"
+						if pr.In.TLS != nil && pr.In.TLS.ServerName != "" {
+							pr.Out.Host = pr.In.TLS.ServerName
+						}
+					}
 				}
 				if config.MasqUrlXForwarded {
 					pr.SetXForwarded()
 				}
 			},
-			Transport:     siteTransport{transport},
+			Transport:     siteTransport{Transport: transport, own: own},
 			FlushInterval: masqueradeProxyFlushInterval,
 			BufferPool:    newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
