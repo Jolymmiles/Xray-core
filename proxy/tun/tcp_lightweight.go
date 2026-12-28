@@ -45,6 +45,11 @@ const (
 	tcpOpening = 65535
 	// tcpStart is how many segments are sent before any of them is acknowledged
 	tcpStart = 10
+	// tcpReordered is how many segments that were sent after another have come when that one is lost, and not only
+	// late (RFC 6675)
+	tcpReordered = 3
+	// tcpPace is how much of what the way takes at once is sent at once, as a time
+	tcpPace = time.Millisecond
 	// tcpSegment is the largest payload of a segment that the tun splits by itself,
 	// tcpParts of how many parts of what was written it is made at most
 	tcpSegment = math.MaxUint16 - ipv6HeaderSize - tcpHeaderSize
@@ -189,6 +194,11 @@ type tcpConn struct {
 	// cwnd is how much the way to the system takes at once, as far as that is known: it grows while what is sent
 	// arrives, by as much as arrives below ssthresh, and is cut when something is lost
 	cwnd, ssthresh uint32
+	// bbr is how much is sent through a tunnel instead of cwnd as above, nil if the tun is no tunnel
+	bbr *bbr
+	// paid is how many bytes can be sent at once as of paidAt, see pace. It is below zero after more than that
+	paid   float64
+	paidAt time.Time
 	// sacked is what the system says it has past sndUna, in order and apart from each other
 	sacked [][2]uint32
 	// recovering is set from a sign of loss until what was sent by then, up to recover, is acknowledged
@@ -226,6 +236,9 @@ func newTCPConn(s *stack, f flow) *tcpConn {
 		timedAt:         time.Now(),
 		retransmitTicks: tcpRetransmitTicks,
 	}
+	if s.remote {
+		c.bbr = new(bbr)
+	}
 	c.readable.L = &c.mu
 	c.writable.L = &c.mu
 	c.ipSize = putIPHeader(c.ip[:], protoTCP, f.dst.Addr(), f.src.Addr())
@@ -259,6 +272,9 @@ func (c *tcpConn) synchronize(syn segment) {
 	}
 	c.mss = max(c.mss, tcpSmallest)
 	c.cwnd = tcpStart * uint32(c.mss)
+	if c.bbr != nil {
+		c.cwnd = bbrStart * uint32(c.mss)
+	}
 }
 
 // DialTCP implements Stack
@@ -466,7 +482,7 @@ func (c *tcpConn) input(s segment) bool {
 		case s.flags&tcpSyn != 0:
 			c.synchronize(s)
 			c.established = true
-			c.sndUna, c.sndBase = s.ack, s.ack
+			c.sndUna, c.sndBase, c.resent = s.ack, s.ack, s.ack
 			c.stalled, c.retransmits = 0, 0
 			if !c.timedAt.IsZero() {
 				c.clocked()
@@ -512,8 +528,7 @@ func (c *tcpConn) input(s segment) bool {
 			return true
 		}
 		c.established = true
-		c.sndUna = s.ack
-		c.sndBase = s.ack
+		c.sndUna, c.sndBase, c.resent = s.ack, s.ack, s.ack
 		c.sndWnd = uint32(s.window) << c.sndShift
 		c.stalled, c.retransmits = 0, 0
 		if !c.timedAt.IsZero() {
@@ -561,13 +576,14 @@ func (c *tcpConn) acknowledge(s segment) {
 			c.recovering = false
 		case c.recovering:
 			// what was sent again has arrived, and what was sent before it has not: the next segment is lost as well
-			if end := c.sndUna + min(uint32(c.mss), c.recover-c.sndUna); int32(end-c.lost) > 0 {
+			// Or it is still on its way, which the system says if it can: then that is waited for
+			if end := c.sndUna + min(uint32(c.mss), c.recover-c.sndUna); int32(end-c.lost) > 0 && (c.bbr == nil || !c.sack) {
 				c.lost = end
 			}
 			c.headAt = time.Now()
 		}
 		// the way takes more if what it was given has arrived, as long as it was given about as much as it takes
-		if sent >= c.cwnd/2 {
+		if c.bbr == nil && sent >= c.cwnd/2 {
 			if c.cwnd < c.ssthresh {
 				grow := acked
 				if recovering {
@@ -595,14 +611,21 @@ func (c *tcpConn) acknowledge(s segment) {
 			}
 		}
 	}
-	if !c.recovering && c.sndUna != c.sndNxt && (len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3) {
-		// the system has something past sndUna, or says the same for the third time when it cannot say what it has:
+	if c.bbr != nil {
+		if !c.timedAt.IsZero() && c.has(c.timed) {
+			// it has come, though something before it has not
+			c.clocked()
+		}
+		c.bbr.arrived(c, acked, time.Now())
+	}
+	if !c.recovering && c.sndUna != c.sndNxt && (c.overtaken(c.sndUna) || !c.sack && c.dupAcks >= 3) {
+		// the system has enough past sndUna, or says the same for the third time when it cannot say what it has:
 		// the segment at sndUna is lost. One that can say it repeats itself also for what it got twice
 		c.congested()
 		c.lost = c.sndUna + min(uint32(c.mss), c.sndNxt-c.sndUna)
 	}
 	if c.recovering {
-		if acked == 0 && c.srtt != 0 && !c.headAt.IsZero() && time.Since(c.headAt) > max(c.srtt+max(c.srtt/4, 4*c.rttvar), tcpTick/4) {
+		if acked == 0 && c.bbr == nil && c.srtt != 0 && !c.headAt.IsZero() && time.Since(c.headAt) > max(c.srtt+max(c.srtt/4, 4*c.rttvar), tcpTick/4) {
 			// the segment that the system waits for was sent again longer ago than an answer takes, and the system
 			// still answers what comes after it: that one was lost as well. It is sent once more, and only once:
 			// the timer would find it too, but late, and then nothing is known anymore of how much the way takes
@@ -619,7 +642,7 @@ func (c *tcpConn) acknowledge(s segment) {
 	// and what is sent as they come does not come to it all at once
 	limit := min(c.sndWnd, uint32(c.window))
 	enough := limit / 2
-	if c.cwnd < limit {
+	if c.cwnd < limit || c.bbr != nil {
 		enough = uint32(c.mss)
 	}
 	if c.blocked && (c.sndUna == c.sndNxt || c.space() >= enough) {
@@ -633,6 +656,9 @@ func (c *tcpConn) acknowledge(s segment) {
 func (c *tcpConn) clocked() {
 	d := time.Since(c.timedAt)
 	c.timedAt = time.Time{}
+	if c.bbr != nil {
+		c.bbr.timed(d, time.Now())
+	}
 	if c.srtt == 0 {
 		c.srtt, c.rttvar = d, d/2
 	} else {
@@ -668,12 +694,75 @@ func (c *tcpConn) sackAdd(start, end uint32) {
 	c.sacked = slices.Replace(c.sacked, i, j, [2]uint32{start, end})
 }
 
+// overtaken returns whether what the system has past seq says that the segment there is lost. Between the two there is
+// mostly nothing but a queue, and then anything says so. On the way through a tunnel packets overtake each other:
+// there it takes as much as tcpReordered segments, or the last of what was sent, after which nothing else can say so.
+// c.mu is held
+func (c *tcpConn) overtaken(seq uint32) bool {
+	parts, size := 0, uint32(0)
+	for _, b := range c.sacked {
+		if int32(b[0]-seq) > 0 {
+			parts++
+			size += b[1] - b[0]
+		}
+	}
+	if parts == 0 || !c.stack.remote {
+		return parts != 0
+	}
+	last := c.sndNxt
+	if c.sndFin {
+		last--
+	}
+	return parts >= tcpReordered || size > (tcpReordered-1)*uint32(c.mss) || int32(c.arrivedUpTo()-last) >= 0
+}
+
+// has returns whether the system says that it has what ends at seq, and is past sndUna. c.mu is held
+func (c *tcpConn) has(seq uint32) bool {
+	for _, b := range c.sacked {
+		if int32(seq-b[0]) > 0 && int32(seq-b[1]) <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// arrivedUpTo is the end of the last that the system has. c.mu is held
+func (c *tcpConn) arrivedUpTo() uint32 {
+	if n := len(c.sacked); n != 0 {
+		return c.sacked[n-1][1]
+	}
+	return c.sndUna
+}
+
+// pace returns how long the next segment waits so that it is sent as fast as bbr says, and not all at once: a tunnel has
+// short queues on its way, such as the one for the datagrams of a stream in quic-go, which holds 32. What a connection
+// starts with, or what is sent in tcpPace, can go at once. c.mu is held
+func (c *tcpConn) pace() time.Duration {
+	if c.bbr == nil {
+		return 0
+	}
+	rate := max(c.bbr.pacing(c), 1)
+	now := time.Now()
+	c.paid = min(c.paid+rate*now.Sub(c.paidAt).Seconds(), max(float64(tcpStart*c.mss), rate*tcpPace.Seconds()))
+	c.paidAt = now
+	if c.paid > 0 {
+		return 0
+	}
+	return min(max(time.Duration(-c.paid/rate*float64(time.Second)), tcpPace/2), tcpTick)
+}
+
 // congested is called when something is lost: the way to the system takes half of what it was given,
 // and what is lost is sent again from sndUna. c.mu is held
 func (c *tcpConn) congested() {
-	c.ssthresh = max(min(c.cwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))
-	c.cwnd = c.ssthresh
-	c.recovering, c.recover, c.resent = true, c.sndNxt, c.sndUna
+	if c.bbr == nil {
+		c.ssthresh = max(min(c.cwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))
+		c.cwnd = c.ssthresh
+		c.resent = c.sndUna
+	} else if c.resent == c.sndUna {
+		// otherwise this goes on where the last one has ended: what that has sent again is still on its way
+		c.bbr.again = nil
+	}
+	c.recovering, c.recover = true, c.sndNxt
 	c.timedAt, c.headAt = time.Time{}, time.Time{}
 }
 
@@ -722,6 +811,10 @@ func (c *tcpConn) flight() uint32 {
 // resend sends again what is lost and was not yet: the segment that the system waits for at once,
 // the rest as the way to it takes it. c.mu is held
 func (c *tcpConn) resend() {
+	if c.bbr != nil {
+		c.bbr.resend(c, time.Now())
+		return
+	}
 	for {
 		start, end := c.hole(c.resent)
 		if start == end {
@@ -883,6 +976,10 @@ func (c *tcpConn) hold(seq uint32, payload []byte) {
 
 // retransmit sends again what was sent from seq to end. c.mu is held
 func (c *tcpConn) retransmit(seq, end uint32) {
+	if c.bbr != nil && int32(c.timed-seq) > 0 && int32(c.timed-end) <= 0 {
+		// an answer does not say to which of the two it is
+		c.timedAt = time.Time{}
+	}
 	fin := false
 	if int32(end-c.sndNxt) >= 0 {
 		end, fin = c.sndNxt, c.sndFin
@@ -1007,6 +1104,7 @@ func (c *tcpConn) tick() {
 				// what the system does not say it has is lost, and the way to it is tried with a segment again.
 				// It takes half of what it took before the loss, not half of that again if the loss was seen already
 				ssthresh, recovering := c.ssthresh, c.recovering
+				c.resent = c.sndUna
 				c.congested()
 				if recovering {
 					c.ssthresh = ssthresh
@@ -1130,6 +1228,9 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		size += uint32(b.Len())
 	}
 	mb = mb[:n]
+	if c.bbr != nil {
+		c.bbr.written(c, time.Now())
+	}
 	if c.err != nil || c.closed {
 		buf.ReleaseMulti(mb)
 		return io.ErrClosedPipe
@@ -1157,6 +1258,13 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		if c.err != nil {
 			break
 		}
+		if d := c.pace(); d != 0 {
+			// not for long: that is less than the time that one of tcpStart segments has if they are spread
+			c.mu.Unlock()
+			time.Sleep(d)
+			c.mu.Lock()
+			continue
+		}
 		// the mss may have become smaller while the last segment was written
 		most := min(c.mss, int(c.space()))
 		if c.stack.segmenter != nil {
@@ -1178,6 +1286,10 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			c.stalled = 0
 		}
 		c.sndNxt += uint32(n)
+		c.paid -= float64(n)
+		if c.bbr != nil {
+			c.bbr.sent(c, uint32(n), time.Now())
+		}
 		if c.timedAt.IsZero() {
 			c.timed, c.timedAt = c.sndNxt, time.Now()
 		}
@@ -1205,6 +1317,9 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		return io.ErrClosedPipe
 	}
 	c.release()
+	if c.bbr != nil {
+		c.bbr.idleAt = time.Now()
+	}
 	return nil
 }
 
