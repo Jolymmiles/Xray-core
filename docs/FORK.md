@@ -995,7 +995,10 @@ guard it.
     and the site is told as soon as it owes no answer: nginx closes such a
     connection at once, and does so here too
     (`TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing`). Where the messages cannot
-    be told apart, it is told when it has said nothing for 200 ms. With a path or a query in
+    be told apart, it is told when it has said nothing for 200 ms. A site
+    known as Caddy is told at once: Caddy gives up its answer on the end of TLS
+    as well, with a 499 of its own. Before the first answer the site is taken for
+    nginx. With a path or a query in
     the `url`, Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
@@ -1108,7 +1111,8 @@ guard it.
     the internet (one server with nginx 1.31.11, Caddy and the inbounds, 40 ms),
     127 of 128 requests over HTTP/1.1, 118 over HTTP/2 and 107 over HTTP/3 were
     answered as by nginx, the order of the headers over HTTP/1.1 and HTTP/2
-    included, and the tunnels of both clients worked over MASQUE and Hysteria. No
+    included, as on the bench (127, 118, 106), and the tunnels of both clients
+    worked over MASQUE and Hysteria. No
     network with a censor was tested.
   - The congestion control of the inbound (BBR unless `quicParams` names `reno`
     or `force-brutal`) is given to a connection when its first tunnel opens, as
