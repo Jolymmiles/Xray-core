@@ -180,7 +180,7 @@ func siteOverPipe(t *testing.T, site http.Handler) http.Handler {
 		t.Fatal(err)
 	}
 	proxy := handler.(*httputil.ReverseProxy)
-	proxy.Transport = siteTransport{&http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) {
+	proxy.Transport = siteTransport{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		go http.Serve(&onePipe{conn: server}, site)
 		return client, nil

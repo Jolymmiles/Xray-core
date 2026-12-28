@@ -34,10 +34,12 @@ import (
 //   - It leaves out the body of a GET and the like that has not said how long it is.
 //     Go would wait 200 ms for one, and a site in Go then reads it before it
 //     answers, while web servers answer such a request when they have its header.
+//   - It sends a request with a long header over a connection of its own.
 //   - It asks for a page if net/http answered "OPTIONS *" in place of a site that
 //     would get it over HTTP/3.
 type siteTransport struct {
 	*http.Transport
+	own *http.Transport // over HTTP/1.1 to a site that may be asked over HTTP/2, or nil
 }
 
 func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -45,7 +47,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.WithContext(untracedContext{r.Context()})
 	if r.ContentLength <= 0 {
 		switch r.Method {
-		case http.MethodGet, http.MethodHead, http.MethodOptions:
+		case http.MethodGet, http.MethodHead, http.MethodOptions, "MKCOL", "MOVE", "COPY":
 			r.Body, r.ContentLength = nil, 0
 		}
 	}
@@ -54,7 +56,11 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		body = &visitorBody{ReadCloser: r.Body}
 		r.Body, r.GetBody = body, body.again
 	}
-	rsp, err := t.Transport.RoundTrip(r)
+	transport := t.Transport
+	if t.own != nil && longHeader(r) {
+		transport = t.own
+	}
+	rsp, err := transport.RoundTrip(r)
 	if err != nil {
 		if body != nil && body.failed.Load() {
 			return nil, fmt.Errorf("%w: %w", errVisitorBody, err)
@@ -73,6 +79,10 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if rsp.ContentLength < 0 {
 		stall.LengthUnknown(r.Context())
 	}
+	if rsp.StatusCode == http.StatusNotModified {
+		rsp.Body.Close()
+		rsp.Body = http.NoBody // Go waits over HTTP/2 for as much as Content-Length says
+	}
 	maps.DeleteFunc(rsp.Header, malformed)
 	maps.DeleteFunc(rsp.Trailer, malformed) // so far the announced names
 	if rsp.StatusCode != http.StatusSwitchingProtocols {
@@ -84,6 +94,22 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // errSiteHungUp says that the site has closed a connection that it had left open
 // before, and that the request cannot be sent again.
 var errSiteHungUp = errors.New("the site hung up, and the body cannot be sent again")
+
+// longHeader reports whether r may break the limits that nginx has by default for a
+// header over HTTP/2: 16 KB for a field and 32 KB in all. It then closes the
+// connection, on which the requests of all visitors are.
+func longHeader(r *http.Request) bool {
+	const field, all = 15 << 10, 28 << 10
+	total := len(r.URL.RequestURI())
+	long := total > field
+	for name, values := range r.Header {
+		for _, value := range values {
+			long = long || len(name) > field || len(value) > field
+			total += len(name) + len(value) + 32
+		}
+	}
+	return long || total > all
+}
 
 // errVisitorBody says that a request failed because of what the visitor sent.
 var errVisitorBody = errors.New("the body of the request failed")
