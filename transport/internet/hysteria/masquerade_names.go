@@ -34,13 +34,15 @@ import (
 //   - It leaves out the body of a GET and the like that has not said how long it is.
 //     Go would wait 200 ms for one, and a site in Go then reads it before it
 //     answers, while web servers answer such a request when they have its header.
-//   - It tells in which order the header has come.
+//   - It tells in which order the header has come. Go does not do so over HTTP/2, so a
+//     site over TLS is asked over HTTP/1.1 for it, unless it has HTTP/2 only.
 //   - It sends a request with a long header over a connection of its own.
 //   - It asks for a page if net/http answered "OPTIONS *" in place of a site that
 //     would get it over HTTP/3.
 type siteTransport struct {
 	*http.Transport
-	own *http.Transport // over HTTP/1.1 to a site that may be asked over HTTP/2, or nil
+	own       *http.Transport // over HTTP/1.1 to a site that may be asked over HTTP/2, or nil
+	onlyHTTP2 *atomic.Bool    // the site has refused HTTP/1.1, or nil without own
 }
 
 func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -50,7 +52,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	order, _ := r.Context().Value(answerOrderKey{}).(*AnswerOrder)
 	if order != nil {
 		r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-			conn, _ := info.Conn.(*headRecorder) // over TLS it is another
+			conn, _ := info.Conn.(*headRecorder)
 			if conn != nil {
 				conn.start()
 			}
@@ -73,10 +75,15 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body, r.GetBody = body, body.again
 	}
 	transport := t.Transport
-	if t.own != nil && longHeader(r) {
+	if t.own != nil && !t.onlyHTTP2.Load() && (order != nil || longHeader(r)) {
 		transport = t.own
 	}
 	rsp, err := transport.RoundTrip(r)
+	if err != nil && transport != t.Transport && refusesHTTP1(err) { // nothing was sent
+		t.onlyHTTP2.Store(true)
+		transport = t.Transport
+		rsp, err = transport.RoundTrip(r)
+	}
 	if err != nil {
 		if body != nil && body.failed.Load() {
 			return nil, fmt.Errorf("%w: %w", errVisitorBody, err)
@@ -89,7 +96,7 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r = r.Clone(r.Context())
 		r.URL.Path = "/*"
 		r.Body, r.GetBody, r.ContentLength = nil, nil, 0 // it has been read
-		if rsp, err = t.Transport.RoundTrip(r); err != nil {
+		if rsp, err = transport.RoundTrip(r); err != nil {
 			return nil, err
 		}
 	}
@@ -98,7 +105,12 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if caddy, _ := IsCaddy(rsp.Header); caddy {
 		if http3Visitor {
-			rsp.Header.Del("Alt-Svc") // Caddy announces HTTP/3 to the others only
+			// Caddy announces HTTP/3 to the others only. It may be known by nothing else.
+			if order != nil {
+				order.hidesHTTP3 = true
+			} else {
+				rsp.Header.Del("Alt-Svc")
+			}
 			_, named := rsp.Header["Content-Length"]
 			if !named && (r.Method == http.MethodHead || !bodyAllowed(rsp.StatusCode)) {
 				rsp.Header.Set("Content-Length", "0") // as its quic-go does for an answer without a body
@@ -117,6 +129,12 @@ func (t siteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		rsp.Body = &trailedBody{ReadCloser: rsp.Body, ended: func() { maps.DeleteFunc(rsp.Trailer, malformed) }}
 	}
 	return rsp, nil
+}
+
+// refusesHTTP1 reports whether a site over TLS has said that it does not speak HTTP/1.1.
+func refusesHTTP1(err error) bool {
+	op, ok := errors.AsType[*net.OpError](err)
+	return ok && op.Op == "remote error" && op.Err != nil && op.Err.Error() == "tls: no application protocol" // whose type crypto/tls keeps to itself
 }
 
 // errSiteHungUp says that the site has closed a connection that it had left open

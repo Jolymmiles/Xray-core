@@ -268,7 +268,7 @@ func TestMasqueradeHTTP1NeverBecomesHTTP2(t *testing.T) {
 				_, err := conn.Write(part)
 				require.NoError(t, err)
 			}
-			require.NoError(t, conn.CloseWrite())
+			closeWrite(conn)
 			require.Equal(t, want, receive(t, got), "in steps of %d", step)
 		}
 	}
@@ -330,4 +330,70 @@ func TestMasqueradeHTTP1SiteRefusesOnAUnixSocket(t *testing.T) {
 	answer, err := io.ReadAll(conn)
 	require.NoError(t, err)
 	require.Equal(t, page, string(answer))
+}
+
+// A visitor may end his side of TLS and still wait. nginx looks for the end of TCP only
+// while it works on an answer, and gives none after it.
+func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
+	ended := make(chan struct{})
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		b := bufio.NewReader(conn)
+		for {
+			if _, err := http.ReadRequest(b); err != nil {
+				return
+			}
+			<-ended
+			conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			if _, err := b.Peek(1); err == io.EOF {
+				return
+			}
+			conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage")
+		}
+	})
+	for _, masquerade := range []*Masquerade{{}, {UrlXForwarded: true}} {
+		masquerade.Type, masquerade.Url = "proxy", "http://"+site.Addr().String()
+		conn := dialHTTP1(t, listenMasquerade(t, masquerade))
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		require.NoError(t, err)
+		require.NoError(t, conn.CloseWrite())
+		select {
+		case <-ended:
+		default:
+			close(ended)
+		}
+		rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		page, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, "page", string(page))
+		closeWrite(conn)
+		_, err = conn.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF) // the site has learnt of it
+	}
+}
+
+// What follows an unclear request is not left in the way of the refusal: closing on
+// unread data resets the connection.
+func TestMasqueradeHTTP1ReadsOnAfterAnUnclearRequest(t *testing.T) {
+	const page = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+	took := make(chan struct{})
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		if _, err := conn.Read(make([]byte, 1)); err != nil {
+			return
+		}
+		go io.Copy(io.Discard, conn)
+		<-took
+		io.WriteString(conn, page)
+	})
+	conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String(), UrlXForwarded: true}))
+	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
+	require.NoError(t, err)
+	_, err = conn.Write(make([]byte, 16<<20)) // more than sockets hold
+	require.NoError(t, err)
+	close(took)
+	got := make([]byte, len(page))
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	require.Equal(t, page, string(got))
 }

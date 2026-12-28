@@ -68,7 +68,7 @@ func newMasquerade(ctx context.Context, config *Masquerade) (http.Handler, error
 	connect := site
 	proxy, proxied := site.(*httputil.ReverseProxy)
 	if proxied {
-		result.proxy = result.requests.Order(stall.LimitHTTP3(proxy))
+		result.proxy = result.requests.Order(stall.LimitHTTP3(hysteria.PassOnBrokenAnswers(proxy)))
 		proxy.ErrorLog = log.New(io.Discard, "", 0)
 		proxy.Transport = connectionTransport{proxy.Transport}
 		proxy.ModifyResponse = func(rsp *http.Response) error {
@@ -485,12 +485,12 @@ type http3VisitorKey struct{}
 // dispatchHTTP3 answers what nginx refuses, before http3 resets it.
 func (l *Listener) dispatchHTTP3(_ http3.FrameType, stream *quic.Stream, err error) (bool, error) {
 	site, ok := l.masquerade.(*webSite)
-	if err != nil || !ok || site.proxy == nil {
+	if err != nil || !ok {
 		return false, nil
 	}
 	site.requests.Add(stream)
 	visitor, ok := stream.Context().Value(http3VisitorKey{}).(*http3Visitor)
-	if !ok || visitor.conn == nil || l.siteIsCaddy() {
+	if !ok || site.proxy == nil || visitor.conn == nil || l.siteIsCaddy() {
 		return false, nil
 	}
 	state := visitor.conn.ConnectionState().TLS

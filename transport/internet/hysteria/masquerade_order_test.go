@@ -3,15 +3,19 @@ package hysteria
 import (
 	"bufio"
 	"bytes"
+	"context"
+	gotls "crypto/tls"
 	"errors"
 	"io"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	"github.com/apernet/quic-go/http3"
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/quic-go/qpack"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 )
 
 // wireAnswer is an answer over HTTP/3 as it came.
@@ -122,19 +127,43 @@ func get(path string, more ...string) []string {
 // up if that is nothing or there is an empty piece.
 func writtenSite(t *testing.T, answer func(r *http.Request) []string) string {
 	t.Helper()
+	return writtenSiteBehind(t, func(conn net.Conn) net.Conn { return conn }, answer)
+}
+
+func writtenSiteTLS(t *testing.T, answer func(r *http.Request) []string) string {
+	t.Helper()
+	certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
+	pair, err := gotls.X509KeyPair(certificate.ToPEM())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{"h2", "http/1.1"}}
+	return writtenSiteBehind(t, func(conn net.Conn) net.Conn { return gotls.Server(conn, config) }, answer)
+}
+
+func writtenSiteBehind(t *testing.T, layer func(net.Conn) net.Conn, answer func(r *http.Request) []string) string {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { l.Close() })
-	go func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	var serving sync.WaitGroup
+	t.Cleanup(func() {
+		l.Close()
+		cancel()
+		serving.Wait()
+	})
+	serving.Go(func() {
 		for {
 			conn, err := l.Accept()
 			if err != nil {
 				return
 			}
-			go func() {
+			serving.Go(func() {
 				defer conn.Close()
+				defer context.AfterFunc(ctx, func() { conn.Close() })()
+				conn := layer(conn)
 				for br := bufio.NewReader(conn); ; {
 					r, err := http.ReadRequest(br)
 					if err != nil {
@@ -150,9 +179,9 @@ func writtenSite(t *testing.T, answer func(r *http.Request) []string) string {
 						}
 					}
 				}
-			}()
+			})
 		}
-	}()
+	})
 	return "http://" + l.Addr().String()
 }
 
@@ -415,15 +444,26 @@ func TestMasqueradeOfCaddyOverHTTP3(t *testing.T) {
 
 // What a slow site has sent so far reaches the visitor before the rest.
 func TestMasqueradeHoldsNothingBack(t *testing.T) {
+	masquerade, err := NewMasquerade(t.Context(), &Config{MasqType: "proxy", MasqUrl: "http://localhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wait := masquerade.(*httputil.ReverseProxy).FlushInterval; wait <= 0 || wait > 10*time.Millisecond {
+		t.Errorf("an answer waits for %v", wait)
+	}
 	for _, server := range []string{"nginx", "Caddy"} {
-		next := make(chan struct{})
-		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		next := make(chan struct{}, 3)
+		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Server", server)
 			w.Header().Set("Content-Length", "2")
 			for _, part := range []string{"", "a", "b"} {
 				io.WriteString(w, part)
 				http.NewResponseController(w).Flush()
-				<-next
+				select {
+				case <-next:
+				case <-r.Context().Done():
+					return
+				}
 			}
 		}))
 		defer site.Close()

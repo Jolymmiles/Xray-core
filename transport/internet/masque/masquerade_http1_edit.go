@@ -3,8 +3,10 @@ package masque
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	go_errors "errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -36,7 +38,7 @@ type requestFraming struct {
 // copy returns nil at the end of r. switched reports whether the site has left
 // HTTP after the first request; it waits for the answer.
 func (e *requestEditor) copy(w io.Writer, r io.Reader, switched func() bool) error {
-	c := &editedCopy{editor: e, r: bufio.NewReaderSize(r, 4096), w: bufio.NewWriter(w)}
+	c := &editedCopy{editor: e, r: bufio.NewReaderSize(r, 4096), w: bufio.NewWriter(w), out: w}
 	err := c.requests(switched)
 	if flushErr := c.w.Flush(); err == nil || err == io.EOF {
 		err = flushErr
@@ -48,6 +50,8 @@ type editedCopy struct {
 	editor *requestEditor
 	r      *bufio.Reader
 	w      *bufio.Writer
+	out    io.Writer // under w
+	host   string    // in the first line of the request at work, which counts more than the field
 }
 
 func (c *editedCopy) requests(switched func() bool) error {
@@ -58,18 +62,6 @@ func (c *editedCopy) requests(switched func() bool) error {
 		framing, err := c.fields(true)
 		if err != nil {
 			return err
-		}
-		if first && framing.upgrade && switched != nil {
-			if err := c.fill(); err != nil { // a visitor who leaves is not waited for
-				return err
-			}
-			if err := c.w.Flush(); err != nil {
-				return err
-			}
-			if switched() {
-				_, err := c.r.WriteTo(c.w)
-				return err
-			}
 		}
 		switch {
 		case framing.unclear || framing.chunked && framing.length != "":
@@ -86,6 +78,18 @@ func (c *editedCopy) requests(switched func() bool) error {
 		if err != nil {
 			return err
 		}
+		if first && framing.upgrade && switched != nil { // the site may want the body before it answers
+			if err := c.fill(); err != nil { // a visitor who leaves is not waited for
+				return err
+			}
+			if err := c.w.Flush(); err != nil {
+				return err
+			}
+			if switched() {
+				_, err := c.r.WriteTo(c.out)
+				return err
+			}
+		}
 	}
 }
 
@@ -100,10 +104,14 @@ func (c *editedCopy) fill() error {
 	return err
 }
 
-// startLine passes the first line on as it comes, after any empty ones.
+// startLine passes the first line on as it comes, after any empty ones. One that
+// names a host waits for its end.
 func (c *editedCopy) startLine() error {
-	for empty := true; ; {
+	var held []byte // until it is clear what is asked for
+	c.host = ""
+	for empty, asked := true, false; ; {
 		if err := c.fill(); err != nil {
+			c.w.Write(held)
 			return err
 		}
 		part, _ := c.r.Peek(c.r.Buffered())
@@ -112,14 +120,76 @@ func (c *editedCopy) startLine() error {
 			part = part[:end+1]
 		}
 		empty = empty && len(bytes.Trim(part, "\r\n")) == 0
+		taken := len(part)
+		if !asked && !empty {
+			held = append(held, part...)
+			whole, clear := targetHasHost(held)
+			if end < 0 && len(held) < maxEditedLine && (whole || !clear) {
+				c.r.Discard(taken)
+				continue
+			}
+			if whole && end >= 0 {
+				held = c.targetWithoutHost(held)
+			}
+			part, held, asked = held, nil, true
+			if whole && end < 0 {
+				c.w.Write(part)
+				return errUnclearRequest
+			}
+		}
 		if _, err := c.w.Write(part); err != nil {
 			return err
 		}
-		c.r.Discard(len(part))
+		c.r.Discard(taken)
 		if end >= 0 && !empty {
 			return nil
 		}
 	}
+}
+
+// targetHasHost reports whether the beginning of a first line asks for something
+// that does not begin with a slash, and whether that is clear yet.
+func targetHasHost(line []byte) (whole, clear bool) {
+	line = bytes.TrimLeft(line, "\r\n")
+	method := bytes.IndexFunc(line, func(c rune) bool { return !isLetter(c) && c != '-' && c != '_' })
+	if method < 0 {
+		return false, false
+	}
+	target := bytes.TrimLeft(line[method:], " \t")
+	if len(target) == 0 {
+		return false, false
+	}
+	return len(target) < len(line)-method && isLetter(rune(target[0])), true
+}
+
+func isLetter(c rune) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+// targetWithoutHost notes the host in the target of a first line and returns the line
+// as the site gets it.
+func (c *editedCopy) targetWithoutHost(line []byte) []byte {
+	begin := bytes.IndexAny(line, " \t")
+	begin += len(line[begin:]) - len(bytes.TrimLeft(line[begin:], " \t"))
+	target := line[begin:]
+	if end := bytes.IndexAny(target, " \t\r\n"); end >= 0 {
+		target = target[:end]
+	}
+	scheme := bytes.Index(target, []byte("://"))
+	if scheme < 0 || bytes.ContainsFunc(target[:scheme], func(r rune) bool { return !isLetter(r) && !strings.ContainsRune("0123456789+-.", r) }) {
+		return line // of a CONNECT, or for the site to refuse
+	}
+	host := target[scheme+len("://"):]
+	path := []byte(nil)
+	if end := bytes.IndexAny(host, "/?#"); end >= 0 {
+		host, path = host[:end], host[end:]
+	}
+	c.host = string(host[bytes.LastIndexByte(host, '@')+1:])
+	if c.editor.host == "" {
+		return line
+	}
+	if len(path) == 0 || path[0] != '/' {
+		path = append([]byte("/"), path...)
+	}
+	return slices.Concat(line[:begin], path, line[begin+len(target):])
 }
 
 // line returns a whole line with its end. A part of one is left out, but for one
@@ -156,7 +226,7 @@ func (c *editedCopy) fields(header bool) (f requestFraming, err error) {
 			switch {
 			case text == "" && err == nil:
 				if header {
-					c.introduce(f.host)
+					c.introduce(cmp.Or(c.host, f.host))
 				}
 				_, err := c.w.WriteString(line)
 				return f, err
@@ -181,7 +251,13 @@ func (c *editedCopy) fields(header bool) (f requestFraming, err error) {
 func (c *editedCopy) field(line, text string, f *requestFraming) (string, bool) {
 	name, value, _ := strings.Cut(text, ":")
 	value = strings.Trim(value, " \t")
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	// Servers know no spaces and letters but those of ASCII. They refuse a name with a
+	// space after it, or take it for another one.
+	known := lowerASCII(strings.Trim(name, " \t"))
+	if len(known) != len(name) && (known == "content-length" || known == "transfer-encoding") {
+		f.unclear = true
+	}
+	switch known {
 	case "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded":
 		return line, c.editor.forwardedFor != ""
 	case "host":
@@ -197,12 +273,21 @@ func (c *editedCopy) field(line, text string, f *requestFraming) (string, bool) 
 		}
 		f.length = value
 	case "transfer-encoding":
-		f.unclear = f.unclear || f.chunked || !strings.EqualFold(value, "chunked")
+		f.unclear = f.unclear || f.chunked || lowerASCII(value) != "chunked"
 		f.chunked = true
 	case "upgrade":
 		f.upgrade = true
 	}
 	return line, false
+}
+
+func lowerASCII(s string) string {
+	return strings.Map(func(c rune) rune {
+		if c >= 'A' && c <= 'Z' {
+			return c + 'a' - 'A'
+		}
+		return c
+	}, s)
 }
 
 // introduce says who the visitor is, as ReverseProxy does over the other versions.

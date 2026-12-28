@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -131,11 +132,11 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// passOnBrokenAnswers makes a proxy abort the visitor's stream when the site
+// PassOnBrokenAnswers makes a proxy abort the visitor's stream when the site
 // breaks off its answer. httputil.ReverseProxy does so only when the request
 // context names a net/http server, which quic-go's does not; otherwise it ends
 // the answer as if it were whole.
-func passOnBrokenAnswers(masquerade http.Handler) http.Handler {
+func PassOnBrokenAnswers(masquerade http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := context.WithValue(r.Context(), http.ServerContextKey, (*http.Server)(nil))
 		masquerade.ServeHTTP(w, r.WithContext(ctx))
@@ -238,7 +239,7 @@ func (l *Listener) handleClient(conn *quic.Conn) {
 		validator:   l.validator,
 		config:      l.config,
 		requests:    &l.requests,
-		masqHandler: l.requests.Order(stall.LimitHTTP3(passOnBrokenAnswers(site))),
+		masqHandler: l.requests.Order(stall.LimitHTTP3(PassOnBrokenAnswers(site))),
 		quicParams:  l.quicParams,
 		addConn:     l.addConn,
 		conn:        conn,
@@ -444,11 +445,33 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 		var own *http.Transport
 		if u.Scheme == "https" {
 			own = transport.Clone()
+			own.MaxIdleConns = masqueradeProxyMaxIdleConnections // each request at work has one
+			own.MaxIdleConnsPerHost = masqueradeProxyMaxIdleConnsPerHost
 			own.Protocols = new(http.Protocols)
 			own.Protocols.SetHTTP1(true)
 			own.TLSNextProto = nil // the clone of one that has been set up for HTTP/2
-			if own.TLSClientConfig != nil {
-				own.TLSClientConfig.NextProtos = nil
+			if own.TLSClientConfig == nil {
+				own.TLSClientConfig = &gotls.Config{}
+			}
+			own.TLSClientConfig.NextProtos = []string{"http/1.1"}
+			secure := own.TLSClientConfig.Clone()
+			secure.ServerName = u.Hostname()
+			own.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := dial(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				if conn, ok := conn.(*net.TCPConn); ok {
+					conn.SetReadBuffer(masqueradeProxyReceiveBuffer) // or Linux takes megabytes as well
+				}
+				ctx, cancel := context.WithTimeout(ctx, own.TLSHandshakeTimeout)
+				defer cancel()
+				tlsConn := gotls.Client(conn, secure)
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					conn.Close()
+					return nil, err
+				}
+				return &headRecorder{Conn: tlsConn}, nil
 			}
 		}
 		masqHandler = &httputil.ReverseProxy{
@@ -472,7 +495,7 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 					pr.SetXForwarded()
 				}
 			},
-			Transport:     siteTransport{Transport: transport, own: own},
+			Transport:     siteTransport{Transport: transport, own: own, onlyHTTP2: new(atomic.Bool)},
 			FlushInterval: masqueradeProxyFlushInterval,
 			BufferPool:    newMasqueradeProxyBufferPool(),
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -507,9 +530,8 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 // rejectConnect answers CONNECT with 405, as a web server that is no forward
 // proxy does: the string and file masquerades ignore the method, and their
 // 200 reads as an established tunnel to a prober (Hysteria 2.14.1,
-// apernet/hysteria#1744). The proxy masquerade answers 502 with an empty body
-// whatever the site would say: httputil.ReverseProxy refuses CONNECT before it
-// dials and calls its error handler, as in Hysteria 2.14.1.
+// apernet/hysteria#1744). For the proxy masquerade ConnectProxy
+// gives the answer of the site.
 func rejectConnect(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {

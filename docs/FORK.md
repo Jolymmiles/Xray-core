@@ -917,10 +917,9 @@ guard it.
   that is no forward proxy does; their 200 read as an open tunnel to a
   prober. Upstream Xray answers 200 (`TestMasqueradeRefusesConnect`,
   `transport/internet/hysteria/masquerade_connect_test.go`). The default
-  404 masquerade keeps its answer. The proxy masquerade answers CONNECT
-  with 502 and an empty body, whatever the site behind it would say:
-  `httputil.ReverseProxy` refuses the method before it dials, and the error
-  handler answers 502, as in Hysteria 2.14.1 and on `main`. From the same
+  404 masquerade keeps its answer. The proxy masquerade gives the answer
+  of the site (see below); in Hysteria 2.14.1 and upstream
+  `httputil.ReverseProxy` refuses the method and makes an empty 502. From the same
   release (apernet/hysteria#1746) a `brutalUp` or `brutalDown` whose bytes
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
@@ -982,11 +981,13 @@ guard it.
     site also gets headers such as `X-Forwarded-For` as the visitor wrote them,
     so it must not trust them from this address: with nginx, set `xForwarded` if
     it has a `set_real_ip_from` for it. With `xForwarded` or `rewriteHost` those
-    lines and `Host` are changed in each request on its way and nothing else is
+    lines and `Host` are changed in each request on its way, with `rewriteHost` a whole
+    URL in the first line as well, and nothing else is
     (`masquerade_http1_edit.go`). When it is not clear where a request ends (two
     lengths, a length and chunks, an unknown coding), the site gets its header and
     nothing after it, so that no second request hides in the first. A WebSocket
-    works if it is the first request of its connection. With a path or a query in
+    works if it is the first request of its connection. A visitor who ends his side of TLS
+    but not of TCP still gets his answer, as from nginx. With a path or a query in
     the `url`, Go's server speaks
     to him, and passes on whether the site says `Connection: keep-alive` or
     `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
@@ -1091,7 +1092,7 @@ guard it.
     does in Caddy. A site in Go answers `OPTIONS *` with that empty 200 before it
     gets there; over HTTP/3, where Caddy has its own answer, the site is then
     asked for `/%2A` (`TestMasqueradeProxyOptionsAsteriskOfAGoSite`). Over HTTP/3 quic-go refuses `*` with a method other than
-    OPTIONS as malformed, without asking the site
+    OPTIONS as malformed; behind nginx the visitor gets its 400 page all the same
     (`TestMasqueradeLeavesTheAsteriskToTheSite`).
   - Preliminary answers of the site (103, over HTTP/2 and HTTP/3 also 100) are
     not passed on, as by nginx, where `early_hints` can turn on a 103. Caddy
@@ -1124,11 +1125,12 @@ guard it.
   - A visitor who names no host (over HTTP/2, or with an empty `Host`) is taken to
     mean the name of his TLS handshake. Go named the host of the `url`, and a
     redirect of the site told him that.
-  - Over HTTP/2 to an `https` site all visitors share a connection, which nginx
-    ends for a header above its limits (16 KB for a field, 32 KB in all). Such a
-    request goes over a connection of its own, with HTTP/1.1
-    (`TestMasqueradeProxyKeepsLongHeadersApart`): one visitor could break off the
-    answers of the others.
+  - An `https` site is asked over HTTP/1.1, whose header has an order that Go tells
+    (`TestMasqueradeOfASiteOverTLS`). Only one that refuses it is asked over HTTP/2
+    (`TestMasqueradeOfAnHTTP2Site`): there all visitors share a connection, which nginx
+    ends for a header above its limits (16 KB for a field, 32 KB in all), so that one
+    visitor could break off the answers of the others, and the order of an nginx site
+    is guessed from what it sends first.
   - The path reaches the site as the visitor wrote it: Go made `%7C` of a `|`,
     which a redirect shows. Behind an `HTTP_PROXY` it still does.
   - What Go refuses in a request over HTTP/1.1 and web servers over HTTP/3 do not is
@@ -1136,8 +1138,8 @@ guard it.
     names `Content-Length` (an empty 502), an `Expect` other than `100-continue` (a
     417 of a site in Go), a space in the path, which goes as `%20`
     (`TestMasqueradeProxyAsksNothingGoRefuses`).
-  - A site over `https` that speaks HTTP/2 sends up to 128 KiB ahead of a visitor,
-    not Go's 4 MiB, which one visitor with a thousand streams that he hardly reads
+  - A site over `https` sends up to 128 KiB over HTTP/2, and 256 KiB over HTTP/1.1,
+    ahead of a visitor, not the 4 MiB of Go or Linux, which one visitor with a thousand streams that he hardly reads
     could make gigabytes. The `file` type needs a `dir`: without one it showed the
     directory that Xray was started in.
   - Over HTTP/2 and HTTP/3 the masquerade answers in the way of the site, here and

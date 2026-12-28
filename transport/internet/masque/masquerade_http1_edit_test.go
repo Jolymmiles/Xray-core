@@ -1,14 +1,17 @@
 package masque
 
 import (
+	"bufio"
 	"bytes"
 	gotls "crypto/tls"
 	"io"
 	stdnet "net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -38,6 +41,9 @@ func TestRequestEditor(t *testing.T) {
 			want: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n" + forwarded + "\r\n4;x=y\r\nab\r\n\r\n0A\r\n0123456789\r\n0\r\nX-Sum: 1\r\n\r\n" + next + forwarded + "\r\n",
 		},
 		{name: "another host", host: "inner:81", sent: "GET / HTTP/1.1\r\nHost: a\r\n\r\n", want: "GET / HTTP/1.1\r\nHost: inner:81\r\n" + forwarded + "\r\n"},
+		{name: "whole address", host: "inner:81", sent: "GET http://user@b:80/x?y HTTP/1.1\r\nHost: a\r\n\r\nGET  HTTPS://b?y HTTP/1.1\r\nHost: a\r\n\r\n", want: "GET /x?y HTTP/1.1\r\nHost: inner:81\r\n" + strings.Replace(forwarded, "Host: a", "Host: b:80", 1) + "\r\nGET  /?y HTTP/1.1\r\nHost: inner:81\r\n" + strings.Replace(forwarded, "Host: a", "Host: b", 1) + "\r\n"},
+		{name: "whole address and its host", sent: "GET http://b/x HTTP/1.1\r\nHost: a\r\n\r\n", want: "GET http://b/x HTTP/1.1\r\nHost: a\r\n" + strings.Replace(forwarded, "Host: a", "Host: b", 1) + "\r\n"},
+		{name: "no address", host: "inner:81", sent: "GET b:// HTTP/1.1\r\n\r\nCONNECT b:443 HTTP/1.1\r\n\r\nOPTIONS * HTTP/1.1\r\n\r\n", want: "GET / HTTP/1.1\r\n" + strings.Replace(forwarded, "Host: a", "Host: ", 1) + "\r\nCONNECT b:443 HTTP/1.1\r\n" + strings.Replace(forwarded, "Host: a", "Host: ", 1) + "\r\nOPTIONS * HTTP/1.1\r\n" + strings.Replace(forwarded, "Host: a", "Host: ", 1) + "\r\n"},
 		{name: "empty line first", sent: "\r\n" + next + "\r\n", want: "\r\n" + next + forwarded + "\r\n"},
 		{name: "in the middle", sent: "GET / HT", want: "GET / HT"},
 		{name: "in the middle of a field", sent: "GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 1", want: "GET / HTTP/1.1\r\nHost: a\r\n"},
@@ -45,6 +51,11 @@ func TestRequestEditor(t *testing.T) {
 		{name: "two lengths", sent: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n" + forwarded + "\r\n", err: errUnclearRequest},
 		{name: "signed length", sent: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +4\r\n\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +4\r\n" + forwarded + "\r\n", err: errUnclearRequest},
 		{name: "another coding", sent: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n" + forwarded + "\r\n", err: errUnclearRequest},
+		{name: "coded twice", sent: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n" + forwarded + "\r\n", err: errUnclearRequest},
+		{name: "folded length", sent: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n 0\r\n\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n 0\r\n" + forwarded + "\r\n", err: errUnclearRequest},
+		{name: "a length with a space", sent: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 40\r\n\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 40\r\n" + forwarded + "\r\n", err: errUnclearRequest},
+		{name: "no length", sent: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length\u2003: 40\r\n\r\n" + next + "X-Forwarded-For: 1\r\n\r\n", want: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length\u2003: 40\r\n" + forwarded + "\r\n" + next + forwarded + "\r\n"},
+		{name: "no chunks", sent: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chun\u212aed\r\n\r\n0\r\n\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chun\u212aed\r\n" + forwarded + "\r\n", err: errUnclearRequest},
 		{name: "bad chunk", sent: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n" + forwarded + "\r\nxyz\r\n", err: errUnclearRequest},
 		{name: "chunk without an end", sent: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nab\r\n" + next, want: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n" + forwarded + "\r\n1\r\nab\r\n", err: errUnclearRequest},
 		{name: "long field", sent: "GET / HTTP/1.1\r\nHost: a\r\nX: " + strings.Repeat("a", maxEditedLine) + "\r\nX-Forwarded-For: 1\r\n\r\n", want: "GET / HTTP/1.1\r\nHost: a\r\nX: " + strings.Repeat("a", maxEditedLine-3), err: errUnclearRequest},
@@ -128,12 +139,66 @@ func TestMasqueradeHTTP1SwitchesWithTheSite(t *testing.T) {
 		require.NoError(t, err)
 		_, err = io.ReadFull(conn, make([]byte, 20))
 		require.NoError(t, err)
-		require.NoError(t, conn.CloseWrite())
+		closeWrite(conn)
 		rest := receive(t, got)
 		if status[:3] == "101" {
 			require.Equal(t, frame, rest)
 		} else {
 			require.Contains(t, rest, "\r\nX-Forwarded-For: 127.0.0.1\r\n") // it is another request
+		}
+	}
+}
+
+// A WebSocket carries a frame when it is there and not when the visitor leaves.
+func TestMasqueradeHTTP1CarriesAWebSocket(t *testing.T) {
+	const upgrade = "GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+	const switched = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		b := bufio.NewReader(conn)
+		if _, err := http.ReadRequest(b); err != nil {
+			return
+		}
+		io.WriteString(conn, switched)
+		io.Copy(conn, b)
+	})
+	for _, masquerade := range []*Masquerade{{}, {UrlXForwarded: true}, {UrlRewriteHost: true}} {
+		masquerade.Type, masquerade.Url = "proxy", "http://"+site.Addr().String()
+		conn := dialHTTP1(t, listenMasquerade(t, masquerade))
+		_, err := io.WriteString(conn, upgrade)
+		require.NoError(t, err)
+		_, err = io.ReadFull(conn, make([]byte, len(switched)))
+		require.NoError(t, err)
+		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		for range 2 {
+			_, err = io.WriteString(conn, "frame")
+			require.NoError(t, err)
+			frame := make([]byte, 5)
+			_, err = io.ReadFull(conn, frame)
+			require.NoError(t, err)
+			require.Equal(t, "frame", string(frame))
+		}
+	}
+}
+
+// A site may want the body before it says whether it switches.
+func TestMasqueradeHTTP1UploadsWithAnUpgrade(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(w, r.Body) }))
+	t.Cleanup(site.Close)
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL, UrlXForwarded: true})
+	for _, body := range []string{"Content-Length: 4\r\n\r\nbody", "Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n"} {
+		conn := dialHTTP1(t, addr)
+		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		b := bufio.NewReader(conn)
+		_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n"+body)
+		require.NoError(t, err)
+		for range 2 {
+			rsp, err := http.ReadResponse(b, nil)
+			require.NoError(t, err)
+			got, err := io.ReadAll(rsp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "body", string(got))
+			_, err = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody")
+			require.NoError(t, err)
 		}
 	}
 }

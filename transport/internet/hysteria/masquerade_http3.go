@@ -38,12 +38,14 @@ const (
 // here.
 type RequestStreams struct {
 	streams sync.Map    // the context of a *quic.Stream to the stream
+	some    atomic.Bool // there was one
 	caddy   atomic.Bool // the site is one
 }
 
 // Add is called for a stream before http3 gets it.
 func (s *RequestStreams) Add(stream *quic.Stream) {
 	ctx := stream.Context()
+	s.some.Store(true)
 	s.streams.Store(ctx, stream)
 	context.AfterFunc(ctx, func() { s.streams.Delete(ctx) })
 }
@@ -163,7 +165,8 @@ func (s *RequestStreams) Order(site http.Handler) http.Handler {
 type http3Answer struct {
 	http3   http.ResponseWriter // nil if http3 does not know of the request
 	streams *RequestStreams
-	stream  *quic.Stream // nil while the answer is http3's
+	stream  *quic.Stream  // nil while the answer is http3's
+	taken   *http3.Stream // what http3 knows stream as, if it does
 	order   *AnswerOrder
 	header  http.Header
 	head    bool // the request was a HEAD
@@ -198,6 +201,9 @@ func (w *http3Answer) WriteHeader(status int) {
 	if caddy, known := IsCaddy(w.header); known && w.streams != nil {
 		w.streams.caddy.Store(caddy)
 	}
+	if w.order != nil && w.order.hidesHTTP3 {
+		w.header.Del("Alt-Svc")
+	}
 	if w.http3 != nil {
 		w.takeOver()
 		if w.stream == nil {
@@ -224,7 +230,7 @@ func (w *http3Answer) takeOver() {
 		return
 	}
 	streamer, ok := w.http3.(http3.HTTPStreamer)
-	if !ok {
+	if !ok || !w.streams.some.Load() {
 		return
 	}
 	taken, err := streamer.HTTPStream()
@@ -233,9 +239,11 @@ func (w *http3Answer) takeOver() {
 	}
 	stream, ok := w.streams.streams.Load(taken.Context())
 	if !ok { // the visitor wants no answer any more
+		taken.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+		taken.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 		panic(http.ErrAbortHandler)
 	}
-	w.stream = stream.(*quic.Stream)
+	w.stream, w.taken = stream.(*quic.Stream), taken
 }
 
 func (w *http3Answer) native() bool { return w.http3 != nil && w.stream == nil }
@@ -371,11 +379,12 @@ func (w *http3Answer) Finish() error {
 	return w.sendHeader()
 }
 
+// SetReadDeadline may be called beside the answer, by who reads the upload.
 func (w *http3Answer) SetReadDeadline(t time.Time) error {
-	if w.stream != nil {
-		return w.stream.SetReadDeadline(t)
+	if w.http3 != nil {
+		return http.NewResponseController(w.http3).SetReadDeadline(t)
 	}
-	return http.NewResponseController(w.http3).SetReadDeadline(t)
+	return w.stream.SetReadDeadline(t)
 }
 
 func (w *http3Answer) SetWriteDeadline(t time.Time) error {
@@ -393,6 +402,19 @@ func (w *http3Answer) HTTPStream() (*http3.Stream, error) {
 	return nil, errors.New("the answer has begun")
 }
 
+// ends returns by what the stream has to be ended: http3 keeps one that it has read
+// until it learns of the end.
+func (w *http3Answer) ends() interface {
+	CancelRead(quic.StreamErrorCode)
+	CancelWrite(quic.StreamErrorCode)
+	Close() error
+} {
+	if w.taken != nil {
+		return w.taken
+	}
+	return w.stream
+}
+
 // Reset ends an answer that http3 does not write, and reports whether it is one.
 func (w *http3Answer) Reset(code http3.ErrCode) bool {
 	if w.stream == nil {
@@ -400,8 +422,8 @@ func (w *http3Answer) Reset(code http3.ErrCode) bool {
 	}
 	if !w.over {
 		w.over = true
-		w.stream.CancelRead(quic.StreamErrorCode(code))
-		w.stream.CancelWrite(quic.StreamErrorCode(code))
+		w.ends().CancelRead(quic.StreamErrorCode(code))
+		w.ends().CancelWrite(quic.StreamErrorCode(code))
 	}
 	return true
 }
@@ -414,6 +436,9 @@ func (w *http3Answer) HangUp() {
 // finish is deferred by who made the answer. http3 ends its own.
 func (w *http3Answer) finish() {
 	if w.hungUp && !w.served {
+		if w.Reset(http3.ErrCodeGeneralProtocolError) {
+			return
+		}
 		if stream, err := w.HTTPStream(); err == nil {
 			if p := recover(); p != http.ErrAbortHandler {
 				panic(p)
@@ -451,8 +476,8 @@ func (w *http3Answer) finish() {
 		w.frame = appendHeadersFrame(w.frame, trailers)
 		w.sendFrame() // or the stream ends in the middle of them
 	}
-	w.stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError)) // nothing if all was read
-	w.stream.Close()
+	w.ends().CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError)) // nothing if all was read
+	w.ends().Close()
 }
 
 // announcedTrailers returns the names in the Trailer header.

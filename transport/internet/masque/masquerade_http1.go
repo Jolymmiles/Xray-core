@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -90,7 +91,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
-		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}}
+		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}, waits: &answered.awaited}
 		err := s.pass(site, visitor, conn, answered.switched)
 		if visitor.err != nil {
 			breakOff(site) // or a part of an upload would look whole
@@ -98,6 +99,8 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 		}
 		if err == errUnclearRequest {
 			io.Copy(io.Discard, conn) // until the site has refused it
+		} else if err == nil && answered.awaited.Load() {
+			awaitEndOfTCP(conn)
 		}
 		closeWrite(site) // which may have its answer under way, also if it takes no more
 	}()
@@ -109,6 +112,7 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 		return true
 	}
 	conn.SetReadDeadline(time.Now().Add(lingerTimeout))
+	site.SetWriteDeadline(time.Now().Add(lingerTimeout)) // it may read no more
 	closeWrite(conn)
 	<-sent // the site reads on for a while, or has closed
 	return true
@@ -134,15 +138,19 @@ func (s *webSite) pass(site io.Writer, visitor io.Reader, conn net.Conn, switche
 // answerReader looks at the beginning of what the site says.
 type answerReader struct {
 	io.Reader
-	begun  chan struct{} // closed when enough has come, or no more will
-	status []byte
-	done   bool
+	begun   chan struct{} // closed when enough has come, or no more will
+	awaited atomic.Bool   // the visitor has said something since
+	status  []byte
+	done    bool
 }
 
 const switchingProtocols = "HTTP/1.1 101"
 
 func (r *answerReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.awaited.Store(false)
+	}
 	if !r.done {
 		r.status = append(r.status, p[:min(n, len(switchingProtocols)-len(r.status))]...)
 		if len(r.status) == len(switchingProtocols) || err != nil {
@@ -172,14 +180,28 @@ func closedEarly(err error) bool {
 	return go_errors.As(err, &opErr) && opErr.Net == "unix" && go_errors.Is(err, syscall.ECONNRESET)
 }
 
-// failingReader keeps the error of a read, apart from the end.
+// awaitEndOfTCP waits until the visitor has ended the connection and not only his side
+// of TLS, which nginx does not look at before it has answered. To a site that waits for
+// its application the end of TCP says that nobody wants the answer.
+func awaitEndOfTCP(conn net.Conn) {
+	if c, ok := conn.(interface{ NetConn() net.Conn }); ok {
+		io.Copy(io.Discard, c.NetConn())
+	}
+}
+
+// failingReader keeps the error of a read, apart from the end, and notes in waits that
+// something was read.
 type failingReader struct {
 	io.Reader
-	err error
+	waits *atomic.Bool
+	err   error
 }
 
 func (r *failingReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.waits.Store(true)
+	}
 	if err != nil && err != io.EOF {
 		r.err = err
 	}

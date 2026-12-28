@@ -1,8 +1,10 @@
 package masque
 
 import (
+	"bufio"
 	"fmt"
 	"io"
+	stdnet "net"
 	"net/http"
 	"slices"
 	"strings"
@@ -81,16 +83,17 @@ func TestMasqueradeOrdersTheHeaderAsTheSite(t *testing.T) {
 			if server == "Caddy" {
 				return // at random over HTTP/3
 			}
-			names, body, err := askHTTP3Raw(t, addr, page()...)
+			names, status, body, err := askHTTP3Raw(t, addr, page()...)
 			require.NoError(t, err)
+			require.Equal(t, "200", status)
 			require.Equal(t, want, names)
 			require.Equal(t, "page", body)
 		})
 	}
 }
 
-// askHTTP3Raw sends fields as they are and returns the names of the answer.
-func askHTTP3Raw(t *testing.T, addr string, fields ...string) (names []string, body string, err error) {
+// askHTTP3Raw sends fields as they are and returns what the answer says.
+func askHTTP3Raw(t *testing.T, addr string, fields ...string) (names []string, status, body string, err error) {
 	t.Helper()
 	conn, err := quic.DialAddr(t.Context(), addr, clientTLS("h3"), &quic.Config{EnableDatagrams: true})
 	require.NoError(t, err)
@@ -124,9 +127,12 @@ func askHTTP3Raw(t *testing.T, addr string, fields ...string) (names []string, b
 				break
 			}
 			names = append(names, f.Name)
+			if f.Name == ":status" {
+				status = f.Value
+			}
 		}
 	}
-	return names, body, err
+	return names, status, body, err
 }
 
 // nginx answers a malformed request with its 400 page. Go, and so Caddy, resets
@@ -204,14 +210,16 @@ func TestMasqueradeRefusesAsTheSite(t *testing.T) {
 func TestMasqueradeRefusesAsTheSiteOverHTTP3(t *testing.T) {
 	tunnel := []string{":method", "CONNECT", ":protocol", "connect-ip", ":scheme", "https", ":authority", "site.example", ":path", DefaultPath, "capsule-protocol", "?1"}
 	for _, fields := range [][]string{page("connection", "close"), page("X-A", "1"), {":method", "GET", ":scheme", "https", ":authority", "site.example", ":path", "page"}, tunnel} {
-		names, body, err := askHTTP3Raw(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: namedSite(t, "nginx/1.31.11")}), fields...)
+		names, status, body, err := askHTTP3Raw(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: namedSite(t, "nginx/1.31.11")}), fields...)
 		require.NoError(t, err)
+		require.Equal(t, "400", status)
 		require.True(t, slices.Contains(names, "etag"), "%v", names)
 		require.Equal(t, "<h1>400 Bad Request</h1>", body)
 
-		_, body, err = askHTTP3Raw(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: namedSite(t, "Caddy")}), fields...)
+		_, status, body, err = askHTTP3Raw(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: namedSite(t, "Caddy")}), fields...)
 		if fields[1] == http.MethodConnect {
 			require.NoError(t, err)
+			require.Equal(t, "405", status)
 			continue
 		}
 		var reset *quic.StreamError
@@ -232,6 +240,48 @@ func TestMasqueradeOfAStringRefusesNothing(t *testing.T) {
 	names, _, body, _ := peer.readAnswer(3)
 	require.Equal(t, []string{":status", "server", "date", "content-type", "content-length"}, names)
 	require.Equal(t, "page", body)
+	names, _, body, err := askHTTP3Raw(t, addr, page()...)
+	require.NoError(t, err)
+	require.Equal(t, []string{":status", "server", "date", "content-type", "content-length"}, names)
+	require.Equal(t, "page", body)
+}
+
+// nginx answers a malformed HEAD without its page, which a client would take for the
+// next answer.
+func TestMasqueradeRefusesAHeadWithoutAPage(t *testing.T) {
+	peer := dialHTTP2Peer(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: namedSite(t, "nginx/1.31.11")}))
+	peer.writeHeaders(1, true, ":method", "HEAD", ":scheme", "https", ":authority", "site.example", ":path", "page")
+	for {
+		header, ok := peer.readFrame().(*http2.MetaHeadersFrame)
+		if !ok {
+			continue
+		}
+		require.Equal(t, "400", header.PseudoValue("status"))
+		require.True(t, header.StreamEnded())
+		return
+	}
+}
+
+// An old nginx serves a request with connection headers. If it breaks off, that is no
+// end of the page either.
+func TestMasqueradePassesOnABrokenAnswerWithoutConnectionFields(t *testing.T) {
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		r, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		if r.RequestURI == "*" {
+			io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.26.3\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			return
+		}
+		io.WriteString(conn, "HTTP/1.1 200 OK\r\nServer: nginx/1.26.3\r\nContent-Length: 8\r\n\r\nhalf")
+	})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
+	for _, fields := range [][]string{page(), page("connection", "close")} {
+		_, _, body, err := askHTTP3Raw(t, addr, fields...)
+		var reset *quic.StreamError
+		require.ErrorAs(t, err, &reset, "%q", body)
+	}
 }
 
 // nginx refuses a POST for a file when it has the header, and says so also if the

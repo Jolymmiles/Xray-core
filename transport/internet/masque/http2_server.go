@@ -488,6 +488,9 @@ func (c *http2ServerConn) openStream(id uint32, ended bool, f *http2.MetaHeaders
 	}
 	if req == nil {
 		req = &http.Request{Method: http.MethodGet, URL: &url.URL{}, Header: make(http.Header), ContentLength: -1}
+		if f != nil && f.PseudoValue("method") == http.MethodHead {
+			req.Method = http.MethodHead
+		}
 	}
 
 	ctx, cancel := context.WithCancel(c.ctx)

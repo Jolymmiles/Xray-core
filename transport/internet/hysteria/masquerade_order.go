@@ -21,7 +21,8 @@ type HeaderField struct {
 // http.Header has none, and what Go makes of it, by name or at random, is not what
 // nginx sends.
 type AnswerOrder struct {
-	names []string // as often as they came
+	names      []string // as often as they came
+	hidesHTTP3 bool     // the visitor is not told of HTTP/3, which he uses
 }
 
 type answerOrderKey struct{}
