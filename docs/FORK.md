@@ -963,7 +963,9 @@ guard it.
     empty 502. The preface of HTTP/2 becomes a request of HTTP/1.1 on such a
     connection, since Caddy would take it on a port without TLS. The site's
     `Server` is not looked at there, so what it says is learned over HTTP/2 and
-    HTTP/3 only. Covered by `masquerade_http1_test.go`.
+    HTTP/3 only. A user and password in the `url` are not
+    sent to the site over any version, as in upstream
+    (`TestMasqueradeProxyKeepsThePasswordOfTheURL`). Covered by `masquerade_http1_test.go`.
   - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
     is the site's own; Hysteria's proxy masquerade answers 502. Only the
     `User-Agent` goes along, so a mistyped password does not reach the site. A
