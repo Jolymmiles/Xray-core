@@ -1110,7 +1110,9 @@ guard it.
     (`TestMasqueradeProxyKeepsChunkedBodies`).
   - An upload that breaks off or is malformed after its header resets the stream;
     it was answered with an empty 502, which the site never gives. nginx and Caddy
-    often answer it with a page.
+    often answer it with a page. Over HTTP/1.1 a body whose chunks are malformed gets
+    an empty 400 and the end of the connection, where nginx has a page with its 400
+    (`TestMasqueradeProxyRefusesMalformedChunks`).
   - A site that hangs up without an answer (`return 444` of nginx, `abort` of
     Caddy) resets the stream, or ends the connection over HTTP/1.1, for the
     visitor as well (`TestMasqueradeProxyHangsUpAsTheSite`). He got an empty 502,

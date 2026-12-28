@@ -416,6 +416,50 @@ func handInBubble(t *testing.T, site func(conn stdnet.Conn)) (visitor stdnet.Con
 	return visitor, done
 }
 
+// letGo waits for the end of a connection by the clock of the bubble.
+func letGo(t *testing.T, handed <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-handed:
+	case <-time.After(time.Hour):
+		t.Fatal("the connection is held for an hour")
+	}
+}
+
+// endedSite is a site that ends its side at once and reads no more.
+type endedSite struct{ stdnet.Conn }
+
+func (endedSite) Read([]byte) (int, error) { return 0, io.EOF }
+
+// A site that has ended its side while a write to it is under way has some seconds
+// to take the rest.
+func TestMasqueradeHTTP1SiteThatHasEndedIsLetGo(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		siteEnd, atSite := stdnet.Pipe()
+		visitor, conn := stdnet.Pipe()
+		t.Cleanup(func() {
+			for _, end := range []stdnet.Conn{siteEnd, atSite, visitor, conn} {
+				end.Close()
+			}
+		})
+		s := &webSite{dial: func(context.Context) (stdnet.Conn, error) { return endedSite{siteEnd}, nil }}
+		handed := make(chan struct{})
+		go func() {
+			defer close(handed)
+			s.handHTTP1(t.Context(), conn)
+		}()
+		go io.Copy(io.Discard, visitor)
+		go func() {
+			io.WriteString(visitor, uploadHeader)
+			visitor.Write(make([]byte, 64<<10))
+		}()
+		start := time.Now()
+		letGo(t, handed)
+		require.LessOrEqual(t, time.Since(start), 2*lingerTimeout)
+	})
+}
+
 const uploadHeader = "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000\r\n\r\n"
 
 // A site that takes no more of an upload and says nothing would hold the
@@ -428,7 +472,7 @@ func TestMasqueradeHTTP1StuckUploadEnds(t *testing.T) {
 		synctest.Wait()
 		visitor.Close()
 		start := time.Now()
-		<-handed
+		letGo(t, handed)
 		require.Equal(t, 5*time.Minute, time.Since(start))
 	})
 }
@@ -510,7 +554,7 @@ func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
 					visitor.Write(body)
 				}()
 				if stops {
-					<-handed
+					letGo(t, handed)
 					require.InDelta(t, siteStallTimeout, time.Since(receive(t, stopped)), float64(stallStep))
 					return
 				}
@@ -584,5 +628,31 @@ func TestMasqueradeProxyKeepsChunkedBodies(t *testing.T) {
 		got, err := io.ReadAll(rsp.Body)
 		require.NoError(t, err)
 		require.Equal(t, method+" body <nil>", string(got))
+	}
+}
+
+// A visitor who writes a body that cannot be understood is told so, as by a web
+// server. One who has gone in the middle of it is not.
+func TestMasqueradeProxyRefusesMalformedChunks(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) }))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "/base"})
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		for body, status := range map[string]int{"0x4\r\nbody\r\n0\r\n\r\n": http.StatusBadRequest, "2\r\nbody\r\n0\r\n\r\n": http.StatusBadRequest, "4\r\nbo": 0} {
+			conn := dialHTTP1(t, addr)
+			_, err := io.WriteString(conn, method+" / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"+body)
+			require.NoError(t, err)
+			require.NoError(t, conn.CloseWrite())
+			got, err := io.ReadAll(conn)
+			require.NoError(t, err)
+			if status == 0 {
+				require.Empty(t, string(got), "%s %q", method, body)
+				continue
+			}
+			rsp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(string(got))), nil)
+			require.NoError(t, err, "%s %q", method, body)
+			require.Equal(t, status, rsp.StatusCode)
+			require.True(t, rsp.Close)
+		}
 	}
 }
