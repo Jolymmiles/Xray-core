@@ -1182,7 +1182,7 @@ guard it.
     HTTP/1.1 connections handed to it keep). If the site's last `Server`
     header (or the one configured for a `string`) or its `Via` says Caddy, its
     times apply (an answer with neither changes nothing; Caddy with
-    `header -Server` is not known as one):
+    `header -Server` is known over TLS only, by its `Alt-Svc`):
     10 s for the HTTP/2 preface, then 5 minutes, also after an answer and over
     HTTP/3. Until the site has answered once after a start, it is taken for
     nginx; connections that are open then change over within 10 s, those over

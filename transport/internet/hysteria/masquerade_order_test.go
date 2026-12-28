@@ -544,3 +544,21 @@ func TestMasqueradeAnswersBehindAnUnknownFrame(t *testing.T) {
 		}
 	}
 }
+
+// Many hide the name of Caddy with "header -Server". Over TLS it still announces
+// HTTP/3 in its own way.
+func TestIsCaddyWithoutAName(t *testing.T) {
+	for _, tt := range []struct {
+		header       http.Header
+		caddy, known bool
+	}{
+		{http.Header{"Alt-Svc": {`h3=":443"; ma=2592000`}}, true, true},
+		{http.Header{"Alt-Svc": {`h3=":443"; ma=86400`}}, false, false},
+		{http.Header{"Alt-Svc": {`h3=":443"; ma=2592000`}, "Server": {"nginx"}}, false, true},
+		{http.Header{}, false, false},
+	} {
+		if caddy, known := IsCaddy(tt.header); caddy != tt.caddy || known != tt.known {
+			t.Errorf("%v: got %v, %v", tt.header, caddy, known)
+		}
+	}
+}

@@ -219,6 +219,7 @@ func (c *headRecorder) names() []string {
 
 // IsCaddy reports whether the header of an answer comes from Caddy, if it tells.
 // Caddy leaves its name out of what it has from another server, but for Via.
+// Where the name is hidden, its announcement of HTTP/3 tells, which is that of quic-go.
 func IsCaddy(header http.Header) (caddy, known bool) {
 	for _, via := range header["Via"] {
 		if strings.HasSuffix(via, " Caddy") {
@@ -226,6 +227,9 @@ func IsCaddy(header http.Header) (caddy, known bool) {
 		}
 	}
 	server := header.Get("Server")
+	if server == "" && strings.HasPrefix(header.Get("Alt-Svc"), `h3=":`) && strings.HasSuffix(header.Get("Alt-Svc"), `"; ma=2592000`) {
+		return true, true
+	}
 	return strings.HasPrefix(server, "Caddy"), server != ""
 }
 
