@@ -80,6 +80,7 @@ func TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing(t *testing.T) {
 		"two requests":            {get + "\r\n" + head, []part{{0, ok + "page"}, {time.Second, ok}}, time.Second},
 		"one and a half":          {get + "GET", []part{{time.Second, ok + "page"}}, time.Second},
 		"another protocol":        {get, []part{{0, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\nhello"}}, 0},
+		"the same length twice":   {"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody", []part{{time.Second, ok + "page"}}, time.Second},
 		"two lengths":             {"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", nil, answerPause},
 		"unclear after a request": {get + "POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n", []part{{time.Second, ok + "page"}}, time.Second + answerPause},
 		"unclear answer":          {get, []part{{0, "page\r\n"}}, answerPause},
