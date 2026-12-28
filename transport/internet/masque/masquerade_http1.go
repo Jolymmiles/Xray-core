@@ -203,9 +203,13 @@ func (s *webSite) awaitEndOfTCP(conn net.Conn, answered *answerReader) {
 				return
 			}
 		case now := <-ticker.C:
+			if answered.said.owes() != owesUnclear {
+				continue
+			}
+			// Loaded after that, or it could be of the Read that has made it unclear.
 			// While the visitor takes nothing the site is not asked.
 			asked := answered.asked.Load()
-			if answered.said.owes() == owesUnclear && asked != 0 && now.Sub(start) >= answerPause && now.UnixNano()-asked >= int64(answerPause) {
+			if asked != 0 && now.Sub(start) >= answerPause && now.UnixNano()-asked >= int64(answerPause) {
 				return
 			}
 		}
