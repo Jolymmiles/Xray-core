@@ -22,7 +22,7 @@ const (
 	// connection, as nginx has it. Closing at once could cost him the answer.
 	lingerTimeout = 5 * time.Second
 	// How long the site may be silent before it hears that a visitor has ended his side
-	// of TLS.
+	// of TLS, if it is unclear whether it still owes him an answer.
 	answerPause = 200 * time.Millisecond
 	// How long the site may neither take an upload nor say anything. nginx gives up
 	// an application after 60 s and then answers, which it has to be left the time for.
@@ -79,11 +79,12 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	defer site.Close()
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { site.Close() })() // which may take nothing more
-	answered := &answerReader{Reader: site}
+	said := new(exchange)
+	answered := &answerReader{Reader: site, said: said, settled: make(chan struct{}, 1)}
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
-		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}}
+		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}, said: said}
 		upload := newUploadWriter(site, answered)
 		io.Copy(upload, visitor)
 		if visitor.err != nil {
@@ -106,16 +107,30 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	return true
 }
 
-// answerReader notes when it waits for the site.
+// answerReader notes what the site says, and when it is waited for.
 type answerReader struct {
 	io.Reader
-	asked atomic.Int64 // when the Read that still waits began, or 0
+	said    *exchange
+	settled chan struct{} // gets a value when the site owes no answer, or it is unclear
+	asked   atomic.Int64  // when the Read that still waits began, or 0
 }
 
 func (r *answerReader) Read(p []byte) (int, error) {
 	r.asked.Store(time.Now().UnixNano())
-	defer r.asked.Store(0)
-	return r.Reader.Read(p)
+	n, err := r.Reader.Read(p)
+	r.asked.Store(0)
+	r.note(p[:n])
+	return n, err
+}
+
+func (r *answerReader) note(p []byte) {
+	r.said.answered(p)
+	if r.said.owes() != owesAnswer {
+		select {
+		case r.settled <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // uploadWriter breaks off a site that takes nothing of an upload for siteStallTimeout
@@ -163,10 +178,11 @@ func (w *uploadWriter) check() {
 // awaitEndOfTCP is for a visitor who has ended his side of TLS, but may not have ended
 // that of TCP. nginx then closes when it has answered him. The site here has no TLS and
 // can only be told of an end of TCP, on which nginx leaves an answer it has not sent or
-// not yet got, so it hears of it when it has nothing to say.
+// not yet got, so it hears of it when it owes nothing more. If that is unclear, it does
+// when it has been silent for answerPause.
 func awaitEndOfTCP(conn net.Conn, answered *answerReader) {
 	c, ok := conn.(interface{ NetConn() net.Conn })
-	if !ok {
+	if !ok || answered.said.owes() == owesNothing {
 		return
 	}
 	ended := make(chan struct{})
@@ -181,10 +197,14 @@ func awaitEndOfTCP(conn net.Conn, answered *answerReader) {
 		select {
 		case <-ended:
 			return
+		case <-answered.settled:
+			if answered.said.owes() == owesNothing {
+				return
+			}
 		case now := <-ticker.C:
 			// While the visitor takes nothing the site is not asked.
 			asked := answered.asked.Load()
-			if asked != 0 && now.Sub(start) >= answerPause && now.UnixNano()-asked >= int64(answerPause) {
+			if answered.said.owes() == owesUnclear && asked != 0 && now.Sub(start) >= answerPause && now.UnixNano()-asked >= int64(answerPause) {
 				return
 			}
 		}
@@ -198,14 +218,16 @@ func closedEarly(err error) bool {
 	return go_errors.As(err, &opErr) && opErr.Net == "unix" && go_errors.Is(err, syscall.ECONNRESET)
 }
 
-// failingReader keeps the error of a read, apart from the end.
+// failingReader notes what the visitor says, and the error of a read, apart from the end.
 type failingReader struct {
 	io.Reader
-	err error
+	said *exchange
+	err  error
 }
 
 func (r *failingReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
+	r.said.asked(p[:n])
 	if err != nil && err != io.EOF {
 		r.err = err
 	}

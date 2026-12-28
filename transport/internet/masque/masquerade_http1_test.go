@@ -272,7 +272,7 @@ func TestMasqueradeHTTP1NeverBecomesHTTP2(t *testing.T) {
 				_, err := conn.Write(part)
 				require.NoError(t, err)
 			}
-			require.NoError(t, conn.CloseWrite())
+			require.NoError(t, conn.Close()) // the end of TLS alone leaves a site its time to answer
 			require.Equal(t, want, receive(t, got), "in steps of %d", step)
 		}
 	}
@@ -346,7 +346,11 @@ func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
 			return
 		}
 		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size+8)
-		<-ended
+		select {
+		case <-ended:
+		case <-t.Context().Done():
+			return
+		}
 		conn.Write(make([]byte, size))
 		for range 2 {
 			time.Sleep(answerPause / 4)
