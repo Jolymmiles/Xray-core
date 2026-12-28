@@ -46,7 +46,7 @@ func TestSilentConnectionsMemoryAgainstBaseline(t *testing.T) {
 	certificate, privateKey := generateCertificate(t, workDir)
 	source := startSilentSource(t)
 
-	for _, protocol := range []string{"hysteria", "vless"} {
+	for _, protocol := range []string{"hysteria", "vless", "trojan"} {
 		t.Run(protocol, func(t *testing.T) {
 			rss := make([][]uint64, len(servers))
 			for round := range silentRounds {
@@ -102,11 +102,16 @@ func startSilentTopology(t *testing.T, dir, protocol, serverBinary string, binar
 	var serverConfig, clientConfig []byte
 	var clientBinary string
 	var clientArgs []string
-	if protocol == "hysteria" {
+	switch protocol {
+	case "hysteria":
 		serverPort := freeUDPPort(t)
 		serverConfig = xrayHysteriaServerConfig(t, serverPort, certificate, privateKey, false)
 		clientBinary, clientArgs, clientConfig = hysteriaClientConfig(t, binaries, "mihomo", serverPort, socksPort, certificate, false)
-	} else {
+	case "trojan":
+		serverPort := freeTCPPort(t)
+		serverConfig = largeDatagramServerConfig(t, "trojan", serverPort, certificate, privateKey)
+		clientBinary, clientArgs, clientConfig = binaries.mihomo, []string{"-d", ".", "-f", "client.yaml"}, largeDatagramMihomoConfig("trojan", false, serverPort, socksPort)
+	default:
 		serverPort := freeTCPPort(t)
 		serverConfig = xrayVLESSTCPConfig(t, true, serverPort, 0, "tls", "", certificate, privateKey, "")
 		clientBinary, clientArgs, clientConfig = vlessTCPClientConfig(t, binaries, "mihomo", serverPort, socksPort, "tls", "", certificate)

@@ -111,25 +111,21 @@ blocking a thread.
 
 ### Conditions
 
-2026-12-27, Go 1.27.5, linux/amd64, `CGO_ENABLED=0`, AMD Ryzen 7 5700X, 16
-threads, WSL2. Before is `7e7afd3d`. Nothing else ran.
+2026-12-27 and, for the servers, 2026-12-28; Go 1.27.5, linux/amd64,
+`CGO_ENABLED=0`, AMD Ryzen 7 5700X, 16 threads, WSL2 (Linux 6.18.58.1). Before is
+`7e7afd3d`, after has the server code of `08ed32c2`, the last commit that changed
+it. The client is Mihomo v1.19.35, which the tests build from a checkout next to
+this one or take from `MIHOMO_E2E_BIN`; here all binaries were built beforehand.
+The measurements took turns with the other work of the host, which was not
+isolated otherwise.
 
 ### Memory of the server
 
-RSS of the server with 1000 connections open, each silent after a download of
-1000 KiB; medians of five rounds, both servers side by side.
-
-| inbound | client | before | after |
-| --- | --- | ---: | ---: |
-| Hysteria | Hysteria 2.14 | 131 MB | 83 MB |
-| VLESS, TLS | Mihomo v1.19.35 | 121 MB | 81 MB |
-| Trojan, TLS | Mihomo v1.19.35 | 143 MB | 105 MB |
-
-These came from a harness outside the repository.
-`TestSilentConnectionsMemoryAgainstBaseline` repeats the measurement for
-Hysteria and VLESS: it builds the baseline, opens
-the 1000 connections of each server through its own Mihomo client, waits 2 s and
-reads the RSS from `/proc`, five rounds with both servers side by side.
+`TestSilentConnectionsMemoryAgainstBaseline` (`common/singmux`) reads the RSS of
+the server with 1000 connections open, each silent after a download of 1000 KiB.
+It builds the baseline, writes the configurations, opens the connections of each
+server through its own client, waits 2 s, reads the RSS from `/proc` and then has
+every connection return a byte. Five rounds, both servers side by side.
 `XRAY_SILENT_BASELINE` names another baseline.
 
 ```sh
@@ -137,20 +133,43 @@ CGO_ENABLED=0 go test -tags 'integration stress performance' ./common/singmux \
   -run '^TestSilentConnectionsMemoryAgainstBaseline$' -count=1 -timeout 10m -v
 ```
 
-Its configurations differ (BBR for Hysteria, sniffing for VLESS), so its numbers
-stand on their own:
-
 | inbound | before, median (range) | after, median (range) |
 | --- | ---: | ---: |
-| Hysteria | 162 MB (161-168) | 105 MB (103-106) |
-| VLESS, TLS | 161 MB (159-170) | 105 MB (104-107) |
+| Hysteria | 166 MB (160-169) | 102 MB (102-103) |
+| VLESS, TLS | 161 MB (159-164) | 110 MB (104-111) |
+| Trojan, TLS | 196 MB (190-197) | 141 MB (136-144) |
+
+The inbounds were run one at a time, by `/^hysteria$` and so on after the name of
+the test. VLESS sniffs and Trojan does not, so the rows do not compare with each
+other.
+
+### Throughput of a connection
+
+`TestVLESSConnectionThroughputAgainstBaseline` (`common/singmux`) loads one
+connection at a time through VLESS over TLS on loopback. After half a second it
+counts for 2 s what arrives and the server's CPU time. Nine alternating rounds.
+
+```sh
+CGO_ENABLED=0 go test -tags 'integration stress performance' ./common/singmux \
+  -run '^TestVLESSConnectionThroughputAgainstBaseline$' -count=1 -timeout 10m -v
+```
+
+| direction | | before, median (range) | after, median (range) |
+| --- | --- | ---: | ---: |
+| download | Mbit/s | 6763 (6146-6959) | 6647 (6515-6941) |
+| | server CPU, ms/GB | 783 (771-873) | 786 (768-804) |
+| upload | Mbit/s | 6980 (6746-7225) | 7145 (6886-7367) |
+| | server CPU, ms/GB | 1186 (1151-1228) | 1163 (1129-1202) |
+
+All ranges overlap: this shows no regression, and no gain.
 
 ### Cost of a read
 
 `go test ./common/buf -run '^$' -bench ReadVReaderRead -benchmem -benchtime 200ms -cpu 1`,
 six alternating rounds, medians. `ready` data is there before the read, a
 `waiting` read follows a request to the other end and mostly finds nothing at
-first. A reader's first reads cost two allocations more, once.
+first. A reader's first reads cost two allocations more, once. The baseline has no
+`readv_idle_performance_test.go`: copy it into its checkout.
 
 | case | before, ns/op | after, ns/op | before, allocs | after, allocs |
 | --- | ---: | ---: | ---: | ---: |
@@ -164,11 +183,6 @@ first. A reader's first reads cost two allocations more, once.
 The ranges of all pairs overlap: no case got faster or slower beyond noise. The
 two allocations more of a small `waiting` read are the slice and the `Buffer`
 of the try that found nothing, 56 bytes.
-
-VLESS over TLS through Mihomo on loopback, one connection, five alternating
-rounds of 2 s with a harness that is not in the repository: download 5573 and
-5692 Mbit/s with 1236 and 1220 ms of server CPU, upload 5622 and 5913 Mbit/s
-with 2097 and 2093 ms.
 
 ### Limitations
 
