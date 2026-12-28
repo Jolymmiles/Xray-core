@@ -222,7 +222,7 @@ func (m *messageReader) takeLine(line string, begin func(*messageReader)) {
 		switch strings.ToLower(name) {
 		case "content-length":
 			length, err := strconv.ParseUint(value, 10, 62)
-			if err != nil || m.length >= 0 {
+			if err != nil || m.length >= 0 && m.length != int64(length) { // Go takes the same one twice
 				m.at = atUnclear
 				return
 			}

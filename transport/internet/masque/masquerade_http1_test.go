@@ -8,6 +8,7 @@ import (
 	"io"
 	stdnet "net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -476,4 +477,112 @@ func TestMasqueradeHTTP1UploadLeftUnreadEndsWithItsVisitor(t *testing.T) {
 			t.Error("the connection is still held")
 		}
 	})
+}
+
+// A site that reads slowly gets all of the upload, however long that takes. It is let
+// go only when it takes nothing more.
+func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
+	for name, stops := range map[string]bool{"to the end": false, "until it stops": true} {
+		t.Run(name, func(t *testing.T) {
+			captureLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				const pause, answer = 20 * time.Second, "HTTP/1.1 200 OK\r\n\r\n"
+				body := make([]byte, 40<<10) // more than goes into one write
+				stopped := make(chan time.Time, 1)
+				visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
+					for left := len(uploadHeader) + len(body); left > 0; {
+						time.Sleep(pause)
+						n, err := conn.Read(make([]byte, min(left, 1<<10)))
+						if left -= n; err != nil {
+							t.Errorf("the upload broke off with %d bytes left: %v", left, err)
+							return
+						}
+						if stops && left < 20<<10 {
+							stopped <- time.Now()
+							return
+						}
+					}
+					io.WriteString(conn, answer)
+					conn.Close()
+				})
+				go func() {
+					io.WriteString(visitor, uploadHeader)
+					visitor.Write(body)
+				}()
+				if stops {
+					<-handed
+					require.InDelta(t, siteStallTimeout, time.Since(receive(t, stopped)), float64(stallStep))
+					return
+				}
+				got := make([]byte, len(answer))
+				_, err := io.ReadFull(visitor, got)
+				require.NoError(t, err)
+				require.Equal(t, answer, string(got))
+			})
+		})
+	}
+}
+
+// The user and password in the url go nowhere, as in upstream: Go's proxy leaves them
+// out over every version, so they are no reason to ask the site for each request.
+func TestMasqueradeProxyKeepsThePasswordOfTheURL(t *testing.T) {
+	logs := captureLogs(t)
+	asked := make(chan string, 1)
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		var request strings.Builder
+		for b := bufio.NewReader(conn); !strings.HasSuffix(request.String(), "\r\n\r\n"); {
+			line, err := b.ReadString('\n')
+			if err != nil {
+				return
+			}
+			request.WriteString(line)
+		}
+		asked <- request.String()
+		io.WriteString(conn, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	})
+	for _, forwarded := range []bool{false, true} { // HTTP/1.1 is handed over, or asked for each request
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://user:geheim@" + site.Addr().String(), UrlXForwarded: forwarded})
+		p := probe{method: http.MethodGet, path: "/"}
+		for version, ask := range map[string]func() answer{
+			"HTTP/1.1": func() answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) },
+			"HTTP/2":   func() answer { return askHTTP2(t, addr, p) },
+			"HTTP/3":   func() answer { return askHTTP3(t, addr, p) },
+		} {
+			got := ask()
+			require.Equal(t, http.StatusUnauthorized, got.status, version)
+			require.NotContains(t, fmt.Sprint(got), "geheim", version)
+			request := receive(t, asked)
+			require.Contains(t, request, "GET / HTTP/1.1\r\n", version)
+			require.NotContains(t, request, "Authorization", version)
+			require.NotContains(t, request, "geheim", version)
+		}
+	}
+	site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://user:geheim@" + site.Addr().String()})
+	require.Equal(t, http.StatusBadGateway, askHTTP1(t, addr, []string{"http/1.1"}, probe{method: http.MethodGet, path: "/"}).status)
+	require.Contains(t, logs.String(), "site is not there")
+	require.NotContains(t, logs.String(), "geheim")
+	_, err := newMasquerade(context.Background(), &Masquerade{Type: "proxy", Url: "http://user:geheim%zz@localhost"})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "geheim")
+}
+
+// Over HTTP/1.1 a request that does not say how long its body is has one all the same.
+func TestMasqueradeProxyKeepsChunkedBodies(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		fmt.Fprint(w, r.Method, " ", string(body), " ", err)
+	}))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "/base"}) // is asked for each request
+	for _, method := range []string{http.MethodGet, http.MethodOptions, "MKCOL", http.MethodPost} {
+		conn := dialHTTP1(t, addr)
+		_, err := io.WriteString(conn, method+" / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n")
+		require.NoError(t, err)
+		rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		got, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, method+" body <nil>", string(got))
+	}
 }

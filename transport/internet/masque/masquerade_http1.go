@@ -7,7 +7,9 @@ import (
 	stdnet "net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -69,13 +71,14 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	if s.dial == nil {
 		return false
 	}
-	site, err := s.dial(ctx)
+	dialed, err := s.dial(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			errors.LogErrorInner(ctx, err, "MASQUE: the masqueraded site is not there")
 		}
 		return false
 	}
+	site := &siteConn{Conn: dialed}
 	defer site.Close()
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { site.Close() })() // which may take nothing more
@@ -137,13 +140,13 @@ func (r *answerReader) note(p []byte) {
 // while an answer has been waited for as long. Nobody reads from the visitor then, so
 // it does not show when he is gone.
 type uploadWriter struct {
-	site     net.Conn
+	site     *siteConn
 	answered *answerReader
 	began    atomic.Int64 // when the Write that still waits began, or 0
 	timer    *time.Timer
 }
 
-func newUploadWriter(site net.Conn, answered *answerReader) *uploadWriter {
+func newUploadWriter(site *siteConn, answered *answerReader) *uploadWriter {
 	w := &uploadWriter{site: site, answered: answered}
 	w.timer = time.AfterFunc(siteStallTimeout, w.check)
 	w.timer.Stop()
@@ -166,13 +169,60 @@ func (w *uploadWriter) check() {
 	}
 	left := siteStallTimeout
 	if asked != 0 { // or the visitor has not taken all of the answer yet
-		left -= time.Duration(time.Now().UnixNano() - max(began, asked))
+		left -= time.Duration(time.Now().UnixNano() - max(began, asked, w.site.taken.Load()))
 	}
 	if left <= 0 {
 		breakOff(w.site)
 		return
 	}
 	w.timer.Reset(left)
+}
+
+// siteConn is a connection to the site. It notes when the site last took something,
+// also in the middle of a write: a site that reads slowly may need long for one. How
+// much was taken shows only when a write returns, so each has stallStep.
+type siteConn struct {
+	net.Conn
+	taken atomic.Int64 // when the step began in which it did
+
+	mu  sync.Mutex
+	end time.Time // the write deadline that was set from above
+}
+
+func (c *siteConn) NetConn() net.Conn { return c.Conn }
+
+func (c *siteConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.end = t
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// step gives a write its time and reports whether there is none after it.
+func (c *siteConn) step() (last bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deadline := time.Now().Add(stallStep)
+	if last = !c.end.IsZero() && c.end.Before(deadline); last {
+		deadline = c.end
+	}
+	c.Conn.SetWriteDeadline(deadline)
+	return last
+}
+
+func (c *siteConn) Write(p []byte) (written int, err error) {
+	for {
+		begun := time.Now()
+		last := c.step()
+		n, err := c.Conn.Write(p[written:])
+		written += n
+		if n > 0 {
+			c.taken.Store(begun.UnixNano()) // or later
+		}
+		if written == len(p) || last || !go_errors.Is(err, os.ErrDeadlineExceeded) {
+			return written, err
+		}
+	}
 }
 
 // awaitEndOfTCP is for a visitor who has ended his side of TLS, but may not have ended

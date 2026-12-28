@@ -368,7 +368,7 @@ func NewMasquerade(ctx context.Context, config *Config) (http.Handler, error) {
 	case "proxy":
 		u, err := url.Parse(config.MasqUrl)
 		if err != nil {
-			return nil, err
+			return nil, errors.New("invalid masquerade proxy URL") // err shows it, with a password it may have
 		}
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.DisableCompression = true // or it asks for gzip when the visitor does not
