@@ -1242,7 +1242,7 @@ guard it.
   has to send. It has a buffer of 64 KB for each of them, so a fast download
   took most of its memory there. The rest waits in the `netTun`, in buffers of
   about its size. A packet that the device drops, as for a peer that is gone, is
-  not known to have left, so when nothing has for 5 ms all count as gone. Those
+  not known to have left, so when nothing has for 1 ms all count as gone. Those
   for a peer without a handshake wait in the device, up to 128 for each. The
   packets are the same and in the same order. Covered by
   `TestTransitWaitsForRoom` and `TestDeviceHoldsFewPackets`.

@@ -1536,7 +1536,12 @@ func TestBBRSharedWay(t *testing.T) {
 		{10, 1, 0.01, 0.9},
 	} {
 		t.Run(fmt.Sprint(test.mbit, " Mbit/s for ", test.conns), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			// how much is lost differs a lot from run to run when each has only a few on the way
+			runs, part := 1, 0.0
+			if test.conns > 10 {
+				runs = 3
+			}
+			run := func(t *testing.T) {
 				shared := new(line)
 				ways, conns := make([]*way, test.conns), make([]*tcpConn, test.conns)
 				var wg sync.WaitGroup
@@ -1570,12 +1575,18 @@ func TestBBRSharedWay(t *testing.T) {
 					sent, lost, twice = sent+w.sent, lost+w.lost, twice+w.twice
 					w.mu.Unlock()
 				}
-				part := float64(lost) / float64(sent)
-				t.Logf("%.2f Mbit/s, %.1f%% lost, %.2f%% twice", got, part*100, float64(twice)/float64(sent)*100)
-				if part > test.lost || slices.Min(got) < test.least*test.mbit/float64(test.conns) {
-					t.Error("too much lost, or too little for one of them")
+				part += float64(lost) / float64(sent) / float64(runs)
+				t.Logf("%.2f Mbit/s, %.1f%% lost, %.2f%% twice", got, float64(lost)/float64(sent)*100, float64(twice)/float64(sent)*100)
+				if slices.Min(got) < test.least*test.mbit/float64(test.conns) {
+					t.Error("too little for one of them")
 				}
-			})
+			}
+			for range runs {
+				synctest.Test(t, run)
+			}
+			if part > test.lost {
+				t.Error("too much lost: ", part)
+			}
 		})
 	}
 }
@@ -1644,14 +1655,14 @@ func TestBBRQueueFull(t *testing.T) {
 		{"longer before", [2]time.Duration{50 * ms, 80 * ms}, [2]time.Duration{55 * ms, 55 * ms}, false, false},
 		{"never long", [2]time.Duration{42 * ms, 42 * ms}, [2]time.Duration{42 * ms, 42 * ms}, false, true},
 	} {
-		b := &bbr{rtt: 40 * ms, longest: test.longest, shortest: test.shortest}
+		c, b := &tcpConn{mss: 1000}, &bbr{rtt: 40 * ms, longest: test.longest, shortest: test.shortest}
 		if b.queueFull() != test.full || b.queueEmpty() != test.empty {
 			t.Error(test.name, ": full ", b.queueFull(), ", empty ", b.queueEmpty())
 		}
 		lost := func(n int) bool {
 			b.crowded = false
 			for range n {
-				b.lostNow(1000)
+				b.lostNow(c, 1000)
 			}
 			return b.crowded
 		}
@@ -1671,26 +1682,56 @@ func TestBBRQueueFull(t *testing.T) {
 			t.Error(test.name, ": crowded by what was sent before it had less")
 		}
 		b.shareEnd = 0
+		b.cameFull, b.cameElse = 1000, 1000
 		if b.lostElse = b.lostFull + 3; lost(3) {
 			t.Error(test.name, ": crowded on a way that loses more at other times")
+		}
+		if !test.full {
+			continue
+		}
+		// with more on the way it counts how much of what comes is lost, 10 of 1000 without a queue here
+		for came, want := range map[float64]bool{400: true, 600: false} {
+			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = 10e6, 10, 1000, 9, came
+			if lost(1) != want {
+				t.Error(test.name, ": crowded ", !want, " when ten of ", came, " are lost")
+			}
+		}
+		if b.lostElse, b.cameElse, b.lostFull, b.cameFull = 0, 0, 0, 1000; !lost(1) {
+			t.Error(test.name, ": not crowded when nothing is known of the way without a queue")
 		}
 	}
 }
 
-// Startup waits while the round trips are longer than the shortest, and goes on when they are not anymore
+// What comes is counted with the queue full and without one, but not in between
+func TestBBRCame(t *testing.T) {
+	const ms = time.Millisecond
+	for shortest, want := range map[time.Duration][2]float64{41 * ms: {0, 5}, 46 * ms: {0, 0}, 55 * ms: {5, 0}} {
+		now := time.Now()
+		b := &bbr{rtt: 40 * ms, longest: [2]time.Duration{60 * ms}, shortest: [2]time.Duration{shortest, shortest}, shortestAt: now}
+		b.queued(&tcpConn{mss: 1000, srtt: 40 * ms}, 60*ms, 5000, now)
+		if got := [2]float64{b.cameFull, b.cameElse}; got != want {
+			t.Error("round trips of ", shortest, ": ", got, " and not ", want)
+		}
+	}
+}
+
+// Startup waits while the round trips of data are longer than the shortest, and goes on when they are not anymore
 func TestBBRStartupQueue(t *testing.T) {
 	const ms = time.Millisecond
 	c := &tcpConn{mss: 1000, srtt: 40 * ms, cwnd: 1 << 20, window: 1 << 20}
-	b := &bbr{rate: 5e6, rtt: 40 * ms}
+	b := &bbr{rate: 5e6, rtt: 40 * ms, base: 45 * ms}
 	for _, test := range []struct {
 		shortest    time.Duration
+		trying      bool
 		paced, cwnd float64
 	}{
-		{42 * ms, bbrStartupGain, bbrStartupGain},
-		{44 * ms, 1, bbrCwnd},
-		{41 * ms, bbrStartupGain, bbrStartupGain},
+		{47 * ms, false, bbrStartupGain, bbrStartupGain},
+		{49 * ms, false, 1, bbrCwnd},
+		{49 * ms, true, 1, bbrCwnd},
+		{46 * ms, true, bbrTryGain, bbrStartupGain},
+		{46 * ms, false, bbrStartupGain, bbrStartupGain},
 	} {
-		b.shortest[0] = test.shortest
+		b.shortest[0], b.trying = test.shortest, test.trying
 		if got := b.pacing(c) / b.rate; math.Abs(got-test.paced) > 0.01 {
 			t.Error("round trips of ", test.shortest, ": sent ", got, " times as fast as it arrives")
 		}
@@ -1703,23 +1744,109 @@ func TestBBRStartupQueue(t *testing.T) {
 }
 
 // While startup waits for a queue it does not find out how much more the way takes. A tunnel over HTTP/2 is in a TCP that
-// starts slowly itself, so there is a queue though the way is not full. A queue that stays is that of a full way
+// starts slowly itself, so there is a queue though the way is not full. When the round trips stay long, that is what is
+// compared with from then on, and it is tried again
 func TestBBRStartupHeld(t *testing.T) {
-	for roundTrip, want := range map[time.Duration]int{40 * time.Millisecond: 4, 60 * time.Millisecond: 4 + bbrHeld} {
-		c := &tcpConn{stack: new(stack), mss: wayMSS, cwnd: 1 << 20, window: 1 << 20, sndWnd: 1 << 20, srtt: roundTrip}
-		b, now, rounds := &bbr{rtt: 40 * time.Millisecond}, time.Now(), 0
-		b.rttAt = now
-		for ; b.state == bbrStartup && rounds < 100; rounds++ {
-			c.sndNxt += 100000
-			b.sent(c, 100000, now)
-			now = now.Add(roundTrip)
-			c.sndUna = c.sndNxt
-			b.arrived(c, 100000, now)
-		}
-		if rounds != want {
-			t.Error("round trips of ", roundTrip, ": startup ends after ", rounds, " and not ", want)
+	const ms = time.Millisecond
+	c := &tcpConn{stack: new(stack), mss: wayMSS, cwnd: 1 << 20, window: 1 << 20, sndWnd: 1 << 20, srtt: 60 * ms}
+	b, now := &bbr{rtt: 40 * ms}, time.Now()
+	b.rttAt = now
+	round := func(roundTrip time.Duration, size uint32) {
+		c.sndNxt += size
+		b.sent(c, size, now)
+		now = now.Add(roundTrip)
+		c.sndUna = c.sndNxt
+		b.arrived(c, size, now)
+	}
+	is := func(when string, state, held, flat int, trying bool) {
+		t.Helper()
+		if b.state != state || b.held != held || b.flat != flat || b.trying != trying {
+			t.Fatal(when, ": state ", b.state, ", held for ", b.held, ", flat for ", b.flat, ", trying ", b.trying)
 		}
 	}
+	round(50*ms, 100000) // 10 ms longer than the SYN
+	is("the first", bbrStartup, 0, 0, false)
+	round(60*ms, 100000)
+	is("longer once", bbrStartup, 1, 0, false)
+	round(60*ms, 200000)
+	is("more comes even so", bbrStartup, 0, 0, false)
+	for i := range bbrHeld - 1 {
+		round(60*ms, 200000)
+		is("longer", bbrStartup, i+1, 0, false)
+	}
+	round(60*ms, 200000)
+	is("longer for too long", bbrStartup, 0, 1, true)
+	round(60*ms, 400000)
+	is("it takes more", bbrStartup, 0, 0, false)
+	round(60*ms, 400000)
+	round(60*ms, 400000)
+	is("it takes no more", bbrStartup, 0, 2, false)
+	round(60*ms, 400000)
+	if !b.filled {
+		t.Error("startup goes on though the way takes no more")
+	}
+}
+
+// The round trips of a way vary, and those of data are longer than that of the SYN. That is no queue: neither has startup
+// to wait for it, nor does what is lost at random then leave room for others
+func TestBBRDelayVaries(t *testing.T) {
+	const ms = time.Millisecond
+	always := func(more time.Duration) func(float64) time.Duration {
+		return func(float64) time.Duration { return more }
+	}
+	wave := func(most, period time.Duration) func(float64) time.Duration {
+		return func(at float64) time.Duration {
+			return time.Duration((1 - math.Cos(2*math.Pi*(at/period.Seconds()+0.2))) / 2 * float64(most))
+		}
+	}
+	for _, test := range []struct {
+		name  string
+		size  int
+		loss  float64
+		late  func(at float64) time.Duration
+		least float64
+	}{
+		{"3 ms longer", 3e6, 0, always(3 * ms), 50},
+		{"8 ms longer", 3e6, 0, always(8 * ms), 45},
+		{"up to 10 ms longer", 5e6, 0, wave(10*ms, 300*ms), 48},
+		{"up to 20 ms longer", 20e6, 0, wave(20*ms, time.Second), 70},
+		{"up to 20 ms longer, 0.3% lost", 50e6, 0.003, wave(20*ms, time.Second), 60},
+		{"up to 20 ms longer, 1% lost", 50e6, 0.01, wave(20*ms, time.Second), 52},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w, c := newWay(t, 100, 20*ms, 1000)
+				start, r := time.Now(), mrand.New(mrand.NewPCG(1, 2))
+				w.mu.Lock()
+				w.lose = func(int) bool { return r.Float64() < test.loss }
+				w.late = func(int) time.Duration { return test.late(time.Since(start).Seconds()) }
+				w.mu.Unlock()
+				got := float64(test.size) * 8 / 1e6 / w.send(t, c, test.size).Seconds()
+				t.Logf("%.1f Mbit/s", got)
+				if got < test.least {
+					t.Error("too slow")
+				}
+				w.finish(t, c)
+			})
+		})
+	}
+}
+
+// A share is one of the way that it was taken on. When that becomes longer than its full queue was, more fits it
+func TestBBRShareOfALongerWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 50, 20*time.Millisecond, 60)
+		w.send(t, c, 20e6)
+		w.mu.Lock()
+		w.delay = 75 * time.Millisecond
+		w.mu.Unlock()
+		d := w.send(t, c, 30e6)
+		t.Log("30 MB took ", d)
+		if d > 11500*time.Millisecond {
+			t.Error("too slow")
+		}
+		w.finish(t, c)
+	})
 }
 
 // together is a tun with many systems, that never answer
@@ -1821,25 +1948,31 @@ func TestBBRStartsTogether(t *testing.T) {
 func TestBBRQueued(t *testing.T) {
 	const ms = time.Millisecond
 	c, now := &tcpConn{mss: 1000, srtt: 40 * ms}, time.Now()
-	b := &bbr{lostFull: 4, lostElse: 2}
+	b := &bbr{lostFull: 4, lostElse: 2, cameFull: 80, cameElse: 60}
 	for _, d := range []time.Duration{50, 45, 60} {
-		b.queued(c, d*ms, now)
+		b.queued(c, d*ms, 0, now)
 		now = now.Add(5 * ms)
 	}
 	if want := [2]time.Duration{45 * ms, 0}; b.shortest != want {
 		t.Error("the shortest are ", b.shortest, " and not ", want)
 	}
-	b.queued(c, 55*ms, now)
+	if b.base != 45*ms {
+		t.Error("the shortest of all is ", b.base)
+	}
+	b.queued(c, 55*ms, 0, now)
 	if want := [2]time.Duration{55 * ms, 45 * ms}; b.shortest != want {
 		t.Error("the shortest are ", b.shortest, " and not ", want)
 	}
 	b.enter(bbrDown, now)
-	b.queued(c, 58*ms, now)
+	b.queued(c, 58*ms, 0, now)
 	if want := [2]time.Duration{58 * ms, 60 * ms}; b.longest != want {
 		t.Error("the longest are ", b.longest, " and not ", want)
 	}
 	if b.lostFull != 2 || b.lostElse != 1 {
 		t.Error("lost with a full queue ", b.lostFull, ", else ", b.lostElse)
+	}
+	if b.cameFull != 40 || b.cameElse != 30 {
+		t.Error("came with a full queue ", b.cameFull, ", else ", b.cameElse)
 	}
 }
 
@@ -1872,7 +2005,7 @@ func TestBBRShareComesBack(t *testing.T) {
 		c.sndNxt += 1 << 30
 		c.sndUna = c.sndNxt
 		after(0, false)
-		b.lostNow(c.sndNxt + 1000)
+		b.lostNow(c, c.sndNxt+1000)
 		if !b.crowded {
 			t.Fatal("what was sent long after is taken for the same queue")
 		}

@@ -13,8 +13,9 @@ const (
 	transitMost = 128
 	// transitPatience is for how long nothing has to leave until all count as gone. A device also drops packets, those
 	// for a peer that does not answer for example, and does not say so, and up to 128 for each peer wait in it for a
-	// handshake. The others wait no longer than that for them
-	transitPatience = 5 * time.Millisecond
+	// handshake. The others wait no longer than that for each transitMost of them. When what has not left is still inside,
+	// the device only holds that much more for a while
+	transitPatience = time.Millisecond
 )
 
 // transit counts the packets of the stack between its netTun and the bind of a WireGuard device
