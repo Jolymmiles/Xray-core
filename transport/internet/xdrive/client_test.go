@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/http2"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -189,7 +190,7 @@ func TestServiceClientIsChromeOverH3(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if agent := <-agents; !strings.Contains(agent, "Chrome/") {
-		t.Errorf("User-Agent %q inside Chrome's handshake", agent)
+	if agent := <-agents; agent != utils.ChromeUA {
+		t.Errorf("User-Agent %q inside Chrome's handshake, want %q", agent, utils.ChromeUA)
 	}
 }

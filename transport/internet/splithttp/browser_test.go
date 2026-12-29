@@ -41,8 +41,9 @@ func TestBrowserOfFingerprint(t *testing.T) {
 			common.Must(err)
 			defer conn.Close()
 			common.Must(conn.SetDeadline(time.Now().Add(10 * time.Second)))
-			if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
-				t.Fatal(err)
+			preface := make([]byte, len(http2.ClientPreface))
+			if _, err := io.ReadFull(conn, preface); err != nil || string(preface) != http2.ClientPreface {
+				t.Fatalf("preface %q, %v", preface, err)
 			}
 			fr := http2.NewFramer(nil, conn)
 			fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
@@ -52,6 +53,9 @@ func TestBrowserOfFingerprint(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if _, first := f.(*http2.SettingsFrame); !first && !settings {
+					t.Fatalf("the first frame is %v, want SETTINGS", f)
+				}
 				switch f := f.(type) {
 				case *http2.SettingsFrame:
 					settings = true
@@ -59,9 +63,6 @@ func TestBrowserOfFingerprint(t *testing.T) {
 						t.Errorf("INITIAL_WINDOW_SIZE %d, want %d", v, want.window)
 					}
 				case *http2.MetaHeadersFrame:
-					if !settings {
-						t.Error("the request came before the settings")
-					}
 					var agents []string
 					for _, h := range f.RegularFields() {
 						if h.Name == "user-agent" {

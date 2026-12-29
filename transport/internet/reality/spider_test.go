@@ -250,15 +250,24 @@ func TestREALITYSpiderBrowsesAsItsFingerprint(t *testing.T) {
 	visits := make(chan visit, 16)
 	cover := startSpiderCoverSpeaking(t, nil, func(_ *http.Server, conn *gotls.Conn, _ http.Handler) {
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
+		preface := make([]byte, len(http2.ClientPreface))
+		if _, err := io.ReadFull(conn, preface); err != nil {
 			return // the REALITY server looks at the cover too
+		}
+		if string(preface) != http2.ClientPreface {
+			t.Errorf("preface %q", preface)
+			return
 		}
 		framer := http2.NewFramer(nil, conn)
 		framer.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 		var got visit
-		for {
+		for settings := false; ; settings = true {
 			frame, err := framer.ReadFrame()
 			if err != nil {
+				return
+			}
+			if _, first := frame.(*http2.SettingsFrame); !first && !settings {
+				t.Errorf("the first frame is %v, want SETTINGS", frame)
 				return
 			}
 			switch frame := frame.(type) {

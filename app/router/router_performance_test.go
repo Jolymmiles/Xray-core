@@ -716,8 +716,12 @@ func TestPickRouteTagDecidesAsPickRoute(t *testing.T) {
 					if got != want || gotRule != wantRule || err != wantErr {
 						t.Errorf("PickRouteTag = %q, %q, %v, want %q, %q, %v", got, gotRule, err, want, wantRule, wantErr)
 					}
-					if lookups := client.lookups.Load() - before; lookups > 1 || lookups == 0 && strings.HasPrefix(connection.name, "resolved") && strategy != Config_AsIs {
-						t.Errorf("PickRouteTag looked the target up %d times", lookups)
+					lookups, wantLookups := client.lookups.Load()-before, int64(0)
+					if strategy != Config_AsIs && strings.HasPrefix(connection.name, "resolved") || strategy == Config_IpOnDemand && (connection.name == "last domain" || connection.name == "sniffed IP") {
+						wantLookups = 1
+					}
+					if int64(lookups) != wantLookups {
+						t.Errorf("PickRouteTag looked the target up %d times, want %d", lookups, wantLookups)
 					}
 				})
 			}
@@ -735,8 +739,9 @@ func TestPickRouteTagDecidesAsPickRoute(t *testing.T) {
 	}
 }
 
-// Routing reads every field of the connection's session, also where another
-// context wraps it and where a later session takes the place of a part.
+// Routing reads the tag, ports, domain, user and protocol of the connection's
+// session, also where another context wraps it and where a later session takes
+// the place of a part.
 func TestContextFromSessionReadsTheWholeConnection(t *testing.T) {
 	connection := session.ContextWithConnection(t.Context(), 42,
 		session.Inbound{
@@ -744,6 +749,8 @@ func TestContextFromSessionReadsTheWholeConnection(t *testing.T) {
 			Source: net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 10}), 12345),
 			Local:  net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 20}), 443),
 			User:   &protocol.MemoryUser{Email: "user", Level: 7},
+
+			VlessRoute: 99,
 		},
 		session.Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 8443)},
 		session.Content{Protocol: "tls"},
@@ -761,7 +768,7 @@ func TestContextFromSessionReadsTheWholeConnection(t *testing.T) {
 		"overridden": {overridden, "mux.example", 53, net.Network_UDP},
 	} {
 		got := ContextFromSession(c.ctx)
-		if got.InboundTag != "vless-in" || got.SourcePort != 12345 || got.LocalPort != 443 || got.User != "user" || got.UserLevel != 7 || got.Protocol != "tls" {
+		if got.InboundTag != "vless-in" || got.SourcePort != 12345 || got.LocalPort != 443 || got.User != "user" || got.UserLevel != 7 || got.VlessRoute != 99 || got.Protocol != "tls" {
 			t.Errorf("%s: of the inbound and the content %+v", name, got)
 		}
 		if got.TargetDomain != c.domain || got.TargetPort != c.port || got.Network != c.network {

@@ -186,6 +186,15 @@ func TestWriterCreation(t *testing.T) {
 // A reader abandoned with a read pending releases what that read returns:
 // nobody is left to take it.
 func TestTimeoutWrapperReaderAbandonReleasesPendingRead(t *testing.T) {
+	for name, end := range map[string]func(*TimeoutWrapperReader){
+		"Abandon": (*TimeoutWrapperReader).Abandon,
+		"Close":   func(r *TimeoutWrapperReader) { common.Must(r.Close()) },
+	} {
+		t.Run(name, func(t *testing.T) { testPendingReadIsReleased(t, end) })
+	}
+}
+
+func testPendingReadIsReleased(t *testing.T, end func(*TimeoutWrapperReader)) {
 	synctest.Test(t, func(t *testing.T) {
 		results := make(chan MultiBuffer)
 		reader := &TimeoutWrapperReader{Reader: &controlledReader{result: results}}
@@ -193,13 +202,13 @@ func TestTimeoutWrapperReaderAbandonReleasesPendingRead(t *testing.T) {
 			t.Fatalf("timed-out read returned %q, want no payload", got.String())
 		}
 
-		reader.Abandon()
+		end(reader)
 		b := New()
 		b.WriteString("late")
 		results <- MultiBuffer{b}
 		synctest.Wait()
 		if b.Len() != 0 {
-			t.Fatal("the read that ended after Abandon kept its buffer")
+			t.Fatal("the read that ended after it was given up kept its buffer")
 		}
 	})
 }
@@ -497,8 +506,7 @@ func (r *closableReader) Close() error {
 	return r.err
 }
 
-// Close goes through the readers that wrap another one, with its error, and
-// ends a read whose timeout left it pending.
+// Close goes through the readers that wrap another one, with its error.
 func TestReaderWrappersCloseTheWrappedReader(t *testing.T) {
 	want := io.ErrClosedPipe
 	for name, wrap := range map[string]func(Reader) Reader{

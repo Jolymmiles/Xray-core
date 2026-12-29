@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -29,12 +30,15 @@ func (f dialerFunc) Dial(ctx context.Context, dest net.Destination) (stat.Connec
 }
 
 func TestH2TunnelBrowser(t *testing.T) {
-	for fingerprint, window := range map[string]uint32{"": 6 << 20, "firefox": 128 << 10, "safari": 2 << 20} {
-		t.Run("fingerprint="+fingerprint, func(t *testing.T) { testH2Tunnel(t, fingerprint, window) })
+	for fingerprint, want := range map[string]struct {
+		window uint32
+		agent  string
+	}{"": {6 << 20, utils.ChromeUA}, "firefox": {128 << 10, utils.FirefoxUA}, "safari": {2 << 20, utils.SafariUA}} {
+		t.Run("fingerprint="+fingerprint, func(t *testing.T) { testH2Tunnel(t, fingerprint, want.window, want.agent) })
 	}
 }
 
-func testH2Tunnel(t *testing.T, fingerprint string, window uint32) {
+func testH2Tunnel(t *testing.T, fingerprint string, window uint32, agent string) {
 	ct, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	pair, err := gotls.X509KeyPair(ct.ToPEM())
 	if err != nil {
@@ -54,8 +58,9 @@ func testH2Tunnel(t *testing.T, fingerprint string, window uint32) {
 
 	conn := gotls.Server(server, &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{"h2"}})
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
-		t.Fatal(err)
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(conn, preface); err != nil || string(preface) != http2.ClientPreface {
+		t.Fatalf("preface %q, %v", preface, err)
 	}
 	fr := http2.NewFramer(nil, conn)
 	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
@@ -76,6 +81,15 @@ func testH2Tunnel(t *testing.T, fingerprint string, window uint32) {
 			}
 			if want := []string{":method=CONNECT", ":authority=example.com:443"}; !slices.Equal(names, want) {
 				t.Errorf("pseudo headers %v, want %v", names, want)
+			}
+			var agents []string
+			for _, f := range h.RegularFields() {
+				if f.Name == "user-agent" {
+					agents = append(agents, f.Value)
+				}
+			}
+			if !slices.Equal(agents, []string{agent}) {
+				t.Errorf("User-Agent %q, want %q", agents, agent)
 			}
 			if slices.ContainsFunc(h.Fields, func(f hpack.HeaderField) bool { return f.Name == "accept-encoding" }) {
 				t.Error("a tunnel does not ask for compression")

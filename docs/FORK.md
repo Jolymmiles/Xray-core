@@ -463,10 +463,10 @@ guard it.
   hands on only the credit the stack returns: held until half of Chromium's
   6 MiB is read, that credit never came for the 65535 bytes the governor showed, and
   every download from a stock server stopped there. On the wire a governed
-  client credits a stream for each piece it reads of 4 KiB or more, as it
+  client credits a stream as it is read, as it
   did before the sync; without h2Flow the XHTTP client credits as its browser
-  does. With Chromium's fingerprint that is some 30 writes in a 64 MiB
-  download where the governed one makes some 8200, so an
+  does. With Chromium's fingerprint and reads of 8 KiB that is some 30 writes
+  in a 64 MiB download where the governed one makes some 8200, so an
   observer of record sizes can tell the two apart. Without a confirmed floor the
   client governor keeps a download where the stack itself would, at the
   stack's own stream window (Chromium's 6 MiB, Firefox's 12 MiB, most of
@@ -1139,7 +1139,8 @@ guard it.
 - The dispatcher routes through `Router.PickRouteTag`, the fork's picker, not
   `PickRoute`. It takes the connection's context and fills a `router.Context`
   it reuses, with the target's lookup in it, so a decision by rules allocates
-  nothing once that context exists (a lookup and a webhook event do);
+  nothing once that context exists (a lookup, a webhook event and a target
+  domain in capitals do);
   a script, which could keep its context, gets one of its own
   (`TestPickRouteTagDecidesAsPickRoute`, `TestRouterScriptKeepsItsContext`).
   A routing `script` (upstream XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
@@ -2263,7 +2264,7 @@ guard it.
   Drive only, so only Drive goes without it: its HTTP/3 connections have
   quic-go's own ClientHello, transport parameters and 4-byte connection ID,
   and an observer can tell them from a browser's. HTTP/2, the default, is not
-  affected. The User-Agent over HTTP/3 is Chrome's too, whatever the
+  affected. With HTTP/3 the default User-Agent is Chrome's, whatever the
   fingerprint, which QUIC does not use; upstream's follows the fingerprint
   since 9ace5d9c (`TestServiceClientIsChromeOverH3`). Covered by
   `TestServiceClientParrotsChromeOverH3ExceptForDrive`
