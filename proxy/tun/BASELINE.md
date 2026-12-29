@@ -87,7 +87,8 @@ soft startup and the bound for a full queue were added. With them 14 downloads o
 ## Cost
 
 - `go test ./proxy/tun -run '^$' -bench TCPWrite -count=5`, 8 KB: 1.60 us
-  without a tunnel, 2.89 us in one, 13 allocations in both.
+  without a tunnel and 2.89 us in one, in another series 1.82 and 3.27 us, 13
+  allocations in both.
 - Peak memory of the server, WireGuard at 4 ms, four seconds of download, four
   runs: 53 to 57 MB instead of 49 to 73 with one download, and 56 to 68 instead
   of 56 to 130 with six. Before a WireGuard device took only about 128 packets at once

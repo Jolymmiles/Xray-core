@@ -1233,10 +1233,11 @@ guard it.
   sizes and times (120 page loads per kind, 12 sites, 10 to 80 ms, up to 0.3%
   lost, 30 to 300 Mbit/s, folds by site) told the tunnel from pages of nginx
   with an AUC of 1.00 both before and after. Before and after are told from each
-  other with 0.78 to 0.92 over HTTP/3 and 0.97 to 1.00 over HTTP/2, where two
-  series of the same build have 0.48 to 0.52. nDPI 6.0 gives the same protocol, risks and JA4
-  for both. So over this sample the tunnel was as easy to find before as after.
-  That says nothing of single flows, nor of other sites, paths and classifiers.
+  other with 0.78 to 0.87 over HTTP/3 and 0.97 to 1.00 over HTTP/2, where two
+  series of the same build have 0.45 to 0.56. nDPI 6.0 gives the same protocol,
+  risks and JA4 for both. So over this sample the tunnel was as easy to find
+  before as after. That says nothing of single flows, nor of other sites, paths
+  and classifiers.
   Covered by the `TestBBR*` tests in `proxy/tun/tcp_bbr_test.go`, which play a
   path in the virtual time of `synctest`: random loss, reordering, short
   queues, queues of others, a path that becomes slower or faster or is gone for
