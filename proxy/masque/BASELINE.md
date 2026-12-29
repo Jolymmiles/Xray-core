@@ -96,8 +96,8 @@ tunnel is one of the baseline.
 - What is not TCP inside of the tunnel, such as QUIC, is not asked for anything,
   so its first packets of more than about 1200 bytes are dropped as before.
 - How large the packets are that a client can send is not known here, only for how
-  long it had the time to find out. When its first three tries are lost, a
-  connection can wait as before.
+  long it had the time to find out. When two or three of its first tries are lost,
+  a connection can wait as before.
 - With an `mtu` near what the path takes, set at both sides, a client can have
   segments that never fit, as before: at an MTU of 1500 quic-go stops at packets
   that hold 1399 bytes.

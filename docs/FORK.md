@@ -1179,8 +1179,8 @@ guard it.
   as easy to find before as after. That says nothing of other sites, paths and
   classifiers.
   Covered by `TestServerAsksForSegmentsThatFitTheFirstPackets`,
-  `TestServerAsksForSmallSegmentsOverHTTP3Only`,
-  `TestTunnelBeatFollowsRoundTrip` and `TestReceive` in
+  `TestServerAsksForSmallSegmentsOverHTTP3Only` and
+  `TestTunnelBeatFollowsRoundTrip` in `proxy/masque`, and `TestReceive` in
   `proxy/tun`.
 - The server side of the `proxy-protocol` TCP mask (upstream's 7daa8e4b)
   reads the PROXY header with the fork's wrapper, the one behind sockopt
