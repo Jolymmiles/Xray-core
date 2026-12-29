@@ -1064,6 +1064,9 @@ guard it.
   the connection's and a script may keep the context. All `PickOutbound` calls
   of one decision use the same set of balancers, and `GetBalancerInfo` answers
   from one balancer (`app/router/script_state_test.go`).
+  A webhook that fires while a reload closes it does so before `Close` waits,
+  or not at all; upstream's `Add` beside `Wait` can panic
+  (`TestWebhookFiresWhileItCloses`, run with `-race`).
   The scripts ship enabled, as upstream does, in upstream's sandbox of
   whitelisted functions (XTLS/Xray-core#7136, which also refuses inline
   scripts for now), with two known risks the maintainer accepted on
