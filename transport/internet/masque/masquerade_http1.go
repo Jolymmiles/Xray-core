@@ -220,8 +220,10 @@ type uploadWriter struct {
 	site     net.Conn
 	under    *siteConn // site, or what lies under its TLS
 	answered *answerReader
-	began    atomic.Int64 // when the Write that still waits began, or 0
-	timer    *time.Timer
+
+	mu    sync.Mutex
+	began int64 // when the Write that still waits began, or 0
+	timer *time.Timer
 }
 
 func newUploadWriter(site net.Conn, under *siteConn, answered *answerReader) *uploadWriter {
@@ -238,35 +240,49 @@ func (w *uploadWriter) Write(p []byte) (n int, err error) {
 
 // wait runs what waits for the site and lets the visitor wait meanwhile.
 func (w *uploadWriter) wait(forSite func()) {
-	w.began.Store(time.Now().UnixNano())
+	w.mu.Lock()
+	w.began = time.Now().UnixNano()
 	w.timer.Reset(siteStallTimeout)
+	w.mu.Unlock()
 	forSite()
-	w.began.Store(0)
+	w.mu.Lock()
+	w.began = 0
 	w.timer.Stop()
+	w.mu.Unlock()
 }
 
 func (w *uploadWriter) check() {
-	now := time.Now().UnixNano() // before the rest, so that what happens meanwhile counts
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.began == 0 {
+		return
+	}
+	if left := w.left(time.Now().UnixNano()); left > 0 {
+		w.timer.Reset(left)
+	} else {
+		breakOff(w.site)
+	}
+}
+
+// left is how long to wait before looking again, or 0 when the site has had its time.
+// now is from before the call, so that what happens meanwhile counts.
+func (w *uploadWriter) left(now int64) time.Duration {
 	known := now
 	if step := w.under.step.Load(); step != 0 {
 		known = min(now, step) // whether it takes something in this step shows at its end
 	}
-	began, asked := w.began.Load(), w.answered.asked.Load()
-	if began == 0 {
-		return
+	asked := w.answered.asked.Load()
+	if asked == 0 { // the visitor has not taken all of the answer yet
+		return siteStallTimeout
 	}
-	left := siteStallTimeout
-	if asked != 0 { // or the visitor has not taken all of the answer yet
-		last := max(began, asked, w.under.taken.Load())
-		if known-last >= int64(siteStallTimeout) {
-			breakOff(w.site)
-			return
-		}
-		if left -= time.Duration(now - last); left <= 0 {
-			left = stall.Step // the step is over then
-		}
+	last := max(w.began, asked, w.under.taken.Load())
+	if known-last >= int64(siteStallTimeout) {
+		return 0
 	}
-	w.timer.Reset(left)
+	if left := siteStallTimeout - time.Duration(now-last); left > 0 {
+		return left
+	}
+	return stall.Step // the step is over then
 }
 
 // closedEarly reports whether err says that the site has closed its Unix socket before

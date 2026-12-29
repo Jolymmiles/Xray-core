@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -680,32 +681,6 @@ func TestMasqueradeHTTP1SlowUploadCountsTheLastWrite(t *testing.T) {
 	})
 }
 
-// What a site says just before it would be let go gives it the whole time again.
-func TestMasqueradeHTTP1AnswerJustInTime(t *testing.T) {
-	captureLogs(t)
-	synctest.Test(t, func(t *testing.T) {
-		const interim = "HTTP/1.1 100 Continue\r\n\r\n"
-		visitor, handed := handInBubble(t, &webSite{}, func(conn stdnet.Conn) {
-			io.ReadFull(conn, make([]byte, len(uploadHeader)))
-			time.Sleep(2 * time.Millisecond)
-			io.WriteString(conn, interim)
-			time.Sleep(siteStallTimeout - time.Millisecond)
-			io.WriteString(conn, interim)
-		})
-		go func() {
-			io.WriteString(visitor, uploadHeader)
-			visitor.Write(make([]byte, 16<<10))
-		}()
-		require.NoError(t, visitor.SetReadDeadline(time.Now().Add(time.Hour)))
-		_, err := io.ReadFull(visitor, make([]byte, 2*len(interim)))
-		require.NoError(t, err)
-		said := time.Now()
-		letGo(t, handed)
-		require.GreaterOrEqual(t, time.Since(said), siteStallTimeout)
-		require.LessOrEqual(t, time.Since(said), siteStallTimeout+2*stall.Step)
-	})
-}
-
 // overSiteConn stands for TLS over the connection to the site.
 type overSiteConn struct{ stdnet.Conn }
 
@@ -732,16 +707,80 @@ func TestMasqueradeHTTP1WriteOfTLSWhileSwitching(t *testing.T) {
 					}
 					time.Sleep(time.Until(start.Add(siteStallTimeout + time.Second)))
 					if takes {
-						io.ReadFull(conn, make([]byte, 1))
+						if _, err := conn.Read(make([]byte, 1)); err != nil {
+							t.Error("the write of TLS broke off: ", err)
+						}
 					}
 				})
 				go io.WriteString(visitor, upgrade+"early")
 				synctest.Wait()
 				visitor.Close()
 				letGo(t, handed)
-				require.LessOrEqual(t, time.Since(start), 2*siteStallTimeout+2*stall.Step)
+				held := siteStallTimeout
+				if takes { // which counts from then on
+					held += siteStallTimeout + time.Second
+				}
+				require.GreaterOrEqual(t, time.Since(start), held)
+				require.LessOrEqual(t, time.Since(start), held+2*stall.Step)
 			})
 		})
+	}
+}
+
+// What a site says or takes while it is looked at whether it is stuck counts, however
+// long that takes.
+func TestUploadWriterCountsWhatHappensMeanwhile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		began := time.Now().UnixNano()
+		time.Sleep(siteStallTimeout)
+		now := time.Now().UnixNano()
+		under := &siteConn{}
+		w := &uploadWriter{site: under, under: under, answered: &answerReader{}, began: began}
+		w.answered.asked.Store(began)
+		require.Zero(t, w.left(now))
+		under.step.Store(now - int64(time.Second))
+		require.Equal(t, stall.Step, w.left(now), "in a step")
+		under.step.Store(0)
+		time.Sleep(time.Millisecond)
+		for _, happened := range []*atomic.Int64{&w.answered.asked, &under.taken} {
+			before := happened.Swap(time.Now().UnixNano())
+			time.Sleep(2 * siteStallTimeout)
+			require.GreaterOrEqual(t, w.left(now), siteStallTimeout)
+			happened.Store(before)
+		}
+	})
+}
+
+// The timer is off when a write has ended, also when it was just running.
+func TestUploadWriterStopsItsTimer(t *testing.T) {
+	siteEnd, atSite := stdnet.Pipe()
+	defer siteEnd.Close()
+	defer atSite.Close()
+	go io.Copy(io.Discard, atSite)
+	under := &siteConn{Conn: siteEnd}
+	w := newUploadWriter(under, under, &answerReader{})
+	w.answered.asked.Store(1)
+	var checks sync.WaitGroup
+	defer checks.Wait()
+	done := make(chan struct{})
+	defer close(done)
+	checks.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				w.check()
+			}
+		}
+	})
+	for range 20000 {
+		if _, err := w.Write([]byte{0}); err != nil {
+			t.Fatal(err)
+		}
+		if w.timer.Stop() {
+			t.Fatal("the timer still runs")
+		}
 	}
 }
 
