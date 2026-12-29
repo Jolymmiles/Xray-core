@@ -64,7 +64,6 @@ func newPath(t *testing.T, rtt time.Duration, loss float64) path {
 	t.Cleanup(func() {
 		ns.Process.Kill()
 		ns.Wait()
-		exec.Command("ip", "link", "del", "v0").Run()
 	})
 	p := path{ns.Process.Pid}
 	own, err := os.Readlink("/proc/self/ns/net")
@@ -86,12 +85,10 @@ func newPath(t *testing.T, rtt time.Duration, loss float64) path {
 	}
 	run(t, "ip", "link", "set", "lo", "up")
 	run(t, "ip", "addr", "add", siteIP+"/32", "dev", "lo")
-	t.Cleanup(func() {
-		if out, err := exec.Command("ip", "addr", "del", siteIP+"/32", "dev", "lo").CombinedOutput(); err != nil {
-			t.Error("the address of the site is still there: ", err, ": ", string(out))
-		}
-	})
+	t.Cleanup(func() { undo(t, "ip", "addr", "del", siteIP+"/32", "dev", "lo") })
 	run(t, "ip", "link", "add", "v0", "type", "veth", "peer", "name", "v1", "netns", strconv.Itoa(p.pid))
+	// before the other network ends, which takes v0 with it at some time
+	t.Cleanup(func() { undo(t, "ip", "link", "del", "v0") })
 	run(t, "ip", "addr", "add", serverIP+"/24", "dev", "v0")
 	run(t, "ip", "link", "set", "v0", "up")
 	client("ip", "addr", "add", clientIP+"/24", "dev", "v1")
@@ -106,10 +103,18 @@ func newPath(t *testing.T, rtt time.Duration, loss float64) path {
 			return fmt.Sprintf("add table inet l; add chain inet l c { type filter hook prerouting priority -300; }; add rule inet l c iifname %s numgen random mod 10000 < %d drop", dev, int(loss*100))
 		}
 		run(t, "nft", rule("v0"))
-		t.Cleanup(func() { exec.Command("nft", "delete table inet l").Run() })
+		t.Cleanup(func() { undo(t, "nft", "delete table inet l") })
 		client("nft", rule("v1"))
 	}
 	return p
+}
+
+// undo is for a cleanup: what is left behind would spoil the next samples.
+func undo(t *testing.T, name string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+		t.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, out)
+	}
 }
 
 func start(t *testing.T, name string, args ...string) {
