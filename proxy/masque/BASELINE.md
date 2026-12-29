@@ -12,7 +12,62 @@ asks for, with the measurements behind it. The baseline is 7e7afd3d.
 - Clients: Mihomo and PrizrakCore as of 2026-12-24 with `type: masque`,
   `network: h3`, no `mtu`, and a local patch that lets them log in with a name
   and a password. Requests are made with `curl` through their SOCKS port, each on
-  a connection of its own. The scripts are not in the repository.
+  a connection of its own.
+
+## How to repeat the first request
+
+As it is measured in the first table, for 40 ms. It needs `ip`, `tc`, `openssl`
+and `curl` with OpenSSL 3.5 or later: with an older one the first message of TLS
+is so small that nothing has to wait. Save it as `first.sh` and run
+`unshare -rnmpf --kill-child --mount-proc bash first.sh <xray> <client> <directory of its configuration>`:
+
+```sh
+set -e
+T=$(mktemp -d); unshare -n sleep 60 & N=$!; sleep 0.5
+n() { nsenter -t $N -n "$@"; }
+ip link set lo up; ip link add v0 type veth peer name v1 netns $N
+ip addr add 10.9.0.1/24 dev v0; ip link set v0 up
+n ip addr add 10.9.0.2/24 dev v1; n ip addr add 10.9.0.3/24 dev v1
+n ip link set v1 up; n ip link set lo up
+tc qdisc add dev v0 root netem delay 20ms limit 20000
+n tc qdisc add dev v1 root netem delay 20ms limit 20000
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+  -subj /CN=site.test -keyout $T/k.pem -out $T/c.pem 2> /dev/null
+n openssl s_server -accept 10.9.0.3:443 -cert $T/c.pem -key $T/k.pem -www > /dev/null 2>&1 &
+cat > $T/s.json <<E
+{"inbounds":[{"listen":"10.9.0.2","port":443,"protocol":"masque",
+"settings":{"users":[{"email":"u@example.com","pass":"p"}],"address":["10.14.0.1/24"]},
+"streamSettings":{"network":"masque","security":"tls","tlsSettings":{"alpn":["h3","h2"],
+"certificates":[{"certificateFile":"$T/c.pem","keyFile":"$T/k.pem"}]}}}],
+"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}
+E
+n "$1" run -c $T/s.json > $T/s.log 2>&1 &
+"$2" -d "$3" > $T/c.log 2>&1 &
+sleep 3 # all of them listen, and there is no tunnel before the first request
+for i in 1 2; do
+  curl -sk -m 20 -x socks5://127.0.0.1:1080 -o /dev/null -w '%{http_code} %{time_total}\n' https://10.9.0.3/
+done
+```
+
+The directory has this `config.yaml`:
+
+```yaml
+socks-port: 1080
+mode: rule
+proxies:
+  - {name: m, type: masque, server: 10.9.0.2, port: 443, username: u@example.com, password: p, sni: site.test, skip-cert-verify: true, network: h3, udp: true}
+rules: ["MATCH,m"]
+```
+
+The clients were built from Mihomo af0c8cd6 and PrizrakCore v1.19.35-r1. Neither
+can log in with a name and a password as released. The patch adds `username` and
+`password` to `type: masque`: with them the client sends `Authorization: Basic`
+in its CONNECT request, uses the path `/.well-known/masque/ip/*/*/`, takes its
+addresses from what the server assigns, and needs no keys. It changes nothing of
+QUIC or of the size of packets.
+
+The MASQUE client of Xray needs no patch and does not have the delay, as its QUIC
+starts with 1350 bytes and not 1242: 0.29 s with the baseline and with this.
 
 ## First request of a tunnel (HTTPS, seconds)
 
