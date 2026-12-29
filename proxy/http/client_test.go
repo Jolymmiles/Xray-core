@@ -28,7 +28,13 @@ func (f dialerFunc) Dial(ctx context.Context, dest net.Destination) (stat.Connec
 	return f(ctx, dest)
 }
 
-func TestH2TunnelChromium(t *testing.T) {
+func TestH2TunnelBrowser(t *testing.T) {
+	for fingerprint, window := range map[string]uint32{"": 6 << 20, "firefox": 128 << 10, "safari": 2 << 20} {
+		t.Run("fingerprint="+fingerprint, func(t *testing.T) { testH2Tunnel(t, fingerprint, window) })
+	}
+}
+
+func testH2Tunnel(t *testing.T, fingerprint string, window uint32) {
 	ct, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	pair, err := gotls.X509KeyPair(ct.ToPEM())
 	if err != nil {
@@ -36,9 +42,12 @@ func TestH2TunnelChromium(t *testing.T) {
 	}
 	client, server := gonet.Pipe()
 	defer server.Close()
-	c := &Client{parent: &outbound.Handler{Transport: dialerFunc(func(context.Context, net.Destination) (stat.Connection, error) {
-		return tls.Client(client, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}), nil
-	})}}
+	c := &Client{parent: &outbound.Handler{
+		StreamSettings: &internet.MemoryStreamConfig{SecuritySettings: &tls.Config{Fingerprint: fingerprint}},
+		Transport: dialerFunc(func(context.Context, net.Destination) (stat.Connection, error) {
+			return tls.Client(client, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}), nil
+		}),
+	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	go c.setUpHTTPTunnel(ctx, net.TCPDestination(net.LocalHostIP, 443), "example.com:443", nil, nil, nil)
@@ -53,8 +62,8 @@ func TestH2TunnelChromium(t *testing.T) {
 	f, err := fr.ReadFrame()
 	if s, ok := f.(*http2.SettingsFrame); !ok {
 		t.Fatal(f, err)
-	} else if v, _ := s.Value(http2.SettingInitialWindowSize); v != 6<<20 {
-		t.Fatalf("INITIAL_WINDOW_SIZE %d, want 6 MiB like Chromium", v)
+	} else if v, _ := s.Value(http2.SettingInitialWindowSize); v != window {
+		t.Fatalf("INITIAL_WINDOW_SIZE %d, want %d", v, window)
 	}
 	for {
 		if f, err = fr.ReadFrame(); err != nil {

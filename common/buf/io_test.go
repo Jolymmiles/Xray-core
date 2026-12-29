@@ -484,3 +484,30 @@ func TestTimeoutWrapperReadsAfterAnIdleAbandonEndAtOnce(t *testing.T) {
 		})
 	}
 }
+
+// closableReader has an error for its Close, and counts the calls.
+type closableReader struct {
+	Reader
+	closed int
+	err    error
+}
+
+func (r *closableReader) Close() error {
+	r.closed++
+	return r.err
+}
+
+// Close goes through the readers that wrap another one, with its error, and
+// ends a read whose timeout left it pending.
+func TestReaderWrappersCloseTheWrappedReader(t *testing.T) {
+	want := io.ErrClosedPipe
+	for name, wrap := range map[string]func(Reader) Reader{
+		"timeout":  func(r Reader) Reader { return &TimeoutWrapperReader{Reader: r} },
+		"endpoint": func(r Reader) Reader { return &EndpointOverrideReader{Reader: r} },
+	} {
+		inner := &closableReader{err: want}
+		if err := common.Close(wrap(inner)); err != want || inner.closed != 1 {
+			t.Errorf("%s: Close = %v after %d closes of the wrapped reader, want %v after 1", name, err, inner.closed, want)
+		}
+	}
+}

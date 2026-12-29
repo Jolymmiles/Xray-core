@@ -420,8 +420,8 @@ guard it.
   A receive window set in `h2Flow` overrides the client's `h2Params`
   (`clientHTTP2Config`), as on the server. The client imitates the browser
   its uTLS fingerprint is of, as upstream's does (0d9a2f51, 9ace5d9c):
-  Firefox, Safari or, for every other one, Chromium. Chromium's SETTINGS are Chromium's, in Chromium's
-  order (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`
+  Firefox, Safari or, for every other one, Chromium. Chromium's SETTINGS are sent in
+  its order (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`
   6 MiB, `MAX_HEADER_LIST_SIZE` 256 KiB, no `MAX_FRAME_SIZE`), the first
   connection WINDOW_UPDATE raises 65535 to 15 MiB, and requests carry
   Chromium's priority and header order. Before, the client sent Go's
@@ -460,12 +460,13 @@ guard it.
   as Chromium does or a third as Firefox; the connection's stays held as the
   browser's. The XHTTP client sets it
   under its h2Flow governor, which shows the server windows of its own and
-  hands on only the credit the stack returns: held to half of Chromium's
-  6 MiB, that credit never came for the 65535 bytes the governor showed, and
+  hands on only the credit the stack returns: held until half of Chromium's
+  6 MiB is read, that credit never came for the 65535 bytes the governor showed, and
   every download from a stock server stopped there. On the wire a governed
-  client credits a stream for each piece it reads, as it did before the
-  sync; without h2Flow the XHTTP client credits at half its window, some 30
-  writes in a 64 MiB download where the governed one makes some 8200, so an
+  client credits a stream for each piece it reads of 4 KiB or more, as it
+  did before the sync; without h2Flow the XHTTP client credits as its browser
+  does. With Chromium's fingerprint that is some 30 writes in a 64 MiB
+  download where the governed one makes some 8200, so an
   observer of record sizes can tell the two apart. Without a confirmed floor the
   client governor keeps a download where the stack itself would, at the
   stack's own stream window (Chromium's 6 MiB, Firefox's 12 MiB, most of
@@ -1137,7 +1138,8 @@ guard it.
   (`TestDirectIPIsTheOneOfTheEndpoint`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's picker, not
   `PickRoute`. It takes the connection's context and fills a `router.Context`
-  it reuses, with the target's lookup in it, so a decision allocates nothing;
+  it reuses, with the target's lookup in it, so a decision by rules allocates
+  nothing once that context exists (a lookup and a webhook event do);
   a script, which could keep its context, gets one of its own
   (`TestPickRouteTagDecidesAsPickRoute`, `TestRouterScriptKeepsItsContext`).
   A routing `script` (upstream XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
@@ -1485,17 +1487,18 @@ guard it.
   account that `Process` derives its own from; the fork keeps its tracker for
   VLESS, Trojan and VMess, which also closes the connection itself, and does
   not wire upstream's context there (the VLESS validator is the fork's and
-  sets none). Shadowsocks, Shadowsocks 2022, Hysteria, WireGuard and MASQUE
+  sets none). Shadowsocks, Shadowsocks 2022, WireGuard and MASQUE
   take upstream's: their connections end with the context. Hysteria
-  authenticates once per QUIC connection, so the fork also closes that
-  connection when its user's context ends, with application error 0x107
+  authenticates once per QUIC connection, so the server closes that
+  connection when its user's context ends, and every stream and UDP session
+  ends with it. Upstream does so too since e57ca61c, with 0x100
+  (H3_NO_ERROR); the fork closes with application error 0x107
   (H3_EXCESSIVE_LOAD), the code apernet/hysteria closes a kicked client
   with (`transport/internet/hysteria/hub.go`). The CONNECTION_CLOSE frame
   travels in encrypted 1-RTT packets: a passive observer sees no code, only
   the client that held the user's auth does. A stream or UDP session opened
-  between the removal and that close is dispatched as upstream's are, under
-  the user's context, which is already done. Upstream's left the connection
-  open and served every new stream
+  between the removal and that close is dispatched, as upstream's is, and
+  ends with the connection
   (`TestRemoveUserClosesTheUsersQUICConnection`,
   `proxy/hysteria/remove_user_quic_test.go`). A Shadowsocks UDP session
   checks its user's context at each packet and ends at the first one after
@@ -2260,7 +2263,9 @@ guard it.
   Drive only, so only Drive goes without it: its HTTP/3 connections have
   quic-go's own ClientHello, transport parameters and 4-byte connection ID,
   and an observer can tell them from a browser's. HTTP/2, the default, is not
-  affected. Covered by
+  affected. The User-Agent over HTTP/3 is Chrome's too, whatever the
+  fingerprint, which QUIC does not use; upstream's follows the fingerprint
+  since 9ace5d9c (`TestServiceClientIsChromeOverH3`). Covered by
   `TestServiceClientParrotsChromeOverH3ExceptForDrive`
   (`transport/internet/xdrive/client_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	stdnetip "net/netip"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -638,34 +639,52 @@ func TestPickRouteTagDecidesAsPickRoute(t *testing.T) {
 		{TargetTag: tag("IP"), Ip: ipRules},
 		{TargetTag: tag("B"), Domain: domainRules[1:]},
 	}
-	rulesOfPorts := append(rules[:len(rules):len(rules)], &RoutingRule{
+	// Rules of the IP with another condition too, before the one of the IP alone.
+	mixedRules := append([]*RoutingRule{{
 		TargetTag: tag("IP-PORT"), Ip: ipRules, PortList: &net.PortList{Range: []*net.PortRange{{From: 53, To: 53}}},
-	})
-	domain := func(name string) *session.Outbound {
-		return &session.Outbound{Target: net.TCPDestination(net.DomainAddress(name), 443)}
+	}}, rules...)
+	for _, rules := range [][]*RoutingRule{rules, mixedRules} {
+		for _, rule := range rules {
+			rule.RuleTag = "rule of " + rule.GetTag()
+		}
 	}
+	domainPort := func(name string, port net.Port) *session.Outbound {
+		return &session.Outbound{Target: net.TCPDestination(net.DomainAddress(name), port)}
+	}
+	domain := func(name string) *session.Outbound { return domainPort(name, 443) }
+	targetIP := func(last byte, port net.Port) *session.Outbound {
+		return &session.Outbound{Target: net.TCPDestination(net.IPAddress([]byte{192, 0, 2, last}), port)}
+	}
+	// The tags wanted by strategy: as is, resolved if no rule matches, and
+	// resolved first.
+	type wanted struct{ asIs, ifNonMatch, onDemand string }
+	always := func(tag string) wanted { return wanted{tag, tag, tag} }
 	connections := []struct {
 		name     string
 		inbound  *session.Inbound
 		outbound *session.Outbound
 		content  *session.Content
+		want     wanted
+		mixed    wanted
 	}{
-		{"inbound", &session.Inbound{Tag: "special"}, domain("x.example"), nil},
-		{"level", &session.Inbound{User: &protocol.MemoryUser{Level: 7}}, domain("x.example"), nil},
-		{"protocol", nil, domain("x.example"), &session.Content{Protocol: "bittorrent"}},
-		{"first domain", nil, domain("www.A.example"), nil},
-		{"last domain", nil, domain("b.example"), nil},
-		{"resolved", nil, domain("x.example"), nil},
-		{"not to be resolved", nil, domain("x.example"), &session.Content{SkipDNSResolve: true}},
-		{"IP", nil, &session.Outbound{Target: net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 443)}, nil},
+		{"inbound", &session.Inbound{Tag: "special"}, domain("x.example"), nil, always("INBOUND"), always("INBOUND")},
+		{"level", &session.Inbound{User: &protocol.MemoryUser{Level: 7}}, domain("x.example"), nil, always("LEVEL"), always("LEVEL")},
+		{"protocol", nil, domain("x.example"), &session.Content{Protocol: "bittorrent"}, always("PROTOCOL"), always("PROTOCOL")},
+		{"first domain", nil, domain("www.A.example"), nil, always("A"), always("A")},
+		{"last domain", nil, domain("b.example"), nil, wanted{"B", "B", "IP"}, wanted{"B", "B", "IP"}},
+		{"resolved", nil, domain("x.example"), nil, wanted{"", "IP", "IP"}, wanted{"", "IP", "IP"}},
+		{"resolved, port 53", nil, domainPort("x.example", 53), nil, wanted{"", "IP", "IP"}, wanted{"", "IP-PORT", "IP-PORT"}},
+		{"not to be resolved", nil, domain("x.example"), &session.Content{SkipDNSResolve: true}, always(""), always("")},
+		{"IP", nil, targetIP(1, 443), nil, always("IP"), always("IP")},
+		{"IP, port 53", nil, targetIP(1, 53), nil, always("IP"), always("IP-PORT")},
 		{"sniffed IP", nil, &session.Outbound{
 			Target:      net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 443),
 			RouteTarget: net.TCPDestination(net.DomainAddress("b.example"), 443),
-		}, nil},
-		{"other IP", nil, &session.Outbound{Target: net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 9}), 443)}, nil},
+		}, nil, always("IP"), always("IP")},
+		{"other IP", nil, targetIP(9, 443), nil, always(""), always("")},
 	}
 	for _, strategy := range []Config_DomainStrategy{Config_AsIs, Config_IpIfNonMatch, Config_IpOnDemand} {
-		for name, rules := range map[string][]*RoutingRule{"IP rules": rules, "mixed rules": rulesOfPorts} {
+		for name, rules := range map[string][]*RoutingRule{"IP rules": rules, "mixed rules": mixedRules} {
 			client := &staticPerformanceDNS{ips: []net.IP{{192, 0, 2, 1}}}
 			router := new(Router)
 			if err := router.Init(t.Context(), &Config{DomainStrategy: strategy, Rule: rules}, client, nil, nil); err != nil {
@@ -677,17 +696,27 @@ func TestPickRouteTagDecidesAsPickRoute(t *testing.T) {
 					if connection.content != nil {
 						ctx = session.ContextWithContent(ctx, connection.content)
 					}
-					var want string
-					route, wantErr := router.PickRoute(ContextFromSession(ctx))
-					if wantErr == nil {
-						want = route.OutboundTag
+					wants := connection.want
+					if name == "mixed rules" {
+						wants = connection.mixed
+					}
+					want := map[Config_DomainStrategy]string{
+						Config_AsIs: wants.asIs, Config_IpIfNonMatch: wants.ifNonMatch, Config_IpOnDemand: wants.onDemand,
+					}[strategy]
+					wantRule, wantErr := "rule of "+want, error(nil)
+					if want == "" {
+						wantRule, wantErr = "", common.ErrNoClue
+					}
+					route, err := router.PickRoute(ContextFromSession(ctx))
+					if err != wantErr || err == nil && (route.OutboundTag != want || route.RuleTag != wantRule) {
+						t.Errorf("PickRoute = %+v, %v, want %q, %v", route, err, want, wantErr)
 					}
 					before := client.lookups.Load()
-					got, _, err := router.PickRouteTag(ctx)
-					if got != want || err != wantErr {
-						t.Errorf("PickRouteTag = %q, %v, want %q, %v as PickRoute", got, err, want, wantErr)
+					got, gotRule, err := router.PickRouteTag(ctx)
+					if got != want || gotRule != wantRule || err != wantErr {
+						t.Errorf("PickRouteTag = %q, %q, %v, want %q, %q, %v", got, gotRule, err, want, wantRule, wantErr)
 					}
-					if lookups := client.lookups.Load() - before; lookups > 1 {
+					if lookups := client.lookups.Load() - before; lookups > 1 || lookups == 0 && strings.HasPrefix(connection.name, "resolved") && strategy != Config_AsIs {
 						t.Errorf("PickRouteTag looked the target up %d times", lookups)
 					}
 				})
@@ -702,6 +731,41 @@ func TestPickRouteTagDecidesAsPickRoute(t *testing.T) {
 			if kept, _ := router.tagContexts.Get().(*tagContext); kept != nil && !reflect.DeepEqual(kept, new(tagContext)) {
 				t.Errorf("%v, %s: the reused context keeps %+v", strategy, name, kept)
 			}
+		}
+	}
+}
+
+// Routing reads every field of the connection's session, also where another
+// context wraps it and where a later session takes the place of a part.
+func TestContextFromSessionReadsTheWholeConnection(t *testing.T) {
+	connection := session.ContextWithConnection(t.Context(), 42,
+		session.Inbound{
+			Tag:    "vless-in",
+			Source: net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 10}), 12345),
+			Local:  net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 20}), 443),
+			User:   &protocol.MemoryUser{Email: "user", Level: 7},
+		},
+		session.Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 8443)},
+		session.Content{Protocol: "tls"},
+	)
+	wrapped := context.WithValue(connection, struct{ name string }{"wrapper"}, true)
+	overridden := session.ContextWithOutbounds(wrapped, []*session.Outbound{{Target: net.UDPDestination(net.DomainAddress("mux.example"), 53)}})
+	for name, c := range map[string]struct {
+		ctx     context.Context
+		domain  string
+		port    net.Port
+		network net.Network
+	}{
+		"connection": {connection, "example.com", 8443, net.Network_TCP},
+		"wrapped":    {wrapped, "example.com", 8443, net.Network_TCP},
+		"overridden": {overridden, "mux.example", 53, net.Network_UDP},
+	} {
+		got := ContextFromSession(c.ctx)
+		if got.InboundTag != "vless-in" || got.SourcePort != 12345 || got.LocalPort != 443 || got.User != "user" || got.UserLevel != 7 || got.Protocol != "tls" {
+			t.Errorf("%s: of the inbound and the content %+v", name, got)
+		}
+		if got.TargetDomain != c.domain || got.TargetPort != c.port || got.Network != c.network {
+			t.Errorf("%s: target %s:%d over %v, want %s:%d over %v", name, got.TargetDomain, got.TargetPort, got.Network, c.domain, c.port, c.network)
 		}
 	}
 }
