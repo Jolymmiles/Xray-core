@@ -1192,12 +1192,17 @@ guard it.
     they become, did not fit a queue. That bounds what is on the way as the
     window of CUBIC does (to 85%, back within seconds, then more), so that others
     who fill the same queue get a part. The draft does not give way to them. It
-    does not count while more is tried for the first time, nor on a path that
-    loses as much while there is no queue, and it ends when nobody else is there;
+    does not count while more is tried for the first time, when most is lost
+    without a queue, nor when less than twice the part of what comes is lost with
+    one, as on a path whose round trips vary and that loses some at any time. It
+    ends when nobody else is there, or when the round trips are longer than with
+    the full queue, as the path has become longer;
   - startup sends no faster than what arrives while the round trips are longer
-    than the shortest, and goes on when they are not anymore. Up to eight such
-    rounds do not say that the path is full: HTTP/2 around a tunnel starts slowly
-    itself;
+    than the shortest of the data before, and goes on when they are not anymore.
+    When they still are after four rounds it takes that for the round trip of the
+    path and tries 1.5 times the rate. The path is full when three such tries in
+    a row bring no more: HTTP/2 around a tunnel starts slowly itself, and data
+    can take longer than the SYN;
   - of the connections with one client that have no answer yet to what they sent
     first, two start with 32 segments and the others with ten;
   - left out as nothing got worse without them, neither the tests nor 310 random
@@ -1220,8 +1225,8 @@ guard it.
   sizes and times (120 page loads per kind, 12 sites, 10 to 80 ms, up to 0.3%
   lost, 30 to 300 Mbit/s, folds by site) told the tunnel from pages of nginx
   with an AUC of 1.00 both before and after. Before and after are told from each
-  other with 0.81 to 0.82 over HTTP/3 and 0.97 to 0.99 over HTTP/2, where two
-  series of the same build have 0.48 to 0.54. nDPI 6.0 gives the same protocol, risks and JA4
+  other with 0.80 to 0.90 over HTTP/3 and 0.97 to 0.99 over HTTP/2, where two
+  series of the same build have 0.48 to 0.56. nDPI 6.0 gives the same protocol, risks and JA4
   for both. So over this sample the tunnel was as easy to find before as after.
   That says nothing of single flows, nor of other sites, paths and classifiers.
   Covered by the `TestBBR*` tests in `proxy/tun/tcp_bbr_test.go`, which play a
@@ -1230,10 +1235,10 @@ guard it.
   a while, pauses, slow sites and receivers, and several connections on one
   narrow path. `TestWireGuardSpeed` in `testing/tunnelspeed` measures it between
   two processes. `proxy/tun/BASELINE.md` has the numbers: at 40 ms a download
-  through MASQUE over HTTP/3 has 107 Mbit/s instead of 16, and with 0.3% of the
+  through MASQUE over HTTP/3 has 104 Mbit/s instead of 16, and with 0.3% of the
   packets lost 56 instead of 5.
-  What it costs: on a narrow path with twelve downloads up to 1.7 times as many
-  packets are lost as before, with six as many. Beside another TCP on a path
+  What it costs: on a narrow path with twelve downloads up to 1.8 times as many
+  packets are lost as before, with six up to 1.6 times. Beside another TCP on a path
   whose queue is a third of what fits the path, a tunnel takes more of it than
   before (`proxy/tun/BASELINE.md`).
   No path of the real internet was measured.
