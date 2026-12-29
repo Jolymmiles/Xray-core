@@ -93,6 +93,9 @@ func TestRemovedOutboundClosesTUNOnce(t *testing.T) {
 
 			handler := ohm.GetHandler("wg").(*proxymanoutbound.Handler).Proxy.(*Handler)
 			t.Cleanup(func() { _ = handler.Close() })
+			if handler.bind.transit == nil {
+				t.Error("nothing limits how many packets the device holds")
+			}
 			if test.deviceUp {
 				if err := handler.up(context.Background()); err != nil {
 					t.Fatal(err)

@@ -25,6 +25,8 @@ type bind struct {
 	net.PacketConn
 	closeCh chan struct{}
 	mu      sync.Mutex
+	// transit is that of the netTun of the device, if it has one
+	transit *transit
 }
 
 func (b *bind) SetCtx(ctx context.Context) {
@@ -99,6 +101,10 @@ func (b *bind) SetMark(mark uint32) error {
 }
 
 func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
+	if b.transit != nil {
+		b.transit.sending.Add(1)
+		defer b.transit.leave(len(bufs))
+	}
 	b.mu.Lock()
 	c := b.PacketConn
 	b.mu.Unlock()

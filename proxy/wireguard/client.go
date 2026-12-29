@@ -105,6 +105,7 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 
 	blockup := newblockup(tun)
 	bind := &bind{}
+	connectTransit(tun, bind)
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...any) {
 			log.Record(&log.GeneralMessage{

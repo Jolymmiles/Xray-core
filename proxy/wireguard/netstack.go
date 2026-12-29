@@ -41,6 +41,8 @@ type netTun struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 	mtu       int
+	// transit is set if a WireGuard device reads the packets
+	transit *transit
 }
 
 // CreateNetTUN returns a device with a TCP/IP stack on it, and what opens connections through that from
@@ -89,6 +91,9 @@ func (tun *netTun) Events() <-chan tun.Event {
 }
 
 func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
+	if tun.transit != nil && !tun.transit.enter(tun.closed) {
+		return 0, os.ErrClosed
+	}
 	select {
 	case packet := <-tun.packets:
 		sizes[0] = copy(buf[0][offset:], packet.Bytes())

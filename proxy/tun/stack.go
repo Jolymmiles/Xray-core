@@ -65,6 +65,9 @@ type stack struct {
 	verify bool
 	// stamps is set if connections carry the times of RFC 7323 when the other side does
 	stamps bool
+	// remote is Remote of the options: the packets of a connection may overtake each other on their way, and
+	// what is on it at once is spread over the time that an answer takes
+	remote bool
 	// handle is given every new connection that the other side opens. Without it those are refused
 	handle func(conn net.Conn, destination net.Destination)
 	udp    *udpConnectionHandler
@@ -90,6 +93,9 @@ type stack struct {
 	// goes to the others
 	fragments      reassembly
 	identification [64]atomic.Uint32
+	// starting is how many connections have sent something for the first time and have no answer to it yet, for each of a
+	// few groups of the systems they are with
+	starting [64]atomic.Int32
 }
 
 // NewStack builds new ip stack. Without a handler it takes no connections, only opens them
@@ -102,6 +108,7 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		addresses: options.Addresses,
 		verify:    options.Remote,
 		stamps:    options.Remote,
+		remote:    options.Remote,
 		conns:     make(map[flow]*tcpConn),
 		sockets:   make(map[netip.AddrPort]*udpSocket),
 	}
