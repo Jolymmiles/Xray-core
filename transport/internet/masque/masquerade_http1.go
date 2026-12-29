@@ -265,7 +265,8 @@ func (w *uploadWriter) check() {
 }
 
 // left is how long to wait before looking again, or 0 when the site has had its time.
-// now is from before the call, so that what happens meanwhile counts.
+// now is from before the call, so that what happens meanwhile counts, and step is read
+// before taken, which is noted before step ends.
 func (w *uploadWriter) left(now int64) time.Duration {
 	known := now
 	if step := w.under.step.Load(); step != 0 {
