@@ -14,10 +14,23 @@ message Config {
   map<string, string> headers = 3;
   Warp warp = 4;
   xray.transport.internet.splithttp.XmuxConfig xmux = 5;
+  Masquerade masquerade = 6;
 }
 
 message Warp {
   bytes private_key = 1;
   bytes public_key = 2;
   repeated string address = 3;
+}
+
+message Masquerade {
+  string type = 1;
+  string file = 2;
+  string url = 3;
+  bool url_rewrite_host = 4;
+  bool url_x_forwarded = 5;
+  bool url_insecure = 6;
+  string string = 7;
+  map<string, string> string_headers = 8;
+  int32 string_status_code = 9;
 }
