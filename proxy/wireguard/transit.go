@@ -12,7 +12,8 @@ const (
 	// each, whatever its size, while one that waits outside takes little more than its size
 	transitMost = 128
 	// transitPatience is for how long nothing has to leave until all count as gone. A device also drops packets, those
-	// for a peer that does not answer for example, and does not say so. The others wait no longer than that for them
+	// for a peer that does not answer for example, and does not say so, and up to 128 for each peer wait in it for a
+	// handshake. The others wait no longer than that for them
 	transitPatience = 5 * time.Millisecond
 )
 
@@ -26,10 +27,14 @@ type transit struct {
 	timer *time.Timer
 }
 
-// connectTransit lets a device on dev and b hold no more than transitMost packets, if the stack is in this process
+// connectTransit lets a device on dev and b hold no more than transitMost packets, if the stack is in this process. It is
+// called before there is a device. When it is called again, as by Start of a server after it has failed, that of before
+// may be reading, so dev keeps its transit
 func connectTransit(dev tun.Device, b *bind) {
 	if dev, ok := dev.(*netTun); ok {
-		dev.transit = &transit{left: make(chan struct{}, 1), timer: time.NewTimer(transitPatience)}
+		if dev.transit == nil {
+			dev.transit = &transit{left: make(chan struct{}, 1), timer: time.NewTimer(transitPatience)}
+		}
 		b.transit = dev.transit
 	}
 }

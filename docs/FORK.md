@@ -1237,12 +1237,13 @@ guard it.
   whose queue is a third of what fits the path, a tunnel takes more of it than
   before (`proxy/tun/BASELINE.md`).
   No path of the real internet was measured.
-- A WireGuard device on that stack holds 128 of its packets at most
+- A WireGuard device on that stack takes no packet while 128 of them have not left
   (`proxy/wireguard/transit.go`), where upstream lets it take all that the stack
   has to send. It has a buffer of 64 KB for each of them, so a fast download
   took most of its memory there. The rest waits in the `netTun`, in buffers of
   about its size. A packet that the device drops, as for a peer that is gone, is
-  not known to have left, so when nothing has for 5 ms all count as gone. The
+  not known to have left, so when nothing has for 5 ms all count as gone. Those
+  for a peer without a handshake wait in the device, up to 128 for each. The
   packets are the same and in the same order. Covered by
   `TestTransitWaitsForRoom` and `TestDeviceHoldsFewPackets`.
 - The server side of the `proxy-protocol` TCP mask (upstream's 7daa8e4b)

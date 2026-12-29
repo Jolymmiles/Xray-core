@@ -1867,6 +1867,17 @@ func TestBBRShareComesBack(t *testing.T) {
 	if b.shareEnd != c.sndNxt {
 		t.Error("what was sent until ", b.shareEnd, " and not ", c.sndNxt, " is of the same queue")
 	}
+	// however much has arrived since, what is sent now is not
+	for range 5 {
+		c.sndNxt += 1 << 30
+		c.sndUna = c.sndNxt
+		after(0, false)
+		b.lostNow(c.sndNxt + 1000)
+		if !b.crowded {
+			t.Fatal("what was sent long after is taken for the same queue")
+		}
+	}
+	b.lostFull = 0
 	back := time.Duration(math.Cbrt(150/0.4) * float64(time.Second))
 	after(back, false)
 	is(1000)

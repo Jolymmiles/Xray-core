@@ -462,6 +462,10 @@ func (b *bbr) sharing(c *tcpConn, flight float64, now time.Time) {
 	if b.share == 0 {
 		return
 	}
+	if int32(c.sndUna-b.shareEnd) > 0 {
+		// numbers half the way around count as before it
+		b.shareEnd = c.sndUna
+	}
 	late := since.Seconds() - math.Cbrt(max(b.shareWas-b.shareFrom, 0)/bbrShareGrowth)
 	// on a short way, what gives way to every loss is faster than that
 	reno := b.shareFrom + 3*(1-bbrShare)/(1+bbrShare)*since.Seconds()/max(c.srtt, time.Millisecond).Seconds()

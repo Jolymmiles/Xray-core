@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/device"
@@ -64,6 +65,24 @@ func TestTransitWaitsForRoom(t *testing.T) {
 	})
 }
 
+// Start of a server can be called again after it has failed. The device of the first time still reads then
+func TestTransitStaysTheSame(t *testing.T) {
+	tun, _, err := CreateNetTUN(t.Context(), []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil, 1280, nil)
+	require.NoError(t, err)
+	var first, second bind
+	connectTransit(tun, &first)
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		tun.Read([][]byte{make([]byte, 1280)}, []int{0}, 0)
+	}()
+	connectTransit(tun, &second)
+	require.NoError(t, tun.Close())
+	<-read
+	require.NotNil(t, first.transit)
+	require.Same(t, first.transit, second.transit)
+}
+
 // gatedConn is a socket that takes nothing while gate is locked
 type gatedConn struct {
 	net.PacketConn
@@ -113,18 +132,17 @@ func TestDeviceHoldsFewPackets(t *testing.T) {
 		require.NoError(t, e.wg.Up())
 	}
 	from := &ends[0]
-	arrived := func() int {
+	packet := udpPacket(netip.AddrPortFrom(addrs[0], 1), netip.AddrPortFrom(addrs[1], 2), make([]byte, 1000))
+	require.NoError(t, from.dev.WritePacket(packet, nil))
+	require.EventuallyWithT(t, func(t *assert.CollectT) {
 		state, err := ends[1].wg.IpcGet()
 		require.NoError(t, err)
 		_, rx, _ := strings.Cut(state, "rx_bytes=")
 		rx, _, _ = strings.Cut(rx, "\n")
 		n, err := strconv.Atoi(rx)
 		require.NoError(t, err)
-		return n
-	}
-	packet := udpPacket(netip.AddrPortFrom(addrs[0], 1), netip.AddrPortFrom(addrs[1], 2), make([]byte, 1000))
-	require.NoError(t, from.dev.WritePacket(packet, nil))
-	require.Eventually(t, func() bool { return arrived() > 1000 }, 10*time.Second, time.Millisecond, "no handshake")
+		require.Greater(t, n, 1000)
+	}, 10*time.Second, time.Millisecond, "no handshake")
 
 	from.conn.gate <- struct{}{}
 	before := from.conn.sent.Load()
