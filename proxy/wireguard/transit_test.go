@@ -121,32 +121,43 @@ func TestTransitStaysTheSame(t *testing.T) {
 func TestTransitWithTwoReaders(t *testing.T) {
 	const packets = 5000
 	dev, first, second := &netTun{closed: make(chan struct{}), packets: make(chan *buf.Buffer, transitMost)}, &bind{}, &bind{}
-	defer close(dev.closed)
+	connectTransit(dev, first)
+	connectTransit(dev, second)
+	read := make(chan struct{}, 2*packets)
 	var readers sync.WaitGroup
-	for _, b := range []*bind{first, second} {
-		connectTransit(dev, b)
-	}
+	t.Cleanup(func() {
+		close(dev.closed)
+		readers.Wait()
+		for len(dev.packets) > 0 {
+			(<-dev.packets).Release()
+		}
+	})
 	for _, b := range []*bind{first, second} {
 		readers.Go(func() {
-			for range packets {
+			for {
 				if _, err := dev.Read([][]byte{make([]byte, 16)}, []int{0}, 0); err != nil {
-					t.Error(err)
-					return
+					return // closed
 				}
 				b.transit.sending.Add(1)
 				b.transit.leave(1)
+				read <- struct{}{}
 			}
 		})
 	}
 	deadline := time.After(10 * time.Second)
-	for range 2 * packets {
+	for sent, done := 0, 0; done < 2*packets; {
+		if sent < 2*packets && len(dev.packets) < cap(dev.packets) { // nobody else sends
+			dev.packets <- buf.New()
+			sent++
+			continue
+		}
 		select {
-		case dev.packets <- buf.New():
+		case <-read:
+			done++
 		case <-deadline:
-			t.Fatal("nothing is read")
+			t.Fatal("only ", done, " packets were read")
 		}
 	}
-	readers.Wait()
 }
 
 // The devices of both sides have the limit. TestRemovedOutboundClosesTUNOnce checks the client
