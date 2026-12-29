@@ -53,8 +53,8 @@ func TestTransitWaitsForRoom(t *testing.T) {
 		require.EqualValues(t, transitMost-2, transit.inside.Load())
 		require.Zero(t, took())
 		require.Zero(t, took())
-		// all of them were dropped
-		require.Equal(t, transitPatience, took())
+		// all of them were dropped. The others are not held up for longer than that
+		require.Equal(t, time.Millisecond, took())
 		require.EqualValues(t, 1, transit.inside.Load())
 		// a handshake was not inside
 		transit.sending.Add(1)

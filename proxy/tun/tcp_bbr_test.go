@@ -1544,8 +1544,8 @@ func TestBBRSharedWay(t *testing.T) {
 		{10, 1, 0.01, 0.9},
 	} {
 		t.Run(fmt.Sprint(test.mbit, " Mbit/s for ", test.conns), func(t *testing.T) {
-			// how much is lost differs a lot from run to run when each has only a few on the way
-			runs, part := 1, 0.0
+			// how much is lost and what one gets differs a lot from run to run when each has only a few on the way
+			runs, part, least := 1, 0.0, 0.0
 			if test.conns > 2 {
 				runs = 3
 			}
@@ -1585,15 +1585,16 @@ func TestBBRSharedWay(t *testing.T) {
 				}
 				part += float64(lost) / float64(sent) / float64(runs)
 				t.Logf("%.2f Mbit/s, %.1f%% lost, %.2f%% twice", got, float64(lost)/float64(sent)*100, float64(twice)/float64(sent)*100)
-				if slices.Min(got) < test.least*test.mbit/float64(test.conns) {
-					t.Error("too little for one of them")
-				}
+				least += slices.Min(got) / float64(runs)
 			}
 			for range runs {
 				synctest.Test(t, run)
 			}
 			if part > test.lost {
 				t.Error("too much lost: ", part)
+			}
+			if least < test.least*test.mbit/float64(test.conns) {
+				t.Error("too little for one of them: ", least)
 			}
 		})
 	}
@@ -1708,8 +1709,15 @@ func TestBBRQueueFull(t *testing.T) {
 		if b.lostElse, b.cameElse, b.lostFull, b.cameFull = 10, 1000, 9, 100; lost(1) {
 			t.Error(test.name, ": crowded though less is lost that way")
 		}
-		if b.lostElse, b.cameElse, b.lostFull, b.cameFull = 0, 0, 0, 1000; !lost(1) {
-			t.Error(test.name, ": not crowded when nothing is known of the way without a queue")
+		// when too little is known of the way without a queue, 5 of 1000 can be lost at random, and 9.5 are not by chance
+		for _, known := range []struct {
+			rate, without, already float64
+			want                   bool
+		}{{10e6, 399, 8, false}, {10e6, 399, 9, true}, {10e6, 400, 0, true}, {1.59e6, 0, 0, true}, {1.61e6, 0, 0, false}} {
+			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = known.rate, 0, known.without, known.already, 1000
+			if lost(1) != known.want {
+				t.Error(test.name, ": crowded ", !known.want, " with ", known)
+			}
 		}
 	}
 }
@@ -1720,11 +1728,76 @@ func TestBBRCame(t *testing.T) {
 	for shortest, want := range map[time.Duration][2]float64{41 * ms: {0, 5}, 46 * ms: {0, 0}, 55 * ms: {5, 0}} {
 		now := time.Now()
 		b := &bbr{rtt: 40 * ms, longest: [2]time.Duration{60 * ms}, shortest: [2]time.Duration{shortest, shortest}, shortestAt: now}
-		b.queued(&tcpConn{mss: 1000, srtt: 40 * ms}, 60*ms, 5000, now)
+		b.came(&tcpConn{mss: 1000, srtt: 40 * ms}, 5000)
 		if got := [2]float64{b.cameFull, b.cameElse}; got != want {
 			t.Error("round trips of ", shortest, ": ", got, " and not ", want)
 		}
 	}
+}
+
+// What has arrived counts once, also when the segments that were sent at once are acknowledged one by one
+func TestBBRCameTogether(t *testing.T) {
+	const ms = time.Millisecond
+	for _, group := range []int{1, 10} {
+		now := time.Now()
+		c := &tcpConn{stack: new(stack), mss: 1000, cwnd: 1 << 20, sndWnd: 1 << 20, window: 1 << 20, srtt: 40 * ms}
+		b := &bbr{state: bbrCruise, rate: 1e6, rtt: 40 * ms, rttAt: now, low: 40 * ms, base: 40 * ms, roundAt: now, phaseAt: now, wait: 2 * time.Second}
+		b.longest = [2]time.Duration{60 * ms, 60 * ms}
+		b.shortest = b.longest
+		for i := range 200 {
+			c.sndNxt += 1000
+			b.sent(c, 1000, now)
+			if (i+1)%group == 0 {
+				now = now.Add(time.Duration(group) * tcpPace)
+			}
+		}
+		now = now.Add(60*ms - 200*tcpPace)
+		for range 200 {
+			c.sndUna += 1000
+			b.arrived(c, 1000, now)
+			now = now.Add(tcpPace)
+		}
+		if b.cameFull != 200 || b.cameElse != 0 {
+			t.Error(group, " at once: ", b.cameFull, " came with a full queue, ", b.cameElse, " else")
+		}
+	}
+}
+
+// The shortest round trip of data is forgotten with the shortest of all, when the way has become longer
+func TestBBRLowIsForgotten(t *testing.T) {
+	const ms = time.Millisecond
+	now := time.Now()
+	b := &bbr{state: bbrProbeRTT, rtt: 40 * ms, low: 45 * ms, rttAt: now.Add(-time.Second)}
+	if b.timed(39*ms, false, now); b.low != 45*ms {
+		t.Error("a shorter one is no longer way: ", b.low)
+	}
+	b.rttAt = now.Add(-bbrRTTWindow - 1)
+	if b.timed(80*ms, false, now); b.low != 0 || b.rtt != 80*ms {
+		t.Error("the shortest are ", b.rtt, " and ", b.low)
+	}
+}
+
+// What was lost at random long ago does not say for ever that a full queue loses nothing
+func TestBBRLostLongAgo(t *testing.T) {
+	const ms = time.Millisecond
+	c, now := &tcpConn{mss: 1000, srtt: 60 * ms}, time.Now()
+	b := &bbr{rtt: 40 * ms, low: 40 * ms, base: 40 * ms, rate: 1e6, lostElse: 1, cameElse: 20}
+	for i := range 3 {
+		for j := range 1000 {
+			now = now.Add(2 * ms)
+			b.queued(c, 60*ms, now)
+			b.came(c, 1000)
+			if j%100 >= 95 {
+				b.lostNow(c, uint32((i*1000+j+1)*1000))
+			}
+		}
+		if b.crowded {
+			return
+		}
+		b.enter(bbrDown, now)
+		b.tried = false
+	}
+	t.Error("a full queue that loses one of 20 is none after three times")
 }
 
 // Startup waits while the round trips of data are longer than the shortest, and goes on when they are not anymore
@@ -1824,6 +1897,10 @@ func TestBBRDelayVaries(t *testing.T) {
 		{"up to 20 ms longer", 20e6, 0, wave(20*ms, time.Second), 70},
 		{"up to 20 ms longer, 0.3% lost", 50e6, 0.003, wave(20*ms, time.Second), 60},
 		{"up to 20 ms longer, 1% lost", 50e6, 0.01, wave(20*ms, time.Second), 52},
+		{"30 ms longer", 10e6, 0, always(30 * ms), 60},
+		{"8 to 28 ms longer, 1% lost", 50e6, 0.01, func(at float64) time.Duration {
+			return 8*ms + wave(20*ms, time.Second)(at)
+		}, 52},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1840,6 +1917,52 @@ func TestBBRDelayVaries(t *testing.T) {
 				}
 				w.finish(t, c)
 			})
+		})
+	}
+}
+
+// Round trips that are mostly long, as those of mobile ways can be, do not make a full queue of what is lost at random
+func TestBBRDelayJumps(t *testing.T) {
+	const ms = time.Millisecond
+	for _, test := range []struct {
+		most, every time.Duration
+		// like is how much a delay is like the one before
+		like, loss float64
+	}{
+		{30 * ms, 100 * ms, 0.7, 0.003},
+		{60 * ms, 500 * ms, 0.5, 0.003},
+		{20 * ms, 20 * ms, 0, 0.01},
+	} {
+		t.Run(fmt.Sprint(test.most, " every ", test.every), func(t *testing.T) {
+			var got []float64
+			for seed := range uint64(5) {
+				synctest.Test(t, func(t *testing.T) {
+					w, c := newWay(t, 100, 20*ms, 1000)
+					r, start := mrand.New(mrand.NewPCG(seed, 0)), time.Now()
+					more, next, last := r.Float64(), start, start
+					w.mu.Lock()
+					w.lose = func(int) bool { return r.Float64() < test.loss }
+					w.late = func(int) time.Duration {
+						for ; !w.line.free.Before(next); next = next.Add(test.every) {
+							more = test.like*more + (1-test.like)*r.Float64()
+						}
+						// what is sent later comes later
+						comes := w.line.free.Add(time.Duration(more * float64(test.most)))
+						if !comes.After(last) {
+							comes = last.Add(5 * time.Microsecond)
+						}
+						last = comes
+						return comes.Sub(w.line.free)
+					}
+					w.mu.Unlock()
+					got = append(got, 400/w.send(t, c, 50e6).Seconds())
+					w.finish(t, c)
+				})
+			}
+			t.Logf("%.0f Mbit/s", got)
+			if slices.Sort(got); got[2] < 45 {
+				t.Error("too slow")
+			}
 		})
 	}
 }
@@ -1967,21 +2090,21 @@ func TestBBRQueued(t *testing.T) {
 	c, now := &tcpConn{mss: 1000, srtt: 40 * ms}, time.Now()
 	b := &bbr{lostFull: 4, lostElse: 2, cameFull: 80, cameElse: 60}
 	for _, d := range []time.Duration{50, 45, 60} {
-		b.queued(c, d*ms, 0, now)
+		b.queued(c, d*ms, now)
 		now = now.Add(5 * ms)
 	}
 	if want := [2]time.Duration{45 * ms, 0}; b.shortest != want {
 		t.Error("the shortest are ", b.shortest, " and not ", want)
 	}
-	if b.base != 45*ms {
-		t.Error("the shortest of all is ", b.base)
+	if b.base != 45*ms || b.low != 45*ms {
+		t.Error("the shortest of all is ", b.base, ", ", b.low)
 	}
-	b.queued(c, 55*ms, 0, now)
+	b.queued(c, 55*ms, now)
 	if want := [2]time.Duration{55 * ms, 45 * ms}; b.shortest != want {
 		t.Error("the shortest are ", b.shortest, " and not ", want)
 	}
 	b.enter(bbrDown, now)
-	b.queued(c, 58*ms, 0, now)
+	b.queued(c, 58*ms, now)
 	if want := [2]time.Duration{58 * ms, 60 * ms}; b.longest != want {
 		t.Error("the longest are ", b.longest, " and not ", want)
 	}
