@@ -1690,11 +1690,15 @@ func TestBBRQueueFull(t *testing.T) {
 			continue
 		}
 		// with more on the way it counts how much of what comes is lost, 10 of 1000 without a queue here
-		for came, want := range map[float64]bool{400: true, 600: false} {
-			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = 10e6, 10, 1000, 9, came
+		for came, want := range map[float64]bool{500: true, 700: false} {
+			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = 10e6, 10, 1000, 11, came
 			if lost(1) != want {
-				t.Error(test.name, ": crowded ", !want, " when ten of ", came, " are lost")
+				t.Error(test.name, ": crowded ", !want, " when twelve of ", came, " are lost")
 			}
+		}
+		// most is lost without a queue, as by a client that takes only so many at once
+		if b.lostElse, b.cameElse, b.lostFull, b.cameFull = 10, 1000, 9, 100; lost(1) {
+			t.Error(test.name, ": crowded though less is lost that way")
 		}
 		if b.lostElse, b.cameElse, b.lostFull, b.cameFull = 0, 0, 0, 1000; !lost(1) {
 			t.Error(test.name, ": not crowded when nothing is known of the way without a queue")

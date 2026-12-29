@@ -69,7 +69,7 @@ const (
 	bbrShareGrowth = 0.4
 	bbrShareFree   = 4
 	// bbrShareOdds is how many times as much of what comes is lost with the queue full as without one when it is lost for
-	// that. Up to bbrShareFew segments on the way that can not be told, and it counts how many were lost
+	// that. With less than bbrShareFew segments on the way that can not be told
 	bbrShareOdds = 2
 	bbrShareFew  = 8
 	// bbrQueue is how much longer a round trip has to become for that to be a queue
@@ -459,12 +459,12 @@ func (b *bbr) lostNow(c *tcpConn, end uint32) {
 		return
 	}
 	b.lostFull++
-	// while more is tried for the first time it is lost for that. And when as much of what comes is lost otherwise, the way
-	// loses some at any time, and its round trips are long for another reason
+	// while more is tried for the first time it is lost for that. When more is lost otherwise, less on the way does not help.
+	// And when as much of what comes is, the way loses some at any time, and its round trips are long for another reason
 	fresh := b.share == 0 && !b.tried || b.share != 0 && int32(end-b.shareEnd) > 0
-	more := b.lostFull*b.cameElse >= bbrShareOdds*b.lostElse*b.cameFull
-	if b.fits() < bbrShareFew*float64(c.mss) {
-		more = more || b.lostFull > b.lostElse
+	more := b.lostFull > b.lostElse
+	if b.fits() >= bbrShareFew*float64(c.mss) {
+		more = more && b.lostFull*b.cameElse >= bbrShareOdds*b.lostElse*b.cameFull
 	}
 	if fresh && more {
 		b.crowded = true
