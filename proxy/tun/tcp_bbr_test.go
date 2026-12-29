@@ -1702,6 +1702,26 @@ func TestBBRStartupQueue(t *testing.T) {
 	}
 }
 
+// While startup waits for a queue it does not find out how much more the way takes. A tunnel over HTTP/2 is in a TCP that
+// starts slowly itself, so there is a queue though the way is not full. A queue that stays is that of a full way
+func TestBBRStartupHeld(t *testing.T) {
+	for roundTrip, want := range map[time.Duration]int{40 * time.Millisecond: 4, 60 * time.Millisecond: 4 + bbrHeld} {
+		c := &tcpConn{stack: new(stack), mss: wayMSS, cwnd: 1 << 20, window: 1 << 20, sndWnd: 1 << 20, srtt: roundTrip}
+		b, now, rounds := &bbr{rtt: 40 * time.Millisecond}, time.Now(), 0
+		b.rttAt = now
+		for ; b.state == bbrStartup && rounds < 100; rounds++ {
+			c.sndNxt += 100000
+			b.sent(c, 100000, now)
+			now = now.Add(roundTrip)
+			c.sndUna = c.sndNxt
+			b.arrived(c, 100000, now)
+		}
+		if rounds != want {
+			t.Error("round trips of ", roundTrip, ": startup ends after ", rounds, " and not ", want)
+		}
+	}
+}
+
 // together is a tun with many systems, that never answer
 type together struct {
 	way

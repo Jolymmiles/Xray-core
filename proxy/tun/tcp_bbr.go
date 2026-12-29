@@ -58,6 +58,8 @@ const (
 	// bbrStarts is how many connections with a system start with that at once. The others start as one that is not in a
 	// tunnel does
 	bbrStarts = 2
+	// bbrHeld is for how many rounds a queue in startup does not say that the way is full
+	bbrHeld = 8
 	// bbrShare is how much of what is on the way is left when a segment is lost since the queue is full, bbrShareGrowth how
 	// fast that comes back, in segments per second to the third, as in CUBIC. It is no bound anymore at bbrShareFree times
 	// what is on the way
@@ -138,6 +140,8 @@ type bbr struct {
 	full   float64
 	flat   int
 	filled bool
+	// held is for how many rounds startup has waited for a queue
+	held int
 	// under is for how many rounds much less has arrived than rate says
 	under int
 	// rtt is the shortest round trip, as of rttAt
@@ -373,6 +377,8 @@ func (b *bbr) arrived(c *tcpConn, acked uint32, now time.Time) {
 	if round && !last.limited && rate != 0 {
 		if rate >= b.full*bbrUpGain {
 			b.full, b.flat = rate, 0
+		} else if b.state == bbrStartup && b.held < bbrHeld && b.queueGrows() {
+			b.held++
 		} else {
 			b.flat++
 		}
