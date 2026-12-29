@@ -140,13 +140,30 @@ func TestServerAsksForSegmentsThatFitTheFirstPackets(t *testing.T) {
 			tunnel.heard()
 			tunnel.heard()
 			asked(firstPacketSize)
-			tunnel.beatAt = tunnel.beatAt.Add(-tunnelBeat)
+			tunnel.beatAt = tunnel.beatAt.Add(-tunnel.beat())
 		}
 		tunnel.heard()
 		asked(most)
 		own, err := s.dev.MTU()
 		require.NoError(t, err)
 		require.Equal(t, most, own)
+	}
+}
+
+// A client needs 18 round trips to find out what arrives when its first try is lost, and small segments cost an upload
+// speed, so neither less than that nor much more is waited for
+func TestTunnelBeatFollowsRoundTrip(t *testing.T) {
+	tunnel := newServerTunnel(newFakeTunnelConn(), nil)
+	require.Equal(t, time.Second, tunnel.beat(), "a round trip that is not known")
+	var roundTrip time.Duration
+	tunnel.roundTrip = func() time.Duration { return roundTrip }
+	require.Equal(t, time.Second, tunnel.beat(), "a round trip that is not known yet")
+	for _, roundTrip = range []time.Duration{time.Millisecond, 10 * time.Millisecond, 40 * time.Millisecond, 300 * time.Millisecond, time.Second} {
+		all := (tunnelBeats - 1) * tunnel.beat()
+		// what the client measures can be longer by what the server waits with an acknowledgement
+		needs := 18 * (roundTrip + 25*time.Millisecond)
+		require.GreaterOrEqual(t, all, needs)
+		require.LessOrEqual(t, all, 2*needs)
 	}
 }
 
@@ -198,7 +215,11 @@ func TestServerAsksForSmallSegmentsOverHTTP3Only(t *testing.T) {
 			t.Cleanup(func() { conn.Close() })
 			require.Equal(t, test.most-40, synAnswer(t, conn, "10.13.0.2", "1.1.1.1"))
 			// the SYN was the first that came
-			require.Equal(t, test.beats, s.lookup(netip.MustParseAddr("10.13.0.2")).beats.Load())
+			tunnel := s.lookup(netip.MustParseAddr("10.13.0.2"))
+			require.Equal(t, test.beats, tunnel.beats.Load())
+			if alpn == "h3" {
+				require.Less(t, tunnel.beat(), time.Second, "the round trip of the connection is not known")
+			}
 		})
 	}
 }

@@ -65,10 +65,12 @@ type serverTunnel struct {
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
 
-	// beats is in how many times of tunnelBeat something has come from the client, up to tunnelBeats, beatAt when the
-	// last of them began
+	// beats is in how many times of beat something has come from the client, up to tunnelBeats, beatAt when the last of
+	// them began
 	beats  atomic.Int32
 	beatAt time.Time
+	// roundTrip returns how long a round trip to the client takes, 0 if that is not known
+	roundTrip func() time.Duration
 }
 
 func newServerTunnel(conn stat.Connection, user *protocol.MemoryUser) *serverTunnel {
@@ -219,18 +221,32 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 const firstPacketSize = 1152
 
 // A client on quic-go tries a larger packet when it has something to send and the last try was five round trips ago. It
-// takes one try until 1280 bytes fit, and three if the first is lost, which are 18 round trips or nine beats at 500 ms
+// takes one try until 1280 bytes fit, and three if the first is lost, which are 18 round trips. There are nine beats of
+// tunnelBeatTrips between the first and the last of tunnelBeats, and time for one more loss. A client can take a round
+// trip for 25 ms longer than the server does, by what an acknowledgement waits, which tunnelBeatMore leaves time for
 const (
-	tunnelBeats = 10
-	tunnelBeat  = time.Second
+	tunnelBeats       = 10
+	tunnelBeatTrips   = 3
+	tunnelBeatMore    = 50 * time.Millisecond
+	tunnelBeatUnknown = time.Second
 )
+
+// beat is how long the packets of the client count as one
+func (t *serverTunnel) beat() time.Duration {
+	if t.roundTrip != nil {
+		if roundTrip := t.roundTrip(); roundTrip > 0 {
+			return tunnelBeatTrips*roundTrip + tunnelBeatMore
+		}
+	}
+	return tunnelBeatUnknown
+}
 
 // heard is called for every packet of the client
 func (t *serverTunnel) heard() {
 	if t.beats.Load() >= tunnelBeats {
 		return
 	}
-	if now := time.Now(); now.Sub(t.beatAt) >= tunnelBeat {
+	if now := time.Now(); now.Sub(t.beatAt) >= t.beat() {
 		t.beatAt = now
 		t.beats.Add(1)
 	}
@@ -354,6 +370,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		return errors.New("MASQUE: failed to accept the tunnel").Base(err)
 	}
 	t.ipConn = ipConn
+	t.roundTrip = sconn.RoundTrip
 	if sconn.Request().ProtoMajor != 3 {
 		// a stream takes packets of any size
 		t.beats.Store(tunnelBeats)

@@ -34,6 +34,22 @@ after 12 s. With the losses of 100 ms the longest took 1.7 s now and 1.8 before.
 At 300 ms one of 84 had no connection within the 5 s that the client waits, in
 the seconds when segments are small. A SYN that is lost twice does that.
 
+Those were measured while ten different seconds were waited for. With three round
+trips and 50 ms instead of a second, ten tunnels per client and row:
+
+| Round trip, loss | First request | The 55 after it: mean, longest |
+| --- | --- | --- |
+| 40 ms, Mihomo | 0.29 | 0.12, 0.13 |
+| 40 ms, PrizrakCore | 0.29 | 0.12, 0.13 |
+| 300 ms, Mihomo | 2.11 | 0.90, 0.92 |
+| 300 ms, PrizrakCore | 2.11 | 0.90, 0.91 |
+| 100 ms, 3% each way, Mihomo | 0.7 to 1.9 | 0.41, 0.91 |
+| 100 ms, 3% each way, PrizrakCore | 0.7 to 3.1 | 0.43, 1.73 |
+| 300 ms, 3% each way, Mihomo | 2.1 to 3.3 | 1.26, 4.12 |
+| 300 ms, 3% each way, PrizrakCore | 2.1 to 3.2 | 1.12, 3.31 |
+
+None failed.
+
 ## Upload at 300 Mbit/s and 40 ms (Mbit/s)
 
 A queue of 1.5 MB, 75 MB each, four uploads after another in a tunnel that has
@@ -46,8 +62,14 @@ had a request in each of ten seconds, five tunnels each.
 
 When every connection was asked for 1152 bytes, four tunnels each,
 Mihomo had 67 instead of 99 and PrizrakCore 74 instead of 96, and between 0 and 4%
-less at 20 to 100 Mbit/s. An upload that begins in the first seconds of a tunnel
-still has that.
+less at 20 to 100 Mbit/s. An upload that begins before the tunnel is asked for
+`mtu` still has that. Which one that is, seen in the size of most packets of an
+upload that begins after some requests of 0.2 s, at 40 ms, both clients:
+
+| Requests before | Baseline | Ten seconds | Now |
+| --- | --- | --- | --- |
+| 1, 4 and 7 | 1308 | 1180 | 1180 |
+| 12 (about 2.5 s) | 1308 | 1180 | 1308 |
 
 ## Passive classifier
 
@@ -74,9 +96,8 @@ tunnel is one of the baseline.
 - What is not TCP inside of the tunnel, such as QUIC, is not asked for anything,
   so its first packets of more than about 1200 bytes are dropped as before.
 - How large the packets are that a client can send is not known here, only for how
-  long it had the time to find out. When two of the first tries are lost at a
-  round trip of more than 300 ms, or one at more than 500, a connection can wait
-  as before.
+  long it had the time to find out. When its first three tries are lost, a
+  connection can wait as before.
 - With an `mtu` near what the path takes, set at both sides, a client can have
   segments that never fit, as before: at an MTU of 1500 quic-go stops at packets
   that hold 1399 bytes.
