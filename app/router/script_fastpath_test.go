@@ -71,27 +71,3 @@ end
 		})
 	}
 }
-
-// A routing script can read HTTP attributes through ctx:GetAttributes(), so
-// the dispatcher must keep collecting them whatever the JSON rules need.
-func TestRouterScriptNeedsSniffingAttributes(t *testing.T) {
-	config := func() *Config {
-		return &Config{Rule: []*RoutingRule{{
-			TargetTag: &RoutingRule_Tag{Tag: "json-out"},
-			Networks:  []net.Network{net.Network_TCP},
-		}}}
-	}
-
-	plain := new(Router)
-	if err := plain.Init(t.Context(), config(), nil, &luaRouteOutboundManager{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if plain.NeedsSniffingAttributes() {
-		t.Fatal("rules without attributes report that they need sniffed attributes")
-	}
-
-	scripted := startLuaRouter(t, `function HandleRoute(ctx) return ctx:GetAttributes()["key"] end`, nil, config())
-	if !scripted.NeedsSniffingAttributes() {
-		t.Fatal("a router with a routing script lets the dispatcher skip sniffed attributes")
-	}
-}

@@ -1042,8 +1042,7 @@ guard it.
   (`TestConnectionAddressesOutliveTheConnection`, `app/proxyman/inbound`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
-  XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
-  true while a script is loaded because a script can read HTTP attributes.
+  XTLS/Xray-core#6823) decides in both.
   Mirror any new hook upstream adds to `PickRoute` in `PickRouteTag`. Covered
   by `app/router/script_fastpath_test.go` and upstream's
   `TestRouterScriptDNSDispatcherReentry`.
@@ -1054,6 +1053,12 @@ guard it.
   `IPIfNonMatch` only the rules of the target's IP are compared with its
   answer (`TestResolvedTargetIsNotTheSourceOrLocalIP`). The tests are in
   `app/router/rule_table_test.go`.
+  The sniffer collects the attributes of an HTTP request whatever the rules
+  are, as upstream's does. The fork skipped them while no rule needed any, and
+  a connection that was being sniffed when the API added such a rule passed it
+  by (`TestRuleAddedWhileSniffingSeesTheAttributes`, `app/dispatcher`). Of
+  repeated `Host` headers the first is the domain, where upstream takes the
+  last (`TestSniffHTTPTakesTheFirstHostWithAttributes`, `common/protocol/http`).
   The scripts ship enabled, as upstream does, in upstream's sandbox of
   whitelisted functions (XTLS/Xray-core#7136, which also refuses inline
   scripts for now), with two known risks the maintainer accepted on

@@ -496,6 +496,32 @@ The ranges of the samples overlap in every row. An accepted connection
 now uses the whole budget of 11 allocations
 (`TestTCPWorkerAcceptedConnectionAllocationBudget`).
 
+## HTTP attributes always collected, a script's own context (2026-12-29)
+
+The sniffer collects the attributes of a plain HTTP request whatever the rules
+are, and a routing script gets a context of its own (docs/FORK.md). Host as in
+the previous section, baseline `620f81bf`, seven samples of each binary in
+turn.
+
+```sh
+go test ./app/dispatcher -run '^$' -bench '^BenchmarkSnifferCachedSingleBuffer' \
+  -benchmem -benchtime 60ms
+go test ./app/router -run '^$' -bench '^BenchmarkLuaRoute$' -benchmem -benchtime 60ms
+```
+
+| Benchmark | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| Sniffing an HTTP request of three headers | 272 ns, 216 B, 6 allocs | 597 ns, 568 B, 8 allocs |
+| Script, scalar rule | 1178 ns, 13 allocs | 1316 ns, 16 allocs |
+| Script, IP rule | 1643 ns, 17 allocs | 1734 ns, 18 allocs |
+| Script, domain rule | 1472 ns, 14 allocs | 1612 ns, 15 allocs |
+| Script, last of 32 domains | 7313 ns, 14 allocs | 7558 ns, 15 allocs |
+
+The first row is paid once by a connection whose sniffed payload is plain HTTP,
+and by no other. The attributes live as long as the connection, as upstream's
+do: 4.6 KB of heap for a 3 KB browser request with a cookie, up to 349 KB for
+32 KB of 6059 tiny headers. JSON rules without a script do not change.
+
 ## UDP packet readers and writers: how to measure (2026-12-21)
 
 The fork keeps a UDP datagram whole up to the 65535 bytes the framings allow

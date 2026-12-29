@@ -19,7 +19,6 @@ type Rule struct {
 	Condition       Condition
 	Webhook         *WebhookNotifier
 	needsTargetIPs  bool
-	needsAttributes bool
 	domainMatcher   *DomainMatcher
 	domainAggregate []strmatcher.Matcher
 	targetIPMatcher *IPMatcher

@@ -46,6 +46,22 @@ func TestSniffHTTPStopsAtFirstHostHeader(t *testing.T) {
 	}
 }
 
+// The domain is that of the first Host header also when the headers are
+// collected, which they are up to the last one.
+func TestSniffHTTPTakesTheFirstHostWithAttributes(t *testing.T) {
+	for _, hosts := range []string{
+		"Host: First.example\r\nHost: second.example",
+		"Host: First.example\r\nHost:",
+		"Host:\r\nHost: First.example",
+	} {
+		content := new(session.Content)
+		header, err := SniffHTTP([]byte("GET / HTTP/1.1\r\n"+hosts+"\r\nX-Last: 1\r\n\r\n"), session.ContextWithContent(t.Context(), content))
+		if err != nil || header.Domain() != "first.example" || content.Attributes["x-last"] != "1" {
+			t.Errorf("%q: sniffed %+v, %v with attributes %v", hosts, header, err, content.Attributes)
+		}
+	}
+}
+
 func TestSniffHTTPRejectsMethodBeforeContextLookup(t *testing.T) {
 	ctx := &countingValueContext{Context: context.Background()}
 	if _, err := SniffHTTP([]byte("\x16\x03\x01not-http"), ctx); err == nil {
@@ -172,20 +188,5 @@ func TestSniffHTTPAttributesOwnValues(t *testing.T) {
 	}
 	if got := header.Domain(); got != "example.com" {
 		t.Fatalf("domain = %q", got)
-	}
-}
-
-func TestSniffHTTPSkipsAttributesWhenRouterDoesNotNeedThem(t *testing.T) {
-	content := &session.Content{SkipSniffingAttributes: true}
-	ctx := session.ContextWithContent(context.Background(), content)
-	header, err := SniffHTTP(sniffHTTPBenchmarkPayload, ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if header.Domain() != "example.com" {
-		t.Fatalf("domain = %q, want example.com", header.Domain())
-	}
-	if content.Attributes != nil {
-		t.Fatalf("attributes = %v, want nil", content.Attributes)
 	}
 }

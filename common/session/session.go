@@ -92,9 +92,6 @@ type Content struct {
 
 	// HTTP traffic sniffed headers
 	Attributes map[string]string
-	// SkipSniffingAttributes avoids collecting HTTP attributes when the active
-	// router has no attribute-based rules. The Host result is still parsed.
-	SkipSniffingAttributes bool
 
 	// SkipDNSResolve is set from DNS module. the DOH remote server maybe a domain name, this prevents cycle resolving dead loop
 	SkipDNSResolve bool

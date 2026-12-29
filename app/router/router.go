@@ -31,12 +31,11 @@ type Router struct {
 	balancers    atomic.Pointer[map[string]*Balancer]
 	dns          dns.Client
 
-	ctx                     context.Context
-	ohm                     outbound.Manager
-	observer                observatory.Observatory
-	mu                      sync.Mutex
-	resolvableContexts      sync.Pool
-	needsSniffingAttributes atomic.Bool
+	ctx                context.Context
+	ohm                outbound.Manager
+	observer           observatory.Observatory
+	mu                 sync.Mutex
+	resolvableContexts sync.Pool
 }
 
 // ruleTable is the rules with what is derived from them. It does not change
@@ -88,7 +87,6 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 	r.ctx = ctx
 	r.ohm = ohm
 	r.observer = observer
-	r.needsSniffingAttributes.Store(false)
 
 	if config.Script != "" {
 		script, err := newScriptEngine(config.Script)
@@ -222,11 +220,10 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			return err
 		}
 		rr := &Rule{
-			Condition:       cond,
-			Tag:             rule.GetTag(),
-			RuleTag:         rule.GetRuleTag(),
-			needsTargetIPs:  routingRuleNeedsTargetIPs(rule),
-			needsAttributes: len(rule.GetAttributes()) != 0,
+			Condition:      cond,
+			Tag:            rule.GetTag(),
+			RuleTag:        rule.GetRuleTag(),
+			needsTargetIPs: routingRuleNeedsTargetIPs(rule),
 		}
 		rr.domainMatcher, _ = cond.(*DomainMatcher)
 		if matcher, ok := cond.(*IPMatcher); ok && matcher.asType == MatcherAsType_Target {
@@ -266,17 +263,8 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 }
 
 func (r *Router) publishRoutingTable(rules []*Rule, balancers map[string]*Balancer) {
-	table := newRuleTable(rules)
-	needsAttributes := false
-	for _, rule := range rules {
-		if rule.needsAttributes {
-			needsAttributes = true
-			break
-		}
-	}
-	r.needsSniffingAttributes.Store(needsAttributes)
 	r.balancers.Store(&balancers)
-	r.table.Store(table)
+	r.table.Store(newRuleTable(rules))
 }
 
 func (r *Router) RuleExists(tag string) bool {
@@ -316,13 +304,6 @@ func (r *Router) RemoveRule(tag string) error {
 	r.publishRoutingTable(newRules, r.currentBalancers())
 	closeWebhooks(removed)
 	return nil
-}
-
-// NeedsSniffingAttributes reports whether any active route rule, or a routing
-// script, may consume HTTP attributes. The dispatcher uses it to avoid
-// collecting unused headers.
-func (r *Router) NeedsSniffingAttributes() bool {
-	return r.activeScript.Load() != nil || r.needsSniffingAttributes.Load()
 }
 
 // ListRule implements routing.Router

@@ -142,7 +142,7 @@ func SniffHTTP(b []byte, c context.Context) (*SniffHeader, error) {
 	ShouldSniffAttr := true
 	// If content.Attributes have information, that means it comes from HTTP inbound PlainHTTP mode.
 	// It will set attributes, so skip it.
-	if content == nil || content.SkipSniffingAttributes || len(content.Attributes) != 0 {
+	if content == nil || len(content.Attributes) != 0 {
 		ShouldSniffAttr = false
 	}
 	requestLineEnd := bytes.IndexByte(b, '\n')
@@ -196,6 +196,7 @@ func sniffHTTPHost(b []byte, requestLineEnd int) (*SniffHeader, error) {
 
 func sniffHTTPAttributes(b []byte, content *session.Content, requestLineEnd int) (*SniffHeader, error) {
 	var attributes sniffAttributeCollector
+	var firstHost []byte
 	for offset := requestLineEnd; offset < len(b); {
 		offset++
 		lineEnd := bytes.IndexByte(b[offset:], '\n')
@@ -219,7 +220,11 @@ func sniffHTTPAttributes(b []byte, content *session.Content, requestLineEnd int)
 			if !commonKey {
 				key = lowerASCIIBytes(keyBytes)
 			}
-			attributes.add(key, bytes.TrimSpace(header[colon+1:]))
+			value := bytes.TrimSpace(header[colon+1:])
+			attributes.add(key, value)
+			if len(firstHost) == 0 && isHostHeader(keyBytes) {
+				firstHost = value
+			}
 		}
 		if lineEnd < 0 {
 			break
@@ -242,7 +247,11 @@ func sniffHTTPAttributes(b []byte, content *session.Content, requestLineEnd int)
 		}
 	}
 	attributes.apply(content)
-	host, err := parseSniffHost(strings.ToLower(content.Attributes["host"]))
+	rawHost := content.Attributes["host"]
+	if rawHost != string(firstHost) { // the last of several
+		rawHost = string(firstHost)
+	}
+	host, err := parseSniffHost(strings.ToLower(rawHost))
 	if err != nil {
 		return nil, err
 	}
