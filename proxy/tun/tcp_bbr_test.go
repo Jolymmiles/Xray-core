@@ -1711,9 +1711,9 @@ func TestBBRQueueFull(t *testing.T) {
 				t.Error(test.name, ": crowded ", !want, " when twelve of ", came, " are lost")
 			}
 		}
-		// that a quarter is left of one that was lost without a queue still counts, less does not
-		for left, want := range map[float64]bool{0.25: false, 0.24: true} {
-			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = 5e6, left, 25, 14, 1000
+		// one that was lost without a queue counts, a part that is left of one does not
+		for left, want := range map[float64]bool{1: false, 0.99: true} {
+			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = 5e6, left, 100, 14, 1000
 			if lost(1) != want {
 				t.Error(test.name, ": crowded ", !want, " with ", left, " left")
 			}
@@ -1802,7 +1802,7 @@ func TestBBRLostLongAgo(t *testing.T) {
 	const ms = time.Millisecond
 	c, now := &tcpConn{mss: 1000, srtt: 60 * ms}, time.Now()
 	b := &bbr{rtt: 40 * ms, low: 40 * ms, base: 40 * ms, rate: 1e6, lostElse: 1, cameElse: 20}
-	for i := range 4 {
+	for i := range 3 {
 		for j := range 1000 {
 			now = now.Add(2 * ms)
 			b.queued(c, 60*ms, now)
@@ -1817,7 +1817,7 @@ func TestBBRLostLongAgo(t *testing.T) {
 		b.enter(bbrDown, now)
 		b.tried = false
 	}
-	t.Error("a full queue that loses one of 20 is none after four times")
+	t.Error("a full queue that loses one of 20 is none after three times")
 }
 
 // Startup waits while the round trips of data are longer than the shortest, and goes on when they are not anymore

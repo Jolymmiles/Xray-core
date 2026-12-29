@@ -72,8 +72,6 @@ const (
 	// that. With less than bbrShareFew segments on the way that can not be told
 	bbrShareOdds = 2
 	bbrShareFew  = 8
-	// bbrShareLeft is how much is left of the losses without a queue when they were so long ago that they do not count
-	bbrShareLeft = 0.25
 	// bbrShareLoss is how much of what comes has to be lost with the queue full, more than by chance, when too little came
 	// without one to compare with: round trips that vary can be long all the time. With less than bbrShareMany segments on
 	// the way that is not asked for, as connections that share one lose less than that of it with a full queue
@@ -483,9 +481,10 @@ func (b *bbr) lostNow(c *tcpConn, end uint32) {
 	b.lostFull++
 	// while more is tried for the first time it is lost for that. When more is lost otherwise, less on the way does not help.
 	// And when as much of what comes is, the way loses some at any time, and its round trips are long for another reason.
+	// Less than one is left of what was lost otherwise when that was long ago
 	fresh := b.share == 0 && !b.tried || b.share != 0 && int32(end-b.shareEnd) > 0
 	more := b.lostFull > b.lostElse
-	if b.lostElse >= bbrShareLeft && b.fits() >= bbrShareFew*float64(c.mss) {
+	if b.lostElse >= 1 && b.fits() >= bbrShareFew*float64(c.mss) {
 		more = more && b.lostFull*b.cameElse >= bbrShareOdds*b.lostElse*b.cameFull
 	}
 	if bbrShareLoss*b.cameElse < 2 && b.fits() >= bbrShareMany*float64(c.mss) {
