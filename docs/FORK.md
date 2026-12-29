@@ -1188,6 +1188,18 @@ guard it.
     that says nothing about the path of now. The window of before is not
     restored after a loss or a timeout, only after the round trip was looked
     for;
+  - what is lost while the round trips have been long for a while, for as long as
+    they become, did not fit a queue. That bounds what is on the way as the
+    window of CUBIC does (to 85%, back within seconds, then more), so that others
+    who fill the same queue get a part. The draft does not give way to them. It
+    does not count while more is tried for the first time, nor on a path that
+    loses as much while there is no queue, and it ends when nobody else is there;
+  - startup sends no faster than what arrives while the round trips are longer
+    than the shortest, and goes on when they are not anymore. Up to eight such
+    rounds do not say that the path is full: HTTP/2 around a tunnel starts slowly
+    itself;
+  - of the connections with one client that have no answer yet to what they sent
+    first, two start with 32 segments and the others with ten;
   - left out as nothing got worse without them, neither the tests nor 310 random
     paths: the limit that startup takes from its losses, and the lower bound of
     the time that a rate is measured over;
@@ -1205,11 +1217,11 @@ guard it.
   answers no probe.
   Whether that tells more to a passive classifier was looked at for MASQUE only,
   as every WireGuard packet names its type in the clear. A random forest over
-  sizes and times (120 page loads per kind, 12 sites, 40 ms, no loss, folds by
-  site) told the tunnel from pages of nginx and Caddy with an AUC of 0.99 to
-  1.00 both before and after. Before and after are told from each other with
-  0.72 to 0.91 over HTTP/3 and 0.87 to 0.97 over HTTP/2, where two series of the
-  same build have 0.52 to 0.76. nDPI 6.0 gives the same protocol, risks and JA4
+  sizes and times (120 page loads per kind, 12 sites, 10 to 80 ms, up to 0.3%
+  lost, 30 to 300 Mbit/s, folds by site) told the tunnel from pages of nginx
+  with an AUC of 1.00 both before and after. Before and after are told from each
+  other with 0.81 to 0.82 over HTTP/3 and 0.97 to 0.99 over HTTP/2, where two
+  series of the same build have 0.48 to 0.54. nDPI 6.0 gives the same protocol, risks and JA4
   for both. So over this sample the tunnel was as easy to find before as after.
   That says nothing of single flows, nor of other sites, paths and classifiers.
   Covered by the `TestBBR*` tests in `proxy/tun/tcp_bbr_test.go`, which play a
@@ -1218,13 +1230,21 @@ guard it.
   a while, pauses, slow sites and receivers, and several connections on one
   narrow path. `TestWireGuardSpeed` in `testing/tunnelspeed` measures it between
   two processes. `proxy/tun/BASELINE.md` has the numbers: at 40 ms a download
-  through MASQUE over HTTP/3 has 121 Mbit/s instead of 17, and with 0.3% of the
-  packets lost 81 instead of 5.
-  What it costs: up to 124 MB of memory instead of 79 for a fast download, and
-  on a narrow path with many downloads three to four times as many packets are
-  lost as before, as BBR does not give way to loss at once. Beside another TCP
-  on a path whose queue is a third of what fits the path, a tunnel takes most of
-  it. No path of the real internet was measured.
+  through MASQUE over HTTP/3 has 107 Mbit/s instead of 16, and with 0.3% of the
+  packets lost 56 instead of 5.
+  What it costs: on a narrow path with twelve downloads up to 1.7 times as many
+  packets are lost as before, with six as many. Beside another TCP on a path
+  whose queue is a third of what fits the path, a tunnel takes more of it than
+  before (`proxy/tun/BASELINE.md`).
+  No path of the real internet was measured.
+- A WireGuard device on that stack holds 128 of its packets at most
+  (`proxy/wireguard/transit.go`), where upstream lets it take all that the stack
+  has to send. It has a buffer of 64 KB for each of them, so a fast download
+  took most of its memory there. The rest waits in the `netTun`, in buffers of
+  about its size. A packet that the device drops, as for a peer that is gone, is
+  not known to have left, so when nothing has for 5 ms all count as gone. The
+  packets are the same and in the same order. Covered by
+  `TestTransitWaitsForRoom` and `TestDeviceHoldsFewPackets`.
 - The server side of the `proxy-protocol` TCP mask (upstream's 7daa8e4b)
   reads the PROXY header with the fork's wrapper, the one behind sockopt
   `acceptProxyProtocol` (`internet.AcceptProxyProtocol`), where upstream

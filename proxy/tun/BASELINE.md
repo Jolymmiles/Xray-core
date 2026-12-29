@@ -6,7 +6,7 @@ every loss), the candidate is the change that adds `tcp_bbr.go`.
 
 ## Conditions
 
-- linux/amd64 (WSL2, kernel 6.18), Ryzen 7 5700X, Go 1.27.5, 2026-12-28.
+- linux/amd64 (WSL2, kernel 6.18), Ryzen 7 5700X, Go 1.27.5, 2026-12-28 and 29.
 - Server, client and site in two network namespaces with `veth` between them.
   `netem` adds half of the round trip in each direction.
 - Losses are made with `nft ... numgen random` behind the path, each packet by
@@ -32,40 +32,41 @@ Xray to Xray, medians of five in Mbit/s with the lowest and the highest:
 
 | Path | Baseline | Candidate |
 | --- | --- | --- |
-| download, 40 ms | 37 (36 to 50) | 167 (161 to 167) |
-| download, 40 ms, 0.3% lost | 5 (5 to 6) | 91 (90 to 94) |
-| download, 40 ms, 1% lost | 2 (2 to 3) | 74 (69 to 75) |
-| download, 4 ms | 178 (175 to 233) | 1012 (706 to 1021) |
-| upload, 40 ms | 63 (48 to 91) | 157 (143 to 168) |
-| upload, 40 ms, 0.3% lost | 5 (4 to 6) | 85 (74 to 94) |
+| download, 40 ms | 34 (25 to 42) | 164 (155 to 167) |
+| download, 40 ms, 0.3% lost | 5 (5 to 5) | 92 (83 to 95) |
+| download, 40 ms, 1% lost | 2 (2 to 3) | 73 (72 to 74) |
+| download, 4 ms | 144 (138 to 160) | 722 (621 to 797) |
+| upload, 40 ms | 43 (42 to 74) | 147 (139 to 166) |
+| upload, 40 ms, 0.3% lost | 6 (5 to 7) | 89 (80 to 97) |
+
+At 4 ms the CPU sets the speed and the runs differ a lot: in another series the
+candidate had 335 to 763, and a state without the limits below 323 to 821.
 
 ## Real clients
 
 With the same path, seven runs in random order, medians in Mbit/s with the
 quartiles. Mihomo 1.19.35 and PrizrakCore, both with password login for MASQUE
 added locally. Each process had one CPU, so 4 ms are slower than above. These
-runs and the ones below were made with scripts that are not in the repository. They
-are of a state before what is done after a timeout was changed. Run again with
-the last one, 28 times each, two of them had the same speed (MASQUE over HTTP/3
-with Mihomo at 40 ms: 119 and 114, mean 116 both; WireGuard with 0.3% lost: 91
-and 92).
+runs and the ones below were made with scripts that are not in the repository.
 
-| Tunnel | Path | Baseline | Candidate |
-| --- | --- | --- | --- |
-| MASQUE, HTTP/3, Mihomo | 40 ms | 17 (15 to 21) | 121 (108 to 130) |
-| MASQUE, HTTP/3, Mihomo | 40 ms, 0.3% lost | 5 (4 to 5) | 81 (76 to 86) |
-| MASQUE, HTTP/3, Mihomo | 40 ms, 1% lost | 2 (2 to 2) | 58 (53 to 64) |
-| MASQUE, HTTP/3, Mihomo | 4 ms | 144 (134 to 149) | 241 (217 to 252) |
-| MASQUE, HTTP/3, PrizrakCore | 40 ms | 17 (15 to 21) | 110 (101 to 121) |
-| MASQUE, HTTP/3, PrizrakCore | 40 ms, 0.3% lost | 5 (4 to 5) | 79 (74 to 83) |
-| MASQUE, HTTP/2, Mihomo | 40 ms | 64 (63 to 70) | 110 (108 to 118) |
-| WireGuard, Xray | 40 ms | 55 (55 to 79) | 160 (142 to 164) |
-| WireGuard, Xray | 4 ms | 375 (341 to 528) | 611 (415 to 634) |
+| Tunnel | Path | Size | Baseline | Candidate |
+| --- | --- | --- | --- | --- |
+| MASQUE, HTTP/3, Mihomo | 40 ms | 40 MB | 16 (15 to 20) | 107 (104 to 115) |
+| MASQUE, HTTP/3, Mihomo | 40 ms, 0.3% lost | 6 MB | 5 (4 to 6) | 56 (53 to 59) |
+| MASQUE, HTTP/3, Mihomo | 40 ms, 1% lost | 3 MB | 2 (2 to 2) | 35 (33 to 38) |
+| MASQUE, HTTP/3, Mihomo | 4 ms | 60 MB | 123 (113 to 135) | 218 (208 to 224) |
+| MASQUE, HTTP/3, PrizrakCore | 40 ms | 40 MB | 17 (14 to 20) | 108 (103 to 130) |
+| MASQUE, HTTP/3, PrizrakCore | 40 ms, 0.3% lost | 6 MB | 5 (5 to 7) | 58 (55 to 61) |
+| MASQUE, HTTP/2, Mihomo | 40 ms | 40 MB | 64 (63 to 65) | 139 (122 to 156) |
+| WireGuard, Xray | 40 ms | 40 MB | 49 (42 to 73) | 160 (158 to 162) |
+| WireGuard, Xray | 4 ms | 100 MB | 295 (264 to 316) | 619 (499 to 668) |
 
 Over HTTP/2 the TCP of the kernel around the tunnel sets the speed when packets
 are lost: 6 Mbit/s at 0.3% before and after (an earlier state of the change).
 
-Time of a download on a new connection at 40 ms, medians of 35 in ms:
+Time of a download on a new connection at 40 ms, medians of 35 in ms, before the
+soft startup and the bound for a full queue were added. With them 14 downloads of
+3 MB were as fast (56 and 51 Mbit/s with Mihomo, 62 and 63 through WireGuard):
 
 | Size | MASQUE, HTTP/3 (Mihomo) | WireGuard (Xray) |
 | --- | --- | --- |
@@ -75,29 +76,30 @@ Time of a download on a new connection at 40 ms, medians of 35 in ms:
 
 ## Cost
 
-- `go test ./proxy/tun -run '^$' -bench TCPWrite -count=5`, 8 KB: 1.58 us
-  without a tunnel, 2.82 us in one, 13 allocations in both.
-- 300 MB through WireGuard at 4 ms, five runs: 503 ticks of CPU instead of 600,
-  and a peak of 99 to 124 MB of memory instead of 58 to 79, as more is on the
-  way at once.
-- A narrow path with a queue of 60 packets, WireGuard, 15 s, packets dropped:
+- `go test ./proxy/tun -run '^$' -bench TCPWrite -count=5`, 8 KB: 1.76 us
+  without a tunnel, 2.96 us in one, 13 allocations in both.
+- Peak memory of the server, WireGuard at 4 ms, four seconds of download, four
+  runs: 57 to 75 MB instead of 48 to 66 with one download, and 62 to 73 instead
+  of 57 to 120 with six. Before a WireGuard device held 128 packets at most
+  (`proxy/wireguard/transit.go`) that was 61 to 81 and 71 to 125.
+- A narrow path with a queue of 60 packets, WireGuard, 15 s, packets dropped, mean
+  of two runs:
 
-  | Path | Baseline | Candidate |
-  | --- | --- | --- |
-  | 2 Mbit/s, 1 download | 93 | 0 |
-  | 2 Mbit/s, 6 downloads | 118 | 385 |
-  | 2 Mbit/s, 12 downloads | 281 | 897 |
-  | 5 Mbit/s, 6 downloads | 192 | 619 |
-  | 5 Mbit/s, 12 downloads | 459 | 1359 |
-  | 10 Mbit/s, 6 downloads | 245 | 1001 |
+  | Path | Baseline | Candidate | Without the bound and the soft startup |
+  | --- | --- | --- | --- |
+  | 2 Mbit/s, 1 download | 83 | 0 | 0 |
+  | 2 Mbit/s, 6 downloads | 119 | 122 | 385 |
+  | 2 Mbit/s, 12 downloads | 293 | 406 | 959 |
+  | 5 Mbit/s, 6 downloads | 189 | 164 | 529 |
+  | 5 Mbit/s, 12 downloads | 457 | 770 | 1450 |
+  | 10 Mbit/s, 6 downloads | 263 | 206 | 827 |
 
-  All of them together are as fast as before. They share less evenly: a Jain
-  index of 0.80 to 0.93 instead of 0.97 to 0.99, and one run of an earlier
-  state had 0.52.
+  All of them together are as fast as before. They share a little less evenly: a
+  Jain index of 0.78 to 0.96 instead of 0.92 to 0.99.
 - Beside a TCP of the kernel on 50 Mbit/s and 40 ms, with a queue of 60 packets
-  (a third of what fits the path), three runs: the tunnel gets 39 Mbit/s and
-  the other one 6, before 22 to 35 and 10 to 21. With a queue of 170 packets
-  there is no difference, both before and after the tunnel gets 40.
+  (a third of what fits the path), 14 runs of 8 s: the tunnel gets 34 Mbit/s and
+  the other one 9, before 25 and 17. Without the bound and the soft startup the
+  other one got 5. With a queue of 170 packets there is no difference.
 
 ## Limits
 
@@ -107,7 +109,9 @@ Time of a download on a new connection at 40 ms, medians of 35 in ms:
   millisecond does not fit such a queue. Of 310 random paths with losses,
   outages, reordering, lost acknowledgments and closed windows, 123 were faster
   than before 30 s after the last trouble, 17 slower, eight of them this kind
-  or with segments of 48 bytes. None was stuck.
+  or with segments of 48 bytes. None was stuck. The bound and the soft startup
+  changed little there: of 196 such paths ten were faster with them in both of
+  two runs, or in the one that was made, and two slower.
 - After an outage in the middle of a download (`TestBBRAwayOnLongWay`, in
   virtual time at 100 Mbit/s) the next 20 MB take 6 s more than the outage at a
   round trip of 200 ms, where they took 10, and about as long as before at 20
