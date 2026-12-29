@@ -170,8 +170,7 @@ func (w *inboundWorker) handle(connCtx context.Context, conn stat.Connection, ud
 	remoteAddr := conn.RemoteAddr()
 	localAddr := conn.LocalAddr()
 	var source, local net.Destination
-	if addresses := net.AcquireTCPConnectionAddresses(remoteAddr, localAddr); addresses != nil {
-		defer addresses.Release()
+	if addresses := net.NewTCPConnectionAddresses(remoteAddr, localAddr); addresses != nil {
 		source = addresses.Source()
 		local = addresses.Local()
 	} else {

@@ -1034,6 +1034,12 @@ guard it.
   outbound, where upstream's assertion left them out
   (`TestWebhookEventCarriesSessionFieldsOnEveryRoutingView`,
   `app/router/webhook_routing_view_test.go`).
+  The source and local address in it are one allocation
+  (`net.TCPConnectionAddresses`) that stays the connection's. Until
+  2026-12-29 they came from a pool, and what outlived the connection, such as
+  a queued access log line, a dispatch under way or a context that a routing
+  script kept, could show a later client's address
+  (`TestConnectionAddressesOutliveTheConnection`, `app/proxyman/inbound`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
   XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
@@ -1651,10 +1657,9 @@ guard it.
     The END and the end of the connection settle a session once, under its
     lock, and whichever comes first counts. Neither waits for the
     connection's `Close`, which can block.
-  - The sessions of a connection get their own copy of its addresses, since
-    the inbound takes the lent ones back into a pool at its end
-    (`net.TCPConnectionAddresses`), and a session, or an XUDP flow, that goes
-    on would be routed and logged with another client's.
+  - A session, or an XUDP flow, that goes on keeps the addresses of its
+    connection: no later connection uses them again
+    (`net.TCPConnectionAddresses`).
   - A reverse connection's sessions keep upstream's behavior, and XUDP flows
     theirs (above).
 

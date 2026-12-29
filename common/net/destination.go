@@ -4,7 +4,6 @@ import (
 	"net"
 	"net/netip"
 	"strings"
-	"sync"
 )
 
 type connectionIPAddress struct {
@@ -36,16 +35,15 @@ func (a *connectionIPAddress) NetIPAddr() netip.Addr {
 	return netip.AddrFrom16(a.bytes)
 }
 
-// TCPConnectionAddresses owns allocation-free Source and Local destinations
-// for the lifetime of one synchronously processed inbound connection.
+// TCPConnectionAddresses holds the Source and Local destinations of an inbound
+// connection in one allocation. They are the connection's for good: an access
+// log line, a dispatch or a routing script can outlive it (docs/FORK.md).
 type TCPConnectionAddresses struct {
 	source     connectionIPAddress
 	local      connectionIPAddress
 	sourcePort Port
 	localPort  Port
 }
-
-var tcpConnectionAddressesPool sync.Pool
 
 func setConnectionIPAddress(destination *connectionIPAddress, address *net.TCPAddr) bool {
 	if address.Zone != "" {
@@ -71,20 +69,16 @@ func setConnectionIPAddress(destination *connectionIPAddress, address *net.TCPAd
 	}
 }
 
-// AcquireTCPConnectionAddresses returns nil unless both addresses are usable
+// NewTCPConnectionAddresses returns nil unless both addresses are usable
 // TCP endpoints; callers then retain their existing generic fallback.
-func AcquireTCPConnectionAddresses(source, local net.Addr) *TCPConnectionAddresses {
+func NewTCPConnectionAddresses(source, local net.Addr) *TCPConnectionAddresses {
 	sourceTCP, sourceOK := source.(*net.TCPAddr)
 	localTCP, localOK := local.(*net.TCPAddr)
 	if !sourceOK || !localOK {
 		return nil
 	}
-	addresses, _ := tcpConnectionAddressesPool.Get().(*TCPConnectionAddresses)
-	if addresses == nil {
-		addresses = new(TCPConnectionAddresses)
-	}
+	addresses := new(TCPConnectionAddresses)
 	if !setConnectionIPAddress(&addresses.source, sourceTCP) || !setConnectionIPAddress(&addresses.local, localTCP) {
-		tcpConnectionAddressesPool.Put(addresses)
 		return nil
 	}
 	addresses.sourcePort = Port(sourceTCP.Port)
@@ -98,12 +92,6 @@ func (a *TCPConnectionAddresses) Source() Destination {
 
 func (a *TCPConnectionAddresses) Local() Destination {
 	return TCPDestination(&a.local, a.localPort)
-}
-
-func (a *TCPConnectionAddresses) Release() {
-	if a != nil {
-		tcpConnectionAddressesPool.Put(a)
-	}
 }
 
 // Destination represents a network destination including address and protocol (tcp / udp).
