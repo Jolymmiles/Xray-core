@@ -1274,8 +1274,10 @@ guard it.
     the connection is handed to the site this is up to the site, but if it
     neither takes more of an upload nor says anything for 5 minutes, both
     connections are broken off: nobody reads from the visitor then, who may be
-    gone (`TestMasqueradeHTTP1StuckUploadEnds`). A site that is only slow gets all
-    of it (`TestMasqueradeHTTP1SlowUploadGoesOn`). What it reads shows only when the
+    gone (`TestMasqueradeHTTP1StuckUploadEnds`). That is looked at every 5 s, so it
+    can take 10 s more. A site that is only slow gets all of it
+    (`TestMasqueradeHTTP1SlowUploadGoesOn`,
+    `TestMasqueradeHTTP1SlowUploadCountsTheLastWrite`). What it reads shows only when the
     buffers of TCP have room again: on Linux one that read 1000 bytes a second was
     kept, and one that read 200 was not.
   - With a masquerade an idle visitor is left as a web server leaves one. The

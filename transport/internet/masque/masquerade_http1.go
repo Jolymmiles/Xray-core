@@ -111,10 +111,10 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	said := newExchange(s.learn)
 	answered := &answerReader{Reader: site, said: said, settled: make(chan struct{}, 1), begun: make(chan struct{})}
 	sent := make(chan struct{})
+	upload := newUploadWriter(site, under, answered)
 	go func() {
 		defer close(sent)
 		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}, said: said}
-		upload := newUploadWriter(site, under, answered)
 		err := s.pass(upload, visitor, conn, func() (switched bool) {
 			upload.wait(func() { switched = answered.switched() })
 			return switched
@@ -228,6 +228,7 @@ func newUploadWriter(site net.Conn, under *siteConn, answered *answerReader) *up
 	w := &uploadWriter{site: site, under: under, answered: answered}
 	w.timer = time.AfterFunc(siteStallTimeout, w.check)
 	w.timer.Stop()
+	under.stepped = w.check
 	return w
 }
 
@@ -245,7 +246,9 @@ func (w *uploadWriter) wait(forSite func()) {
 	w.timer.Stop()
 }
 
+// check runs when the time may be over, and after each step of a write.
 func (w *uploadWriter) check() {
+	stepping := w.under.stepping.Load() // before taken is
 	began, asked := w.began.Load(), w.answered.asked.Load()
 	if began == 0 {
 		return
@@ -255,7 +258,9 @@ func (w *uploadWriter) check() {
 		left -= time.Duration(time.Now().UnixNano() - max(began, asked, w.under.taken.Load()))
 	}
 	if left <= 0 {
-		breakOff(w.site)
+		if !stepping { // or it shows after the step whether the site has taken something
+			breakOff(w.site)
+		}
 		return
 	}
 	w.timer.Reset(left)
@@ -274,7 +279,9 @@ func closedEarly(err error) bool {
 // when a write returns, so each has stall.Step.
 type siteConn struct {
 	net.Conn
-	taken atomic.Int64 // when the step began in which it did
+	taken    atomic.Int64 // when the step ended in which it did
+	stepping atomic.Bool  // set while a step is under way
+	stepped  func()       // is called after each step that a write goes on after, if set
 
 	mu  sync.Mutex
 	end time.Time // the write deadline that was set from above
@@ -317,15 +324,19 @@ func (c *siteConn) step() (last bool) {
 
 func (c *siteConn) Write(p []byte) (written int, err error) {
 	for {
-		begun := time.Now()
 		last := c.step()
+		c.stepping.Store(true)
 		n, err := c.Conn.Write(p[written:])
 		written += n
 		if n > 0 {
-			c.taken.Store(begun.UnixNano()) // or later
+			c.taken.Store(time.Now().UnixNano()) // or before, but it is never let go too early
 		}
+		c.stepping.Store(false)
 		if written == len(p) || last || !go_errors.Is(err, os.ErrDeadlineExceeded) {
 			return written, err
+		}
+		if c.stepped != nil { // or it is the handshake
+			c.stepped()
 		}
 	}
 }
