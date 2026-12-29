@@ -3,9 +3,11 @@
 package singmux_test
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -59,8 +61,12 @@ func TestVLESSConnectionThroughputAgainstBaseline(t *testing.T) {
 				slices.Sort(speeds[i])
 				slices.Sort(costs[i])
 				last := performanceRounds - 1
-				t.Logf("%s, %s: median of %d rounds %.0f Mbit/s (%.0f to %.0f), server CPU %.0f ms per GB (%.0f to %.0f)",
-					direction, name, performanceRounds, medianFloat(speeds[i]), speeds[i][0], speeds[i][last], medianFloat(costs[i]), costs[i][0], costs[i][last])
+				cost := "server CPU not measured on " + runtime.GOOS
+				if runtime.GOOS == "linux" { // processCPUTime knows it there only
+					cost = fmt.Sprintf("server CPU %.0f ms per GB (%.0f to %.0f)", medianFloat(costs[i]), costs[i][0], costs[i][last])
+				}
+				t.Logf("%s, %s: median of %d rounds %.0f Mbit/s (%.0f to %.0f), %s",
+					direction, name, performanceRounds, medianFloat(speeds[i]), speeds[i][0], speeds[i][last], cost)
 			}
 		})
 	}
