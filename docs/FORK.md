@@ -1059,6 +1059,11 @@ guard it.
   by (`TestRuleAddedWhileSniffingSeesTheAttributes`, `app/dispatcher`). Of
   repeated `Host` headers the first is the domain, where upstream takes the
   last (`TestSniffHTTPTakesTheFirstHostWithAttributes`, `common/protocol/http`).
+  A script gets a context that has the target of its decision for good
+  (`scriptContext`), since the outbound writes the address that it dials into
+  the connection's and a script may keep the context. All `PickOutbound` calls
+  of one decision use the same set of balancers, and `GetBalancerInfo` answers
+  from one balancer (`app/router/script_state_test.go`).
   The scripts ship enabled, as upstream does, in upstream's sandbox of
   whitelisted functions (XTLS/Xray-core#7136, which also refuses inline
   scripts for now), with two known risks the maintainer accepted on

@@ -16,6 +16,7 @@ import (
 const scriptExecutionTimeout = 6 * time.Second
 
 type scriptEngine struct {
+	router  *Router
 	program *xlua.Program
 	pool    *xlua.Pool
 }
@@ -48,6 +49,7 @@ func (e *scriptEngine) start(router *Router) error {
 		return err
 	}
 
+	e.router = router
 	e.pool = pool
 	errors.LogInfo(router.ctx, "routing script initialized")
 	return nil
@@ -64,7 +66,8 @@ func (e *scriptEngine) pickRoute(ctx routing.Context) (routing.Route, error) {
 	var routeErr error
 
 	if err := e.pool.WithState(nil, 0, func(L *lua.LState) error {
-		if err := callLuaRoute(L, ctx); err != nil {
+		e.router.pinBalancers(L)
+		if err := callLuaRoute(L, newScriptContext(ctx)); err != nil {
 			return err
 		}
 		outboundTag, ruleTag, routeErr = readLuaRouteResult(L)

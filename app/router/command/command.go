@@ -24,12 +24,12 @@ func (s *routingServer) GetBalancerInfo(ctx context.Context, request *GetBalance
 	if !s.router.Enabled() {
 		return ret, nil
 	}
-	override, err := s.router.GetOverrideTarget(request.GetTag())
+	balancer, err := s.router.GetBalancer(request.GetTag())
 	if err != nil {
 		return nil, err
 	}
-	ret.Balancer.Override = &OverrideInfo{Target: override}
-	targets, err := s.router.GetPrincipleTarget(request.GetTag())
+	ret.Balancer.Override = &OverrideInfo{Target: balancer.OverrideTarget()}
+	targets, err := balancer.PrincipleTarget()
 	if err != nil {
 		errors.LogInfoInner(ctx, err, "unable to obtain principle target")
 	} else {
