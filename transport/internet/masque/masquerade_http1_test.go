@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -606,30 +607,59 @@ func TestMasqueradeHTTP1SlowUploadCountsTheLastWrite(t *testing.T) {
 	})
 }
 
-// What a site says just before it would be let go gives it the whole time again.
-func TestMasqueradeHTTP1AnswerJustInTime(t *testing.T) {
-	captureLogs(t)
+// What a site says or takes while it is looked at whether it is stuck counts, however
+// long that takes.
+func TestUploadWriterCountsWhatHappensMeanwhile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const interim = "HTTP/1.1 100 Continue\r\n\r\n"
-		visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
-			io.ReadFull(conn, make([]byte, len(uploadHeader)))
-			time.Sleep(2 * time.Millisecond)
-			io.WriteString(conn, interim)
-			time.Sleep(siteStallTimeout - time.Millisecond)
-			io.WriteString(conn, interim)
-		})
-		go func() {
-			io.WriteString(visitor, uploadHeader)
-			visitor.Write(make([]byte, 16<<10))
-		}()
-		require.NoError(t, visitor.SetReadDeadline(time.Now().Add(time.Hour)))
-		_, err := io.ReadFull(visitor, make([]byte, 2*len(interim)))
-		require.NoError(t, err)
-		said := time.Now()
-		letGo(t, handed)
-		require.GreaterOrEqual(t, time.Since(said), siteStallTimeout)
-		require.LessOrEqual(t, time.Since(said), siteStallTimeout+2*stall.Step)
+		began := time.Now().UnixNano()
+		time.Sleep(siteStallTimeout)
+		now := time.Now().UnixNano()
+		w := &uploadWriter{site: &siteConn{}, answered: &answerReader{}, began: began}
+		w.answered.asked.Store(began)
+		require.Zero(t, w.left(now))
+		w.site.step.Store(now - int64(time.Second))
+		require.Equal(t, stall.Step, w.left(now), "in a step")
+		w.site.step.Store(0)
+		time.Sleep(time.Millisecond)
+		for _, happened := range []*atomic.Int64{&w.answered.asked, &w.site.taken} {
+			before := happened.Swap(time.Now().UnixNano())
+			time.Sleep(2 * siteStallTimeout)
+			require.GreaterOrEqual(t, w.left(now), siteStallTimeout)
+			happened.Store(before)
+		}
 	})
+}
+
+// The timer is off when a write has ended, also when it was just running.
+func TestUploadWriterStopsItsTimer(t *testing.T) {
+	siteEnd, atSite := stdnet.Pipe()
+	defer siteEnd.Close()
+	defer atSite.Close()
+	go io.Copy(io.Discard, atSite)
+	w := newUploadWriter(&siteConn{Conn: siteEnd}, &answerReader{})
+	w.answered.asked.Store(1)
+	var checks sync.WaitGroup
+	defer checks.Wait()
+	done := make(chan struct{})
+	defer close(done)
+	checks.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				w.check()
+			}
+		}
+	})
+	for range 20000 {
+		if _, err := w.Write([]byte{0}); err != nil {
+			t.Fatal(err)
+		}
+		if w.timer.Stop() {
+			t.Fatal("the timer still runs")
+		}
+	}
 }
 
 // The user and password in the url go nowhere, as in upstream: Go's proxy leaves them
