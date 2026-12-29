@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
 	"github.com/xtls/xray-core/app/routing"
@@ -62,6 +64,13 @@ type serverTunnel struct {
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
+
+	// beats is in how many times of beat something has come from the client, up to tunnelBeats, beatAt when the last of
+	// them began
+	beats  atomic.Int32
+	beatAt time.Time
+	// roundTrip returns how long a round trip to the client takes, 0 if that is not known
+	roundTrip func() time.Duration
 }
 
 func newServerTunnel(conn stat.Connection, user *protocol.MemoryUser) *serverTunnel {
@@ -197,12 +206,58 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		local:      local,
 		tunnels:    make(map[netip.Addr]*serverTunnel),
 	}
-	dev, _, err := wireguard.CreateNetTUN(ctx, local, nil, mtu, s)
+	dev, _, err := wireguard.CreateNetTUNReceiving(ctx, local, nil, mtu, s.receive, s)
 	if err != nil {
 		return nil, err
 	}
 	s.dev = dev
 	return s, nil
+}
+
+// firstPacketSize is what fits a QUIC packet of 1200 bytes with the longest connection ID, as a multiple of 16. A
+// connection over HTTP/3 starts with little more than that and finds out whether larger ones arrive. A client that has a
+// larger one to send before that drops it, and what it answers its own system then may be that 1280 bytes fit, so the
+// first request of a tunnel waited for more than three seconds
+const firstPacketSize = 1152
+
+// A client on quic-go tries a larger packet when it has something to send and the last try was five round trips ago. It
+// takes one try until 1280 bytes fit, and three if the first is lost, which are 18 round trips. There are nine beats of
+// tunnelBeatTrips between the first and the last of tunnelBeats, and time for one more loss. A client can take a round
+// trip for 25 ms longer than the server does, by what an acknowledgement waits, which tunnelBeatMore leaves time for
+const (
+	tunnelBeats       = 10
+	tunnelBeatTrips   = 3
+	tunnelBeatMore    = 50 * time.Millisecond
+	tunnelBeatUnknown = time.Second
+)
+
+// beat is how long the packets of the client count as one
+func (t *serverTunnel) beat() time.Duration {
+	if t.roundTrip != nil {
+		if roundTrip := t.roundTrip(); roundTrip > 0 {
+			return tunnelBeatTrips*roundTrip + tunnelBeatMore
+		}
+	}
+	return tunnelBeatUnknown
+}
+
+// heard is called for every packet of the client
+func (t *serverTunnel) heard() {
+	if t.beats.Load() >= tunnelBeats {
+		return
+	}
+	if now := time.Now(); now.Sub(t.beatAt) >= t.beat() {
+		t.beatAt = now
+		t.beats.Add(1)
+	}
+}
+
+// receive returns in how large a packet a client is asked to put a segment of TCP
+func (s *Server) receive(addr netip.Addr) int {
+	if t := s.lookup(addr); t != nil && t.beats.Load() >= tunnelBeats {
+		return s.mtu
+	}
+	return firstPacketSize
 }
 
 func (s *Server) Start() error {
@@ -315,6 +370,11 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		return errors.New("MASQUE: failed to accept the tunnel").Base(err)
 	}
 	t.ipConn = ipConn
+	t.roundTrip = sconn.RoundTrip
+	if sconn.Request().ProtoMajor != 3 {
+		// a stream takes packets of any size
+		t.beats.Store(tunnelBeats)
+	}
 	if !s.register(t) {
 		return errors.New("MASQUE: server closed")
 	}
@@ -438,6 +498,7 @@ func (s *Server) readFromTunnel(t *serverTunnel) error {
 			}
 			return err
 		}
+		t.heard()
 		dst, ok := packetDestination(b[:n])
 		if !ok || dst.IsLinkLocalUnicast() || dst.IsMulticast() {
 			continue

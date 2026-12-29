@@ -2194,6 +2194,31 @@ func TestNewStack(t *testing.T) {
 	}
 }
 
+// What a connection is asked to put a segment in depends on where it comes from. What no segment fits is not asked for
+func TestReceive(t *testing.T) {
+	for _, src := range []string{"10.0.0.2:1000", "[fd00::2]:1000"} {
+		headers, dst := 40, "10.0.0.1:80"
+		if src[0] == '[' {
+			headers, dst = 60, "[fd00::1]:80"
+		}
+		for receive, most := range map[int]int{0: testMTU, headers: testMTU, headers + 1: headers + 1, 1000: 1000, testMTU + 1: testMTU} {
+			p, l := newPeer(t, src, dst)
+			s := newTestStack(t, l, nil)
+			s.receive = func(addr netip.Addr) int {
+				if addr != p.src.Addr() {
+					t.Error("asked for ", addr)
+				}
+				return receive
+			}
+			s.handle = echo
+			p.send(p.seq, tcpSyn, []byte{2, 4, 1400 >> 8, 1400 & 0xff}, nil)
+			if b := p.receive().options; len(b) < 4 || b[0] != 2 || int(binary.BigEndian.Uint16(b[2:])) != most-headers {
+				t.Error("receive ", receive, ", ", src, ": ", b)
+			}
+		}
+	}
+}
+
 // What is opened from here gets a port that nothing else of it is on, as long as there is one.
 func TestPorts(t *testing.T) {
 	p, l := newPeer(t, "10.0.0.1:80", "10.0.0.2:0")

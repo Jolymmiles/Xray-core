@@ -148,7 +148,10 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 			case "force-brutal":
 				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
 			}
-			return context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
+			return context.WithValue(ctx, connAddrsKey{}, connAddrs{
+				local: conn.LocalAddr(), remote: conn.RemoteAddr(),
+				roundTrip: func() time.Duration { return conn.ConnectionStats().SmoothedRTT },
+			})
 		},
 	}
 	go func() {
@@ -280,6 +283,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		proxyRequest: request,
 		local:        addrs.local,
 		remote:       addrs.remote,
+		roundTrip:    addrs.roundTrip,
 		done:         make(chan struct{}),
 	}
 	connCtx, cancel := xctx.ContextWithParents(l.ctx, r.Context())
@@ -315,6 +319,7 @@ type ServerConn struct {
 	proxyRequest *connectip.ProxyRequest
 	local        net.Addr
 	remote       net.Addr
+	roundTrip    func() time.Duration
 	answer       sync.Once
 	mu           sync.Mutex
 	ipConn       *connectip.Conn
@@ -324,6 +329,14 @@ type ServerConn struct {
 
 func (c *ServerConn) Request() *http.Request {
 	return c.request
+}
+
+// RoundTrip returns how long a round trip to the client takes, 0 if that is not known as over HTTP/2
+func (c *ServerConn) RoundTrip() time.Duration {
+	if c.roundTrip == nil {
+		return 0
+	}
+	return c.roundTrip()
 }
 
 func (c *ServerConn) Accept() (*connectip.Conn, error) {

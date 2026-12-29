@@ -1156,6 +1156,32 @@ guard it.
   bytes it had acknowledged. Covered by
   `TestTCPSegmentPutTogetherWithSegments` in
   `proxy/tun/fragment_kept_test.go`.
+- The MASQUE inbound asks a client over HTTP/3 at first for TCP segments that
+  come in packets of 1152 bytes at most (`firstPacketSize` in
+  `proxy/masque/server.go`), where upstream asks for what fits its `mtu`, 1280
+  by default. Such a client starts with QUIC packets that do not hold 1280
+  bytes, and connect-ip-go tells the system behind it that 1280 fit even so. The
+  first TLS handshake through a new tunnel, which takes more than one segment,
+  then waited for the third retransmission: with Mihomo and PrizrakCore 3.38 s
+  at a round trip of 40 ms and 14 s at 300, now 0.29 and 2.1. To an IPv6 address
+  nothing came within 15 s. A client learns whether larger packets arrive only
+  while it sends, so connections are asked for `mtu` once something came from it
+  at ten times that are three round trips and 50 ms apart, which is 1.5 s at 40
+  ms, and over HTTP/2 always, as before: with small segments for good an upload
+  at 300 Mbit/s was a quarter slower.
+  `proxy/masque/BASELINE.md` has the measurements.
+  Only who has logged in reaches this TCP, so a probe is answered as before. To
+  an observer the full packets of a client become smaller for connections that
+  begin in that time. A random forest over sizes, times and directions
+  (120 page loads per kind, 12 sites, 40 ms, no loss, folds by site) told a tunnel
+  that always has them from one of before, and both from the page itself, as nginx
+  and Caddy serve it, with an AUC of 1.00 each. So over this sample a tunnel was
+  as easy to find before as after. That says nothing of other sites, paths and
+  classifiers.
+  Covered by `TestServerAsksForSegmentsThatFitTheFirstPackets`,
+  `TestServerAsksForSmallSegmentsOverHTTP3Only` and
+  `TestTunnelBeatFollowsRoundTrip` in `proxy/masque`, and `TestReceive` in
+  `proxy/tun`.
 - The server side of the `proxy-protocol` TCP mask (upstream's 7daa8e4b)
   reads the PROXY header with the fork's wrapper, the one behind sockopt
   `acceptProxyProtocol` (`internet.AcceptProxyProtocol`), where upstream
