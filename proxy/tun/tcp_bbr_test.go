@@ -1848,6 +1848,29 @@ func TestBBRStartupQueue(t *testing.T) {
 	}
 }
 
+// Data can take longer than the SYN did from the start, on a longer way or in the queue of another TCP. Startup has twice
+// what fits that on the way then, or what it has for the round trip of the SYN if that is more
+func TestBBRStartupLongerData(t *testing.T) {
+	const ms = time.Millisecond
+	for _, test := range []struct {
+		low, shortest time.Duration
+		// fits is how long a round trip has to be for what can be on the way to fit it once
+		fits float64
+	}{
+		{40 * ms, 40 * ms, bbrStartupGain * 0.04},
+		{45 * ms, 45 * ms, bbrStartupGain * 0.04},
+		{80 * ms, 80 * ms, bbrCwnd * 0.08},
+		{80 * ms, 90 * ms, bbrCwnd * 0.08},
+	} {
+		c := &tcpConn{mss: 1000, srtt: test.shortest, cwnd: 1 << 20, window: 1 << 20}
+		b := &bbr{rate: 1e6, rtt: 40 * ms, low: test.low, base: test.low, shortest: [2]time.Duration{test.shortest}}
+		b.window(c, 0)
+		if want := (test.fits+3*tcpPace.Seconds())*b.rate + 3000; math.Abs(float64(c.cwnd)-want) > 1 {
+			t.Error("data that takes ", test.low, ", now ", test.shortest, ": ", c.cwnd, " can be on the way, and not ", want)
+		}
+	}
+}
+
 // While startup waits for a queue it does not find out how much more the way takes. A tunnel over HTTP/2 is in a TCP that
 // starts slowly itself, so there is a queue though the way is not full. When the round trips stay long, that is what is
 // compared with from then on, and it is tried again

@@ -147,19 +147,22 @@ soft startup and the bound for a full queue were added. With them 14 downloads o
   faster and has a queue of 30 packets: 30 MB take 6.6 s after that instead of
   4.1. With a queue of 60 packets they take 4.8 instead of 4.4.
 - The first data of a download can meet the full queue of another TCP. Nothing tells
-  that from a longer path, so startup sends for the longer round trip. On 5 Mbit/s
-  with a queue of 200 packets such a pair loses 0.7% in the 14 s after that instead
-  of 0.03%, and shares the path evenly instead of 1.4 to 3.6 Mbit/s; on 10 Mbit/s it
-  loses 0.25% instead of 0.14%. All of that is in virtual time.
-- Where data takes 40 ms longer than the SYN did and the queue holds 30 to 60
-  packets, that queue is too short to be told from round trips that vary, so another
-  TCP gets less: 5 of 67 Mbit/s instead of 12 of 56 on 100 Mbit/s with 30 packets.
+  that from a longer path, so startup sends for the longer round trip. In virtual
+  time, on 5 Mbit/s with a queue of 200 packets and from 2 to 16 s after the start,
+  such a pair loses 0.7% and shares the path evenly. When startup sent for the
+  round trip of the SYN (8e7134b4) it lost 0.03%, and the download had 1.4 Mbit/s
+  and the other TCP 3.6. On 10 Mbit/s it loses 0.25%, before 0.14%.
+- Where data takes longer than the SYN did, a short queue can be missed, as it is
+  not told from round trips that vary. With 40 ms more, 100 Mbit/s and a queue of 30
+  packets another TCP gets 5 of 67 Mbit/s in virtual time. It had 12 of 56 when
+  the round trip of the SYN was what counted (8e7134b4).
 - With random losses and round trips that jump, the bound can still come by
   mistake: 50 MB at 100 Mbit/s took more than twice as long as the fastest run in
   6 of 450 runs with 0.3% lost and in 11 of 450 with 1%. Without the bound that was
   so in none and in 3 of 270. The medians are the same. When a single segment is
   lost just before the path becomes 20 ms longer, and 0.6% after that, 100 MB have
-  40 Mbit/s and not 45, as that loss counts only until more was tried.
+  40 Mbit/s. They had 45 when such a loss counted for longer (8e7134b4), now it
+  does only until less is sent for the first time.
 - When the round trip becomes ten times as long just after more was tried, four
   round trips bring less and the rate is found anew. That was so in 6 of 360
   runs, with 13 to 14 of 20 Mbit/s for the next 40 MB instead of 16.

@@ -1196,14 +1196,15 @@ guard it.
     without a queue. Two more conditions are for paths that lose some at any time
     and whose round trips vary. When eight segments or more fit the path, twice the
     part of what comes has to be lost with a full queue as without one, unless less
-    than one is left of the losses without one: all of that is halved each time more
-    was tried. And when 256 or more fit and fewer than 400 came without a queue,
+    than one is left of the losses without one: all of that is halved each time
+    less is sent after more was tried, or after startup. And when 256 or more fit and fewer than 400 came without a queue,
     which is little to compare with, more than 0.5% has to be lost, by more than
     chance. The bound ends when nobody else is there, or when the round trips are
     longer than with the full queue by a quarter, 3 ms at least, as it has become
     longer;
-  - startup sends no faster than what arrives while the round trips are longer
-    than the shortest of the data before, and goes on when they are not anymore.
+  - startup sends no faster than what arrives, or than four segments in 100 ms or
+    a round trip if that is more, while the round trips are longer than the
+    shortest of the data before, and goes on when they are not anymore.
     When they still are after four rounds it takes that for the round trip of the
     path and tries 1.5 times the rate, as HTTP/2 around a tunnel starts slowly
     itself. As data can take longer than the SYN, twice what fits its own round trip
