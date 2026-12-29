@@ -1041,6 +1041,11 @@ guard it.
   Mirror any new hook upstream adds to `PickRoute` in `PickRouteTag`. Covered
   by `app/router/script_fastpath_test.go` and upstream's
   `TestRouterScriptDNSDispatcherReentry`.
+  The rules and the domain index built from them are one table
+  (`ruleTable`), published at once and read once per decision, so a reload
+  through the API cannot route a connection by the index of one rule set and
+  the rules of the other (`TestReloadRulesDuringADecision`). The test is
+  in `app/router/rule_table_test.go`.
   The scripts ship enabled, as upstream does, in upstream's sandbox of
   whitelisted functions (XTLS/Xray-core#7136, which also refuses inline
   scripts for now), with two known risks the maintainer accepted on
