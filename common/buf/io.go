@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -160,12 +161,19 @@ func (r *TimeoutWrapperReader) Abandon() {
 	r.mb = ReleaseMulti(r.mb)
 }
 
-// Interrupt abandons the reader, for an owner that ends the link with
-// common.Interrupt and knows nothing of the wrapper, such as the outbound
-// handler or the sniff cache. It does not interrupt the wrapped reader: an
-// inbound's reader keeps its own end.
+// Interrupt abandons the reader and interrupts the wrapped one, for an owner
+// that ends the link with common.Interrupt and knows nothing of the wrapper,
+// such as the outbound handler or the sniff cache. A read that waits for the
+// wrapped reader ends only when that one does.
 func (r *TimeoutWrapperReader) Interrupt() {
 	r.Abandon()
+	common.Interrupt(r.Reader)
+}
+
+// Close implements io.Closer.
+func (r *TimeoutWrapperReader) Close() error {
+	r.Abandon()
+	return common.Close(r.Reader)
 }
 
 // Writer extends io.Writer with MultiBuffer.

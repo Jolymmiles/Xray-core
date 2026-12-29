@@ -41,12 +41,12 @@ func TestRouterRoutesByRulesBeforeScriptStarts(t *testing.T) {
 					}
 				}()
 				if fast {
-					tag, _, err = r.PickRouteTag(newLuaRouteTestContext())
+					tag, _, err = r.PickRouteTag(luaRouteTestSession("in"))
 					return tag, err
 				}
 				picked, err := r.PickRoute(newLuaRouteTestContext())
 				if picked != nil {
-					tag = picked.GetOutboundTag()
+					tag = picked.OutboundTag
 				}
 				return tag, err
 			}

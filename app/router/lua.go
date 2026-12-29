@@ -4,7 +4,6 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	xlua "github.com/xtls/xray-core/common/lua"
 	"github.com/xtls/xray-core/common/net"
@@ -90,7 +89,7 @@ func registerLuaContext(L *lua.LState) {
 		},
 		"GetAttributes": func(L *lua.LState) int {
 			values := L.NewUserData()
-			values.Value = checkLuaContext(L).GetAttributes()
+			values.Value = checkLuaContext(L).Attributes
 			L.SetMetatable(values, attributes)
 			L.Push(values)
 			return 1
@@ -99,8 +98,8 @@ func registerLuaContext(L *lua.LState) {
 	L.SetField(L.NewTypeMetatable(luaContextType), "__index", methods)
 }
 
-func checkLuaContext(L *lua.LState) routing.Context {
-	ctx, ok := L.CheckUserData(1).Value.(routing.Context)
+func checkLuaContext(L *lua.LState) *Context {
+	ctx, ok := L.CheckUserData(1).Value.(*Context)
 	if !ok {
 		L.ArgError(1, "routing context expected")
 	}
@@ -108,7 +107,7 @@ func checkLuaContext(L *lua.LState) routing.Context {
 }
 
 // callLuaRoute runs HandleRoute and leaves (outboundTag, ruleTag, err) on the stack.
-func callLuaRoute(L *lua.LState, ctx routing.Context) error {
+func callLuaRoute(L *lua.LState, ctx *Context) error {
 	fn := L.GetGlobal("HandleRoute")
 	if fn.Type() != lua.LTFunction {
 		return errors.New("routing script must define HandleRoute(...)")
@@ -120,16 +119,16 @@ func callLuaRoute(L *lua.LState, ctx routing.Context) error {
 
 	return L.CallByParam(lua.P{Fn: fn, NRet: 3, Protect: true},
 		value,
-		lua.LString(ctx.GetInboundTag()),
-		lua.LNumber(ctx.GetSourcePort()),
-		lua.LNumber(ctx.GetTargetPort()),
-		lua.LNumber(ctx.GetLocalPort()),
-		lua.LString(strings.ToLower(ctx.GetTargetDomain())),
-		lua.LNumber(ctx.GetNetwork()),
-		lua.LString(ctx.GetProtocol()),
-		lua.LString(ctx.GetUser()),
-		lua.LNumber(ctx.GetVlessRoute()),
-		lua.LBool(ctx.GetSkipDNSResolve()))
+		lua.LString(ctx.InboundTag),
+		lua.LNumber(ctx.SourcePort),
+		lua.LNumber(ctx.TargetPort),
+		lua.LNumber(ctx.LocalPort),
+		lua.LString(strings.ToLower(ctx.TargetDomain)),
+		lua.LNumber(ctx.Network),
+		lua.LString(ctx.Protocol),
+		lua.LString(ctx.User),
+		lua.LNumber(ctx.VlessRoute),
+		lua.LBool(ctx.SkipDNSResolve))
 }
 
 // readLuaRouteResult reads (outboundTag, ruleTag, err) from the stack.
@@ -151,18 +150,14 @@ func readLuaRouteResult(L *lua.LState) (string, string, error) {
 	return outboundTag, ruleTag, nil
 }
 
-// originalIPTarget returns the original target, as the process lookup needs
-// it, of any routing view: the dispatcher's own session context or the
-// fork's per-connection context (docs/FORK.md). A domain target has none.
-func originalIPTarget(ctx routing.Context) (string, uint16) {
-	if resolved, ok := ctx.(*ResolvableContext); ok {
-		ctx = resolved.Context
-	}
-	withOriginal, ok := ctx.(interface{ GetOriginalTarget() net.Destination })
-	if !ok {
+// originalIPTarget returns the target before sniffing or routing changed it,
+// which the process lookup matches against the system's sockets. The requests
+// of the dispatcher have one; a domain is none.
+func (c *Context) originalIPTarget() (string, uint16) {
+	if c.outbound == nil {
 		return "", 0
 	}
-	dst := withOriginal.GetOriginalTarget()
+	dst := c.outbound.OriginalTarget
 	if dst.Address == nil || !dst.Address.Family().IsIP() {
 		return "", 0
 	}
@@ -171,13 +166,13 @@ func originalIPTarget(ctx routing.Context) (string, uint16) {
 
 type processFinder func(string, string, uint16, string, uint16) (int, string, string, error)
 
-func findProcess(ctx routing.Context, finder processFinder) (int, string, string, error) {
+func findProcess(ctx *Context, finder processFinder) (int, string, string, error) {
 	sources := ctx.GetSourceIPs()
 	if len(sources) == 0 {
 		return 0, "", "", errors.New("process lookup requires a source IP")
 	}
 	var network string
-	switch ctx.GetNetwork() {
+	switch ctx.Network {
 	case net.Network_TCP:
 		network = "tcp"
 	case net.Network_UDP:
@@ -185,6 +180,6 @@ func findProcess(ctx routing.Context, finder processFinder) (int, string, string
 	default:
 		return 0, "", "", errors.New("process lookup requires TCP or UDP")
 	}
-	targetIP, targetPort := originalIPTarget(ctx)
-	return finder(network, sources[0].String(), uint16(ctx.GetSourcePort()), targetIP, targetPort)
+	targetIP, targetPort := ctx.originalIPTarget()
+	return finder(network, sources[0].String(), uint16(ctx.SourcePort), targetIP, targetPort)
 }

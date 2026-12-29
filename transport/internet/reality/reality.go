@@ -360,9 +360,10 @@ func (uConn *UConn) spider(raw net.Conn, localAddr string, lease time.Duration) 
 		_ = raw.Close()
 	})
 	var dialed atomic.Bool
+	browser, userAgent := tls.GetBrowser(config.Fingerprint)
 	client := &http.Client{
 		Transport: &http2.Transport{
-			Browser: http2.Chromium,
+			Browser: browser,
 			DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
 				if config.Show {
 					fmt.Printf("REALITY localAddr: %v\tDialTLSContext\n", localAddr)
@@ -407,6 +408,7 @@ func (uConn *UConn) spider(raw net.Conn, localAddr string, lease time.Duration) 
 		if req == nil {
 			return
 		}
+		req.Header.Set("User-Agent", userAgent)
 		utils.TryDefaultHeadersWith(req.Header, "nav")
 		if first && config.Show {
 			fmt.Printf("REALITY localAddr: %v\treq.UserAgent(): %v\n", localAddr, req.UserAgent())

@@ -11,7 +11,7 @@ import (
 
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
-	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
@@ -161,7 +161,7 @@ type fixedRouteTagRouter struct {
 	ruleTag     string
 }
 
-func (r *fixedRouteTagRouter) PickRouteTag(routing.Context) (string, string, error) {
+func (r *fixedRouteTagRouter) PickRouteTag(context.Context) (string, string, error) {
 	return r.outboundTag, r.ruleTag, nil
 }
 
@@ -169,11 +169,11 @@ type fixedSniffingRequirementRouter struct {
 	needsAttributes bool
 }
 
-func (*fixedSniffingRequirementRouter) PickRoute(routing.Context) (routing.Route, error) {
+func (*fixedSniffingRequirementRouter) PickRoute(*router.Context) (*router.Route, error) {
 	return nil, common.ErrNoClue
 }
 
-func (*fixedRouteTagRouter) PickRoute(routing.Context) (routing.Route, error) {
+func (*fixedRouteTagRouter) PickRoute(*router.Context) (*router.Route, error) {
 	return nil, common.ErrNoClue
 }
 

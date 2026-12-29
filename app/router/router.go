@@ -10,7 +10,6 @@ import (
 	dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/app/outbound"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
@@ -39,7 +38,7 @@ type Router struct {
 	ohm                     outbound.Manager
 	observer                observatory.Observatory
 	mu                      sync.Mutex
-	resolvableContexts      sync.Pool
+	tagContexts             sync.Pool // of *tagContext
 	needsSniffingAttributes atomic.Bool
 }
 
@@ -48,12 +47,12 @@ type indexedRule struct {
 	rule  *Rule
 }
 
-// Route is an implementation of routing.Route.
+// Route records the selected outbound and the rule that matched.
 type Route struct {
-	routing.Context
-	outboundGroupTags []string
-	outboundTag       string
-	ruleTag           string
+	*Context
+	OutboundGroupTags []string
+	OutboundTag       string
+	RuleTag           string
 }
 
 func (r *Router) currentRules() []*Rule {
@@ -92,7 +91,10 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 	return r.ReloadRules(config, false)
 }
 
-func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
+func (r *Router) PickRoute(ctx *Context) (*Route, error) {
+	if r.rules.Load() == nil {
+		return nil, common.ErrNoClue
+	}
 	if script := r.activeScript.Load(); script != nil {
 		return script.pickRoute(ctx)
 	}
@@ -109,29 +111,38 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if rule.Webhook != nil {
 		rule.Webhook.Fire(originalCtx, tag)
 	}
-	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}, nil
+	return &Route{Context: ctx, OutboundTag: tag, RuleTag: rule.RuleTag}, nil
 }
 
-// PickRouteTag returns the part of a route decision used by the dispatcher
-// without allocating a Route wrapper. PickRoute remains the stable feature API
-// for callers that need the resolved routing context or group tags. A routing
-// script decides here exactly as it does in PickRoute.
-func (r *Router) PickRouteTag(ctx routing.Context) (outboundTag string, ruleTag string, err error) {
+// PickRouteTag returns the part of a route decision used by the dispatcher for
+// the connection of ctx without allocating a Context or a Route. PickRoute
+// remains for callers that need them. A routing script decides here exactly as
+// it does in PickRoute.
+func (r *Router) PickRouteTag(ctx context.Context) (outboundTag string, ruleTag string, err error) {
+	if r.rules.Load() == nil {
+		return "", "", common.ErrNoClue
+	}
 	if script := r.activeScript.Load(); script != nil {
-		route, err := script.pickRoute(ctx)
+		route, err := script.pickRoute(ContextFromSession(ctx))
 		if err != nil {
 			return "", "", err
 		}
-		return route.GetOutboundTag(), route.GetRuleTag(), nil
+		return route.OutboundTag, route.RuleTag, nil
 	}
 
-	originalCtx := ctx
-	var rule *Rule
-	if r.domainStrategy == Config_IpIfNonMatch {
-		rule, err = r.pickRouteTagIPIfNonMatch(ctx)
-	} else {
-		rule, _, err = r.pickRouteInternal(ctx)
+	routeCtx, _ := r.tagContexts.Get().(*tagContext)
+	if routeCtx == nil {
+		routeCtx = new(tagContext)
 	}
+	routeCtx.setSession(ctx)
+	outboundTag, ruleTag, err = r.pickTag(routeCtx)
+	routeCtx.reset()
+	r.tagContexts.Put(routeCtx)
+	return outboundTag, ruleTag, err
+}
+
+func (r *Router) pickTag(ctx *tagContext) (outboundTag string, ruleTag string, err error) {
+	rule, err := r.pickRouteTagInternal(ctx)
 	if err != nil {
 		return "", "", err
 	}
@@ -140,12 +151,11 @@ func (r *Router) PickRouteTag(ctx routing.Context) (outboundTag string, ruleTag 
 		return "", "", err
 	}
 	if rule.Webhook != nil {
-		rule.Webhook.Fire(originalCtx, tag)
+		rule.Webhook.Fire(&ctx.Context, tag)
 	}
 	return tag, rule.RuleTag, nil
 }
 
-// AddRule implements routing.Router.
 func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 	if r.rules.Load() == nil {
 		return common.ErrNoClue
@@ -278,7 +288,6 @@ func (r *Router) RuleExists(tag string) bool {
 	return false
 }
 
-// RemoveRule implements routing.Router.
 func (r *Router) RemoveRule(tag string) error {
 	if r.rules.Load() == nil {
 		return common.ErrNoClue
@@ -312,37 +321,38 @@ func (r *Router) NeedsSniffingAttributes() bool {
 	return r.activeScript.Load() != nil || r.needsSniffingAttributes.Load()
 }
 
-// ListRule implements routing.Router
-func (r *Router) ListRule() []routing.Route {
+func (r *Router) ListRule() []*Route {
 	if r.rules.Load() == nil {
 		return nil
 	}
 	rules := r.currentRules()
-	ruleList := make([]routing.Route, 0, len(rules))
+	ruleList := make([]*Route, 0, len(rules))
 	for _, rule := range rules {
 		ruleList = append(ruleList, &Route{
-			outboundTag: rule.Tag,
-			ruleTag:     rule.RuleTag,
+			OutboundTag: rule.Tag,
+			RuleTag:     rule.RuleTag,
 		})
 	}
 	return ruleList
 }
 
-func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
-	rules := r.currentRules()
-	if r.domainStrategy == Config_IpOnDemand {
-		// SkipDNSResolve is set from DNS module. The DOH remote server may be
-		// a domain name, so resolving it again would create a cycle.
-		if !ctx.GetSkipDNSResolve() {
-			ctx = contextWithDNSClient(r.ctx, ctx, r.dns)
-		}
+func (r *Router) pickRouteInternal(ctx *Context) (*Rule, *Context, error) {
+	// SkipDNSResolve is set from DNS module.
+	// the DOH remote server maybe a domain name,
+	// this prevents cycle resolving dead loop
+	skipDNSResolve := ctx.SkipDNSResolve
+
+	if r.domainStrategy == Config_IpOnDemand && !skipDNSResolve {
+		ctx = contextWithDNSClient(r.ctx, ctx, r.dns)
 	}
+
+	rules := r.currentRules()
 
 	if rule := r.matchRule(ctx, rules); rule != nil {
 		return rule, ctx, nil
 	}
 
-	if r.domainStrategy != Config_IpIfNonMatch || len(ctx.GetTargetDomain()) == 0 || ctx.GetSkipDNSResolve() {
+	if r.domainStrategy != Config_IpIfNonMatch || len(ctx.TargetDomain) == 0 || skipDNSResolve {
 		return nil, ctx, common.ErrNoClue
 	}
 
@@ -361,7 +371,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 	return nil, ctx, common.ErrNoClue
 }
 
-func (r *Router) matchRule(ctx routing.Context, rules []*Rule) *Rule {
+func (r *Router) matchRule(ctx *Context, rules []*Rule) *Rule {
 	if r.domainOnlyRules < 2 {
 		for _, rule := range rules {
 			if rule.Apply(ctx) {
@@ -370,10 +380,10 @@ func (r *Router) matchRule(ctx routing.Context, rules []*Rule) *Rule {
 		}
 		return nil
 	}
-	return r.matchRuleForDomain(ctx, rules, normalizeRoutingDomain(ctx.GetTargetDomain()), false)
+	return r.matchRuleForDomain(ctx, rules, normalizeRoutingDomain(ctx.TargetDomain), false)
 }
 
-func (r *Router) matchRuleForDomain(ctx routing.Context, rules []*Rule, domain string, skipTargetIPRules bool) *Rule {
+func (r *Router) matchRuleForDomain(ctx *Context, rules []*Rule, domain string, skipTargetIPRules bool) *Rule {
 	if r.domainRuleIndex != nil {
 		aggregateRule := -1
 		if domain != "" {
@@ -428,32 +438,36 @@ func normalizeRoutingDomain(domain string) string {
 	return domain
 }
 
-func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
+// pickRouteTagInternal is pickRouteInternal on a context of its own, which it
+// changes instead of making another one for the resolved target.
+func (r *Router) pickRouteTagInternal(ctx *tagContext) (*Rule, error) {
 	rules := r.currentRules()
+	resolves := ctx.TargetDomain != "" && !ctx.SkipDNSResolve
+	if r.domainStrategy == Config_IpOnDemand && resolves {
+		ctx.resolve(r.dns)
+	}
+
 	var rule *Rule
-	targetDomain := ""
-	if r.domainOnlyRules >= 2 {
-		targetDomain = ctx.GetTargetDomain()
-		rule = r.matchRuleForDomain(ctx, rules, normalizeRoutingDomain(targetDomain), len(ctx.GetTargetIPs()) == 0)
+	if r.domainStrategy == Config_IpIfNonMatch && r.domainOnlyRules >= 2 {
+		_, hasTargetIP := ctx.directIP(MatcherAsType_Target)
+		rule = r.matchRuleForDomain(&ctx.Context, rules, normalizeRoutingDomain(ctx.TargetDomain), !hasTargetIP)
 	} else {
-		rule = r.matchRule(ctx, rules)
+		rule = r.matchRule(&ctx.Context, rules)
 	}
 	if rule != nil {
 		return rule, nil
 	}
-	if targetDomain == "" {
-		targetDomain = ctx.GetTargetDomain()
-	}
-	if targetDomain == "" || ctx.GetSkipDNSResolve() {
+	if r.domainStrategy != Config_IpIfNonMatch || !resolves {
 		return nil, common.ErrNoClue
 	}
+
+	// Try applying rules again if we have IPs.
+	ctx.resolve(r.dns)
 	if r.simpleTargetIPRules {
-		resolved := NewResolvableContext(ctx, r.dns)
-		resolved.ResetWithDomain(r.ctx, ctx, r.dns, targetDomain)
-		singleIP, hasSingleIP := resolved.GetTargetNetIPAddr()
+		singleIP, hasSingleIP := ctx.directIP(MatcherAsType_Target)
 		var ips []net.IP
 		if !hasSingleIP {
-			ips = resolved.GetTargetIPs()
+			ips = ctx.GetTargetIPs()
 		}
 		for _, candidate := range rules {
 			matcher := candidate.targetIPMatcher
@@ -472,22 +486,10 @@ func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
 		}
 		return nil, common.ErrNoClue
 	}
-	resolved, _ := r.resolvableContexts.Get().(*ResolvableContext)
-	if resolved == nil {
-		resolved = new(ResolvableContext)
-	}
-	resolved.ResetWithDomain(r.ctx, ctx, r.dns, targetDomain)
-	var matched *Rule
 	for _, rule := range rules {
-		if rule.needsTargetIPs && rule.Apply(resolved) {
-			matched = rule
-			break
+		if rule.needsTargetIPs && rule.Apply(&ctx.Context) {
+			return rule, nil
 		}
-	}
-	resolved.Reset(nil, nil)
-	r.resolvableContexts.Put(resolved)
-	if matched != nil {
-		return matched, nil
 	}
 	return nil, common.ErrNoClue
 }
@@ -597,20 +599,6 @@ func (r *Router) Close() error {
 	defer r.mu.Unlock()
 	closeWebhooks(r.currentRules())
 	return nil
-}
-
-// GetOutboundGroupTags implements routing.Route.
-func (r *Route) GetOutboundGroupTags() []string {
-	return r.outboundGroupTags
-}
-
-// GetOutboundTag implements routing.Route.
-func (r *Route) GetOutboundTag() string {
-	return r.outboundTag
-}
-
-func (r *Route) GetRuleTag() string {
-	return r.ruleTag
 }
 
 // Enabled reports whether routing was configured.

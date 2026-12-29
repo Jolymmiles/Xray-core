@@ -55,7 +55,7 @@ func TestS3RepeatsARequestOfASilentlyLostConnection(t *testing.T) {
 		transport := storage.client.Transport.(*serviceTransport)
 		transport.stall = time.Hour // The PING must find the dead connection, not the request's own watchdog.
 		dials := 0
-		transport.secure.(*chromiumH2).h2.DialTLSContext = func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
+		transport.secure.(*browserH2).h2.DialTLSContext = func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
 			client, peer := net.Pipe()
 			if dials++; dials == 1 {
 				background.Go(func() { _, _ = io.Copy(io.Discard, peer) }) // It takes everything and never answers.

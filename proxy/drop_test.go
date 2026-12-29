@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -96,4 +97,35 @@ func TestDropUDPEndsAnIdleOrCanceledFlow(t *testing.T) {
 			}
 		})
 	})
+}
+
+// The reader of an inbound of WireGuard, MASQUE or TUN lies under a timeout
+// wrapper, two with the statistics of a user, and only its end stops the read
+// that waits for it (XTLS/Xray-core#7784).
+func TestDropUDPEndsAFlowUnderTimeoutWrappers(t *testing.T) {
+	for _, wrappers := range []int{1, 2} {
+		t.Run(strconv.Itoa(wrappers), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inbound := newDropReader()
+				var reader buf.Reader = inbound
+				for range wrappers {
+					reader = &buf.TimeoutWrapperReader{Reader: reader}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				returned := make(chan struct{})
+				go func() {
+					defer close(returned)
+					DropUDP(ctx, reader)
+				}()
+				time.AfterFunc(time.Second, cancel)
+				select {
+				case <-returned:
+				case <-time.After(time.Hour):
+					inbound.Interrupt()
+					t.Fatal("DropUDP still waits an hour after its flow was canceled")
+				}
+			})
+		})
+	}
 }

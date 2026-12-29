@@ -11,10 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	routing_session "github.com/xtls/xray-core/app/router/session"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 )
 
@@ -88,7 +85,7 @@ func NewWebhookNotifier(ctx context.Context, cfg *WebhookConfig) (*WebhookNotifi
 	return h, nil
 }
 
-func (h *WebhookNotifier) Fire(ctx routing.Context, outboundTag string) {
+func (h *WebhookNotifier) Fire(ctx *Context, outboundTag string) {
 	ev := buildEvent(ctx, outboundTag)
 
 	email := ""
@@ -112,65 +109,54 @@ func (h *WebhookNotifier) Fire(ctx routing.Context, outboundTag string) {
 	}()
 }
 
-func buildEvent(ctx routing.Context, outboundTag string) *event {
+func buildEvent(ctx *Context, outboundTag string) *event {
 	ev := &event{
 		Timestamp:   time.Now().Unix(),
 		OutboundTag: ptr(outboundTag),
-		InboundTag:  ptr(ctx.GetInboundTag()),
-		Protocol:    ptr(ctx.GetProtocol()),
-		Network:     ptr(ctx.GetNetwork().SystemString()),
+		InboundTag:  ptr(ctx.InboundTag),
+		Protocol:    ptr(ctx.Protocol),
+		Network:     ptr(ctx.Network.SystemString()),
 	}
 
-	if user := ctx.GetUser(); user != "" {
+	if user := ctx.User; user != "" {
 		ev.Email = ptr(user)
 	}
 
 	if srcIPs := ctx.GetSourceIPs(); len(srcIPs) > 0 {
-		srcPort := ctx.GetSourcePort()
+		srcPort := ctx.SourcePort
 		ev.Source = ptr(net.JoinHostPort(srcIPs[0].String(), srcPort.String()))
 	}
 
-	targetPort := ctx.GetTargetPort()
-	if domain := ctx.GetTargetDomain(); domain != "" {
+	targetPort := ctx.TargetPort
+	if domain := ctx.TargetDomain; domain != "" {
 		ev.Destination = ptr(net.JoinHostPort(domain, targetPort.String()))
 	} else if targetIPs := ctx.GetTargetIPs(); len(targetIPs) > 0 {
 		ev.Destination = ptr(net.JoinHostPort(targetIPs[0].String(), targetPort.String()))
 	}
 
 	if localIPs := ctx.GetLocalIPs(); len(localIPs) > 0 {
-		localPort := ctx.GetLocalPort()
+		localPort := ctx.LocalPort
 		ev.InboundLocal = ptr(net.JoinHostPort(localIPs[0].String(), localPort.String()))
 	}
 
-	switch view := ctx.(type) {
-	case *routing_session.Context:
-		enrichFromSession(ev, view.Inbound, view.Outbound)
-	case context.Context:
-		// The fork's per-connection routing view is also the connection's
-		// context and carries its inbound and outbound there.
-		var outbound *session.Outbound
-		if outbounds := session.OutboundsFromContext(view); len(outbounds) > 0 {
-			outbound = outbounds[len(outbounds)-1]
-		}
-		enrichFromSession(ev, session.InboundFromContext(view), outbound)
-	}
+	enrichFromSession(ev, ctx)
 
 	return ev
 }
 
-func enrichFromSession(ev *event, inbound *session.Inbound, outbound *session.Outbound) {
-	if inbound != nil {
-		ev.InboundName = ptr(inbound.Name)
-		if inbound.User != nil {
-			ev.Level = ptr(inbound.User.Level)
+func enrichFromSession(ev *event, sctx *Context) {
+	if in := sctx.inbound; in != nil {
+		ev.InboundName = ptr(in.Name)
+		if in.User != nil {
+			ev.Level = ptr(in.User.Level)
 		}
 	}
-	if outbound != nil {
-		if outbound.OriginalTarget.Address != nil {
-			ev.OriginalTarget = ptr(outbound.OriginalTarget.String())
+	if sctx.outbound != nil {
+		if sctx.outbound.OriginalTarget.Address != nil {
+			ev.OriginalTarget = ptr(sctx.outbound.OriginalTarget.String())
 		}
-		if outbound.RouteTarget.Address != nil {
-			ev.RouteTarget = ptr(outbound.RouteTarget.String())
+		if sctx.outbound.RouteTarget.Address != nil {
+			ev.RouteTarget = ptr(sctx.outbound.RouteTarget.String())
 		}
 	}
 }
