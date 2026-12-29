@@ -150,6 +150,8 @@ type lagSetup struct {
 	// read, where the XHTTP client's credits as Chromium does, once about
 	// half of its window is read.
 	goClient bool
+	// browser is whose stack the client's is instead, Chromium's if not set.
+	browser httpcommon.Browser
 }
 
 // newLagStand starts the stand inside the caller's bubble; the function it
@@ -177,6 +179,8 @@ func newLagStand(t *testing.T, setup lagSetup, h http.Handler) (*lagStand, func(
 	tr := newH2Transport(nil, setup.governed)
 	if setup.goClient {
 		tr.Browser = httpcommon.Golang
+	} else if setup.browser != 0 {
+		tr.Browser = setup.browser
 	}
 	tr.AllowHTTP = true
 	tr.DialTLSContext = func(context.Context, string, string, *gotls.Config) (net.Conn, error) {

@@ -1167,10 +1167,11 @@ const (
 )
 
 // unconfirmedDown is where a client's stack keeps a download's window without
-// a confirmed floor: its own stream window, Chromium's 6 MiB for the XHTTP
-// client, and never below Go's.
+// a confirmed floor: its own stream window, for the XHTTP client Chromium's 6
+// MiB, or Firefox's 12 MiB, most of which it gives each stream as it opens it,
+// and never below Go's.
 func (c *flowConn) unconfirmedDown() int32 {
-	return max(flowUnconfirmedDown, c.clientInit)
+	return int32(max(flowUnconfirmedDown, c.clientWindow()))
 }
 
 // pingQueueing is queueing for what the kernel cannot see: the backlog of a

@@ -175,6 +175,12 @@ func readClientPreface(conn *gotls.Conn) clientPreface {
 // of its 6 MiB: under the governor it returns it as it reads, or the server
 // stops at the first 65535 bytes and the download never ends.
 func TestGovernedXHTTPClientDownloadsFromAStockServer(t *testing.T) {
+	for _, fingerprint := range []string{"chrome", "firefox", "safari"} {
+		t.Run(fingerprint, func(t *testing.T) { governedDownloadFromAStockServer(t, fingerprint) })
+	}
+}
+
+func governedDownloadFromAStockServer(t *testing.T, fingerprint string) {
 	certificate, certificateHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
 	key, err := x509.ParsePKCS8PrivateKey(certificate.PrivateKey)
 	if err != nil {
@@ -210,7 +216,7 @@ func TestGovernedXHTTPClientDownloadsFromAStockServer(t *testing.T) {
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{
 			ServerName:           "localhost",
-			Fingerprint:          "chrome",
+			Fingerprint:          fingerprint,
 			PinnedPeerCertSha256: [][]byte{certificateHash[:]},
 		},
 	}
