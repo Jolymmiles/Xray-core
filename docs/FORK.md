@@ -1067,7 +1067,15 @@ guard it.
   A webhook that fires while a reload closes it does so before `Close` waits,
   or not at all; upstream's `Add` beside `Wait` can panic
   (`TestWebhookFiresWhileItCloses`, run with `-race`).
-  The scripts ship enabled, as upstream does, in upstream's sandbox of
+- The UDP link to a classic name server, which the queries of all connections
+  share, has a session content of its own. Upstream gives it the content of the
+  connection whose query opens it, so the queries of others were routed by that
+  client's protocol and HTTP attributes, and the link was sniffed as set for
+  its inbound. Only `SkipDNSResolve` is taken over. The protocol stays empty,
+  not "dns" as for TCP and DoH, so that no rule for that protocol takes queries
+  that it did not take before
+  (`TestUDPLinkDoesNotTakeTheContentOfItsFirstQuery`, `app/dns`).
+- The scripts ship enabled, as upstream does, in upstream's sandbox of
   whitelisted functions (XTLS/Xray-core#7136, which also refuses inline
   scripts for now), with two known risks the maintainer accepted on
   2026-10-10 (PR #33 review findings R1-1, R1-3).

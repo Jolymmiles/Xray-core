@@ -17,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/dns"
 	udp_proto "github.com/xtls/xray-core/common/protocol/udp"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/dns/dnsmessage"
@@ -179,12 +180,25 @@ func (s *ClassicNameServer) HandleResponse(ctx context.Context, packet *udp_prot
 			newReq.msg = &newMsg
 			s.addPendingRequest(&newReq)
 			b, _ := dns.PackMessage(newReq.msg)
-			s.udpServer.Dispatch(toDnsContext(newReq.ctx, s.address.String()), *s.address, b)
+			s.udpServer.Dispatch(s.linkContext(newReq.ctx), *s.address, b)
 			return
 		}
 	}
 
 	s.cacheController.updateRecord(&req.dnsRequest, ipRec)
+}
+
+// linkContext returns the context of the link that the queries of all
+// connections share. Its content is its own, not that of the connection whose
+// query opens the link, by whose protocol and attributes the queries of others
+// would be routed (docs/FORK.md). Protocol stays empty: with "dns", a rule for
+// that protocol would take queries that it did not take before.
+func (s *ClassicNameServer) linkContext(ctx context.Context) context.Context {
+	content := new(session.Content)
+	if query := session.ContentFromContext(ctx); query != nil {
+		content.SkipDNSResolve = query.SkipDNSResolve
+	}
+	return session.ContextWithContent(toDnsContext(ctx, s.address.String()), content)
 }
 
 func (s *ClassicNameServer) newReqID() uint16 {
@@ -237,7 +251,7 @@ func (s *ClassicNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<
 			}
 			return
 		}
-		s.udpServer.Dispatch(toDnsContext(ctx, s.address.String()), *s.address, b)
+		s.udpServer.Dispatch(s.linkContext(ctx), *s.address, b)
 	}
 }
 
