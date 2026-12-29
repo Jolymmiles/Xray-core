@@ -1000,7 +1000,7 @@ func TestBBRLessOnTheWay(t *testing.T) {
 func TestBBRMeasuresAnewAfterTimeout(t *testing.T) {
 	now := time.Now()
 	b := &bbr{firstAt: 1, deliveredAt: 1, lost: 50000, delivered: 900000}
-	if b.timedOut(now); b.firstAt != now.Sub(tcpStarted) || b.deliveredAt != b.firstAt {
+	if b.anew(now); b.firstAt != now.Sub(tcpStarted) || b.deliveredAt != b.firstAt {
 		t.Error("the time without an answer counts")
 	}
 	if b.countedLost != b.lost || b.countedArrived != b.delivered {
@@ -1081,6 +1081,62 @@ func (n *narrowed) WritePacket(header, payload []byte) error {
 	return n.way.WritePacket(header, payload)
 }
 
+// tooSmall is a way that packets of more than mtu bytes do not fit from some time on, which its first router says
+type tooSmall struct {
+	*way
+	mtu  int
+	from time.Time
+	said atomic.Int32
+}
+
+func (w *tooSmall) WritePacket(header, payload []byte) error {
+	if len(header)+len(payload) <= w.mtu || time.Now().Before(w.from) {
+		return w.way.WritePacket(header, payload)
+	}
+	w.said.Add(1)
+	message := tooLarge(header, w.mtu)
+	binary.BigEndian.PutUint16(message[2:], checksum(sum(message, 0)))
+	var b [ipv4HeaderSize]byte
+	n := putIPHeader(b[:], protoICMPv4, waySystem.Addr(), waySite.Addr())
+	setIPLength(b[:n], n+len(message))
+	time.AfterFunc(time.Millisecond, func() { w.stack.Input(append(b[:n:n], message...)) })
+	return nil
+}
+
+// What is sent again in smaller segments did not get lost because too much was sent, so it does not become slower
+func TestBBRSegmentsTooLarge(t *testing.T) {
+	const size = 40e6
+	for _, from := range []time.Duration{0, 130 * time.Millisecond, 2 * time.Second} {
+		t.Run(from.String(), func(t *testing.T) {
+			took := func(mtu int) (d time.Duration) {
+				synctest.Test(t, func(t *testing.T) {
+					w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+					small := &tooSmall{way: w, mtu: mtu, from: time.Now().Add(from)}
+					c.mu.Lock()
+					c.stack.tun = small
+					c.mu.Unlock()
+					d = w.send(t, c, size)
+					c.mu.Lock()
+					if mtu < wayMSS && (small.said.Load() == 0 || c.mss >= wayMSS) {
+						t.Error("all segments did fit")
+					}
+					if mtu < wayMSS && w.lost == 0 && c.bbr.lost != 0 {
+						t.Error(c.bbr.lost, " bytes count as lost")
+					}
+					c.mu.Unlock()
+					w.stack.Close()
+				})
+				return d
+			}
+			before, after := took(1500), took(900)
+			t.Log(before, " and with segments that become smaller ", after)
+			if after > before+before/20+250*time.Millisecond {
+				t.Error("it took ", after, " instead of ", before)
+			}
+		})
+	}
+}
+
 // A segment that never comes, while small ones after it do, is sent less and less often, and ends the connection when
 // that would have ended it without them
 func TestBBRSegmentThatNeverComes(t *testing.T) {
@@ -1135,7 +1191,7 @@ func TestBBRProbeRTTKeepsTheWindow(t *testing.T) {
 	if b.next(c, 0, false, false, now); b.state != bbrProbeRTT || b.before != 500000 {
 		t.Error("state ", b.state, ", ", b.before, " is kept")
 	}
-	if b.timedOut(now); b.before != 0 {
+	if b.anew(now); b.before != 0 {
 		t.Error("the window from before a timeout is kept")
 	}
 }

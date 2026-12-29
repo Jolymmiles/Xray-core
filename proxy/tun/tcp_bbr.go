@@ -123,8 +123,8 @@ type bbr struct {
 	// had is how much the system had as of the last acknowledgment. It becomes less when the system has dropped some of
 	// what it said it had
 	had uint64
-	// repairs is set from a timeout until all that was sent before it is acknowledged. What of that is sent again for the
-	// first time then was lost before, and says nothing about the way
+	// repairs is set by anew until all that was sent before it is acknowledged. What of that is sent again for the first
+	// time then was lost before, or too large, and says nothing about how fast the way is
 	repairs bool
 	// limited is how much has arrived when the last has that was sent while there was too little to send, or while the
 	// system took too little. idleAt is since when there is nothing to send
@@ -748,9 +748,9 @@ func (b *bbr) window(c *tcpConn, news uint32) {
 	c.cwnd = uint32(min(max(cwnd, bbrLeast*mss), float64(c.window)))
 }
 
-// timedOut is called when nothing has arrived for so long that all on the way counts as lost. How long that was says
-// nothing about how fast the way is
-func (b *bbr) timedOut(now time.Time) {
+// anew is called when all on the way counts as lost, since nothing has arrived for so long or since it is too large. How
+// long that was says nothing about how fast the way is
+func (b *bbr) anew(now time.Time) {
 	b.again, b.flying, b.head, b.before = nil, nil, 0, 0
 	b.firstAt = now.Sub(tcpStarted)
 	b.deliveredAt = b.firstAt

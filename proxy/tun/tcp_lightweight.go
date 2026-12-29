@@ -1054,7 +1054,13 @@ func (c *tcpConn) shrink(seq uint32, mtu int) {
 	c.recovering, c.recover, c.lost = true, c.sndNxt, c.sndNxt
 	c.timedAt = time.Time{}
 	c.resent = c.sndUna + min(uint32(mss), c.sndNxt-c.sndUna)
-	c.headAt = time.Now()
+	now := time.Now()
+	c.headAt = now
+	if c.bbr != nil {
+		c.bbr.anew(now)
+		c.bbr.repeat(c, c.sndUna, c.resent, 0, now)
+		return
+	}
 	c.retransmit(c.sndUna, c.resent)
 }
 
@@ -1119,7 +1125,7 @@ func (c *tcpConn) tick() {
 				ssthresh, recovering := c.ssthresh, c.recovering
 				c.resent = c.sndUna
 				if c.bbr != nil {
-					c.bbr.timedOut(time.Now())
+					c.bbr.anew(time.Now())
 				}
 				c.congested()
 				if recovering {
