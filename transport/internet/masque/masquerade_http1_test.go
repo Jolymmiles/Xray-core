@@ -475,8 +475,9 @@ func TestMasqueradeHTTP1StuckUploadEnds(t *testing.T) {
 		start := time.Now()
 		letGo(t, handed)
 		// The site takes the start of the first step. When in it shows to nobody, so it
-		// counts to its end.
-		require.Equal(t, 5*time.Minute+stall.Step, time.Since(start))
+		// counts to its end. The step in which the time is over is waited for as well.
+		require.GreaterOrEqual(t, time.Since(start), siteStallTimeout)
+		require.LessOrEqual(t, time.Since(start), siteStallTimeout+2*stall.Step)
 	})
 }
 
@@ -561,7 +562,7 @@ func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
 					letGo(t, handed)
 					held := time.Since(receive(t, stopped))
 					require.GreaterOrEqual(t, held, siteStallTimeout)
-					require.LessOrEqual(t, held, siteStallTimeout+stall.Step)
+					require.LessOrEqual(t, held, siteStallTimeout+2*stall.Step)
 					return
 				}
 				require.NoError(t, visitor.SetReadDeadline(time.Now().Add(time.Hour)))
@@ -602,6 +603,32 @@ func TestMasqueradeHTTP1SlowUploadCountsTheLastWrite(t *testing.T) {
 		held := time.Since(receive(t, took))
 		require.GreaterOrEqual(t, held, siteStallTimeout)
 		require.LessOrEqual(t, held, siteStallTimeout+2*stall.Step)
+	})
+}
+
+// What a site says just before it would be let go gives it the whole time again.
+func TestMasqueradeHTTP1AnswerJustInTime(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		const interim = "HTTP/1.1 100 Continue\r\n\r\n"
+		visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, len(uploadHeader)))
+			time.Sleep(2 * time.Millisecond)
+			io.WriteString(conn, interim)
+			time.Sleep(siteStallTimeout - time.Millisecond)
+			io.WriteString(conn, interim)
+		})
+		go func() {
+			io.WriteString(visitor, uploadHeader)
+			visitor.Write(make([]byte, 16<<10))
+		}()
+		require.NoError(t, visitor.SetReadDeadline(time.Now().Add(time.Hour)))
+		_, err := io.ReadFull(visitor, make([]byte, 2*len(interim)))
+		require.NoError(t, err)
+		said := time.Now()
+		letGo(t, handed)
+		require.GreaterOrEqual(t, time.Since(said), siteStallTimeout)
+		require.LessOrEqual(t, time.Since(said), siteStallTimeout+2*stall.Step)
 	})
 }
 
