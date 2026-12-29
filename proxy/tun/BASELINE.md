@@ -32,15 +32,16 @@ Xray to Xray, medians of five in Mbit/s with the lowest and the highest:
 
 | Path | Baseline | Candidate |
 | --- | --- | --- |
-| download, 40 ms | 34 (25 to 42) | 165 (156 to 165) |
-| download, 40 ms, 0.3% lost | 5 (5 to 5) | 92 (88 to 94) |
-| download, 40 ms, 1% lost | 2 (2 to 3) | 70 (56 to 73) |
-| download, 4 ms | 144 (138 to 160) | 730 (677 to 810) |
-| upload, 40 ms | 43 (42 to 74) | 163 (136 to 165) |
-| upload, 40 ms, 0.3% lost | 6 (5 to 7) | 90 (87 to 95) |
+| download, 40 ms | 34 (25 to 42) | 152 (142 to 161) |
+| download, 40 ms, 0.3% lost | 5 (5 to 5) | 90 (86 to 92) |
+| download, 40 ms, 1% lost | 2 (2 to 3) | 68 (62 to 73) |
+| download, 4 ms | 144 (138 to 160) | 533 (436 to 588) |
+| upload, 40 ms | 43 (42 to 74) | 152 (150 to 157) |
+| upload, 40 ms, 0.3% lost | 6 (5 to 7) | 90 (86 to 95) |
 
-At 4 ms the CPU sets the speed and the runs differ a lot: in another series the
-candidate had 335 to 763, and a state without the limits below 323 to 821.
+At 4 ms the CPU sets the speed and the runs differ a lot: in other series the
+candidate had 335 to 763 and 482 to 837, and a state without the limits below 323
+to 821.
 
 ## Real clients
 
@@ -51,24 +52,24 @@ runs and the ones below were made with scripts that are not in the repository.
 
 | Tunnel | Path | Size | Baseline | Candidate |
 | --- | --- | --- | --- | --- |
-| MASQUE, HTTP/3, Mihomo | 40 ms | 40 MB | 16 (15 to 20) | 108 (105 to 109) |
-| MASQUE, HTTP/3, Mihomo | 40 ms, 0.3% lost | 6 MB | 5 (4 to 6) | 58 (54 to 62) |
-| MASQUE, HTTP/3, Mihomo | 40 ms, 1% lost | 3 MB | 2 (2 to 2) | 38 (23 to 41) |
-| MASQUE, HTTP/3, Mihomo | 4 ms | 60 MB | 123 (113 to 135) | 205 (193 to 227) |
-| MASQUE, HTTP/3, PrizrakCore | 40 ms | 40 MB | 17 (14 to 20) | 105 (100 to 119) |
-| MASQUE, HTTP/3, PrizrakCore | 40 ms, 0.3% lost | 6 MB | 5 (5 to 7) | 58 (54 to 61) |
-| MASQUE, HTTP/2, Mihomo | 40 ms | 40 MB | 64 (63 to 65) | 130 (120 to 141) |
-| WireGuard, Xray | 40 ms | 40 MB | 49 (42 to 73) | 161 (159 to 162) |
-| WireGuard, Xray | 4 ms | 100 MB | 295 (264 to 316) | 552 (408 to 578) |
+| MASQUE, HTTP/3, Mihomo | 40 ms | 40 MB | 16 (15 to 20) | 104 (99 to 117) |
+| MASQUE, HTTP/3, Mihomo | 40 ms, 0.3% lost | 6 MB | 5 (4 to 6) | 56 (53 to 65) |
+| MASQUE, HTTP/3, Mihomo | 40 ms, 1% lost | 3 MB | 2 (2 to 2) | 42 (37 to 44) |
+| MASQUE, HTTP/3, Mihomo | 4 ms | 60 MB | 123 (113 to 135) | 220 (213 to 228) |
+| MASQUE, HTTP/3, PrizrakCore | 40 ms | 40 MB | 17 (14 to 20) | 107 (104 to 115) |
+| MASQUE, HTTP/3, PrizrakCore | 40 ms, 0.3% lost | 6 MB | 5 (5 to 7) | 57 (47 to 64) |
+| MASQUE, HTTP/2, Mihomo | 40 ms | 40 MB | 64 (63 to 65) | 143 (127 to 157) |
+| WireGuard, Xray | 40 ms | 40 MB | 49 (42 to 73) | 161 (158 to 162) |
+| WireGuard, Xray | 4 ms | 100 MB | 295 (264 to 316) | 519 (500 to 545) |
 
 The same with a delay towards the client that goes up by 20 ms and back every
 second, as on mobile paths:
 
 | Tunnel | Lost | Size | Baseline | Candidate |
 | --- | --- | --- | --- | --- |
-| MASQUE, HTTP/3, Mihomo | 0.3% | 3 MB | 6 (4 to 14) | 33 (31 to 40) |
-| MASQUE, HTTP/3, PrizrakCore | none | 10 MB | 13 (11 to 15) | 69 (61 to 79) |
-| WireGuard, Xray | 0.3% | 3 MB | 5 (3 to 14) | 41 (41 to 43) |
+| MASQUE, HTTP/3, Mihomo | 0.3% | 3 MB | 6 (4 to 14) | 36 (32 to 39) |
+| MASQUE, HTTP/3, PrizrakCore | none | 10 MB | 13 (11 to 15) | 56 (41 to 62) |
+| WireGuard, Xray | 0.3% | 3 MB | 5 (3 to 14) | 42 (40 to 44) |
 
 Over HTTP/2 the TCP of the kernel around the tunnel sets the speed when packets
 are lost: 6 Mbit/s at 0.3% before and after (an earlier state of the change).
@@ -85,10 +86,10 @@ soft startup and the bound for a full queue were added. With them 14 downloads o
 
 ## Cost
 
-- `go test ./proxy/tun -run '^$' -bench TCPWrite -count=5`, 8 KB: 1.61 us
+- `go test ./proxy/tun -run '^$' -bench TCPWrite -count=5`, 8 KB: 1.60 us
   without a tunnel, 2.89 us in one, 13 allocations in both.
 - Peak memory of the server, WireGuard at 4 ms, four seconds of download, four
-  runs: 56 to 68 MB instead of 49 to 73 with one download, and 58 to 66 instead
+  runs: 53 to 57 MB instead of 49 to 73 with one download, and 56 to 68 instead
   of 56 to 130 with six. Before a WireGuard device took only about 128 packets at once
   (`proxy/wireguard/transit.go`) that was 61 to 81 and 71 to 125.
 - A narrow path with a queue of 60 packets, WireGuard, 8 s, packets dropped, mean
@@ -98,17 +99,17 @@ soft startup and the bound for a full queue were added. With them 14 downloads o
   | Path | Baseline | Candidate | Without the bound and the soft startup |
   | --- | --- | --- | --- |
   | 2 Mbit/s, 6 downloads | 90 | 128 | 385 |
-  | 2 Mbit/s, 12 downloads | 210 | 326 | 959 |
-  | 5 Mbit/s, 6 downloads | 138 | 203 | 529 |
-  | 5 Mbit/s, 12 downloads | 301 | 628 | 1450 |
-  | 10 Mbit/s, 6 downloads | 184 | 350 | 827 |
+  | 2 Mbit/s, 12 downloads | 210 | 324 | 959 |
+  | 5 Mbit/s, 6 downloads | 138 | 209 | 529 |
+  | 5 Mbit/s, 12 downloads | 301 | 625 | 1450 |
+  | 10 Mbit/s, 6 downloads | 184 | 383 | 827 |
 
   One download at 2 Mbit/s loses none, before 83 in 15 s. All of them together are
   as fast as before. They share a little less evenly: a
   Jain index of 0.80 to 0.94 instead of 0.92 to 0.98.
 - Beside a TCP of the kernel on 50 Mbit/s and 40 ms, with a queue of 60 packets
-  (a third of what fits the path), 14 runs of 8 s: the tunnel gets 34 Mbit/s and
-  the other one 9, before 29 and 14. Without the bound and the soft startup the
+  (a third of what fits the path), 14 runs of 8 s: the tunnel gets 36 Mbit/s and
+  the other one 8, before 29 and 14. Without the bound and the soft startup the
   other one got 5. With a queue of 170 packets there is no difference.
 
 ## Limits
@@ -143,12 +144,22 @@ soft startup and the bound for a full queue were added. With them 14 downloads o
   0.9 to 1.0 s instead of 0.6 to 0.7, and 100 ms longer 2.6 to 7.0 instead of 2.2
   to 5.4.
 - The bound for a full queue comes back slowly on a path that becomes ten times
-  faster and has a queue of 30 packets: 30 MB take 6.3 s after that instead of
+  faster and has a queue of 30 packets: 30 MB take 6.6 s after that instead of
   4.1. With a queue of 60 packets they take 4.8 instead of 4.4.
+- The first data of a download can meet the full queue of another TCP. Nothing tells
+  that from a longer path, so startup sends for the longer round trip. On 5 Mbit/s
+  with a queue of 200 packets such a pair loses 0.7% in the 14 s after that instead
+  of 0.03%, and shares the path evenly instead of 1.4 to 3.6 Mbit/s; on 10 Mbit/s it
+  loses 0.25% instead of 0.14%. All of that is in virtual time.
+- Where data takes 40 ms longer than the SYN did and the queue holds 30 to 60
+  packets, that queue is too short to be told from round trips that vary, so another
+  TCP gets less: 5 of 67 Mbit/s instead of 12 of 56 on 100 Mbit/s with 30 packets.
 - With random losses and round trips that jump, the bound can still come by
   mistake: 50 MB at 100 Mbit/s took more than twice as long as the fastest run in
-  3 of 450 runs with 0.3% lost and in 7 of 450 with 1%. Without the bound that was
-  so in none and in 4 of 270. The medians are the same.
+  6 of 450 runs with 0.3% lost and in 11 of 450 with 1%. Without the bound that was
+  so in none and in 3 of 270. The medians are the same. When a single segment is
+  lost just before the path becomes 20 ms longer, and 0.6% after that, 100 MB have
+  40 Mbit/s and not 45, as that loss counts only until more was tried.
 - When the round trip becomes ten times as long just after more was tried, four
   round trips bring less and the rate is found anew. That was so in 6 of 360
   runs, with 13 to 14 of 20 Mbit/s for the next 40 MB instead of 16.

@@ -1193,20 +1193,23 @@ guard it.
     window of CUBIC does (to 85%, back within seconds, then more), so that others
     who fill the same queue get a part. The draft does not give way to them. It
     does not count while more is tried for the first time, nor when most is lost
-    without a queue. When eight segments or more fit the path, twice the part of
-    what comes has to be lost with a full queue as without one, as round trips can
-    vary on a path that loses some at any time. When 64 or more fit and fewer than
-    400 came without a queue, there is nothing to compare with, and more than 0.5%
-    has to be lost, by more than chance. The bound ends when nobody else is there,
-    or when the round trips are a quarter longer than with the full queue, as the
-    path has become longer;
+    without a queue. Two more conditions are for paths that lose some at any time
+    and whose round trips vary. When eight segments or more fit the path, twice the
+    part of what comes has to be lost with a full queue as without one, unless less
+    than one is left of the losses without one: all of that is halved each time more
+    was tried. And when 256 or more fit and fewer than 400 came without a queue,
+    which is little to compare with, more than 0.5% has to be lost, by more than
+    chance. The bound ends when nobody else is there, or when the round trips are
+    longer than with the full queue by a quarter, 3 ms at least, as it has become
+    longer;
   - startup sends no faster than what arrives while the round trips are longer
     than the shortest of the data before, and goes on when they are not anymore.
     When they still are after four rounds it takes that for the round trip of the
     path and tries 1.5 times the rate, as HTTP/2 around a tunnel starts slowly
-    itself, and data can take longer than the SYN. The path is full after three
-    rounds, not in a row, in which the rate did not grow by a quarter, where four
-    rounds of waiting are one;
+    itself. As data can take longer than the SYN, twice what fits its own round trip
+    can be on the way then. Longer is by a sixteenth, at least 3 ms. The path is
+    full when the rate has not grown by a quarter in three rounds since it last
+    did, where four rounds of waiting count as one;
   - of the connections with one client that have no answer yet to what they sent
     first, two start with 32 segments and the others with ten;
   - left out as nothing got worse without them, neither the tests nor 310 random
@@ -1229,8 +1232,8 @@ guard it.
   sizes and times (120 page loads per kind, 12 sites, 10 to 80 ms, up to 0.3%
   lost, 30 to 300 Mbit/s, folds by site) told the tunnel from pages of nginx
   with an AUC of 1.00 both before and after. Before and after are told from each
-  other with 0.80 to 0.90 over HTTP/3 and 0.97 to 0.99 over HTTP/2, where two
-  series of the same build have 0.48 to 0.56. nDPI 6.0 gives the same protocol, risks and JA4
+  other with 0.78 to 0.92 over HTTP/3 and 0.97 to 1.00 over HTTP/2, where two
+  series of the same build have 0.48 to 0.52. nDPI 6.0 gives the same protocol, risks and JA4
   for both. So over this sample the tunnel was as easy to find before as after.
   That says nothing of single flows, nor of other sites, paths and classifiers.
   Covered by the `TestBBR*` tests in `proxy/tun/tcp_bbr_test.go`, which play a
@@ -1239,12 +1242,12 @@ guard it.
   a while, pauses, slow sites and receivers, and several connections on one
   narrow path. `TestWireGuardSpeed` in `testing/tunnelspeed` measures it between
   two processes. `proxy/tun/BASELINE.md` has the numbers: at 40 ms a download
-  through MASQUE over HTTP/3 has 108 Mbit/s instead of 16, and with 0.3% of the
-  packets lost 58 instead of 5.
-  What it costs: on a narrow path with twelve downloads up to 2.1 times as many
-  packets are lost as before, with six up to 1.9 times. Beside another TCP on a path
-  whose queue is a third of what fits the path, a tunnel takes more of it than
-  before (`proxy/tun/BASELINE.md`).
+  through MASQUE over HTTP/3 has 104 Mbit/s instead of 16, and with 0.3% of the
+  packets lost 56 instead of 5.
+  What it costs: on a narrow path with six or twelve downloads up to 2.1 times
+  as many packets are lost as before. Beside another TCP on a path whose queue is
+  a third of what fits the path, a tunnel takes more of it than before
+  (`proxy/tun/BASELINE.md`).
   No path of the real internet was measured.
 - A WireGuard device on that stack takes no packet while 128 are counted in it
   (`proxy/wireguard/transit.go`), where upstream lets it take all that the stack
