@@ -147,7 +147,11 @@ tunnel is one of the baseline.
 
 ## Limits
 
-- Nothing here is a path of the real internet, and none has an MTU below 1500.
+- One path of the real internet was measured, on 2026-12-29: 35 ms to a rented
+  server, HTTPS to 1.1.1.1, five new tunnels per client and server. XTLS
+  c2a7926c: Mihomo 3.33 to 3.71 s, PrizrakCore 3.35 to 3.46. A build with this and
+  the other open changes: 0.34 to 0.58 and 0.33 to 0.39. The rest is emulated.
+- No path here has an MTU known to be below 1500.
 - What is not TCP inside of the tunnel, such as QUIC, is not asked for anything,
   so its first packets of more than about 1200 bytes are dropped as before.
 - How large the packets are that a client can send is not known here, only for how
