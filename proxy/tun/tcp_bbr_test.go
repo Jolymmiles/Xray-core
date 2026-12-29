@@ -1529,25 +1529,26 @@ func TestBBROnlyThroughTunnels(t *testing.T) {
 // Connections that share a way with a short queue all get something of it, and do not lose much
 func TestBBRSharedWay(t *testing.T) {
 	for _, test := range []struct {
-		mbit  float64
-		conns int
+		mbit         float64
+		conns, queue int
 		// lost is the most that is lost of what is sent, least how much of an equal part each gets at least
 		lost, least float64
 	}{
-		{2, 1, 0.005, 0.8},
-		{2, 6, 0.065, 0.2},
-		{5, 6, 0.025, 0.3},
-		{5, 12, 0.105, 0.2},
-		{10, 6, 0.015, 0.4},
-		{50, 6, 0.005, 0.4},
-		{10, 2, 0.015, 0.5},
-		{10, 1, 0.01, 0.9},
+		{2, 1, 60, 0.005, 0.8},
+		{2, 6, 60, 0.065, 0.2},
+		{5, 6, 60, 0.025, 0.3},
+		{5, 12, 60, 0.105, 0.2},
+		{10, 6, 60, 0.015, 0.4},
+		{50, 6, 60, 0.005, 0.4},
+		{100, 6, 200, 0.0025, 0.3},
+		{10, 2, 60, 0.015, 0.5},
+		{10, 1, 60, 0.01, 0.9},
 	} {
 		t.Run(fmt.Sprint(test.mbit, " Mbit/s for ", test.conns), func(t *testing.T) {
-			// how much is lost and what one gets differs a lot from run to run when each has only a few on the way
-			runs, part, least := 1, 0.0, 0.0
+			// how much is lost differs a lot from run to run when each has only a few on the way
+			runs, part := 1, 0.0
 			if test.conns > 2 {
-				runs = 3
+				runs = test.conns/3 + 1
 			}
 			run := func(t *testing.T) {
 				shared := new(line)
@@ -1556,7 +1557,7 @@ func TestBBRSharedWay(t *testing.T) {
 				const seconds = 40
 				got := make([]float64, test.conns)
 				for i := range ways {
-					ways[i], conns[i] = newWay(t, test.mbit, 20*time.Millisecond, 60)
+					ways[i], conns[i] = newWay(t, test.mbit, 20*time.Millisecond, test.queue)
 					ways[i].mu.Lock()
 					ways[i].line = shared
 					ways[i].mu.Unlock()
@@ -1585,16 +1586,15 @@ func TestBBRSharedWay(t *testing.T) {
 				}
 				part += float64(lost) / float64(sent) / float64(runs)
 				t.Logf("%.2f Mbit/s, %.1f%% lost, %.2f%% twice", got, float64(lost)/float64(sent)*100, float64(twice)/float64(sent)*100)
-				least += slices.Min(got) / float64(runs)
+				if slices.Min(got) < test.least*test.mbit/float64(test.conns) {
+					t.Error("too little for one of them")
+				}
 			}
 			for range runs {
 				synctest.Test(t, run)
 			}
 			if part > test.lost {
 				t.Error("too much lost: ", part)
-			}
-			if least < test.least*test.mbit/float64(test.conns) {
-				t.Error("too little for one of them: ", least)
 			}
 		})
 	}
@@ -1668,6 +1668,12 @@ func TestBBRQueueFull(t *testing.T) {
 		if b.queueFull() != test.full || b.queueEmpty() != test.empty {
 			t.Error(test.name, ": full ", b.queueFull(), ", empty ", b.queueEmpty())
 		}
+		// the same when the SYN took less than data does
+		b.rtt, b.low = 10*ms, 40*ms
+		if b.queueFull() != test.full || b.queueEmpty() != test.empty {
+			t.Error(test.name, ": after a fast SYN full ", b.queueFull(), ", empty ", b.queueEmpty())
+		}
+		b.rtt, b.low = 40*ms, 0
 		lost := func(n int) bool {
 			b.crowded = false
 			for range n {
@@ -1705,6 +1711,20 @@ func TestBBRQueueFull(t *testing.T) {
 				t.Error(test.name, ": crowded ", !want, " when twelve of ", came, " are lost")
 			}
 		}
+		// that a quarter is left of one that was lost without a queue still counts, less does not
+		for left, want := range map[float64]bool{0.25: false, 0.24: true} {
+			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = 5e6, left, 25, 14, 1000
+			if lost(1) != want {
+				t.Error(test.name, ": crowded ", !want, " with ", left, " left")
+			}
+		}
+		// with 7 on the way it only counts what is more, with 8 also how much of what comes
+		for rate, want := range map[float64]bool{175e3: true, 201e3: false} {
+			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = rate, 10, 1000, 11, 700
+			if lost(1) != want {
+				t.Error(test.name, ": crowded ", !want, " at ", rate)
+			}
+		}
 		// most is lost without a queue, as by a client that takes only so many at once
 		if b.lostElse, b.cameElse, b.lostFull, b.cameFull = 10, 1000, 9, 100; lost(1) {
 			t.Error(test.name, ": crowded though less is lost that way")
@@ -1713,7 +1733,7 @@ func TestBBRQueueFull(t *testing.T) {
 		for _, known := range []struct {
 			rate, without, already float64
 			want                   bool
-		}{{10e6, 399, 8, false}, {10e6, 399, 9, true}, {10e6, 400, 0, true}, {1.59e6, 0, 0, true}, {1.61e6, 0, 0, false}} {
+		}{{10e6, 399, 8, false}, {10e6, 399, 9, true}, {10e6, 400, 0, true}, {6.39e6, 0, 0, true}, {6.41e6, 0, 0, false}} {
 			b.rate, b.lostElse, b.cameElse, b.lostFull, b.cameFull = known.rate, 0, known.without, known.already, 1000
 			if lost(1) != known.want {
 				t.Error(test.name, ": crowded ", !known.want, " with ", known)
@@ -1782,7 +1802,7 @@ func TestBBRLostLongAgo(t *testing.T) {
 	const ms = time.Millisecond
 	c, now := &tcpConn{mss: 1000, srtt: 60 * ms}, time.Now()
 	b := &bbr{rtt: 40 * ms, low: 40 * ms, base: 40 * ms, rate: 1e6, lostElse: 1, cameElse: 20}
-	for i := range 3 {
+	for i := range 4 {
 		for j := range 1000 {
 			now = now.Add(2 * ms)
 			b.queued(c, 60*ms, now)
@@ -1797,7 +1817,7 @@ func TestBBRLostLongAgo(t *testing.T) {
 		b.enter(bbrDown, now)
 		b.tried = false
 	}
-	t.Error("a full queue that loses one of 20 is none after three times")
+	t.Error("a full queue that loses one of 20 is none after four times")
 }
 
 // Startup waits while the round trips of data are longer than the shortest, and goes on when they are not anymore
@@ -1928,12 +1948,15 @@ func TestBBRDelayJumps(t *testing.T) {
 		most, every time.Duration
 		// like is how much a delay is like the one before
 		like, loss float64
+		// always is how much longer than that of the SYN the round trip of data is at least
+		always time.Duration
 	}{
-		{30 * ms, 100 * ms, 0.7, 0.003},
-		{60 * ms, 500 * ms, 0.5, 0.003},
-		{20 * ms, 20 * ms, 0, 0.01},
+		{30 * ms, 100 * ms, 0.7, 0.003, 0},
+		{60 * ms, 500 * ms, 0.5, 0.003, 0},
+		{20 * ms, 20 * ms, 0, 0.01, 0},
+		{0, 100 * ms, 0, 0.01, 20 * ms},
 	} {
-		t.Run(fmt.Sprint(test.most, " every ", test.every), func(t *testing.T) {
+		t.Run(fmt.Sprint(test.most, " every ", test.every, ", ", test.always, " always"), func(t *testing.T) {
 			var got []float64
 			for seed := range uint64(5) {
 				synctest.Test(t, func(t *testing.T) {
@@ -1947,7 +1970,7 @@ func TestBBRDelayJumps(t *testing.T) {
 							more = test.like*more + (1-test.like)*r.Float64()
 						}
 						// what is sent later comes later
-						comes := w.line.free.Add(time.Duration(more * float64(test.most)))
+						comes := w.line.free.Add(test.always + time.Duration(more*float64(test.most)))
 						if !comes.After(last) {
 							comes = last.Add(5 * time.Microsecond)
 						}

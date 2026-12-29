@@ -72,11 +72,13 @@ const (
 	// that. With less than bbrShareFew segments on the way that can not be told
 	bbrShareOdds = 2
 	bbrShareFew  = 8
+	// bbrShareLeft is how much is left of the losses without a queue when they were so long ago that they do not count
+	bbrShareLeft = 0.25
 	// bbrShareLoss is how much of what comes has to be lost with the queue full, more than by chance, when too little came
 	// without one to compare with: round trips that vary can be long all the time. With less than bbrShareMany segments on
-	// the way, a share is not much less than what fits it when that little is lost at random
+	// the way that is not asked for, as connections that share one lose less than that of it with a full queue
 	bbrShareLoss = 0.005
-	bbrShareMany = 64
+	bbrShareMany = 256
 	// bbrQueue is how much longer a round trip has to become for that to be a queue
 	bbrQueue = 3 * time.Millisecond
 	// bbrUnder is how much of what is thought to arrive has to, or the way has become slower after bbrUnderRounds
@@ -481,10 +483,9 @@ func (b *bbr) lostNow(c *tcpConn, end uint32) {
 	b.lostFull++
 	// while more is tried for the first time it is lost for that. When more is lost otherwise, less on the way does not help.
 	// And when as much of what comes is, the way loses some at any time, and its round trips are long for another reason.
-	// Less than one is left of what was lost otherwise when that was long ago
 	fresh := b.share == 0 && !b.tried || b.share != 0 && int32(end-b.shareEnd) > 0
 	more := b.lostFull > b.lostElse
-	if b.lostElse >= 1 && b.fits() >= bbrShareFew*float64(c.mss) {
+	if b.lostElse >= bbrShareLeft && b.fits() >= bbrShareFew*float64(c.mss) {
 		more = more && b.lostFull*b.cameElse >= bbrShareOdds*b.lostElse*b.cameFull
 	}
 	if bbrShareLoss*b.cameElse < 2 && b.fits() >= bbrShareMany*float64(c.mss) {
@@ -715,7 +716,9 @@ func (b *bbr) window(c *tcpConn, news uint32) {
 		if gain = bbrStartupGain; b.queueGrows() {
 			gain = bbrCwnd
 		}
-		fits = b.takes() * max(b.rtt, b.low).Seconds()
+		// the SYN can have been faster than data is, or data has waited in a queue of others from the start. So the round
+		// trip of data counts, but does not take the queue as well
+		fits = max(fits, bbrCwnd/gain*b.takes()*b.low.Seconds())
 	}
 	// when others keep a long queue on the way full, no round trip is as short as the shortest was, and what fits the way
 	// is only a part of what has to be on it. That is not sent faster, so the queue does not grow by it
