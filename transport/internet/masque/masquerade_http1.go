@@ -86,10 +86,10 @@ func (s *webSite) handHTTP1(ctx context.Context, conn net.Conn) bool {
 	said := newExchange(s.learn)
 	answered := &answerReader{Reader: site, said: said, settled: make(chan struct{}, 1)}
 	sent := make(chan struct{})
+	upload := newUploadWriter(site, answered)
 	go func() {
 		defer close(sent)
 		visitor := &failingReader{Reader: &prefaceReader{Reader: conn}, said: said}
-		upload := newUploadWriter(site, answered)
 		io.Copy(upload, visitor)
 		if visitor.err != nil {
 			breakOff(site) // or a part of an upload would look whole
@@ -151,6 +151,7 @@ func newUploadWriter(site *siteConn, answered *answerReader) *uploadWriter {
 	w := &uploadWriter{site: site, answered: answered}
 	w.timer = time.AfterFunc(siteStallTimeout, w.check)
 	w.timer.Stop()
+	site.stepped = w.check
 	return w
 }
 
@@ -163,7 +164,9 @@ func (w *uploadWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// check runs when the time may be over, and after each step of a write.
 func (w *uploadWriter) check() {
+	stepping := w.site.stepping.Load() // before taken is
 	began, asked := w.began.Load(), w.answered.asked.Load()
 	if began == 0 {
 		return
@@ -173,7 +176,9 @@ func (w *uploadWriter) check() {
 		left -= time.Duration(time.Now().UnixNano() - max(began, asked, w.site.taken.Load()))
 	}
 	if left <= 0 {
-		breakOff(w.site)
+		if !stepping { // or it shows after the step whether the site has taken something
+			breakOff(w.site)
+		}
 		return
 	}
 	w.timer.Reset(left)
@@ -184,7 +189,9 @@ func (w *uploadWriter) check() {
 // much was taken shows only when a write returns, so each has stall.Step.
 type siteConn struct {
 	net.Conn
-	taken atomic.Int64 // when the step ended in which it did
+	taken    atomic.Int64 // when the step ended in which it did
+	stepping atomic.Bool  // set while a step is under way
+	stepped  func()       // is called after each step that a write goes on after
 
 	mu  sync.Mutex
 	end time.Time // the write deadline that was set from above
@@ -214,14 +221,17 @@ func (c *siteConn) step() (last bool) {
 func (c *siteConn) Write(p []byte) (written int, err error) {
 	for {
 		last := c.step()
+		c.stepping.Store(true)
 		n, err := c.Conn.Write(p[written:])
 		written += n
 		if n > 0 {
 			c.taken.Store(time.Now().UnixNano()) // or before, but it is never let go too early
 		}
+		c.stepping.Store(false)
 		if written == len(p) || last || !go_errors.Is(err, os.ErrDeadlineExceeded) {
 			return written, err
 		}
+		c.stepped()
 	}
 }
 
