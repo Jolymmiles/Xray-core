@@ -115,7 +115,10 @@ soft startup and the bound for a full queue were added. With them 14 downloads o
 
 ## Limits
 
-- Nothing here is a path of the real internet.
+- One path of the real internet was measured, on 2026-12-29: 35 ms to a rented
+  server, 10 MB from a public speed test, Mihomo with MASQUE over HTTP/3, four
+  downloads each in turn. XTLS c2a7926c: 9, 11, 14 and 24 Mbit/s. A build with
+  this and the other open changes: 91, 91, 91 and 92. The rest is emulated.
 - A random path of 500 Mbit/s with a queue of 5 to 30 packets is used less than
   before (about 90 instead of 380 Mbit/s in virtual time): what is sent in a
   millisecond does not fit such a queue. Of 310 random paths with losses,

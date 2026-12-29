@@ -1250,7 +1250,7 @@ guard it.
   as many packets are lost as before. Beside another TCP on a path whose queue is
   a third of what fits the path, a tunnel takes more of it than before
   (`proxy/tun/BASELINE.md`).
-  No path of the real internet was measured.
+  One path of the real internet was measured, the rest is emulated.
 - A WireGuard device on that stack takes no packet while 128 are counted in it
   (`proxy/wireguard/transit.go`), where upstream lets it take all that the stack
   has to send. It has a buffer of 64 KB for each of them, so a fast download
