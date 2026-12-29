@@ -229,7 +229,9 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			needsAttributes: len(rule.GetAttributes()) != 0,
 		}
 		rr.domainMatcher, _ = cond.(*DomainMatcher)
-		rr.targetIPMatcher, _ = cond.(*IPMatcher)
+		if matcher, ok := cond.(*IPMatcher); ok && matcher.asType == MatcherAsType_Target {
+			rr.targetIPMatcher = matcher
+		}
 		if rr.domainMatcher != nil {
 			rr.domainAggregate = aggregateDomainMatchers(rule)
 		}

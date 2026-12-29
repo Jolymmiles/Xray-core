@@ -1044,8 +1044,10 @@ guard it.
   The rules and the domain index built from them are one table
   (`ruleTable`), published at once and read once per decision, so a reload
   through the API cannot route a connection by the index of one rule set and
-  the rules of the other (`TestReloadRulesDuringADecision`). The test is
-  in `app/router/rule_table_test.go`.
+  the rules of the other (`TestReloadRulesDuringADecision`). After the lookup of
+  `IPIfNonMatch` only the rules of the target's IP are compared with its
+  answer (`TestResolvedTargetIsNotTheSourceOrLocalIP`). The tests are in
+  `app/router/rule_table_test.go`.
   The scripts ship enabled, as upstream does, in upstream's sandbox of
   whitelisted functions (XTLS/Xray-core#7136, which also refuses inline
   scripts for now), with two known risks the maintainer accepted on

@@ -97,3 +97,46 @@ func TestReloadRulesWhileRouting(t *testing.T) {
 		}
 	}
 }
+
+// Only a rule of the target's IP is compared with the IPs that the target's
+// domain resolves to: the source and the local address of the connection stay
+// what they are.
+func TestResolvedTargetIsNotTheSourceOrLocalIP(t *testing.T) {
+	ips, err := geodata.ParseIPRules([]string{"192.0.2.1/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbound := session.Inbound{
+		Source: net.TCPDestination(net.IPAddress([]byte{198, 51, 100, 1}), 12345),
+		Local:  net.TCPDestination(net.IPAddress([]byte{198, 51, 100, 2}), 443),
+	}
+	ctx := session.ContextWithConnection(t.Context(), 1, inbound, session.Outbound{
+		Target: net.TCPDestination(net.DomainAddress("x.example"), 443),
+	}, session.Content{})
+	for name, rule := range map[string]*RoutingRule{
+		"source": {SourceIp: ips},
+		"local":  {LocalIp: ips},
+	} {
+		rule.TargetTag = &RoutingRule_Tag{Tag: name}
+		for answers, resolved := range map[string][]net.IP{
+			"one IP":  {{192, 0, 2, 1}},
+			"two IPs": {{192, 0, 2, 2}, {192, 0, 2, 1}},
+		} {
+			t.Run(name+"/"+answers, func(t *testing.T) {
+				router := new(Router)
+				common.Must(router.Init(t.Context(), &Config{
+					DomainStrategy: Config_IpIfNonMatch,
+					Rule:           []*RoutingRule{rule, {TargetTag: &RoutingRule_Tag{Tag: "target"}, Ip: ips}},
+				}, &staticPerformanceDNS{ips: resolved}, nil, nil))
+				view := session.RoutingContextFromContext(ctx)
+				route, err := router.PickRoute(view)
+				if err != nil || route.GetOutboundTag() != "target" {
+					t.Errorf("PickRoute = %v, %v", route, err)
+				}
+				if tag, _, err := router.PickRouteTag(view); err != nil || tag != "target" {
+					t.Errorf("PickRouteTag = %q, %v, want the rule of the target as PickRoute", tag, err)
+				}
+			})
+		}
+	}
+}
