@@ -69,6 +69,35 @@ func TestTransitWaitsForRoom(t *testing.T) {
 	})
 }
 
+// A device drops packets and does not say so. While others leave all the time, those do not take the room for good
+func TestTransitForgetsDroppedPackets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transit, closed := newTestTransit(), make(chan struct{})
+		var held, most atomic.Int32
+		entered := func(yes bool) { // the device has it for 100 us
+			most.Store(max(most.Load(), held.Add(1)))
+			time.AfterFunc(100*time.Microsecond, func() {
+				if held.Add(-1); yes {
+					transit.sending.Add(1)
+					transit.leave(1)
+				}
+			})
+		}
+		// one of a thousand is for a peer that is gone
+		speed := func(packets int) time.Duration {
+			start := time.Now()
+			for n := range packets {
+				require.True(t, transit.enter(closed))
+				entered(n%1000 != 0)
+			}
+			return time.Since(start) / time.Duration(packets)
+		}
+		speed(100_000)
+		require.Less(t, speed(100_000), 100*time.Microsecond/(transitMost/2))
+		require.LessOrEqual(t, most.Load(), int32(transitMost))
+	})
+}
+
 // Start of a server can be called again after it has failed. The device of the first time still reads then
 func TestTransitStaysTheSame(t *testing.T) {
 	tun, _, err := CreateNetTUN(t.Context(), []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil, 1280, nil)

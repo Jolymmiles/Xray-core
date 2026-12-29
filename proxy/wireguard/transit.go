@@ -16,6 +16,9 @@ const (
 	// handshake. The others wait no longer than that for each transitMost of them. When what has not left is still inside,
 	// the device only holds that much more for a while
 	transitPatience = time.Millisecond
+	// transitCounts is after how many packets it is looked how many were dropped, when there is no room. While others leave
+	// all the time that does not show otherwise, and there would be less and less room
+	transitCounts = 1 << 14
 )
 
 // transit counts the packets of the stack between its netTun and the bind of a WireGuard device
@@ -26,6 +29,8 @@ type transit struct {
 	// left has something in it when packets have left since enter looked
 	left  chan struct{}
 	timer *time.Timer
+	// entered is how many packets have since that was looked for
+	entered int
 }
 
 // connectTransit lets a device on dev and b hold no more than transitMost packets, if the stack is in this process. It is
@@ -43,18 +48,27 @@ func connectTransit(dev tun.Device, b *bind) {
 // enter waits until there is room for a packet, and takes it. It is called by one goroutine at a time and returns false
 // when closed is
 func (t *transit) enter(closed <-chan struct{}) bool {
-	for t.inside.Load() >= transitMost {
+	most := int32(transitMost)
+	if t.inside.Load() >= most && t.entered >= transitCounts {
+		// all that will leave does so now, and the rest was dropped
+		most = 1
+	}
+	for t.inside.Load() >= most {
 		t.timer.Reset(transitPatience)
 		select {
 		case <-t.left:
 		case <-t.timer.C:
-			if t.sending.Load() == 0 && t.inside.Load() >= transitMost {
+			if t.sending.Load() == 0 && t.inside.Load() >= most {
 				t.inside.Store(0)
 			}
 		case <-closed:
 			return false
 		}
 	}
+	if most == 1 {
+		t.entered = 0
+	}
+	t.entered++
 	t.inside.Add(1)
 	return true
 }
