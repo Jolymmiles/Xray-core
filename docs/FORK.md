@@ -733,8 +733,10 @@ guard it.
   - Asking about a domain can wait for a DNS answer, as the route of a session
     does, and holds up this session meanwhile, also a read with a timeout. The
     end of the context of the session ends the wait, and the datagram is dropped.
-    A flow of Mux.Cool or XUDP has the context of its connection: if only the flow
-    ends, the lookup goes on until the DNS client gives it up.
+    A flow of Mux.Cool ends it with its connection. A flow of XUDP can move to
+    another connection, so the end of the one that opened it does not end it. If
+    only the flow ends, of either, the lookup goes on until the DNS client gives
+    it up.
   - No reply tells a client that a datagram was dropped, as with a blocked
     session. Nothing changes for who has not logged in, or on the wire.
   - `TestUDPSessionKeepsToBlockRules`, `TestUDPSessionAsksOncePerDestination`,
