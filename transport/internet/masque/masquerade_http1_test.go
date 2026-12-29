@@ -474,7 +474,9 @@ func TestMasqueradeHTTP1StuckUploadEnds(t *testing.T) {
 		visitor.Close()
 		start := time.Now()
 		letGo(t, handed)
-		require.Equal(t, 5*time.Minute, time.Since(start))
+		// The site takes the start of the first step. When in it shows to nobody, so it
+		// counts to its end.
+		require.Equal(t, 5*time.Minute+stall.Step, time.Since(start))
 	})
 }
 
@@ -531,7 +533,8 @@ func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			captureLogs(t)
 			synctest.Test(t, func(t *testing.T) {
-				const pause, answer = 20 * time.Second, "HTTP/1.1 200 OK\r\n\r\n"
+				// The site reads in the middle of a step of the writer.
+				const pause, answer = 22 * time.Second, "HTTP/1.1 200 OK\r\n\r\n"
 				body := make([]byte, 40<<10) // more than goes into one write
 				stopped := make(chan time.Time, 1)
 				visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
@@ -556,9 +559,12 @@ func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
 				}()
 				if stops {
 					letGo(t, handed)
-					require.InDelta(t, siteStallTimeout, time.Since(receive(t, stopped)), float64(stall.Step))
+					held := time.Since(receive(t, stopped))
+					require.GreaterOrEqual(t, held, siteStallTimeout)
+					require.LessOrEqual(t, held, siteStallTimeout+stall.Step)
 					return
 				}
+				require.NoError(t, visitor.SetReadDeadline(time.Now().Add(time.Hour)))
 				got := make([]byte, len(answer))
 				_, err := io.ReadFull(visitor, got)
 				require.NoError(t, err)

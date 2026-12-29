@@ -184,7 +184,7 @@ func (w *uploadWriter) check() {
 // much was taken shows only when a write returns, so each has stall.Step.
 type siteConn struct {
 	net.Conn
-	taken atomic.Int64 // when the step began in which it did
+	taken atomic.Int64 // when the step ended in which it did
 
 	mu  sync.Mutex
 	end time.Time // the write deadline that was set from above
@@ -213,12 +213,11 @@ func (c *siteConn) step() (last bool) {
 
 func (c *siteConn) Write(p []byte) (written int, err error) {
 	for {
-		begun := time.Now()
 		last := c.step()
 		n, err := c.Conn.Write(p[written:])
 		written += n
 		if n > 0 {
-			c.taken.Store(begun.UnixNano()) // or later
+			c.taken.Store(time.Now().UnixNano()) // or before, but it is never let go too early
 		}
 		if written == len(p) || last || !go_errors.Is(err, os.ErrDeadlineExceeded) {
 			return written, err
