@@ -308,6 +308,8 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 		}}
 		return &http.Client{Transport: t}
 	}
+	// QUIC does not use the fingerprint: its handshake is Chrome's.
+	_, t.userAgent = tls.GetBrowser("chrome")
 	quicParams := cmp.Or(streamSettings.QuicParams, &internet.QuicParams{}) // Empty BBR profile selects standard.
 	// Google Drive sends a client with Chrome's ClientHello no intermediate certificates.
 	isDrive := config.GetService() == "google-drive" || config.GetService() == "Google Drive"

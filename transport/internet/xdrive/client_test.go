@@ -175,3 +175,21 @@ func port(ln net.Listener) string {
 	_, p, _ := net.SplitHostPort(ln.Addr().String())
 	return p
 }
+
+// Over HTTP/3 the handshake is Chrome's whatever the fingerprint, and so is
+// the User-Agent.
+func TestServiceClientIsChromeOverH3(t *testing.T) {
+	agents := make(chan string, 1)
+	server := newH3Server(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { agents <- r.UserAgent() }))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := newServiceClient(ctx, new(sync.Map), server.settings(&tls.Config{Fingerprint: "firefox"}), 5*time.Second, 8)
+	resp, err := client.Get("https://www.googleapis.com/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if agent := <-agents; !strings.Contains(agent, "Chrome/") {
+		t.Errorf("User-Agent %q inside Chrome's handshake", agent)
+	}
+}
