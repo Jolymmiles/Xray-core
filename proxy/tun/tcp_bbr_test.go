@@ -1519,7 +1519,16 @@ func TestBBRSharedWay(t *testing.T) {
 		conns int
 		// lost is the most that is lost of what is sent, least how much of an equal part each gets at least
 		lost, least float64
-	}{{2, 1, 0.005, 0.8}, {2, 6, 0.1, 0.2}, {5, 6, 0.07, 0.3}, {10, 6, 0.06, 0.3}, {50, 6, 0.035, 0.3}, {10, 2, 0.035, 0.5}, {10, 1, 0.02, 0.9}} {
+	}{
+		{2, 1, 0.005, 0.8},
+		{2, 6, 0.065, 0.2},
+		{5, 6, 0.025, 0.3},
+		{5, 12, 0.105, 0.2},
+		{10, 6, 0.015, 0.4},
+		{50, 6, 0.005, 0.4},
+		{10, 2, 0.015, 0.5},
+		{10, 1, 0.01, 0.9},
+	} {
 		t.Run(fmt.Sprint(test.mbit, " Mbit/s for ", test.conns), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				shared := new(line)
@@ -1562,6 +1571,214 @@ func TestBBRSharedWay(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// Another TCP on the same way, which gives way to every loss, gets a part of it as well, also while the queue is too
+// short for how BBR looks for more
+func TestBBRBesideAnother(t *testing.T) {
+	for _, test := range []struct {
+		mbit  float64
+		queue int
+		// least is what the other one gets at least, both what they get together
+		least, both float64
+	}{{10, 60, 3, 9.5}, {50, 60, 11, 42}, {50, 170, 12, 47}, {100, 60, 15, 78}} {
+		t.Run(fmt.Sprint(test.mbit, " Mbit/s, queue of ", test.queue), func(t *testing.T) {
+			// one of them can be lucky for a while
+			const runs, seconds = 2, 30
+			var got [2]float64
+			for range runs {
+				synctest.Test(t, func(t *testing.T) {
+					shared := new(line)
+					var wg sync.WaitGroup
+					for i := range got {
+						w, c := newWay(t, test.mbit, 20*time.Millisecond, test.queue)
+						w.mu.Lock()
+						w.line = shared
+						w.mu.Unlock()
+						if i == 1 {
+							c.mu.Lock()
+							c.bbr, c.cwnd = nil, tcpStart*uint32(c.mss)
+							c.mu.Unlock()
+						}
+						wg.Go(func() {
+							for start := time.Now(); time.Since(start) < seconds*time.Second; {
+								if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, buf.Size))); err != nil {
+									t.Error(err)
+									return
+								}
+							}
+							w.mu.Lock()
+							got[i] += float64(w.next-w.first) * 8 / seconds / 1e6 / runs
+							w.mu.Unlock()
+							w.finish(t, c)
+						})
+					}
+					wg.Wait()
+				})
+			}
+			t.Logf("BBR %.1f Mbit/s, the other %.1f", got[0], got[1])
+			if got[1] < test.least || got[0]+got[1] < test.both {
+				t.Error("too little")
+			}
+		})
+	}
+}
+
+// What is lost while the queue is full makes room for others, what is lost at any time does not
+func TestBBRQueueFull(t *testing.T) {
+	const ms = time.Millisecond
+	for _, test := range []struct {
+		name              string
+		longest, shortest [2]time.Duration
+		full, empty       bool
+	}{
+		{"long for a while", [2]time.Duration{60 * ms, 50 * ms}, [2]time.Duration{55 * ms, 51 * ms}, true, false},
+		{"long only now", [2]time.Duration{60 * ms, 50 * ms}, [2]time.Duration{55 * ms, 41 * ms}, false, true},
+		{"longer before", [2]time.Duration{50 * ms, 80 * ms}, [2]time.Duration{55 * ms, 55 * ms}, false, false},
+		{"never long", [2]time.Duration{42 * ms, 42 * ms}, [2]time.Duration{42 * ms, 42 * ms}, false, true},
+	} {
+		b := &bbr{rtt: 40 * ms, longest: test.longest, shortest: test.shortest}
+		if b.queueFull() != test.full || b.queueEmpty() != test.empty {
+			t.Error(test.name, ": full ", b.queueFull(), ", empty ", b.queueEmpty())
+		}
+		lost := func(n int) bool {
+			b.crowded = false
+			for range n {
+				b.lostNow()
+			}
+			return b.crowded
+		}
+		if lost(1) != test.full {
+			t.Error(test.name, ": crowded ", b.crowded)
+		}
+		if (b.lostFull == 1) != test.full || (b.lostElse == 1) != test.empty {
+			t.Error(test.name, ": lost with a full queue ", b.lostFull, ", else ", b.lostElse)
+		}
+		if b.tried = true; lost(1) {
+			t.Error(test.name, ": crowded by what it tries itself")
+		}
+		if b.share = 10; lost(1) != test.full {
+			t.Error(test.name, ": crowded with a share ", b.crowded)
+		}
+		if b.lostElse = b.lostFull + 3; lost(3) {
+			t.Error(test.name, ": crowded on a way that loses more at other times")
+		}
+	}
+}
+
+// How long the round trips are is known of a quarter of one, and how long they become of the last times more was tried
+func TestBBRQueued(t *testing.T) {
+	const ms = time.Millisecond
+	c, now := &tcpConn{mss: 1000, srtt: 40 * ms}, time.Now()
+	b := &bbr{lostFull: 4, lostElse: 2}
+	for _, d := range []time.Duration{50, 45, 60} {
+		b.queued(c, d*ms, now)
+		now = now.Add(5 * ms)
+	}
+	if want := [2]time.Duration{45 * ms, 0}; b.shortest != want {
+		t.Error("the shortest are ", b.shortest, " and not ", want)
+	}
+	b.queued(c, 55*ms, now)
+	if want := [2]time.Duration{55 * ms, 45 * ms}; b.shortest != want {
+		t.Error("the shortest are ", b.shortest, " and not ", want)
+	}
+	b.enter(bbrDown, now)
+	b.queued(c, 58*ms, now)
+	if want := [2]time.Duration{58 * ms, 60 * ms}; b.longest != want {
+		t.Error("the longest are ", b.longest, " and not ", want)
+	}
+	if b.lostFull != 2 || b.lostElse != 1 {
+		t.Error("lost with a full queue ", b.lostFull, ", else ", b.lostElse)
+	}
+}
+
+// The share of a connection is as that of CUBIC: some less for each full queue, back in a while, and then more
+func TestBBRShareComesBack(t *testing.T) {
+	const ms = time.Millisecond
+	c := &tcpConn{mss: 1000, srtt: 100 * ms}
+	b := &bbr{rate: 10e6, rtt: 100 * ms, longest: [2]time.Duration{200 * ms}, shortest: [2]time.Duration{190 * ms, 190 * ms}}
+	now := time.Now()
+	is := func(want float64) {
+		t.Helper()
+		if math.Abs(b.share-want) > 0.01 {
+			t.Fatal("the share is ", b.share, " and not ", want)
+		}
+	}
+	after := func(d time.Duration, crowded bool) {
+		now = now.Add(d)
+		b.crowded = crowded
+		b.sharing(c, 1000, now)
+	}
+	after(0, false)
+	is(0)
+	after(0, true)
+	is(850)
+	after(100*ms, true) // the same queue
+	is(850)
+	back := time.Duration(math.Cbrt(150/0.4) * float64(time.Second))
+	after(back-100*ms, false)
+	is(1000)
+	after(2*time.Second, false)
+	is(1003.2)
+	after(time.Second, true)
+	is(850)
+	after(time.Second, true) // before it was back
+	is(850 * 0.85)
+	if want := 850 * 0.925; math.Abs(b.shareWas-want) > 0.01 {
+		t.Error("it comes back to ", b.shareWas, " and not to ", want)
+	}
+	// never less than a few, and as much more as a TCP that gives way to every loss has
+	b.share = 1
+	after(time.Second, true)
+	is(bbrLeast)
+	after(10*time.Second, false)
+	b.share, b.shareWas, b.shareFrom, b.shareAt = 100, 1000, 100, now
+	c.srtt, b.rate, b.shareRate = ms, 1e9, 1e9
+	after(time.Second, false)
+	is(100 + 3*0.15/1.85*1000)
+	c.srtt, b.rate, b.shareRate = 100*ms, 10e6, 10e6
+	// when it has more than it had and no queue is there, nobody else is
+	b.share, b.shareWas, b.shareFrom = 500, 390, 390
+	after(0, false)
+	is(500)
+	b.shortest = [2]time.Duration{100 * ms, 190 * ms}
+	b.shareWas = 400
+	after(0, false)
+	is(500)
+	b.shareWas = 390
+	after(0, false)
+	is(0)
+	if b.shareWas != 0 {
+		t.Error("the next one comes back to ", b.shareWas)
+	}
+	// or when much more arrives
+	b.share, b.shareWas, b.shareFrom, b.shareRate, b.shareAt = 500, 500, 500, 30e6, now
+	after(0, false) // the rate has become less since
+	b.rate = 20e6
+	after(0, false)
+	is(500)
+	b.rate, b.shortest[0] = 20.1e6, 190*ms
+	after(0, false)
+	is(500)
+	b.shortest[0] = 100 * ms
+	after(0, false)
+	is(0)
+	// or when it is much more than what is on the way
+	b.shortest[0], b.rate = 190*ms, 1e5
+	b.share, b.shareWas, b.shareFrom, b.shareAt = 41, 41, 41, now
+	after(0, false)
+	is(0)
+}
+
+// The share bounds what is on the way
+func TestBBRShareBounds(t *testing.T) {
+	for share, want := range map[float64]uint32{0: 200000, 50: 50 * wayMSS, 4: 4 * wayMSS} {
+		c := &tcpConn{mss: wayMSS, cwnd: 200000, window: 1 << 20, srtt: 40 * time.Millisecond}
+		b := &bbr{state: bbrCruise, rate: 5e6, rtt: 40 * time.Millisecond, share: share}
+		if b.window(c, 0); c.cwnd != want {
+			t.Error("share ", share, ": ", c.cwnd, " can be on the way, and not ", want)
+		}
 	}
 }
 
