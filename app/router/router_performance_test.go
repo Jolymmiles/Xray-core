@@ -707,20 +707,24 @@ func TestPickRouteTagDecidesAsPickRoute(t *testing.T) {
 					if want == "" {
 						wantRule, wantErr = "", common.ErrNoClue
 					}
+					wantLookups := int64(0)
+					if strategy != Config_AsIs && strings.HasPrefix(connection.name, "resolved") || strategy == Config_IpOnDemand && (connection.name == "last domain" || connection.name == "sniffed IP") {
+						wantLookups = 1
+					}
+					before := client.lookups.Load()
 					route, err := router.PickRoute(ContextFromSession(ctx))
+					if lookups := int64(client.lookups.Load() - before); lookups != wantLookups {
+						t.Errorf("PickRoute looked the target up %d times, want %d", lookups, wantLookups)
+					}
 					if err != wantErr || err == nil && (route.OutboundTag != want || route.RuleTag != wantRule) {
 						t.Errorf("PickRoute = %+v, %v, want %q, %v", route, err, want, wantErr)
 					}
-					before := client.lookups.Load()
+					before = client.lookups.Load()
 					got, gotRule, err := router.PickRouteTag(ctx)
 					if got != want || gotRule != wantRule || err != wantErr {
 						t.Errorf("PickRouteTag = %q, %q, %v, want %q, %q, %v", got, gotRule, err, want, wantRule, wantErr)
 					}
-					lookups, wantLookups := client.lookups.Load()-before, int64(0)
-					if strategy != Config_AsIs && strings.HasPrefix(connection.name, "resolved") || strategy == Config_IpOnDemand && (connection.name == "last domain" || connection.name == "sniffed IP") {
-						wantLookups = 1
-					}
-					if int64(lookups) != wantLookups {
+					if lookups := int64(client.lookups.Load() - before); lookups != wantLookups {
 						t.Errorf("PickRouteTag looked the target up %d times, want %d", lookups, wantLookups)
 					}
 				})

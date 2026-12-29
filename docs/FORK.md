@@ -1139,8 +1139,8 @@ guard it.
 - The dispatcher routes through `Router.PickRouteTag`, the fork's picker, not
   `PickRoute`. It takes the connection's context and fills a `router.Context`
   it reuses, with the target's lookup in it, so a decision by rules allocates
-  nothing once that context exists (a lookup, a webhook event and a target
-  domain in capitals do);
+  nothing once that context exists (a lookup, a webhook event, a rule of
+  attributes and a target domain in capitals do);
   a script, which could keep its context, gets one of its own
   (`TestPickRouteTagDecidesAsPickRoute`, `TestRouterScriptKeepsItsContext`).
   A routing `script` (upstream XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports

@@ -266,12 +266,15 @@ func TestREALITYSpiderBrowsesAsItsFingerprint(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if _, first := frame.(*http2.SettingsFrame); !first && !settings {
+			if first, ok := frame.(*http2.SettingsFrame); !settings && (!ok || first.IsAck()) {
 				t.Errorf("the first frame is %v, want SETTINGS", frame)
 				return
 			}
 			switch frame := frame.(type) {
 			case *http2.SettingsFrame:
+				if settings {
+					continue
+				}
 				got.window, _ = frame.Value(http2.SettingInitialWindowSize)
 			case *http2.MetaHeadersFrame:
 				for _, field := range frame.RegularFields() {
