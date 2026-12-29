@@ -1,0 +1,69 @@
+package wireguard
+
+import (
+	"sync/atomic"
+	"time"
+
+	"golang.zx2c4.com/wireguard/tun"
+)
+
+const (
+	// transitMost is how many packets of the stack a WireGuard device holds at once. It has a buffer of 64 KB for
+	// each, whatever its size, while one that waits outside takes little more than its size
+	transitMost = 128
+	// transitPatience is for how long nothing has to leave until all count as gone. A device also drops packets, those
+	// for a peer that does not answer for example, and does not say so. The others wait no longer than that for them
+	transitPatience = 5 * time.Millisecond
+)
+
+// transit counts the packets of the stack between its netTun and the bind of a WireGuard device
+type transit struct {
+	inside atomic.Int32
+	// sending is how many calls of Send have not returned
+	sending atomic.Int32
+	// left has something in it when packets have left since enter looked
+	left  chan struct{}
+	timer *time.Timer
+}
+
+// connectTransit lets a device on dev and b hold no more than transitMost packets, if the stack is in this process
+func connectTransit(dev tun.Device, b *bind) {
+	if dev, ok := dev.(*netTun); ok {
+		dev.transit = &transit{left: make(chan struct{}, 1), timer: time.NewTimer(transitPatience)}
+		b.transit = dev.transit
+	}
+}
+
+// enter waits until there is room for a packet, and takes it. It is called by one goroutine at a time and returns false
+// when closed is
+func (t *transit) enter(closed <-chan struct{}) bool {
+	for t.inside.Load() >= transitMost {
+		t.timer.Reset(transitPatience)
+		select {
+		case <-t.left:
+		case <-t.timer.C:
+			if t.sending.Load() == 0 && t.inside.Load() >= transitMost {
+				t.inside.Store(0)
+			}
+		case <-closed:
+			return false
+		}
+	}
+	t.inside.Add(1)
+	return true
+}
+
+// leave is called when n packets have left. Some of them the device has made itself
+func (t *transit) leave(n int) {
+	for {
+		inside := t.inside.Load()
+		if t.inside.CompareAndSwap(inside, max(inside-int32(n), 0)) {
+			break
+		}
+	}
+	t.sending.Add(-1)
+	select {
+	case t.left <- struct{}{}:
+	default:
+	}
+}

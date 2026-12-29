@@ -301,6 +301,7 @@ func (s *Server) Start() error {
 		ctx:        s.ctx,
 		listenFunc: listenFunc,
 	}
+	connectTransit(s.tun, bind)
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...any) {
 			log.Record(&log.GeneralMessage{

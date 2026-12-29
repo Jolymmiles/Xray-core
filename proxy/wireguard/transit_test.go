@@ -1,0 +1,143 @@
+package wireguard
+
+import (
+	"context"
+	"encoding/hex"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/curve25519"
+	"golang.zx2c4.com/wireguard/device"
+)
+
+func newTestTransit() *transit {
+	dev, b := &netTun{}, &bind{}
+	connectTransit(dev, b)
+	return b.transit
+}
+
+func TestTransitWaitsForRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transit, closed := newTestTransit(), make(chan struct{})
+		took := func() time.Duration {
+			start := time.Now()
+			require.True(t, transit.enter(closed))
+			return time.Since(start)
+		}
+		for range transitMost {
+			require.Zero(t, took())
+		}
+		// one leaves, one has room
+		time.AfterFunc(time.Millisecond, func() {
+			transit.sending.Add(1)
+			transit.leave(1)
+		})
+		require.Equal(t, time.Millisecond, took())
+		// what the socket takes long for is still inside
+		transit.sending.Add(1)
+		time.AfterFunc(time.Second, func() { transit.leave(3) })
+		require.Equal(t, time.Second, took())
+		require.EqualValues(t, transitMost-2, transit.inside.Load())
+		require.Zero(t, took())
+		require.Zero(t, took())
+		// all of them were dropped
+		require.Equal(t, transitPatience, took())
+		require.EqualValues(t, 1, transit.inside.Load())
+		// a handshake was not inside
+		transit.sending.Add(1)
+		transit.leave(2)
+		require.Zero(t, transit.inside.Load())
+		for range transitMost {
+			require.Zero(t, took())
+		}
+		transit.sending.Add(1)
+		time.AfterFunc(time.Second, func() { close(closed) })
+		require.False(t, transit.enter(closed))
+	})
+}
+
+// gatedConn is a socket that takes nothing while gate is locked
+type gatedConn struct {
+	net.PacketConn
+	gate chan struct{}
+	sent atomic.Int32
+}
+
+func (c *gatedConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.gate <- struct{}{}
+	defer func() { <-c.gate }()
+	c.sent.Add(1)
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+// A device has 64 KB for every packet that it holds, so what a slow socket has not taken waits in the netTun, and all of
+// it is sent in the end
+func TestDeviceHoldsFewPackets(t *testing.T) {
+	const packets = 1000
+	type end struct {
+		dev  *netTun
+		wg   *device.Device
+		conn *gatedConn
+		key  [32]byte
+	}
+	addrs := [2]netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2")}
+	var ends [2]end
+	for i := range ends {
+		e := &ends[i]
+		e.key[0], e.key[31] = byte(8*(i+1)), 64
+		tun, _, err := CreateNetTUN(t.Context(), addrs[i:i+1], nil, 1280, nil)
+		require.NoError(t, err)
+		conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		e.conn = &gatedConn{PacketConn: conn, gate: make(chan struct{}, 1)}
+		b := &bind{ctx: t.Context(), listenFunc: func(context.Context) (net.PacketConn, error) { return e.conn, nil }}
+		connectTransit(tun, b)
+		e.dev = tun.(*netTun)
+		e.wg = device.NewDevice(tun, b, device.NewLogger(device.LogLevelError, ""))
+		t.Cleanup(e.wg.Close)
+	}
+	for i := range ends {
+		e, other := &ends[i], &ends[1-i]
+		public, err := curve25519.X25519(other.key[:], curve25519.Basepoint)
+		require.NoError(t, err)
+		require.NoError(t, e.wg.IpcSet("private_key="+hex.EncodeToString(e.key[:])+"\npublic_key="+hex.EncodeToString(public)+
+			"\nendpoint="+other.conn.LocalAddr().String()+"\nallowed_ip="+addrs[1-i].String()+"/32\n"))
+		require.NoError(t, e.wg.Up())
+	}
+	from := &ends[0]
+	arrived := func() int {
+		state, err := ends[1].wg.IpcGet()
+		require.NoError(t, err)
+		_, rx, _ := strings.Cut(state, "rx_bytes=")
+		rx, _, _ = strings.Cut(rx, "\n")
+		n, err := strconv.Atoi(rx)
+		require.NoError(t, err)
+		return n
+	}
+	packet := udpPacket(netip.AddrPortFrom(addrs[0], 1), netip.AddrPortFrom(addrs[1], 2), make([]byte, 1000))
+	require.NoError(t, from.dev.WritePacket(packet, nil))
+	require.Eventually(t, func() bool { return arrived() > 1000 }, 10*time.Second, time.Millisecond, "no handshake")
+
+	from.conn.gate <- struct{}{}
+	before := from.conn.sent.Load()
+	open := sync.OnceFunc(func() { <-from.conn.gate })
+	t.Cleanup(open)
+	for range packets {
+		require.NoError(t, from.dev.WritePacket(packet, nil))
+	}
+	waiting := func() int { return len(from.dev.packets) }
+	require.Eventually(t, func() bool { return from.dev.transit.inside.Load() == transitMost }, 10*time.Second, time.Millisecond)
+	// the handshake left as well, and a packet that the device makes itself can have, though they were not of the stack
+	require.Never(t, func() bool { return waiting() < packets-transitMost-2 }, 20*transitPatience, time.Millisecond, "the device has taken more")
+	open()
+	require.Eventually(t, func() bool { return from.conn.sent.Load() >= before+packets }, 10*time.Second, time.Millisecond, "not all were sent")
+	require.Eventually(t, func() bool { return from.dev.transit.inside.Load() <= 1 }, 10*time.Second, time.Millisecond)
+}
