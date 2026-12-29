@@ -1192,17 +1192,21 @@ guard it.
     they become, did not fit a queue. That bounds what is on the way as the
     window of CUBIC does (to 85%, back within seconds, then more), so that others
     who fill the same queue get a part. The draft does not give way to them. It
-    does not count while more is tried for the first time, when most is lost
-    without a queue, nor when less than twice the part of what comes is lost with
-    one, as on a path whose round trips vary and that loses some at any time. It
-    ends when nobody else is there, or when the round trips are longer than with
-    the full queue, as the path has become longer;
+    does not count while more is tried for the first time, nor when most is lost
+    without a queue. When eight segments or more fit the path, twice the part of
+    what comes has to be lost with a full queue as without one, as round trips can
+    vary on a path that loses some at any time. When 64 or more fit and fewer than
+    400 came without a queue, there is nothing to compare with, and more than 0.5%
+    has to be lost, by more than chance. The bound ends when nobody else is there,
+    or when the round trips are a quarter longer than with the full queue, as the
+    path has become longer;
   - startup sends no faster than what arrives while the round trips are longer
     than the shortest of the data before, and goes on when they are not anymore.
     When they still are after four rounds it takes that for the round trip of the
-    path and tries 1.5 times the rate. The path is full when three such tries in
-    a row bring no more: HTTP/2 around a tunnel starts slowly itself, and data
-    can take longer than the SYN;
+    path and tries 1.5 times the rate, as HTTP/2 around a tunnel starts slowly
+    itself, and data can take longer than the SYN. The path is full after three
+    rounds, not in a row, in which the rate did not grow by a quarter, where four
+    rounds of waiting are one;
   - of the connections with one client that have no answer yet to what they sent
     first, two start with 32 segments and the others with ten;
   - left out as nothing got worse without them, neither the tests nor 310 random
@@ -1235,19 +1239,21 @@ guard it.
   a while, pauses, slow sites and receivers, and several connections on one
   narrow path. `TestWireGuardSpeed` in `testing/tunnelspeed` measures it between
   two processes. `proxy/tun/BASELINE.md` has the numbers: at 40 ms a download
-  through MASQUE over HTTP/3 has 104 Mbit/s instead of 16, and with 0.3% of the
-  packets lost 56 instead of 5.
-  What it costs: on a narrow path with twelve downloads up to 1.8 times as many
-  packets are lost as before, with six up to 1.6 times. Beside another TCP on a path
+  through MASQUE over HTTP/3 has 108 Mbit/s instead of 16, and with 0.3% of the
+  packets lost 58 instead of 5.
+  What it costs: on a narrow path with twelve downloads up to 2.1 times as many
+  packets are lost as before, with six up to 1.9 times. Beside another TCP on a path
   whose queue is a third of what fits the path, a tunnel takes more of it than
   before (`proxy/tun/BASELINE.md`).
   No path of the real internet was measured.
-- A WireGuard device on that stack takes no packet while 128 of them have not left
+- A WireGuard device on that stack takes no packet while 128 are counted in it
   (`proxy/wireguard/transit.go`), where upstream lets it take all that the stack
   has to send. It has a buffer of 64 KB for each of them, so a fast download
   took most of its memory there. The rest waits in the `netTun`, in buffers of
   about its size. A packet that the device drops, as for a peer that is gone, is
-  not known to have left, so when nothing has for 1 ms all count as gone. Those
+  not known to have left, so when nothing has for 1 ms and nothing is being sent
+  all count as gone, also when some are still inside. So it can hold more for a
+  while. Those
   for a peer without a handshake wait in the device, up to 128 for each. The
   packets are the same and in the same order. Covered by
   `TestTransitWaitsForRoom` and `TestDeviceHoldsFewPackets`.
