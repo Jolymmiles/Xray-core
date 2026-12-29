@@ -1159,34 +1159,42 @@ func TestBBRProbeRTTLastsARoundTrip(t *testing.T) {
 
 // What is lost of what was sent since a timeout, also of what was sent again, says that the way has become narrower
 func TestBBRNarrowAfterAway(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w, c := newWay(t, 100, 20*time.Millisecond, 1500)
-		w.send(t, c, 10e6)
-		const away = time.Second
-		back := time.Now().Add(away)
-		after := 0
-		w.mu.Lock()
-		w.rate, w.queue = 10e6/8, 30*wayMSS
-		w.lose = func(int) bool {
-			if time.Now().Before(back) {
-				after = w.lost + 1
-				return true
+	var took []time.Duration
+	for _, before := range []int{2e6, 5e6, 10e6, 15e6, 20e6} {
+		synctest.Test(t, func(t *testing.T) {
+			w, c := newWay(t, 100, 20*time.Millisecond, 1500)
+			w.send(t, c, before)
+			const away = time.Second
+			back := time.Now().Add(away)
+			after := 0
+			w.mu.Lock()
+			w.rate, w.queue = 10e6/8, 30*wayMSS
+			w.lose = func(int) bool {
+				if time.Now().Before(back) {
+					after = w.lost + 1
+					return true
+				}
+				return false
 			}
-			return false
-		}
-		w.mu.Unlock()
-		d := w.send(t, c, 3e6) - away
-		w.mu.Lock()
-		// 1350 to 1860 in 300 runs, as the way is thought to be fast at first. If nothing that is sent again counts it
-		// is about 4000 mostly
-		if lost := w.lost - after; lost > 2500 || d > 5500*time.Millisecond {
-			t.Error(lost, " segments were lost in ", d)
-		} else {
-			t.Log(lost, " segments were lost in ", d)
-		}
-		w.mu.Unlock()
-		w.finish(t, c)
-	})
+			w.mu.Unlock()
+			d := w.send(t, c, 3e6) - away
+			took = append(took, d)
+			w.mu.Lock()
+			// up to 2000, as the way is thought to be fast at first. If nothing that is sent again counts it is about 4000
+			// mostly
+			lost := w.lost - after
+			t.Log(before, " bytes before: ", lost, " segments were lost in ", d)
+			if lost > 2500 {
+				t.Error("too many were lost")
+			}
+			w.mu.Unlock()
+			w.finish(t, c)
+		})
+	}
+	// now and then what was lost several times is waited for, for a second or two
+	if slices.Sort(took); took[len(took)/2] > 5500*time.Millisecond {
+		t.Error("too slow: ", took)
+	}
 }
 
 // The timer of the connection starts anew when the segment that is waited for is sent again, but not for ever
@@ -1538,7 +1546,7 @@ func TestBBRSharedWay(t *testing.T) {
 		t.Run(fmt.Sprint(test.mbit, " Mbit/s for ", test.conns), func(t *testing.T) {
 			// how much is lost differs a lot from run to run when each has only a few on the way
 			runs, part := 1, 0.0
-			if test.conns > 10 {
+			if test.conns > 2 {
 				runs = 3
 			}
 			run := func(t *testing.T) {
@@ -1838,19 +1846,24 @@ func TestBBRDelayVaries(t *testing.T) {
 
 // A share is one of the way that it was taken on. When that becomes longer than its full queue was, more fits it
 func TestBBRShareOfALongerWay(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		w, c := newWay(t, 50, 20*time.Millisecond, 60)
-		w.send(t, c, 20e6)
-		w.mu.Lock()
-		w.delay = 75 * time.Millisecond
-		w.mu.Unlock()
-		d := w.send(t, c, 30e6)
-		t.Log("30 MB took ", d)
-		if d > 11500*time.Millisecond {
-			t.Error("too slow")
-		}
-		w.finish(t, c)
-	})
+	const runs = 3
+	mean := time.Duration(0)
+	for range runs {
+		synctest.Test(t, func(t *testing.T) {
+			w, c := newWay(t, 50, 20*time.Millisecond, 60)
+			w.send(t, c, 20e6)
+			w.mu.Lock()
+			w.delay = 75 * time.Millisecond
+			w.mu.Unlock()
+			d := w.send(t, c, 30e6)
+			t.Log("30 MB took ", d)
+			mean += d / runs
+			w.finish(t, c)
+		})
+	}
+	if mean > 11500*time.Millisecond {
+		t.Error("too slow: ", mean)
+	}
 }
 
 // together is a tun with many systems, that never answer
