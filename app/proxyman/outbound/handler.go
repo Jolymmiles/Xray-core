@@ -197,6 +197,12 @@ func (h *Handler) Tag() string {
 	return h.tag
 }
 
+// BlocksAll reports whether the outbound takes traffic only to drop it.
+func (h *Handler) BlocksAll() bool {
+	p, ok := h.Proxy.(interface{ BlocksAll() bool })
+	return ok && p.BlocksAll()
+}
+
 // Dispatch implements outbound.Handler.
 func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 	// Migrating flows can outlive their original stream, but never their outbound.

@@ -10,6 +10,7 @@ import (
 	dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/app/outbound"
+	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -106,7 +107,7 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	if err != nil {
 		return nil, err
 	}
-	if rule.Webhook != nil {
+	if rule.Webhook != nil && !isRunningSession(originalCtx) {
 		rule.Webhook.Fire(originalCtx, tag)
 	}
 	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag}, nil
@@ -139,10 +140,18 @@ func (r *Router) PickRouteTag(ctx routing.Context) (outboundTag string, ruleTag 
 	if err != nil {
 		return "", "", err
 	}
-	if rule.Webhook != nil {
+	if rule.Webhook != nil && !isRunningSession(originalCtx) {
 		rule.Webhook.Fire(originalCtx, tag)
 	}
 	return tag, rule.RuleTag, nil
+}
+
+// isRunningSession reports whether the route asked for is that of one more
+// destination of a session. A client can name one in every datagram, and a
+// webhook, which starts a request, tells of sessions only.
+func isRunningSession(ctx routing.Context) bool {
+	view, ok := ctx.(*routing_session.Context)
+	return ok && view.Running
 }
 
 // AddRule implements routing.Router.

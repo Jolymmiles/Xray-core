@@ -707,6 +707,47 @@ guard it.
   `TestLargeUDPDatagramProcessMatrix` (`common/singmux`, integration: sing-box,
   Mihomo and Xray clients over VLESS, XUDP, Trojan and VMess with and without
   global padding).
+- The route of a UDP session is picked for its first datagram, and the session
+  keeps that outbound and its socket wherever its other datagrams go, as
+  upstream's does. Upstream passes those on unchecked, so a client reached any
+  destination that a routing rule blocks by a first datagram to an allowed one,
+  over every inbound whose UDP sessions name a destination per datagram
+  (Hysteria, VLESS and VMess with XUDP, Trojan, Shadowsocks, SOCKS). Here the
+  dispatcher asks the router about each new destination of a session
+  (`udpBlockReader`) and drops the datagrams to one whose route is a blackhole,
+  that is freedom with a first firewall rule that blocks everything, or an
+  outbound that does not exist. The session goes on. A destination whose route
+  is another outbound that passes traffic still uses that of the session. The
+  official Hysteria server checks each destination too
+  (GHSA-vgrc-hq28-p3xp).
+  - The router sees the destination of the datagram and otherwise the session:
+    its inbound, user and the protocol sniffed of its start. Where sniffing
+    replaced the first address by a domain, what goes to that address on another
+    port is judged by the domain, which it is sent to. With `routeOnly` the
+    domain counts for the first destination only: with a default outbound that
+    blocks and rules that allow domains, the others are judged by their address.
+  - The first destination passes for the whole session. Of the others up to 256
+    decisions are kept, so a rule changed at run time holds for new
+    destinations. Without a default outbound what no rule applies to is dropped,
+    as such a session is refused. Webhooks tell of the session only.
+  - Asking about a domain can wait for a DNS answer, as the route of a session
+    does, and holds up this session meanwhile, also a read with a timeout. The
+    end of the context of the session ends the wait, and the datagram is dropped.
+    A flow of Mux.Cool ends it with its connection. A flow of XUDP can move to
+    another connection, so the end of the one that opened it does not end it. If
+    only the flow ends, of either, the lookup goes on until the DNS client gives
+    it up.
+  - No reply tells a client that a datagram was dropped, as with a blocked
+    session. Nothing changes for who has not logged in, or on the wire.
+  - `TestUDPSessionKeepsToBlockRules`, `TestUDPSessionAsksOncePerDestination`,
+    `TestUDPSessionBoundsItsDecisions`,
+    `TestUDPSessionIsJudgedByWhereItsDatagramsGo`,
+    `TestUDPSessionKeepsItsFirstDestination`,
+    `TestUDPSessionLeavesReleasedDatagramsAlone`, `TestUDPSessionEndsItsLookup`
+    (`app/dispatcher`), `TestWebhookTellsOfASessionOnce` (`app/router`) and
+    `TestUDPBlockRuleProcessMatrix` (`common/singmux`) guard it.
+    `BenchmarkUDPSessionBlockRules`: 19 ns and no allocation for a datagram to
+    the destination of the one before, 36 ns in turn to 16.
 - A read from a UDP socket takes up to `buf.Size` (8192) bytes, and the UDP
   hub, which serves the UDP side of Shadowsocks, dokodemo-door and other
   inbounds, the socket of a SOCKS UDP association (`TempUDPConn`), and
