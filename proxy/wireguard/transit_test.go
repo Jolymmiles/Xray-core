@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/utils"
@@ -114,6 +115,38 @@ func TestTransitStaysTheSame(t *testing.T) {
 	<-read
 	require.NotNil(t, first.transit)
 	require.Same(t, first.transit, second.transit)
+}
+
+// The device of a Start that failed reads beside that of the next one
+func TestTransitWithTwoReaders(t *testing.T) {
+	const packets = 5000
+	dev, first, second := &netTun{closed: make(chan struct{}), packets: make(chan *buf.Buffer, transitMost)}, &bind{}, &bind{}
+	defer close(dev.closed)
+	var readers sync.WaitGroup
+	for _, b := range []*bind{first, second} {
+		connectTransit(dev, b)
+	}
+	for _, b := range []*bind{first, second} {
+		readers.Go(func() {
+			for range packets {
+				if _, err := dev.Read([][]byte{make([]byte, 16)}, []int{0}, 0); err != nil {
+					t.Error(err)
+					return
+				}
+				b.transit.sending.Add(1)
+				b.transit.leave(1)
+			}
+		})
+	}
+	deadline := time.After(10 * time.Second)
+	for range 2 * packets {
+		select {
+		case dev.packets <- buf.New():
+		case <-deadline:
+			t.Fatal("nothing is read")
+		}
+	}
+	readers.Wait()
 }
 
 // The devices of both sides have the limit. TestRemovedOutboundClosesTUNOnce checks the client

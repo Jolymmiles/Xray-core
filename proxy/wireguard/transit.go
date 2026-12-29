@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +24,8 @@ const (
 
 // transit counts the packets of the stack between its netTun and the bind of a WireGuard device
 type transit struct {
+	// mu is held by enter, as the device of a Start that failed can still read beside that of the next one
+	mu     sync.Mutex
 	inside atomic.Int32
 	// sending is how many calls of Send have not returned
 	sending atomic.Int32
@@ -45,9 +48,10 @@ func connectTransit(dev tun.Device, b *bind) {
 	}
 }
 
-// enter waits until there is room for a packet, and takes it. It is called by one goroutine at a time and returns false
-// when closed is
+// enter waits until there is room for a packet, and takes it. It returns false when closed is
 func (t *transit) enter(closed <-chan struct{}) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	most := int32(transitMost)
 	if t.inside.Load() >= most && t.entered >= transitCounts {
 		// all that will leave does so now, and the rest was dropped
