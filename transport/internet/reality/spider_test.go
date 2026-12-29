@@ -152,6 +152,12 @@ func startREALITYServer(t *testing.T, cover string) string {
 // client gets the cover's real certificate.
 func dialSpider(t *testing.T, server, spiderX string, spiderY []int64) {
 	t.Helper()
+	dialSpiderAs(t, server, "chrome", spiderX, spiderY)
+}
+
+// dialSpiderAs is dialSpider with the TLS fingerprint of another browser.
+func dialSpiderAs(t *testing.T, server, fingerprint, spiderX string, spiderY []int64) {
+	t.Helper()
 	wrongKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +172,7 @@ func dialSpider(t *testing.T, server, spiderX string, spiderY []int64) {
 		ProtocolName:     "tcp",
 		ProtocolSettings: &raw.Config{},
 		SecuritySettings: &reality.Config{
-			Fingerprint: "chrome",
+			Fingerprint: fingerprint,
 			ServerName:  spiderServerName,
 			PublicKey:   wrongKey.PublicKey().Bytes(),
 			ShortId:     []byte{1, 2, 3, 4, 5, 6, 7, 8},
@@ -215,6 +221,30 @@ func TestREALITYSpiderOverTCP(t *testing.T) {
 	case <-requests:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the spider sent no request after Dial returned: its connection was closed")
+	}
+}
+
+// The spider's requests are those of the browser whose TLS handshake the site
+// has just seen.
+func TestREALITYSpiderBrowsesAsItsFingerprint(t *testing.T) {
+	if !inTrustingChild(t) {
+		return
+	}
+	agents := make(chan string, 16)
+	cover := startSpiderCover(t, func(_ *spiderCover, _ http.ResponseWriter, r *http.Request) {
+		agents <- r.UserAgent()
+	})
+	server := startREALITYServer(t, cover.address)
+	for fingerprint, browser := range map[string]string{"chrome": " Chrome/", "firefox": " Firefox/", "safari": " Version/"} {
+		dialSpiderAs(t, server, fingerprint, "/", []int64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+		select {
+		case agent := <-agents:
+			if !strings.Contains(agent, browser) {
+				t.Errorf("with the fingerprint of %s the spider is %q", fingerprint, agent)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("with the fingerprint of %s the spider sent no request", fingerprint)
+		}
 	}
 }
 
