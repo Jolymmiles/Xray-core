@@ -49,6 +49,8 @@ type way struct {
 	window uint16
 	// plain is set if the system can only say up to where it has everything
 	plain bool
+	// system is what sends, waySystem if not set
+	system netip.AddrPort
 }
 
 // line is the queue of a way
@@ -95,9 +97,13 @@ func (w *way) ReadPacket([]byte) ([]byte, error) { return nil, gonet.ErrClosed }
 // segment is one of the system
 func (w *way) segment(flags byte, ack uint32, options []byte) []byte {
 	var b [ipv4HeaderSize + tcpHeaderSize + 40]byte
-	n := putIPHeader(b[:], protoTCP, waySystem.Addr(), waySite.Addr())
+	system := w.system
+	if !system.IsValid() {
+		system = waySystem
+	}
+	n := putIPHeader(b[:], protoTCP, system.Addr(), waySite.Addr())
 	h := b[n : n+tcpHeaderSize+len(options)]
-	binary.BigEndian.PutUint16(h, waySystem.Port())
+	binary.BigEndian.PutUint16(h, system.Port())
 	binary.BigEndian.PutUint16(h[2:], waySite.Port())
 	seq := uint32(1000)
 	if flags&tcpSyn == 0 {
@@ -862,7 +868,7 @@ func TestBBRLeastPace(t *testing.T) {
 // What the system held back is not counted together with what it did not
 func TestBBRHeldBackAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := &tcpConn{mss: wayMSS, cwnd: 1e6, sndWnd: 1e6}
+		c := &tcpConn{stack: new(stack), mss: wayMSS, cwnd: 1e6, sndWnd: 1e6}
 		b := new(bbr)
 		now := time.Now()
 		c.sndNxt = 1000
@@ -1645,7 +1651,7 @@ func TestBBRQueueFull(t *testing.T) {
 		lost := func(n int) bool {
 			b.crowded = false
 			for range n {
-				b.lostNow()
+				b.lostNow(1000)
 			}
 			return b.crowded
 		}
@@ -1661,10 +1667,134 @@ func TestBBRQueueFull(t *testing.T) {
 		if b.share = 10; lost(1) != test.full {
 			t.Error(test.name, ": crowded with a share ", b.crowded)
 		}
+		if b.shareEnd = 1000; lost(1) {
+			t.Error(test.name, ": crowded by what was sent before it had less")
+		}
+		b.shareEnd = 0
 		if b.lostElse = b.lostFull + 3; lost(3) {
 			t.Error(test.name, ": crowded on a way that loses more at other times")
 		}
 	}
+}
+
+// Startup waits while the round trips are longer than the shortest, and goes on when they are not anymore
+func TestBBRStartupQueue(t *testing.T) {
+	const ms = time.Millisecond
+	c := &tcpConn{mss: 1000, srtt: 40 * ms, cwnd: 1 << 20, window: 1 << 20}
+	b := &bbr{rate: 5e6, rtt: 40 * ms}
+	for _, test := range []struct {
+		shortest    time.Duration
+		paced, cwnd float64
+	}{
+		{42 * ms, bbrStartupGain, bbrStartupGain},
+		{44 * ms, 1, bbrCwnd},
+		{41 * ms, bbrStartupGain, bbrStartupGain},
+	} {
+		b.shortest[0] = test.shortest
+		if got := b.pacing(c) / b.rate; math.Abs(got-test.paced) > 0.01 {
+			t.Error("round trips of ", test.shortest, ": sent ", got, " times as fast as it arrives")
+		}
+		c.cwnd = 1 << 20
+		b.window(c, 0)
+		if want := test.cwnd*b.fits() + 3*tcpPace.Seconds()*b.rate + 3000; math.Abs(float64(c.cwnd)-want) > 1 {
+			t.Error("round trips of ", test.shortest, ": ", c.cwnd, " can be on the way, and not ", want)
+		}
+	}
+}
+
+// together is a tun with many systems, that never answer
+type together struct {
+	way
+	// sent is up to where each of them was sent something, in bytes
+	sent map[netip.AddrPort]int
+	// firsts are the numbers of the first bytes
+	firsts map[netip.AddrPort]uint32
+}
+
+// HandleConnection implements ConnectionHandler
+func (w *together) HandleConnection(conn gonet.Conn, _ net.Destination) { w.conns <- conn }
+
+// WritePacket takes a segment of the stack
+func (w *together) WritePacket(header, payload []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	h := header[ipv4HeaderSize:]
+	if h[13]&tcpSyn != 0 {
+		to, _ := netip.AddrFromSlice(header[16:20])
+		w.first = binary.BigEndian.Uint32(h[4:]) + 1
+		w.firsts[netip.AddrPortFrom(to, binary.BigEndian.Uint16(h[2:]))] = w.first
+	} else if len(payload) != 0 {
+		to, _ := netip.AddrFromSlice(header[16:20])
+		system := netip.AddrPortFrom(to, binary.BigEndian.Uint16(h[2:]))
+		w.sent[system] = max(w.sent[system], int(binary.BigEndian.Uint32(h[4:])-w.firsts[system])+len(payload))
+	}
+	return nil
+}
+
+// Of the connections with a system that start at once only some start with much
+func TestBBRStartsTogether(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &together{way: way{conns: make(chan gonet.Conn, 1)}, sent: make(map[netip.AddrPort]int), firsts: make(map[netip.AddrPort]uint32)}
+		s, err := NewStack(t.Context(), StackOptions{Tun: w, MTU: 1500, Remote: true}, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		// open lets a system ask for something, as over HTTP, and returns how many segments come at once
+		open := func(ip string, port uint16) func() int {
+			src := netip.AddrPortFrom(netip.MustParseAddr(ip), port)
+			from := &way{system: src}
+			s.Input(from.segment(tcpSyn, 0, []byte{2, 4, wayMSS >> 8, wayMSS & 0xff, 4, 2, 3, 3, 7, 1, 1, 1}))
+			w.mu.Lock()
+			first := w.first
+			w.mu.Unlock()
+			// what it asks for comes with more than one packet
+			for range 3 {
+				s.Input(from.segment(tcpAck, first, nil))
+			}
+			c := (<-w.conns).(*tcpConn)
+			wg.Go(func() { _ = c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 1e5))) })
+			synctest.Wait()
+			return func() int {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return (w.sent[src] + wayMSS - 1) / wayMSS
+			}
+		}
+		var sent []func() int
+		for i := range 5 {
+			sent = append(sent, open("10.0.0.1", uint16(1000+i)))
+		}
+		other := open("10.0.0.7", 1000)
+		time.Sleep(90 * time.Millisecond)
+		for i, sent := range sent {
+			if want := map[bool]int{true: bbrStart, false: tcpStart}[i < bbrStarts]; sent() != want {
+				t.Error("connection ", i, " starts with ", sent(), " segments and not ", want)
+			}
+		}
+		if other() != bbrStart {
+			t.Error("one with another system starts with ", other())
+		}
+		for i := range sent {
+			src := netip.AddrPortFrom(netip.MustParseAddr("10.0.0.1"), uint16(1000+i))
+			w.mu.Lock()
+			end := w.firsts[src] + uint32(w.sent[src])
+			w.mu.Unlock()
+			s.Input((&way{system: src}).segment(tcpAck, end, nil))
+		}
+		later := open("10.0.0.1", 2000)
+		time.Sleep(90 * time.Millisecond)
+		if later() != bbrStart {
+			t.Error("one after they were answered starts with ", later())
+		}
+		s.Close()
+		wg.Wait()
+		for i := range s.(*stack).starting {
+			if n := s.(*stack).starting[i].Load(); n != 0 {
+				t.Error("still counted: ", n)
+			}
+		}
+	})
 }
 
 // How long the round trips are is known of a quarter of one, and how long they become of the last times more was tried
@@ -1696,7 +1826,7 @@ func TestBBRQueued(t *testing.T) {
 // The share of a connection is as that of CUBIC: some less for each full queue, back in a while, and then more
 func TestBBRShareComesBack(t *testing.T) {
 	const ms = time.Millisecond
-	c := &tcpConn{mss: 1000, srtt: 100 * ms}
+	c := &tcpConn{mss: 1000, srtt: 100 * ms, sndNxt: 5000}
 	b := &bbr{rate: 10e6, rtt: 100 * ms, longest: [2]time.Duration{200 * ms}, shortest: [2]time.Duration{190 * ms, 190 * ms}}
 	now := time.Now()
 	is := func(want float64) {
@@ -1714,10 +1844,11 @@ func TestBBRShareComesBack(t *testing.T) {
 	is(0)
 	after(0, true)
 	is(850)
-	after(100*ms, true) // the same queue
-	is(850)
+	if b.shareEnd != c.sndNxt {
+		t.Error("what was sent until ", b.shareEnd, " and not ", c.sndNxt, " is of the same queue")
+	}
 	back := time.Duration(math.Cbrt(150/0.4) * float64(time.Second))
-	after(back-100*ms, false)
+	after(back, false)
 	is(1000)
 	after(2*time.Second, false)
 	is(1003.2)
@@ -1769,6 +1900,22 @@ func TestBBRShareComesBack(t *testing.T) {
 	b.share, b.shareWas, b.shareFrom, b.shareAt = 41, 41, 41, now
 	after(0, false)
 	is(0)
+}
+
+// While it becomes faster, less was on the way when the last that has arrived was sent than has arrived since. The share is
+// not taken of that
+func TestBBRShareOfWhatArrives(t *testing.T) {
+	now := time.Now()
+	for arrives, want := range map[uint32]float64{200000: 0.85 * 200, 100000: 0.85 * 100} {
+		c := &tcpConn{stack: new(stack), mss: wayMSS, cwnd: 1 << 20, window: 1 << 20, srtt: 40 * time.Millisecond}
+		b := &bbr{sends: true, state: bbrCruise, crowded: true, rate: 5e6, rtt: 40 * time.Millisecond, rttAt: now}
+		c.sndNxt = 100000
+		b.sent(c, 100000, now)
+		c.sndUna, c.sndNxt = arrives, 1e6
+		if b.arrived(c, arrives, now.Add(40*time.Millisecond)); math.Abs(b.share-want) > 0.01 {
+			t.Error("the share is ", b.share, " of ", arrives, " bytes and not ", want)
+		}
+	}
 }
 
 // The share bounds what is on the way

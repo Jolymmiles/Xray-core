@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"sync/atomic"
 	"time"
 )
 
@@ -54,6 +55,9 @@ const (
 	bbrWait   = 2 * time.Second
 	// bbrStart is how many segments are sent before any of them is acknowledged, as in QUIC. They are not sent at once
 	bbrStart = 32
+	// bbrStarts is how many connections with a system start with that at once. The others start as one that is not in a
+	// tunnel does
+	bbrStarts = 2
 	// bbrShare is how much of what is on the way is left when a segment is lost since the queue is full, bbrShareGrowth how
 	// fast that comes back, in segments per second to the third, as in CUBIC. It is no bound anymore at bbrShareFree times
 	// what is on the way
@@ -144,6 +148,8 @@ type bbr struct {
 	// at shareAt, when the last was lost that way, and shareRate the lowest rate since. Zero is no bound
 	share, shareWas, shareFrom, shareRate float64
 	shareAt                               time.Time
+	// shareEnd is up to where was sent then. What of that is lost was in the same queue
+	shareEnd uint32
 	// crowded is set when a segment was lost that way since the last acknowledgment. lostFull is how many were in the last
 	// times that more was tried, lostElse how many when the queue was not full
 	crowded            bool
@@ -159,6 +165,11 @@ type bbr struct {
 	wait       time.Duration
 	// before is how much could be on the way before bbrProbeRTT
 	before uint32
+
+	// starting is what this connection is counted in while there is no answer to what it has sent first, otherwise nil.
+	// sends is set once it has sent something
+	starting *atomic.Int32
+	sends    bool
 
 	// again is what was sent again and may be lost as well, in the order in which it was sent. There is a segment at most
 	// once in it
@@ -198,6 +209,9 @@ func (b *bbr) pacing(c *tcpConn) float64 {
 			b.paced = bbrStartupGain * float64(bbrStart*c.mss) / c.srtt.Seconds()
 		}
 		b.paced = max(b.paced, bbrStartupGain*b.takes())
+		if b.queueGrows() {
+			return max(b.takes(), b.leastPace(c))
+		}
 		return b.paced
 	case bbrDrain:
 		gain = bbrDrainGain
@@ -206,7 +220,12 @@ func (b *bbr) pacing(c *tcpConn) float64 {
 	case bbrUp:
 		gain = bbrUpGain
 	}
-	return max(gain*bbrMargin*b.takes(), bbrLeast*float64(c.mss)/max(c.srtt, bbrUnknown).Seconds())
+	return max(gain*bbrMargin*b.takes(), b.leastPace(c))
+}
+
+// leastPace is how fast can always be sent
+func (b *bbr) leastPace(c *tcpConn) float64 {
+	return bbrLeast * float64(c.mss) / max(c.srtt, bbrUnknown).Seconds()
 }
 
 // takes is how fast the way takes what is sent
@@ -256,6 +275,14 @@ func (b *bbr) written(c *tcpConn, now time.Time) {
 // sent is called when the last n bytes were sent
 func (b *bbr) sent(c *tcpConn, n uint32, now time.Time) {
 	at, flight := now.Sub(tcpStarted), c.flight()
+	if !b.sends {
+		b.sends = true
+		ip := c.flow.src.Addr().As16()
+		b.starting = &c.stack.starting[(ip[15]^ip[14]<<3)%byte(len(c.stack.starting))]
+		if b.starting.Add(1) > bbrStarts {
+			c.cwnd = min(c.cwnd, tcpStart*uint32(c.mss))
+		}
+	}
 	if flight == n {
 		b.firstAt, b.deliveredAt, b.restarted = at, at, true
 	}
@@ -308,8 +335,10 @@ func (b *bbr) arrived(c *tcpConn, acked uint32, now time.Time) {
 	}
 	rate, round := 0.0, false
 	if came {
+		b.started()
 		b.queued(c, at-last.at, now)
-		b.sharing(c, float64(last.flight)/float64(c.mss), now)
+		// what has arrived since that was sent was on the way as well, also when less was at that time
+		b.sharing(c, max(float64(last.flight), float64(b.delivered-last.delivered))/float64(c.mss), now)
 		b.firstAt = last.at
 		if d := max(last.at-last.firstAt, at-last.deliveredAt); d > 0 {
 			rate = float64(b.delivered-last.delivered) / d.Seconds()
@@ -377,13 +406,19 @@ func (b *bbr) queueFull() bool {
 	return most > max(bbrQueue, b.rtt/16) && min(b.shortest[0], b.shortest[1])-b.rtt > most/2
 }
 
+// queueGrows returns whether the last round trips were longer than without a queue. What startup sends faster than now
+// only waits there, or is lost if that is short. When it was something else, startup goes on when they are short again
+func (b *bbr) queueGrows() bool {
+	return b.rtt != 0 && b.shortest[0]-b.rtt > max(bbrQueue, b.rtt/16)
+}
+
 // queueEmpty returns whether a round trip was about as short as the shortest a moment ago
 func (b *bbr) queueEmpty() bool {
 	return min(b.shortest[0], b.shortest[1])-b.rtt < max(bbrQueue, b.rtt/16)
 }
 
-// lostNow is called when a segment is lost, before share is set
-func (b *bbr) lostNow() {
+// lostNow is called when a segment that ends there is lost
+func (b *bbr) lostNow(end uint32) {
 	if !b.queueFull() {
 		if b.queueEmpty() {
 			b.lostElse++
@@ -393,7 +428,8 @@ func (b *bbr) lostNow() {
 	b.lostFull++
 	// while more is tried for the first time it is lost for that. And when as much is lost otherwise, the way loses some at
 	// any time
-	if (b.share != 0 || !b.tried) && b.lostFull > b.lostElse {
+	fresh := b.share == 0 && !b.tried || b.share != 0 && int32(end-b.shareEnd) > 0
+	if fresh && b.lostFull > b.lostElse {
 		b.crowded = true
 	}
 }
@@ -403,10 +439,6 @@ func (b *bbr) sharing(c *tcpConn, flight float64, now time.Time) {
 	since := now.Sub(b.shareAt)
 	if b.crowded {
 		b.crowded = false
-		if b.share != 0 && since <= c.srtt {
-			// that was the same queue
-			return
-		}
 		if b.share != 0 {
 			flight = min(flight, b.share)
 		}
@@ -418,6 +450,7 @@ func (b *bbr) sharing(c *tcpConn, flight float64, now time.Time) {
 		}
 		b.share = max(bbrShare*flight, bbrLeast)
 		b.shareFrom, b.shareRate, b.shareAt = b.share, b.rate, now
+		b.shareEnd = c.sndNxt
 		return
 	}
 	if b.share == 0 {
@@ -433,6 +466,14 @@ func (b *bbr) sharing(c *tcpConn, flight float64, now time.Time) {
 	alone := b.queueEmpty() && (b.share > bbrUpGain*b.shareWas+2 || b.rate > 2*b.shareRate)
 	if alone || b.share > bbrShareFree*max(b.rate*c.srtt.Seconds()/float64(c.mss), 2*bbrLeast) {
 		b.share, b.shareWas = 0, 0
+	}
+}
+
+// started is called when there is an answer to what was sent first, or never will be
+func (b *bbr) started() {
+	if b.starting != nil {
+		b.starting.Add(-1)
+		b.starting = nil
 	}
 }
 
@@ -602,7 +643,9 @@ func (b *bbr) window(c *tcpConn, news uint32) {
 		gain, queued = bbrUpCwnd, bbrUpGain
 	}
 	if b.state == bbrStartup {
-		gain = bbrStartupGain
+		if gain = bbrStartupGain; b.queueGrows() {
+			gain = bbrCwnd
+		}
 	}
 	// when others keep a long queue on the way full, no round trip is as short as the shortest was, and what fits the way
 	// is only a part of what has to be on it. That is not sent faster, so the queue does not grow by it
@@ -654,6 +697,7 @@ func (b *bbr) recovered(una uint32) {
 
 // stop ends what is still to be sent again
 func (b *bbr) stop() {
+	b.started()
 	b.again = nil
 	if b.timer != nil {
 		b.timer.Stop()
@@ -741,7 +785,7 @@ func (b *bbr) repeat(c *tcpConn, start, end uint32, times int, now time.Time) {
 	c.paid -= float64(end - start)
 	if !b.repairs || times != 0 || int32(end-c.recover) > 0 {
 		b.lost += uint64(end - start)
-		b.lostNow()
+		b.lostNow(end)
 	}
 	if start == c.sndUna && times < bbrTries && c.retransmits == 0 {
 		// after that, and after a timeout, the timer goes on, as it ends the connection when that one never comes

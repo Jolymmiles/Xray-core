@@ -93,6 +93,9 @@ type stack struct {
 	// goes to the others
 	fragments      reassembly
 	identification [64]atomic.Uint32
+	// starting is how many connections have sent something for the first time and have no answer to it yet, for each of a
+	// few groups of the systems they are with
+	starting [64]atomic.Int32
 }
 
 // NewStack builds new ip stack. Without a handler it takes no connections, only opens them
