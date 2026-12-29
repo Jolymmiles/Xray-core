@@ -216,7 +216,7 @@ type sentAgain struct {
 	start, end uint32
 	at         time.Time
 	// patience is how long its answer is waited for, as many times twice as long as usual, times how often it was sent
-	// again since the last timeout
+	// again since the last anew
 	patience, times int
 }
 
@@ -751,6 +751,11 @@ func (b *bbr) window(c *tcpConn, news uint32) {
 // anew is called when all on the way counts as lost, since nothing has arrived for so long or since it is too large. How
 // long that was says nothing about how fast the way is
 func (b *bbr) anew(now time.Time) {
+	if b.timer != nil {
+		// what it was for is sent again from the start. It may run already and wait for mu
+		b.timer.Stop()
+		b.timer = nil
+	}
 	b.again, b.flying, b.head, b.before = nil, nil, 0, 0
 	b.firstAt = now.Sub(tcpStarted)
 	b.deliveredAt = b.firstAt
@@ -833,13 +838,15 @@ func (b *bbr) resend(c *tcpConn, now time.Time) {
 		return
 	}
 	if b.timer == nil {
-		b.timer = time.AfterFunc(wait, func() {
+		var timer *time.Timer
+		timer = time.AfterFunc(wait, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			if c.err == nil && c.recovering {
+			if b.timer == timer && c.err == nil && c.recovering {
 				b.resend(c, time.Now())
 			}
 		})
+		b.timer = timer
 	} else {
 		b.timer.Reset(wait)
 	}
@@ -851,12 +858,16 @@ func (b *bbr) answered(s sentAgain) bool {
 	return b.deliveredAt > s.at.Sub(tcpStarted)
 }
 
-// repeat sends a segment again, times is how often it was since the last timeout
+// repeat sends a segment again, times is how often it was since the last anew
 func (b *bbr) repeat(c *tcpConn, start, end uint32, times int, now time.Time) {
 	c.retransmit(start, end)
 	c.paid -= float64(end - start)
-	if !b.repairs || times != 0 || int32(end-c.recover) > 0 {
-		b.lost += uint64(end - start)
+	lost := start
+	if b.repairs && times == 0 && int32(c.recover-start) > 0 {
+		lost = c.recover
+	}
+	if int32(end-lost) > 0 {
+		b.lost += uint64(end - lost)
 		b.lostNow(c, end)
 	}
 	if start == c.sndUna && times < bbrTries && c.retransmits == 0 {

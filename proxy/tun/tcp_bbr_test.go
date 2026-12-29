@@ -1314,6 +1314,65 @@ func TestBBRCountsLossesAfterTimeout(t *testing.T) {
 	})
 }
 
+// A segment can begin before the end of what was too large and end after it. Only what is after it is lost
+func TestBBRCountsLossesAfterTooLarge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+		defer w.stack.Close()
+		send := func(n int) {
+			if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, n))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		send(2000)
+		first := w.first
+		c.shrink(first, 900) // segments of 860
+		send(1720)
+		w.stack.Input(w.segment(tcpAck, first+860, binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32([]byte{1, 1, 5, 10}, first+2860), first+3720)))
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.resent != first+2860 || c.bbr.lost != 860 {
+			t.Error(c.bbr.lost, " bytes count as lost of what was sent again up to ", c.resent-first)
+		}
+	})
+}
+
+// What waits to be sent again when segments become smaller is not sent before the first of those is acknowledged
+func TestBBRTooLargeWhileSendingAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, c := newWay(t, 100, 20*time.Millisecond, 1000)
+		defer w.stack.Close()
+		w.lose = func(int) bool { return true }
+		if err := c.WriteMultiBuffer(buf.MergeBytes(nil, make([]byte, 8000))); err != nil {
+			t.Fatal(err)
+		}
+		w.stack.Input(w.segment(tcpAck, w.first, binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32([]byte{1, 1, 5, 10}, w.first+4000), w.first+8000)))
+		c.mu.Lock()
+		waits := c.bbr.timer != nil
+		c.mu.Unlock()
+		if !waits {
+			t.Fatal("nothing waits to be sent again")
+		}
+		sent := func() int {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.sent
+		}
+		before := sent()
+		c.shrink(w.first, 900)
+		time.Sleep(10 * time.Millisecond)
+		if n := sent() - before; n != 1 {
+			t.Error(n, " segments were sent before an answer")
+		}
+		// and the others follow when there is one
+		w.stack.Input(w.segment(tcpAck, w.first+860, nil))
+		time.Sleep(10 * time.Millisecond)
+		if n := sent() - before; n < 4 {
+			t.Error("only ", n, " segments were sent after an answer")
+		}
+	})
+}
+
 // What was sent again and is past the end of recovery is forgotten when it has arrived, though no recovery ends then
 func TestBBRForgetsWhatHasArrivedLater(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
