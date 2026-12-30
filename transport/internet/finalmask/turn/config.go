@@ -16,7 +16,7 @@ func (c *Config) WrapPacketConnClient(ctx context.Context, _ xnet.PacketConn, de
 	if c == nil {
 		return nil, errors.New("turn: missing config")
 	}
-	peer, err := resolvePeer(ctx, dest, dialer)
+	peer, err := c.resolvePeer(ctx, dest, dialer)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +33,7 @@ func (c *Config) WrapPacketConnServer(context.Context, xnet.PacketConn) (xnet.Pa
 	return nil, errors.New("turn: client only")
 }
 
-func resolvePeer(ctx context.Context, dest *xnet.Destination, dialer *internet.MaskDialer) (*net.UDPAddr, error) {
+func (c *Config) resolvePeer(ctx context.Context, dest *xnet.Destination, dialer *internet.MaskDialer) (*net.UDPAddr, error) {
 	if dest == nil || !dest.IsValid() || dest.Port == 0 {
 		return nil, errors.New("turn: invalid destination")
 	}
@@ -41,7 +41,7 @@ func resolvePeer(ctx context.Context, dest *xnet.Destination, dialer *internet.M
 		return &net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)}, nil
 	}
 	domain := dest.Address.Domain()
-	if dialer == nil {
+	if dialer == nil || dialer.LookupIP == nil && dialer.DialUDP == nil {
 		return nil, errors.New("turn: no dialer to resolve ", domain)
 	}
 	if dialer.LookupIP == nil {
@@ -50,15 +50,21 @@ func resolvePeer(ctx context.Context, dest *xnet.Destination, dialer *internet.M
 		if err != nil {
 			return nil, errors.New("turn: resolve ", domain).Base(err)
 		}
-		_ = pc.Close()
+		if pc != nil {
+			_ = pc.Close()
+		}
 		if ua, ok := addr.(*net.UDPAddr); ok && ua != nil && ua.IP != nil && !ua.IP.IsUnspecified() {
 			return &net.UDPAddr{IP: ua.IP, Port: ua.Port}, nil
 		}
 		return nil, errors.New("turn: no address for ", domain)
 	}
-	ips, err := dialer.LookupIP(ctx, domain)
+	// A DNS server behind this very outbound cannot answer: the query waits for
+	// the outbound, which waits for the answer.
+	lookupCtx, cancel := context.WithTimeout(ctx, c.dialTimeout())
+	defer cancel()
+	ips, err := dialer.LookupIP(lookupCtx, domain)
 	if err != nil {
-		return nil, errors.New("turn: resolve ", domain).Base(err)
+		return nil, errors.New("turn: resolve ", domain, ` (if the DNS servers are behind this outbound, add it to "hosts" of "dns")`).Base(err)
 	}
 	if len(ips) == 0 {
 		return nil, errors.New("turn: no address for ", domain)

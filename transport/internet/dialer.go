@@ -198,21 +198,31 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 	return nil, nil
 }
 
+// udpDomainStrategy returns strategy with the address family that the client of
+// freedom asked for first, whose UDP session is to stay in it.
+func udpDomainStrategy(ctx context.Context, strategy DomainStrategy) DomainStrategy {
+	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1].Name != "freedom" {
+		return strategy
+	}
+	target := outbounds[len(outbounds)-1].OriginalTarget.Address
+	if target == nil {
+		target = outbounds[len(outbounds)-1].Target.Address
+	}
+	if target == nil {
+		return strategy
+	}
+	return strategy.GetDynamicStrategy(target.Family())
+}
+
 // DialSystem calls system dialer to create a network connection.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	var src net.Address
 	outbounds := session.OutboundsFromContext(ctx)
-	var outboundName string
-	var origTargetAddr net.Address
 	if len(outbounds) > 0 {
 		ob := outbounds[len(outbounds)-1]
 		if sockopt == nil || len(sockopt.DialerProxy) == 0 {
 			src = ob.Gateway
-		}
-		outboundName = ob.Name
-		origTargetAddr = ob.OriginalTarget.Address
-		if origTargetAddr == nil {
-			origTargetAddr = ob.Target.Address
 		}
 	}
 	if sockopt == nil {
@@ -226,8 +236,8 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 
 	if sockopt.DomainStrategy.HasStrategy() && dest.Address.Family().IsDomain() {
 		finalStrategy := sockopt.DomainStrategy
-		if outboundName == "freedom" && dest.Network == net.Network_UDP && origTargetAddr != nil && src == nil {
-			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
+		if dest.Network == net.Network_UDP && src == nil {
+			finalStrategy = udpDomainStrategy(ctx, finalStrategy)
 		}
 		ips, err := LookupForIP(ctx, dest.Address.Domain(), finalStrategy, src)
 		if err != nil {

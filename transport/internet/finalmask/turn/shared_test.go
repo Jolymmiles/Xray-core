@@ -3,12 +3,17 @@ package turn
 import (
 	"context"
 	"net"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/pion/stun/v3"
+	"github.com/pion/turn/v4"
 	"github.com/stretchr/testify/require"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
@@ -89,6 +94,20 @@ func TestOpenWhileAnIdleAllocationIsGivenBack(t *testing.T) {
 	}
 }
 
+// waitedContext tells when acquire waits for it.
+type waitedContext struct {
+	context.Context
+	once   sync.Once
+	waited chan struct{}
+}
+
+func (c *waitedContext) Done() <-chan struct{} {
+	if pc, _, _, _ := runtime.Caller(1); strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".acquire") {
+		c.once.Do(func() { close(c.waited) })
+	}
+	return c.Context.Done()
+}
+
 // The allocation is built for all conns that wait for it. One that is canceled
 // leaves at once, the one that asked first as well, and the others get it.
 func TestCanceledOpenLeavesTheSharedBuild(t *testing.T) {
@@ -124,16 +143,20 @@ func TestCanceledOpenLeavesTheSharedBuild(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			leaving := &waitedContext{Context: ctx, waited: make(chan struct{})}
+			staying := &waitedContext{Context: context.Background(), waited: make(chan struct{})}
 			var leaves, stays <-chan opened
 			if name == "first" {
-				leaves = open(ctx)
+				leaves = open(leaving)
 				<-dialing
-				stays = open(context.Background())
+				stays = open(staying)
 			} else {
-				stays = open(context.Background())
+				stays = open(staying)
 				<-dialing
-				leaves = open(ctx)
+				leaves = open(leaving)
 			}
+			<-leaving.waited
+			<-staying.waited
 			cancel()
 			select {
 			case got := <-leaves:
@@ -145,6 +168,7 @@ func TestCanceledOpenLeavesTheSharedBuild(t *testing.T) {
 			got := <-stays
 			require.NoError(t, got.err)
 			defer got.pc.Close()
+			require.Empty(t, dialing, "one build for both")
 			echo(t, got.pc, "stays")
 		})
 	}
@@ -159,19 +183,20 @@ func TestAbandonedBuildIsGivenBack(t *testing.T) {
 
 	cfg := newConfig(server)
 	ctx, cancel := context.WithCancel(context.Background())
-	givenBack := make(chan struct{})
+	defer cancel()
+	left, givenBack := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	dialer := hookDialer(mustAddr(t, server), func(m *stun.Message) bool {
 		cancel()
+		<-left
 		if secs, ok := parseLifetime(m); m.Type.Method == stun.MethodRefresh && ok && secs == 0 {
 			once.Do(func() { close(givenBack) })
 		}
 		return true
 	})
-	pc, err := cfg.WrapPacketConnClient(ctx, nil, &dest, dialer)
-	if err == nil { // it was as fast as the cancel
-		require.NoError(t, pc.Close())
-	}
+	_, err := cfg.WrapPacketConnClient(ctx, nil, &dest, dialer)
+	require.ErrorIs(t, err, context.Canceled)
+	close(left) // the build ends after its last waiter
 	select {
 	case <-givenBack:
 	case <-time.After(15 * time.Second):
@@ -287,12 +312,18 @@ func TestFailedBindGivesItsChannelNumberBack(t *testing.T) {
 					want = append(want, channelMax)
 				}
 				mu.Lock()
-				require.Equal(t, want, asked)
+				got := slices.Clone(asked)
 				works = true
 				mu.Unlock()
+				require.Equal(t, want, got)
 				if refused {
-					require.Zero(t, bind(), "a number that another peer may have")
-					time.Sleep(chanLifetime + chanReuse)
+					// The first was refused 3 binds of 40 seconds ago.
+					time.Sleep(15*time.Minute - 3*40*time.Second - time.Second)
+					a.peerMu.Lock()
+					free := a.freeChan[0]
+					a.peerMu.Unlock()
+					require.True(t, time.Now().Before(free.until), "a number that another peer may have")
+					time.Sleep(time.Minute)
 				}
 				require.Equal(t, uint16(channelMax-1), bind())
 			})
@@ -300,24 +331,79 @@ func TestFailedBindGivesItsChannelNumberBack(t *testing.T) {
 	}
 }
 
+// familyRelays allocates relays of the family that ipv6 tells; pion's server
+// passes on no family. The IPv6 ones have an IPv6 address in name only.
+type familyRelays struct {
+	*turn.RelayAddressGeneratorStatic
+	ipv6 atomic.Bool
+}
+
+func newFamilyRelays() *familyRelays {
+	return &familyRelays{RelayAddressGeneratorStatic: &turn.RelayAddressGeneratorStatic{
+		RelayAddress: net.IPv4(127, 0, 0, 1), Address: "127.0.0.1",
+	}}
+}
+
+func (r *familyRelays) AllocatePacketConn(network string, port int) (net.PacketConn, net.Addr, error) {
+	pc, addr, err := r.RelayAddressGeneratorStatic.AllocatePacketConn(network, port)
+	if err == nil && r.ipv6.Load() {
+		addr = &net.UDPAddr{IP: net.ParseIP("2001:db8::ffff"), Port: addr.(*net.UDPAddr).Port}
+	}
+	return pc, addr, err
+}
+
+// A server that does not know REQUESTED-ADDRESS-FAMILY may ignore it and give an
+// IPv4 relay. It is given back, and the next server is asked.
+func TestRelayOfTheOtherFamilyIsNotTaken(t *testing.T) {
+	old, stopOld := startServer(t, testUser, testPass)
+	defer stopOld()
+	relays := newFamilyRelays()
+	relays.ipv6.Store(true)
+	server, stop := startServerWith(t, testUser, testPass, relays)
+	defer stop()
+
+	var givenBack atomic.Bool
+	addrs := map[string]net.Addr{old: mustAddr(t, old), server: mustAddr(t, server)}
+	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, d xnet.Destination) (xnet.PacketConn, net.Addr, error) {
+		return hookDialer(addrs[d.NetAddr()], func(m *stun.Message) bool {
+			if secs, ok := parseLifetime(m); m.Type.Method == stun.MethodRefresh && ok && secs == 0 && d.NetAddr() == old {
+				givenBack.Store(true)
+			}
+			return true
+		}).DialUDP(ctx, d)
+	}}
+	dest := xnet.UDPDestination(xnet.ParseAddress("2001:db8::1"), 443)
+	cfg := newConfig(old)
+	_, err := cfg.WrapPacketConnClient(t.Context(), nil, &dest, dialer)
+	require.ErrorIs(t, err, errFamily)
+	require.True(t, givenBack.Load())
+
+	cfg = newConfig(old)
+	cfg.Servers = append(cfg.Servers, &Server{Server: server, Username: testUser, Password: testPass})
+	pc := dialOne(t, cfg, dialer, &dest)
+	defer pc.Close()
+	require.True(t, isIPv6(pc.LocalAddr().(*net.UDPAddr).IP))
+}
+
 // The relayed address has one family, IPv4 unless asked otherwise (RFC 8656,
 // section 7.1), and the server lets it reach peers of that only. The conns to
 // IPv6 peers share an allocation of their own.
 func TestIPv6PeersHaveAnAllocationOfTheirOwn(t *testing.T) {
-	server, stop := startServer(t, testUser, testPass)
+	relays := newFamilyRelays()
+	server, stop := startServerWith(t, testUser, testPass, relays)
 	defer stop()
 	var mu sync.Mutex
-	families := map[uint32]int{}
+	families := map[byte]map[[stun.TransactionIDSize]byte]struct{}{0: {}, 2: {}}
 	dialer := hookDialer(mustAddr(t, server), func(m *stun.Message) bool {
 		if m.Type.Method == stun.MethodAllocate {
 			mu.Lock()
 			defer mu.Unlock()
-			v, err := m.Get(stun.AttrRequestedAddressFamily)
-			if err != nil {
-				families[0]++
-			} else {
-				families[uint32(v[0])]++
+			family := byte(0)
+			if v, err := m.Get(stun.AttrRequestedAddressFamily); err == nil {
+				family = v[0]
 			}
+			relays.ipv6.Store(family == 2)
+			families[family][m.TransactionID] = struct{}{}
 		}
 		return true
 	})
@@ -334,11 +420,14 @@ func TestIPv6PeersHaveAnAllocationOfTheirOwn(t *testing.T) {
 	require.Same(t, v6.a, again.a)
 	require.Same(t, v4.a, mapped.a)
 	mu.Lock()
-	require.Equal(t, map[uint32]int{0: 2, 2: 2}, families, "the Allocates of either family, without and with the credentials")
+	require.Len(t, families, 2)
+	require.Len(t, families[0], 2, "an Allocate without the credentials and one with them")
+	require.Len(t, families[2], 2)
 	mu.Unlock()
 
-	// A conn has the relay of one family.
+	// A conn has the relay of one family. A datagram to a peer of the other is
+	// lost, and not an error, which would end the session with the first.
 	_, err := v4.WriteTo([]byte("x"), &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443})
-	require.ErrorIs(t, err, errFamily)
+	require.NoError(t, err)
 	require.Len(t, v4.a.snapshot(), 2)
 }

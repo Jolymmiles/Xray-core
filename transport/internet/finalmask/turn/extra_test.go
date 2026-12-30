@@ -61,10 +61,11 @@ func TestServerFailover(t *testing.T) {
 		Timeout: 700,
 		Idle:    1,
 	}
+	addrs := map[string]net.Addr{server: mustAddr(t, server), dead.LocalAddr().String(): dead.LocalAddr()}
 	var dialed []string
 	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, d xnet.Destination) (xnet.PacketConn, net.Addr, error) {
 		dialed = append(dialed, d.NetAddr())
-		return testDialer(mustAddr(t, d.NetAddr())).DialUDP(ctx, d)
+		return testDialer(addrs[d.NetAddr()]).DialUDP(ctx, d)
 	}}
 	pc := dialOne(t, cfg, dialer, &dest)
 	defer pc.Close()

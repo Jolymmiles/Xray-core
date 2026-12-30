@@ -50,11 +50,11 @@ func TestMessagesHaveTheirOwnTransactionIDs(t *testing.T) {
 	dest, stopEcho := startEcho(t)
 	defer stopEcho()
 
-	recorder := &stunRecorder{}
+	recorder, serverAddr := &stunRecorder{}, mustAddr(t, server)
 	dialer := &internet.MaskDialer{DialUDP: func(context.Context, xnet.Destination) (xnet.PacketConn, net.Addr, error) {
 		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 		recorder.PacketConn = pc
-		return recorder, mustAddr(t, server), err
+		return recorder, serverAddr, err
 	}}
 	pc := dialOne(t, newConfig(server), dialer, &dest)
 	defer pc.Close()
@@ -294,8 +294,11 @@ func TestEvictedChannelIsNotReusedWhileBound(t *testing.T) {
 
 		ch, ok := a.takeChannel(p.key)
 		require.True(t, ok)
-		p.ch, p.chUntil = ch, time.Now().Add(chanLifetime)
-		a.byChan[ch] = p
+		bound := func() {
+			p.ch, p.chUntil, p.chHeld = ch, time.Now().Add(chanLifetime), time.Now().Add(chanLifetime+chanReuse)
+			a.byChan[ch] = p
+		}
+		bound()
 		a.evict(p)
 		require.Empty(t, a.snapshot())
 		take := func(key string) uint16 {
@@ -307,9 +310,9 @@ func TestEvictedChannelIsNotReusedWhileBound(t *testing.T) {
 		require.Equal(t, ch, take(p.key), "the peer is back: the server refuses it any other")
 
 		p = a.peerFor(addr)
-		p.ch, p.chUntil = ch, time.Now().Add(chanLifetime)
+		bound()
 		a.evict(p)
-		time.Sleep(chanLifetime + chanReuse - time.Second)
+		time.Sleep(15*time.Minute - time.Second) // RFC 8656, section 12
 		require.NotEqual(t, ch, take("other"), "the server may have it bound")
 		time.Sleep(time.Second)
 		require.Equal(t, ch, take("other"), "the binding is over")

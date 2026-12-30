@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -67,13 +68,15 @@ func (p *udpProxy) Dispatch(ctx context.Context, link *buf.Link) {
 type contextKey struct{}
 
 type recordingDNS struct {
-	ips    []net.IP
-	asked  []string
-	values []any
+	ips     []net.IP
+	options []dns.IPOption
+	asked   []string
+	values  []any
 }
 
-func (d *recordingDNS) LookupIP(ctx context.Context, domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
+func (d *recordingDNS) LookupIP(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	d.asked = append(d.asked, domain)
+	d.options = append(d.options, option)
 	d.values = append(d.values, ctx.Value(contextKey{}))
 	if len(d.ips) == 0 {
 		return nil, 0, dns.ErrEmptyResponse
@@ -124,8 +127,56 @@ func TestPeerBehindADialerProxyIsResolvedByTheConfiguredDNS(t *testing.T) {
 func TestPeerThatTheDialerCannotResolveIsAnError(t *testing.T) {
 	dest := xnet.UDPDestination(xnet.DomainAddress("localhost"), 443)
 	failure := context.DeadlineExceeded
-	_, err := resolvePeer(t.Context(), &dest, &internet.MaskDialer{DialUDP: func(context.Context, xnet.Destination) (xnet.PacketConn, net.Addr, error) {
+	_, err := new(Config).resolvePeer(t.Context(), &dest, &internet.MaskDialer{DialUDP: func(context.Context, xnet.Destination) (xnet.PacketConn, net.Addr, error) {
 		return nil, nil, failure
 	}})
 	require.ErrorIs(t, err, failure)
+}
+
+// The peer of freedom is of the family that its client asked for, as without
+// the mask.
+func TestPeerBehindADialerProxyFollowsTheDomainStrategy(t *testing.T) {
+	defer internet.InitSystemDialer(nil, nil)
+	dest := xnet.UDPDestination(xnet.DomainAddress("localhost"), 443)
+	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{
+		Name: "freedom", Target: dest, OriginalTarget: xnet.UDPDestination(xnet.LocalHostIPv6, 443),
+	}})
+	v4, v6 := dns.IPOption{IPv4Enable: true}, dns.IPOption{IPv6Enable: true}
+	for strategy, want := range map[internet.DomainStrategy][]dns.IPOption{
+		internet.DomainStrategy_AS_IS:     {{IPv4Enable: true, IPv6Enable: true}},
+		internet.DomainStrategy_FORCE_IP:  {v6, v4},
+		internet.DomainStrategy_FORCE_IP4: {v4},
+	} {
+		client := new(recordingDNS)
+		internet.InitSystemDialer(client, new(udpProxy))
+		fm := internet.NewFinalMask(nil, []internet.UDPMask{newConfig("127.0.0.1:3478")}, &internet.SocketConfig{DialerProxy: "proxy", DomainStrategy: strategy})
+		_, err := fm.DialUDP(ctx, dest)
+		require.ErrorIs(t, err, dns.ErrEmptyResponse)
+		require.Equal(t, want, client.options, strategy)
+	}
+}
+
+// A DNS server behind the outbound itself never answers. The open ends with
+// its timeout and says what to do.
+func TestPeerWhoseNameIsBehindTheOutboundIsAnError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dest := xnet.UDPDestination(xnet.DomainAddress("localhost"), 443)
+		cfg := newConfig("127.0.0.1:3478")
+		start := time.Now()
+		_, err := cfg.WrapPacketConnClient(t.Context(), nil, &dest, &internet.MaskDialer{LookupIP: func(ctx context.Context, _ string) ([]net.IP, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "hosts")
+		require.Equal(t, cfg.dialTimeout(), time.Since(start))
+	})
+}
+
+func TestPeerWithoutADialerIsAnError(t *testing.T) {
+	dest := xnet.UDPDestination(xnet.DomainAddress("localhost"), 443)
+	for _, dialer := range []*internet.MaskDialer{nil, {}} {
+		_, err := newConfig("127.0.0.1:3478").WrapPacketConnClient(t.Context(), nil, &dest, dialer)
+		require.Error(t, err)
+	}
 }

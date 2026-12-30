@@ -116,10 +116,22 @@ func (c *conn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	default:
 	}
 	target := c.peer
-	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil && ua.IP != nil && !ua.IP.IsUnspecified() {
-		if ua.Port != target.addr.Port || !ua.IP.Equal(target.addr.IP) {
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil && ua.IP != nil {
+		// The unspecified address is that of the conn's own peer, which the
+		// caller knows by its domain only, and port 0 its port.
+		own := ua.IP.IsUnspecified()
+		samePort := ua.Port == target.addr.Port || own && ua.Port == 0
+		if !samePort || !own && !ua.IP.Equal(target.addr.IP) {
+			if own {
+				ua = &net.UDPAddr{IP: target.addr.IP, Port: ua.Port}
+			}
 			if isIPv6(ua.IP) != c.a.ipv6 {
-				return 0, errFamily
+				// An error would end the session of a raw path, with its
+				// other peers.
+				if c.drops.Due() {
+					errors.LogInfoInner(context.Background(), errFamily, "[turn] dropped a datagram to ", ua)
+				}
+				return len(p), nil
 			}
 			var err error
 			if target, err = c.attach(ua); err != nil {

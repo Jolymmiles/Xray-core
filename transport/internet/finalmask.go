@@ -145,11 +145,11 @@ func (fm FinalMask) maskDialer() *MaskDialer {
 		DialUDP: fm.dialBaseUDPPacket,
 	}
 	if sockopt := fm.SocketSettings; sockopt != nil && sockopt.DialerProxy != "" {
-		strategy := sockopt.DomainStrategy
-		if !strategy.HasStrategy() {
-			strategy = DomainStrategy_USE_IP
-		}
 		dialer.LookupIP = func(ctx context.Context, domain string) ([]net.IP, error) {
+			strategy := DomainStrategy_USE_IP
+			if sockopt.DomainStrategy.HasStrategy() {
+				strategy = udpDomainStrategy(ctx, sockopt.DomainStrategy)
+			}
 			return LookupForIP(ctx, domain, strategy, nil)
 		}
 	}

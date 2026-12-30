@@ -52,6 +52,13 @@ func TestParseServer(t *testing.T) {
 }
 
 func startServer(t *testing.T, user, pass string) (string, func()) {
+	return startServerWith(t, user, pass, &turn.RelayAddressGeneratorStatic{
+		RelayAddress: net.ParseIP("127.0.0.1"),
+		Address:      "127.0.0.1",
+	})
+}
+
+func startServerWith(t *testing.T, user, pass string, relays turn.RelayAddressGenerator) (string, func()) {
 	t.Helper()
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -64,11 +71,8 @@ func startServer(t *testing.T, user, pass string) (string, func()) {
 			return turn.GenerateAuthKey(name, realm, pass), true
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{{
-			PacketConn: pc,
-			RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{
-				RelayAddress: net.ParseIP("127.0.0.1"),
-				Address:      "127.0.0.1",
-			},
+			PacketConn:            pc,
+			RelayAddressGenerator: relays,
 		}},
 	})
 	require.NoError(t, err)

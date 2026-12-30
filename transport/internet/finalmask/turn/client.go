@@ -13,6 +13,7 @@ import (
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -25,6 +26,9 @@ const (
 	maxTimeout  = 30 * time.Second
 	minLifetime = time.Minute
 	maxLifetime = time.Hour
+
+	// allocateGrace is more than the last wait for an answer passes the timeout.
+	allocateGrace = 4 * time.Second
 
 	tickInterval = 2 * time.Second
 	permLifetime = 300 * time.Second
@@ -96,6 +100,7 @@ type peer struct {
 	pending   *permRequest
 	ch        uint16
 	chUntil   time.Time
+	chHeld    time.Time // until then the server may have ch bound to the peer
 	binding   bool
 	sent      int
 	bindNext  time.Time
@@ -150,9 +155,18 @@ func entryOf(cfg *Config, ipv6 bool) *entry {
 
 // acquire returns the shared allocation of cfg for peers of the family. What
 // builds it belongs to none of the conns that wait for it, so that each can
-// leave at the end of its ctx without ending the others.
+// leave at the end of its ctx without ending the others. A conn that waited for
+// an allocation that is gone again starts one build itself, and no more: that
+// of a server or a path that drops each at once would go on for ever.
 func acquire(ctx context.Context, cfg *Config, ipv6 bool, dialer *internet.MaskDialer) (*allocation, error) {
+	started := false
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if owner := dialer.Owner(); owner != nil && owner.Err() != nil {
+			return nil, owner.Err()
+		}
 		e := entryOf(cfg, ipv6)
 		e.mu.Lock()
 		if e.gone {
@@ -166,9 +180,15 @@ func acquire(ctx context.Context, cfg *Config, ipv6 bool, dialer *internet.MaskD
 		}
 		b := e.building
 		if b == nil {
+			if started {
+				e.dropUnused()
+				e.mu.Unlock()
+				return nil, errClosed
+			}
+			started = true
 			b = &build{done: make(chan struct{})}
 			e.building = b
-			go e.build(context.WithoutCancel(ctx), dialer, b)
+			go e.build(detach(ctx), dialer, b)
 		}
 		e.mu.Unlock()
 		select {
@@ -181,6 +201,33 @@ func acquire(ctx context.Context, cfg *Config, ipv6 bool, dialer *internet.MaskD
 			return nil, ctx.Err()
 		}
 	}
+}
+
+// detach returns ctx without its end and with a copy of the metadata that a
+// dial reads. The conn of ctx may leave before the build ends, and its inbound
+// then uses the addresses in them for another.
+func detach(ctx context.Context) context.Context {
+	detached := context.WithoutCancel(ctx)
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		own := *inbound
+		for _, d := range []*xnet.Destination{&own.Source, &own.Local, &own.Gateway} {
+			d.Address = xnet.OwnedAddress(d.Address)
+		}
+		detached = session.ContextWithInbound(detached, &own)
+	}
+	if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
+		copies := make([]*session.Outbound, len(outbounds))
+		for i, outbound := range outbounds {
+			own := *outbound
+			for _, d := range []*xnet.Destination{&own.OriginalTarget, &own.Target, &own.RouteTarget} {
+				d.Address = xnet.OwnedAddress(d.Address)
+			}
+			own.Gateway = xnet.OwnedAddress(own.Gateway)
+			copies[i] = &own
+		}
+		detached = session.ContextWithOutbounds(detached, copies)
+	}
+	return detached
 }
 
 func (e *entry) build(ctx context.Context, dialer *internet.MaskDialer, b *build) {
@@ -296,7 +343,17 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 			}
 		}()
 		go a.readLoop()
-		if err := a.allocate(); err != nil {
+		// allocate ends by itself unless a write to a link through another
+		// outbound waits, which it can do without an end.
+		limit := time.AfterFunc(a.timeout()+allocateGrace, a.stop)
+		err = a.allocate()
+		if err != nil && a.relayed != nil {
+			a.deallocate()
+		}
+		if !limit.Stop() && err == nil {
+			err = errTimeout
+		}
+		if err != nil {
 			a.stop()
 			lastErr = errors.New("turn: ", addr).Base(err)
 			continue
@@ -458,6 +515,9 @@ func (a *allocation) allocate() error {
 			return errors.New("turn: relayed address missing")
 		}
 		a.relayed = relayed
+		if isIPv6(relayed.IP) != a.ipv6 {
+			return errFamily
+		}
 		life := defaultLifetime
 		if secs, ok := parseLifetime(resp); ok && secs > 0 {
 			life = time.Duration(secs) * time.Second
@@ -626,14 +686,10 @@ func (a *allocation) send(p *peer, payload []byte, closed, expired <-chan struct
 	ch, chUntil := p.ch, p.chUntil
 	p.mu.Unlock()
 	if ch != 0 && now.Before(chUntil) {
+		// The server still has the channel after a write that failed here.
 		if err := a.writeChannel(ch, payload); err == nil {
 			return len(payload), nil
 		}
-		p.mu.Lock()
-		if p.ch == ch {
-			p.ch = 0
-		}
-		p.mu.Unlock()
 	}
 	if err := a.ensurePermission(p, closed, expired); err != nil {
 		return 0, err
@@ -724,26 +780,27 @@ func (a *allocation) bindAsync(p *peer) {
 		a.byChan[ch] = p
 		a.peerMu.Unlock()
 		err := a.bindChannel(p, ch)
+		now := time.Now()
+		held := now.Add(chanLifetime + chanReuse)
+		// All at once: an evict in between would let the peer come back
+		// without the number that the server may have bound to it.
+		a.peerMu.Lock()
+		defer a.peerMu.Unlock()
 		p.mu.Lock()
+		defer p.mu.Unlock()
 		p.binding = false
-		if err != nil {
-			p.bindNext = time.Now().Add(30 * time.Second)
-		} else {
-			p.ch = ch
-			p.chUntil = time.Now().Add(chanLifetime)
+		if err == nil {
+			p.ch, p.chUntil, p.chHeld = ch, now.Add(chanLifetime), held
+			return
 		}
-		p.mu.Unlock()
-		if err != nil {
-			key := p.key
-			if err, refused := err.(*refusedError); refused {
-				key = ""
-				errors.LogDebugInner(context.Background(), err, "[turn] no channel for ", p.key)
-			}
-			a.peerMu.Lock()
+		p.bindNext = now.Add(30 * time.Second)
+		if _, refused := err.(*refusedError); refused {
 			delete(a.byChan, ch)
-			a.freeChan = append(a.freeChan, freeChannel{ch: ch, key: key, until: time.Now().Add(chanLifetime + chanReuse)})
-			a.peerMu.Unlock()
+			a.freeChan = append(a.freeChan, freeChannel{ch: ch, until: held})
+			return
 		}
+		// If only the answer was lost, the server uses the channel already.
+		a.freeChan = append(a.freeChan, freeChannel{ch: ch, key: p.key, until: held})
 	}()
 }
 
@@ -874,10 +931,15 @@ func (a *allocation) evict(p *peer) {
 		return
 	}
 	delete(a.peers, p.key)
+	for _, f := range a.freeChan { // of a bind whose answer was lost
+		if a.byChan[f.ch] == p {
+			delete(a.byChan, f.ch)
+		}
+	}
 	if ch := p.ch; ch != 0 {
 		p.ch = 0
 		delete(a.byChan, ch)
-		a.freeChan = append(a.freeChan, freeChannel{ch: ch, key: p.key, until: p.chUntil.Add(chanReuse)})
+		a.freeChan = append(a.freeChan, freeChannel{ch: ch, key: p.key, until: p.chHeld})
 	}
 }
 
@@ -953,11 +1015,16 @@ func (a *allocation) maintain(now time.Time) {
 		p.mu.Lock()
 		ch := p.ch
 		p.mu.Unlock()
-		if err := a.bindChannel(p, ch); err == nil {
-			p.mu.Lock()
-			p.chUntil = time.Now().Add(chanLifetime)
-			p.mu.Unlock()
+		err := a.bindChannel(p, ch)
+		now := time.Now()
+		p.mu.Lock()
+		if err == nil {
+			p.chUntil = now.Add(chanLifetime)
 		}
+		if _, refused := err.(*refusedError); !refused {
+			p.chHeld = now.Add(chanLifetime + chanReuse)
+		}
+		p.mu.Unlock()
 	}
 }
 
