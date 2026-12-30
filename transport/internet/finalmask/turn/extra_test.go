@@ -1,10 +1,14 @@
 package turn
 
 import (
+	"context"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 func TestDisableChannelBind(t *testing.T) {
@@ -28,7 +32,7 @@ func TestDisableChannelBind(t *testing.T) {
 		require.Equal(t, "indication", string(buf[:n]))
 	}
 
-	e := entryOf(cfg)
+	e := entryOf(cfg, false)
 	e.mu.Lock()
 	a := e.alloc
 	e.mu.Unlock()
@@ -45,22 +49,25 @@ func TestServerFailover(t *testing.T) {
 	dest, stopEcho := startEcho(t)
 	defer stopEcho()
 
+	// Nobody answers at the first address.
+	dead, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer dead.Close()
 	cfg := &Config{
 		Servers: []*Server{
-			{Server: "127.0.0.1:1", Username: testUser, Password: testPass},
+			{Server: dead.LocalAddr().String(), Username: testUser, Password: testPass},
 			{Server: server, Username: testUser, Password: testPass},
 		},
 		Timeout: 700,
 		Idle:    1,
 	}
-	pc := dialOne(t, cfg, testDialer(mustAddr(t, server)), &dest)
+	var dialed []string
+	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, d xnet.Destination) (xnet.PacketConn, net.Addr, error) {
+		dialed = append(dialed, d.NetAddr())
+		return testDialer(mustAddr(t, d.NetAddr())).DialUDP(ctx, d)
+	}}
+	pc := dialOne(t, cfg, dialer, &dest)
 	defer pc.Close()
-
-	_, err := pc.WriteTo([]byte("failover"), nil)
-	require.NoError(t, err)
-	require.NoError(t, pc.SetReadDeadline(time.Now().Add(5*time.Second)))
-	buf := make([]byte, 256)
-	n, _, err := pc.ReadFrom(buf)
-	require.NoError(t, err)
-	require.Equal(t, "failover", string(buf[:n]))
+	require.Equal(t, []string{dead.LocalAddr().String(), server}, dialed)
+	echo(t, pc, "failover")
 }

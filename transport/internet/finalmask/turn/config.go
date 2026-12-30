@@ -19,7 +19,7 @@ func (c *Config) WrapPacketConnClient(ctx context.Context, _ xnet.PacketConn, de
 	if err != nil {
 		return nil, err
 	}
-	a, err := entryOf(c).acquire(ctx, dialer)
+	a, err := acquire(ctx, c, isIPv6(peer.IP), dialer)
 	if err != nil {
 		return nil, err
 	}
@@ -58,3 +58,4 @@ func resolvePeer(ctx context.Context, dest *xnet.Destination, dialer *internet.M
 	}
 	return nil, errors.New("turn: no address for ", domain)
 }
+func isIPv6(ip net.IP) bool { return ip.To4() == nil }

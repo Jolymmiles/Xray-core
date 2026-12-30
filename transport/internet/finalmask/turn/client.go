@@ -45,11 +45,13 @@ var (
 	errClosed      = errors.New("turn: allocation closed")
 	errTimeout     = errors.New("turn: request timeout")
 	errTooBig      = errors.New("turn: packet too large")
+	errFamily      = errors.New("turn: the relay does not reach peers of this address family")
 	errShortPacket = errors.New("turn: short buffer")
 )
 
 type allocation struct {
 	cfg    *Config
+	ipv6   bool // the family of relayed and of the peers it reaches
 	sock   xnet.PacketConn
 	server net.Addr
 
@@ -70,7 +72,7 @@ type allocation struct {
 	peers    map[string]*peer
 	byChan   map[uint16]*peer
 	nextChan uint16
-	freeChan []freeChannel // the longest free first
+	freeChan []freeChannel
 
 	refs        atomic.Int32
 	idleAt      atomic.Int64
@@ -80,7 +82,7 @@ type allocation struct {
 	closed atomic.Bool
 	done   chan struct{}
 	cancel context.CancelFunc
-	onStop func()
+	onStop func(*allocation)
 }
 
 type peer struct {
@@ -100,8 +102,8 @@ type peer struct {
 	lastUsed  time.Time
 }
 
-// freeChannel is the channel number of an evicted peer, which the server may
-// keep bound to that peer until then.
+// freeChannel is the channel number of an evicted peer or a failed bind, which
+// the server may keep bound until then: to the peer of key, or to one unknown.
 type freeChannel struct {
 	ch    uint16
 	key   string
@@ -114,83 +116,132 @@ type permRequest struct {
 	err  error
 }
 
+// entryKey is what the conns that share an allocation have in common. A relayed
+// address reaches peers of its own family only.
+type entryKey struct {
+	cfg  *Config
+	ipv6 bool
+}
+
 type entry struct {
-	cfg      *Config
+	entryKey
 	mu       sync.Mutex
 	alloc    *allocation
-	building chan struct{}
-	lastErr  error
+	building *build
+	gone     bool // from entries
+}
+
+// build is an allocation on its way; err is set before done closes.
+type build struct {
+	done chan struct{}
+	err  error
 }
 
 var entries sync.Map
 
-func entryOf(cfg *Config) *entry {
-	if v, ok := entries.Load(cfg); ok {
+func entryOf(cfg *Config, ipv6 bool) *entry {
+	key := entryKey{cfg, ipv6}
+	if v, ok := entries.Load(key); ok {
 		return v.(*entry)
 	}
-	e := &entry{cfg: cfg}
-	if v, ok := entries.LoadOrStore(cfg, e); ok {
-		return v.(*entry)
-	}
-	return e
+	v, _ := entries.LoadOrStore(key, &entry{entryKey: key})
+	return v.(*entry)
 }
 
-func (e *entry) acquire(ctx context.Context, dialer *internet.MaskDialer) (*allocation, error) {
-	e.mu.Lock()
+// acquire returns the shared allocation of cfg for peers of the family. What
+// builds it belongs to none of the conns that wait for it, so that each can
+// leave at the end of its ctx without ending the others.
+func acquire(ctx context.Context, cfg *Config, ipv6 bool, dialer *internet.MaskDialer) (*allocation, error) {
 	for {
+		e := entryOf(cfg, ipv6)
+		e.mu.Lock()
+		if e.gone {
+			e.mu.Unlock()
+			continue
+		}
 		if a := e.alloc; a != nil && !a.closed.Load() {
 			a.retain()
 			e.mu.Unlock()
 			return a, nil
 		}
-		building := e.building
-		if building == nil {
-			break
+		b := e.building
+		if b == nil {
+			b = &build{done: make(chan struct{})}
+			e.building = b
+			go e.build(context.WithoutCancel(ctx), dialer, b)
 		}
 		e.mu.Unlock()
-		<-building
-		e.mu.Lock()
-		if e.building == nil && e.lastErr != nil {
-			defer e.mu.Unlock()
-			return nil, e.lastErr
+		select {
+		case <-b.done:
+			if b.err != nil {
+				return nil, b.err
+			}
+			// The allocation may be gone again by now: start over.
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		// The allocation may be gone again by now: start over.
 	}
-	wait := make(chan struct{})
-	e.building = wait
-	e.mu.Unlock()
+}
 
+func (e *entry) build(ctx context.Context, dialer *internet.MaskDialer, b *build) {
 	a, err := newAllocation(ctx, e, dialer)
-
 	e.mu.Lock()
 	e.building = nil
-	e.lastErr = err
-	if err != nil {
-		e.mu.Unlock()
-		close(wait)
-		return nil, err
+	b.err = err
+	if err == nil && !a.closed.Load() {
+		// It is idle until a conn retains it: all may have left.
+		a.idleAt.Store(time.Now().Add(e.cfg.idleTime()).UnixNano())
+		e.alloc = a
 	}
-	e.alloc = a
-	a.retain()
+	e.dropUnused()
 	e.mu.Unlock()
-	close(wait)
-	return a, nil
+	close(b.done)
+}
+
+// dropUnused removes an entry without an allocation, whose cfg, with its
+// credentials, may be that of an outbound that is no more. e.mu is held.
+func (e *entry) dropUnused() {
+	if e.alloc == nil && e.building == nil && !e.gone {
+		e.gone = true
+		entries.CompareAndDelete(e.entryKey, e)
+	}
 }
 
 func (e *entry) forget(a *allocation) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.alloc == a {
 		e.alloc = nil
+		e.dropUnused()
 	}
-	e.mu.Unlock()
+}
+
+// retire forgets a if it has been idle for long enough. acquire retains it
+// under the same lock, so that no conn gets one that is about to stop.
+func (e *entry) retire(a *allocation, now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	at := a.idleAt.Load()
+	if a.refs.Load() != 0 || at == 0 || now.UnixNano() < at {
+		return false
+	}
+	if e.alloc == a {
+		e.alloc = nil
+		e.dropUnused()
+	}
+	return true
 }
 
 func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (*allocation, error) {
 	if dialer == nil || dialer.DialUDP == nil {
 		return nil, errors.New("turn: dialer does not support UDP")
 	}
+	owner := dialer.Owner()
 	var lastErr error
 	for _, entry := range e.cfg.GetServers() {
+		if owner != nil && owner.Err() != nil {
+			return nil, owner.Err()
+		}
 		addr, err := ParseServer(entry.GetServer())
 		if err != nil {
 			lastErr = err
@@ -206,12 +257,15 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 			lastErr = err
 			continue
 		}
-		sock, serverAddr, err := dialer.DialUDP(ctx, xnet.UDPDestination(xnet.ParseAddress(host), xnet.Port(port)))
+		allocCtx, cancel := xctx.ContextWithParents(ctx, owner)
+		sock, serverAddr, err := dialer.DialUDP(allocCtx, xnet.UDPDestination(xnet.ParseAddress(host), xnet.Port(port)))
 		if err != nil {
+			cancel()
 			lastErr = errors.New("turn: connect ", addr).Base(err)
 			continue
 		}
 		if sock == nil || serverAddr == nil {
+			cancel()
 			if sock != nil {
 				_ = sock.Close()
 			}
@@ -220,6 +274,7 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 		}
 		a := &allocation{
 			cfg:      e.cfg,
+			ipv6:     e.ipv6,
 			sock:     sock,
 			server:   serverAddr,
 			username: entry.GetUsername(),
@@ -229,11 +284,10 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 			byChan:   make(map[uint16]*peer),
 			nextChan: channelMin,
 			done:     make(chan struct{}),
+			cancel:   cancel,
+			onStop:   e.forget,
 		}
 		a.lifetime.Store(int64(defaultLifetime))
-		allocCtx, cancel := xctx.ContextWithParents(context.WithoutCancel(ctx), dialer.Owner())
-		a.cancel = cancel
-		a.onStop = func() { e.forget(a) }
 		go func() {
 			select {
 			case <-allocCtx.Done():
@@ -247,7 +301,7 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 			lastErr = errors.New("turn: ", addr).Base(err)
 			continue
 		}
-		go a.refreshLoop()
+		go a.refreshLoop(e)
 		return a, nil
 	}
 	if lastErr == nil {
@@ -380,8 +434,12 @@ func (a *allocation) allocate() error {
 		}
 		return d
 	}
+	attrs := []stun.Setter{requestedTransport(), lifetimeAttr(uint32(a.requestedLifetime() / time.Second))}
+	if a.ipv6 {
+		attrs = append(attrs, requestedIPv6())
+	}
 	for attempt := 0; attempt < 3; attempt++ {
-		resp, err := a.call(stun.MethodAllocate, remain(), requestedTransport(), lifetimeAttr(uint32(a.requestedLifetime()/time.Second)))
+		resp, err := a.call(stun.MethodAllocate, remain(), attrs...)
 		if err != nil {
 			return err
 		}
@@ -479,13 +537,17 @@ func (a *allocation) refreshPerms(peers []*peer) {
 	}
 }
 
+// refusedError is the server's answer to a bind it did not do. A bind that
+// failed otherwise may have been done.
+type refusedError struct{ error }
+
 func (a *allocation) bindChannel(p *peer, ch uint16) error {
 	resp, err := a.callAuth(stun.MethodChannelBind, channelAttr(ch), peerAttr(p.addr.IP, p.addr.Port))
 	if err != nil {
 		return err
 	}
 	if resp.Type.Class != stun.ClassSuccessResponse {
-		return responseError("channel bind", resp)
+		return &refusedError{responseError("channel bind", resp)}
 	}
 	return nil
 }
@@ -523,13 +585,15 @@ func (a *allocation) join(addr *net.UDPAddr, c *conn) *peer {
 }
 
 // takeChannel returns a channel number for the peer of key: its own if it is
-// back while the server may still have that bound, which refuses it another.
+// back, or asks again, while the server may still have that bound, which
+// refuses it another.
 func (a *allocation) takeChannel(key string) (uint16, bool) {
 	a.peerMu.Lock()
 	defer a.peerMu.Unlock()
 	i := slices.IndexFunc(a.freeChan, func(f freeChannel) bool { return f.key == key })
-	if i < 0 && len(a.freeChan) > 0 && !time.Now().Before(a.freeChan[0].until) {
-		i = 0
+	if i < 0 {
+		now := time.Now()
+		i = slices.IndexFunc(a.freeChan, func(f freeChannel) bool { return !now.Before(f.until) })
 	}
 	if i >= 0 {
 		ch := a.freeChan[i].ch
@@ -670,8 +734,14 @@ func (a *allocation) bindAsync(p *peer) {
 		}
 		p.mu.Unlock()
 		if err != nil {
+			key := p.key
+			if err, refused := err.(*refusedError); refused {
+				key = ""
+				errors.LogDebugInner(context.Background(), err, "[turn] no channel for ", p.key)
+			}
 			a.peerMu.Lock()
 			delete(a.byChan, ch)
+			a.freeChan = append(a.freeChan, freeChannel{ch: ch, key: key, until: time.Now().Add(chanLifetime + chanReuse)})
 			a.peerMu.Unlock()
 		}
 	}()
@@ -811,7 +881,7 @@ func (a *allocation) evict(p *peer) {
 	}
 }
 
-func (a *allocation) refreshLoop() {
+func (a *allocation) refreshLoop(e *entry) {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	fails := 0
@@ -835,12 +905,10 @@ func (a *allocation) refreshLoop() {
 			fails = 0
 			continue
 		}
-		if a.refs.Load() == 0 {
-			if at := a.idleAt.Load(); at != 0 && now.UnixNano() >= at {
-				a.deallocate()
-				a.stop()
-				return
-			}
+		if e.retire(a, now) {
+			a.deallocate()
+			a.stop()
+			return
 		}
 		a.maintain(now)
 	}
@@ -915,7 +983,7 @@ func (a *allocation) stop() {
 	}
 	_ = a.sock.Close()
 	if a.onStop != nil {
-		a.onStop()
+		a.onStop(a)
 	}
 }
 

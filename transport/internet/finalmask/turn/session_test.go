@@ -202,11 +202,13 @@ func TestAcquireAfterASharedAllocationIsGone(t *testing.T) {
 		dialer := &internet.MaskDialer{DialUDP: func(context.Context, xnet.Destination) (xnet.PacketConn, net.Addr, error) {
 			return nil, nil, errDial
 		}}
-		building := make(chan struct{})
-		e := &entry{cfg: newConfig("192.0.2.1"), building: building}
+		cfg := newConfig("192.0.2.1")
+		b := &build{done: make(chan struct{})}
+		e := entryOf(cfg, false)
+		e.building = b
 		result := make(chan error, 1)
 		go func() {
-			a, err := e.acquire(context.Background(), dialer)
+			a, err := acquire(context.Background(), cfg, false, dialer)
 			if a == nil && err == nil {
 				err = errors.New("no allocation and no error")
 			}
@@ -217,7 +219,7 @@ func TestAcquireAfterASharedAllocationIsGone(t *testing.T) {
 		e.mu.Lock()
 		e.building = nil
 		e.mu.Unlock()
-		close(building)
+		close(b.done)
 		require.ErrorContains(t, <-result, errDial.Error())
 	})
 }

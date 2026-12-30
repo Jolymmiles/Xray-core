@@ -118,6 +118,9 @@ func (c *conn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	target := c.peer
 	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil && ua.IP != nil && !ua.IP.IsUnspecified() {
 		if ua.Port != target.addr.Port || !ua.IP.Equal(target.addr.IP) {
+			if isIPv6(ua.IP) != c.a.ipv6 {
+				return 0, errFamily
+			}
 			var err error
 			if target, err = c.attach(ua); err != nil {
 				return 0, err

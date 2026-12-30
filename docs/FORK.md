@@ -814,6 +814,18 @@ guard it.
   channel number of an evicted one goes to no other peer while the server
   may have it bound; and a peer keeps a copy of its address, which freedom
   passes inside the datagram's pooled buffer.
+  More of its faults in upstream are fixed here (`shared_test.go` there). A conn
+  that opens while the idle allocation is given back gets a new one, not that
+  whose socket is about to close. The allocation is built for all conns that
+  wait: each leaves when its context ends, where upstream's waited on, and one
+  that was canceled failed the build of the others. A config without an
+  allocation is not kept, nor its credentials. The channel number of a failed
+  bind is used again, by the same peer at once if the server's answer was lost
+  and by others after 15 minutes; upstream's numbers ran out. Peers with IPv6
+  addresses get an allocation of their own with `REQUESTED-ADDRESS-FAMILY`,
+  without which every relay is an IPv4 one and refuses them; an allocation for
+  IPv4 peers asks as before. A conn keeps the family it was opened for, and a
+  datagram to a peer of the other fails at once (`errFamily`).
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used

@@ -57,6 +57,10 @@ func requestedTransport() stun.Setter {
 	return u32Attr(stun.AttrRequestedTransport, transportUDP<<24)
 }
 
+func requestedIPv6() stun.Setter {
+	return u32Attr(stun.AttrRequestedAddressFamily, 0x02<<24)
+}
+
 func parsePeer(m *stun.Message) (*net.UDPAddr, bool) {
 	var a stun.XORMappedAddress
 	if err := a.GetFromAs(m, stun.AttrXORPeerAddress); err != nil || a.IP == nil {
