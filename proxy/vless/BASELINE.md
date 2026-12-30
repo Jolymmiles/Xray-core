@@ -467,6 +467,35 @@ measures is about 0.02% of a connection here; the process benchmark cannot
 show it. Not measured: contention on the worker context at accept rates
 above what one client process generates.
 
+## Connection addresses without a pool (2026-12-29)
+
+The inbound worker no longer takes the source and local address of a TCP
+connection back into a pool (`net.TCPConnectionAddresses`, docs/FORK.md): what
+outlived the connection could read a later client's address. Each accepted
+connection allocates them, 48 bytes. The routing decision reads its rules and
+their index from one table. Host and commands' conditions as in the previous
+section, baseline `7e7afd3d`, seven samples of each binary in turn.
+
+```sh
+go test ./app/proxyman/inbound -run '^$' \
+  -bench '^(BenchmarkTCPWorkerAcceptedConnection|BenchmarkTCPWorkerWithChildCancelContext)$' \
+  -benchmem -benchtime 300ms
+go test ./app/router -run '^$' -bench '^BenchmarkPickRoute' -benchmem -benchtime 150ms
+```
+
+| Benchmark | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| Accepted connection | 906 ns, 1081 B, 10 allocs | 891 ns, 1128 B, 11 allocs |
+| With child cancel context | 1000 ns, 1177 B, 12 allocs | 1011 ns, 1224 B, 13 allocs |
+| `PickRouteTag`, static rule | 8.6 ns, 0 allocs | 9.2 ns, 0 allocs |
+| `PickRouteTag`, connection context | 17.1 ns, 0 allocs | 17.6 ns, 0 allocs |
+| `PickRouteTag`, `IPIfNonMatch` | 53.3 ns, 0 allocs | 53.9 ns, 0 allocs |
+| `PickRouteTag`, domain rules | 50.0 ns, 0 allocs | 52.6 ns, 0 allocs |
+
+The ranges of the samples overlap in every row. An accepted connection
+now uses the whole budget of 11 allocations
+(`TestTCPWorkerAcceptedConnectionAllocationBudget`).
+
 ## UDP packet readers and writers: how to measure (2026-12-21)
 
 The fork keeps a UDP datagram whole up to the 65535 bytes the framings allow

@@ -21,12 +21,8 @@ import (
 
 // Router selects an outbound handler for a request. Its zero value disables routing rules.
 type Router struct {
-	domainStrategy      Config_DomainStrategy
-	rules               atomic.Pointer[[]*Rule]
-	domainOnlyRules     int
-	domainRuleIndex     *strmatcher.MphMatcherGroup
-	nonAggregateRules   []indexedRule
-	simpleTargetIPRules bool
+	domainStrategy Config_DomainStrategy
+	table          atomic.Pointer[ruleTable]
 	// script is compiled in Init; activeScript holds it once Start has
 	// started its pool. Until then routing takes the JSON rules
 	// (docs/FORK.md).
@@ -43,6 +39,17 @@ type Router struct {
 	needsSniffingAttributes atomic.Bool
 }
 
+// ruleTable is the rules with what is derived from them. It does not change
+// once it is published, and a decision takes all of it from one table: a
+// reload replaces the table while connections are routed.
+type ruleTable struct {
+	rules               []*Rule
+	domainOnlyRules     int
+	domainRuleIndex     *strmatcher.MphMatcherGroup
+	nonAggregateRules   []indexedRule
+	simpleTargetIPRules bool
+}
+
 type indexedRule struct {
 	index int
 	rule  *Rule
@@ -56,12 +63,16 @@ type Route struct {
 	ruleTag           string
 }
 
-func (r *Router) currentRules() []*Rule {
-	if pointer := r.rules.Load(); pointer != nil {
-		return *pointer
+var noRules ruleTable
+
+func (r *Router) currentTable() *ruleTable {
+	if table := r.table.Load(); table != nil {
+		return table
 	}
-	return nil
+	return &noRules
 }
+
+func (r *Router) currentRules() []*Rule { return r.currentTable().rules }
 
 func (r *Router) currentBalancers() map[string]*Balancer {
 	if pointer := r.balancers.Load(); pointer != nil {
@@ -87,7 +98,7 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		r.script = script
 	}
 
-	r.rules.Store(new([]*Rule))
+	r.table.Store(new(ruleTable))
 	r.balancers.Store(&map[string]*Balancer{})
 	return r.ReloadRules(config, false)
 }
@@ -147,7 +158,7 @@ func (r *Router) PickRouteTag(ctx routing.Context) (outboundTag string, ruleTag 
 
 // AddRule implements routing.Router.
 func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
-	if r.rules.Load() == nil {
+	if r.table.Load() == nil {
 		return common.ErrNoClue
 	}
 	inst, err := config.GetInstance()
@@ -161,7 +172,7 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 }
 
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
-	if r.rules.Load() == nil {
+	if r.table.Load() == nil {
 		return common.ErrNoClue
 	}
 	r.mu.Lock()
@@ -218,7 +229,9 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 			needsAttributes: len(rule.GetAttributes()) != 0,
 		}
 		rr.domainMatcher, _ = cond.(*DomainMatcher)
-		rr.targetIPMatcher, _ = cond.(*IPMatcher)
+		if matcher, ok := cond.(*IPMatcher); ok && matcher.asType == MatcherAsType_Target {
+			rr.targetIPMatcher = matcher
+		}
 		if rr.domainMatcher != nil {
 			rr.domainAggregate = aggregateDomainMatchers(rule)
 		}
@@ -253,7 +266,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 }
 
 func (r *Router) publishRoutingTable(rules []*Rule, balancers map[string]*Balancer) {
-	r.updateDomainOnlyRuleCount(rules)
+	table := newRuleTable(rules)
 	needsAttributes := false
 	for _, rule := range rules {
 		if rule.needsAttributes {
@@ -263,7 +276,7 @@ func (r *Router) publishRoutingTable(rules []*Rule, balancers map[string]*Balanc
 	}
 	r.needsSniffingAttributes.Store(needsAttributes)
 	r.balancers.Store(&balancers)
-	r.rules.Store(&rules)
+	r.table.Store(table)
 }
 
 func (r *Router) RuleExists(tag string) bool {
@@ -280,7 +293,7 @@ func (r *Router) RuleExists(tag string) bool {
 
 // RemoveRule implements routing.Router.
 func (r *Router) RemoveRule(tag string) error {
-	if r.rules.Load() == nil {
+	if r.table.Load() == nil {
 		return common.ErrNoClue
 	}
 	if tag == "" {
@@ -314,7 +327,7 @@ func (r *Router) NeedsSniffingAttributes() bool {
 
 // ListRule implements routing.Router
 func (r *Router) ListRule() []routing.Route {
-	if r.rules.Load() == nil {
+	if r.table.Load() == nil {
 		return nil
 	}
 	rules := r.currentRules()
@@ -329,7 +342,7 @@ func (r *Router) ListRule() []routing.Route {
 }
 
 func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context, error) {
-	rules := r.currentRules()
+	table := r.currentTable()
 	if r.domainStrategy == Config_IpOnDemand {
 		// SkipDNSResolve is set from DNS module. The DOH remote server may be
 		// a domain name, so resolving it again would create a cycle.
@@ -338,7 +351,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 		}
 	}
 
-	if rule := r.matchRule(ctx, rules); rule != nil {
+	if rule := table.matchRule(ctx); rule != nil {
 		return rule, ctx, nil
 	}
 
@@ -349,7 +362,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 	ctx = contextWithDNSClient(r.ctx, ctx, r.dns)
 
 	// Try applying rules again if we have IPs.
-	for _, rule := range rules {
+	for _, rule := range table.rules {
 		if !rule.needsTargetIPs {
 			continue
 		}
@@ -361,27 +374,27 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 	return nil, ctx, common.ErrNoClue
 }
 
-func (r *Router) matchRule(ctx routing.Context, rules []*Rule) *Rule {
-	if r.domainOnlyRules < 2 {
-		for _, rule := range rules {
+func (t *ruleTable) matchRule(ctx routing.Context) *Rule {
+	if t.domainOnlyRules < 2 {
+		for _, rule := range t.rules {
 			if rule.Apply(ctx) {
 				return rule
 			}
 		}
 		return nil
 	}
-	return r.matchRuleForDomain(ctx, rules, normalizeRoutingDomain(ctx.GetTargetDomain()), false)
+	return t.matchRuleForDomain(ctx, normalizeRoutingDomain(ctx.GetTargetDomain()), false)
 }
 
-func (r *Router) matchRuleForDomain(ctx routing.Context, rules []*Rule, domain string, skipTargetIPRules bool) *Rule {
-	if r.domainRuleIndex != nil {
+func (t *ruleTable) matchRuleForDomain(ctx routing.Context, domain string, skipTargetIPRules bool) *Rule {
+	if t.domainRuleIndex != nil {
 		aggregateRule := -1
 		if domain != "" {
-			if index, found := r.domainRuleIndex.MatchFirst(domain); found {
+			if index, found := t.domainRuleIndex.MatchFirst(domain); found {
 				aggregateRule = int(index)
 			}
 		}
-		for _, candidate := range r.nonAggregateRules {
+		for _, candidate := range t.nonAggregateRules {
 			if aggregateRule >= 0 && candidate.index > aggregateRule {
 				break
 			}
@@ -397,11 +410,11 @@ func (r *Router) matchRuleForDomain(ctx routing.Context, rules []*Rule, domain s
 				return candidate.rule
 			}
 		}
-		if aggregateRule >= 0 && aggregateRule < len(rules) {
-			return rules[aggregateRule]
+		if aggregateRule >= 0 {
+			return t.rules[aggregateRule]
 		}
 	} else {
-		for _, rule := range rules {
+		for _, rule := range t.rules {
 			matched := false
 			if skipTargetIPRules && rule.needsTargetIPs {
 				continue
@@ -429,14 +442,14 @@ func normalizeRoutingDomain(domain string) string {
 }
 
 func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
-	rules := r.currentRules()
+	table := r.currentTable()
 	var rule *Rule
 	targetDomain := ""
-	if r.domainOnlyRules >= 2 {
+	if table.domainOnlyRules >= 2 {
 		targetDomain = ctx.GetTargetDomain()
-		rule = r.matchRuleForDomain(ctx, rules, normalizeRoutingDomain(targetDomain), len(ctx.GetTargetIPs()) == 0)
+		rule = table.matchRuleForDomain(ctx, normalizeRoutingDomain(targetDomain), len(ctx.GetTargetIPs()) == 0)
 	} else {
-		rule = r.matchRule(ctx, rules)
+		rule = table.matchRule(ctx)
 	}
 	if rule != nil {
 		return rule, nil
@@ -447,7 +460,7 @@ func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
 	if targetDomain == "" || ctx.GetSkipDNSResolve() {
 		return nil, common.ErrNoClue
 	}
-	if r.simpleTargetIPRules {
+	if table.simpleTargetIPRules {
 		resolved := NewResolvableContext(ctx, r.dns)
 		resolved.ResetWithDomain(r.ctx, ctx, r.dns, targetDomain)
 		singleIP, hasSingleIP := resolved.GetTargetNetIPAddr()
@@ -455,7 +468,7 @@ func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
 		if !hasSingleIP {
 			ips = resolved.GetTargetIPs()
 		}
-		for _, candidate := range rules {
+		for _, candidate := range table.rules {
 			matcher := candidate.targetIPMatcher
 			if matcher == nil {
 				continue
@@ -478,7 +491,7 @@ func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
 	}
 	resolved.ResetWithDomain(r.ctx, ctx, r.dns, targetDomain)
 	var matched *Rule
-	for _, rule := range rules {
+	for _, rule := range table.rules {
 		if rule.needsTargetIPs && rule.Apply(resolved) {
 			matched = rule
 			break
@@ -492,7 +505,8 @@ func (r *Router) pickRouteTagIPIfNonMatch(ctx routing.Context) (*Rule, error) {
 	return nil, common.ErrNoClue
 }
 
-func (r *Router) updateDomainOnlyRuleCount(rules []*Rule) {
+func newRuleTable(rules []*Rule) *ruleTable {
+	table := &ruleTable{rules: rules}
 	count := 0
 	aggregateCount := 0
 	hasTargetIPRules := false
@@ -511,12 +525,10 @@ func (r *Router) updateDomainOnlyRuleCount(rules []*Rule) {
 			}
 		}
 	}
-	r.simpleTargetIPRules = hasTargetIPRules && simpleTargetIPRules
-	r.domainOnlyRules = count
-	r.domainRuleIndex = nil
-	r.nonAggregateRules = nil
+	table.simpleTargetIPRules = hasTargetIPRules && simpleTargetIPRules
+	table.domainOnlyRules = count
 	if aggregateCount < 2 {
-		return
+		return table
 	}
 	index := strmatcher.NewMphMatcherGroup()
 	for ruleIndex, rule := range rules {
@@ -530,12 +542,13 @@ func (r *Router) updateDomainOnlyRuleCount(rules []*Rule) {
 		}
 	}
 	common.Must(index.Build())
-	r.domainRuleIndex = index
+	table.domainRuleIndex = index
 	for ruleIndex, rule := range rules {
 		if len(rule.domainAggregate) == 0 {
-			r.nonAggregateRules = append(r.nonAggregateRules, indexedRule{index: ruleIndex, rule: rule})
+			table.nonAggregateRules = append(table.nonAggregateRules, indexedRule{index: ruleIndex, rule: rule})
 		}
 	}
+	return table
 }
 
 func aggregateDomainMatchers(rule *RoutingRule) []strmatcher.Matcher {
@@ -615,5 +628,5 @@ func (r *Route) GetRuleTag() string {
 
 // Enabled reports whether routing was configured.
 func (r *Router) Enabled() bool {
-	return r != nil && r.rules.Load() != nil
+	return r != nil && r.table.Load() != nil
 }

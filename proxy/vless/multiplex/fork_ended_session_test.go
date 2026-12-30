@@ -349,29 +349,3 @@ func TestForkServerTracksAnEndedUploadForItsUser(t *testing.T) {
 		})
 	})
 }
-
-// The inbound lends its connection's addresses from a pool and takes them
-// back when the connection ends. A session that goes on has its own.
-func TestForkServerSessionsOwnTheAddressesOfTheirConnection(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		addresses := net.AcquireTCPConnectionAddresses(
-			&net.TCPAddr{IP: net.IP{192, 0, 2, 7}, Port: 40000}, &net.TCPAddr{IP: net.IP{198, 51, 100, 1}, Port: 443})
-		source, local := addresses.Source(), addresses.Local()
-		s := serveAndClose(t, session.ContextWithInbound(context.Background(), &session.Inbound{
-			Source: source, Local: local, User: vlessUser("alice", "57575757-5757-5757-5757-575757575757"),
-		}), nil, nil, openingFrame(1, endedTCPTarget), endFrame(1, false))
-		inbound := session.InboundFromContext(s.ctx)
-		from := session.AccessMessageFromContext(s.ctx).From.(net.Destination)
-		for _, a := range []struct {
-			name      string
-			got, lent net.Destination
-		}{{"source", inbound.Source, source}, {"local", inbound.Local, local}, {"logged source", from, source}} {
-			if a.got.NetAddr() != a.lent.NetAddr() {
-				t.Errorf("the session's %s is %v, want %v", a.name, a.got, a.lent)
-			}
-			if a.got.Address == a.lent.Address {
-				t.Errorf("the session's %s address is the one lent to its connection", a.name)
-			}
-		}
-	})
-}
