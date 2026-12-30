@@ -27,26 +27,29 @@ func TestGetBalancerInfoDuringAReload(t *testing.T) {
 		common.Must(r.Init(t.Context(), config("old"), nil, echoSelector{}, nil))
 		common.Must(r.SetOverrideTarget("balancer", "override"))
 		server := NewRoutingServer(r, nil)
-		answered := make(chan struct{})
+		answered, reloaded := make(chan struct{}), make(chan struct{})
 		go func() {
+			defer close(reloaded)
 			<-answered
 			common.Must(r.ReloadRules(config("new"), false))
 		}()
-		for i := 0; ; i++ {
-			response, err := server.GetBalancerInfo(t.Context(), request)
-			if err != nil {
-				t.Fatal(err)
+		for i, last := 0, false; !last; i++ {
+			select {
+			case <-reloaded:
+				last = true
+			default:
 			}
+			response, err := server.GetBalancerInfo(t.Context(), request)
 			if i == 0 {
 				close(answered)
 			}
-			override := response.Balancer.Override.Target
-			reloaded := slices.Equal(response.Balancer.PrincipleTarget.Tag, []string{"new"})
-			if reloaded != (override == "") {
-				t.Fatalf("the override %q came with the target %v", override, response.Balancer.PrincipleTarget.Tag)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if reloaded {
-				break
+			override := response.Balancer.Override.Target
+			isNew := slices.Equal(response.Balancer.PrincipleTarget.Tag, []string{"new"})
+			if isNew != (override == "") || last && !isNew {
+				t.Fatalf("the override %q came with the target %v, after the reload: %v", override, response.Balancer.PrincipleTarget.Tag, last)
 			}
 		}
 	}
