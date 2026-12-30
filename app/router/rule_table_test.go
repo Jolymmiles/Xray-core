@@ -129,14 +129,13 @@ func TestReloadRulesWhileRouting(t *testing.T) {
 		}
 	}()
 	for picks := 0; ; picks++ {
-		if picks == 1 {
+		tag, _, err := router.PickRouteTag(view)
+		if picks == 0 {
 			close(routed)
 		}
-		if tag, _, err := router.PickRouteTag(view); err != nil || tag != "a.example" {
+		if err != nil || tag != "a.example" {
 			t.Errorf("a.example was routed to %q, %v", tag, err)
-			if picks > 0 {
-				<-reloaded
-			}
+			<-reloaded
 			return
 		}
 		select {
