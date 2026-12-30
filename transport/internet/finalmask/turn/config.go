@@ -5,6 +5,7 @@ import (
 	"net"
 	"slices"
 
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
@@ -16,6 +17,11 @@ func (c *Config) WrapPacketConnClient(ctx context.Context, _ xnet.PacketConn, de
 	if c == nil {
 		return nil, errors.New("turn: missing config")
 	}
+	ctx, cancel := xctx.ContextWithParents(ctx, dialer.Owner())
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	peer, err := c.resolvePeer(ctx, dest, dialer)
 	if err != nil {
 		return nil, err
@@ -24,7 +30,9 @@ func (c *Config) WrapPacketConnClient(ctx context.Context, _ xnet.PacketConn, de
 	if err != nil {
 		return nil, err
 	}
-	return a.newConn(peer), nil
+	conn := a.newConn(peer)
+	conn.port = int(dest.Port)
+	return conn, nil
 }
 
 func isIPv6(ip net.IP) bool { return ip.To4() == nil }
@@ -60,7 +68,7 @@ func (c *Config) resolvePeer(ctx context.Context, dest *xnet.Destination, dialer
 	}
 	// A DNS server behind this very outbound cannot answer: the query waits for
 	// the outbound, which waits for the answer.
-	lookupCtx, cancel := context.WithTimeout(ctx, c.dialTimeout())
+	lookupCtx, cancel := context.WithTimeout(ctx, max(c.dialTimeout(), lookupTimeout))
 	defer cancel()
 	ips, err := dialer.LookupIP(lookupCtx, domain)
 	if err != nil {

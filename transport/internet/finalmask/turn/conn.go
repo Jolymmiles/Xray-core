@@ -15,6 +15,7 @@ import (
 type conn struct {
 	a    *allocation
 	peer *peer
+	port int // that the conn was dialed to; addressPortStrategy may replace it
 	q    chan datagram
 
 	mu    sync.Mutex
@@ -42,6 +43,7 @@ func (a *allocation) newConn(addr *net.UDPAddr) *conn {
 		a:    a,
 		q:    make(chan datagram, 256),
 		done: make(chan struct{}),
+		port: addr.Port,
 	}
 	c.peer = a.join(addr, c)
 	c.peers = map[*peer]struct{}{c.peer: {}}
@@ -120,7 +122,7 @@ func (c *conn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		// The unspecified address is that of the conn's own peer, which the
 		// caller knows by its domain only, and port 0 its port.
 		own := ua.IP.IsUnspecified()
-		samePort := ua.Port == target.addr.Port || own && ua.Port == 0
+		samePort := ua.Port == target.addr.Port || own && (ua.Port == 0 || ua.Port == c.port)
 		if !samePort || !own && !ua.IP.Equal(target.addr.IP) {
 			if own {
 				ua = &net.UDPAddr{IP: target.addr.IP, Port: ua.Port}
@@ -129,7 +131,7 @@ func (c *conn) WriteTo(p []byte, addr net.Addr) (int, error) {
 				// An error would end the session of a raw path, with its
 				// other peers.
 				if c.drops.Due() {
-					errors.LogInfoInner(context.Background(), errFamily, "[turn] dropped a datagram to ", ua)
+					errors.LogInfoInner(context.Background(), errFamily, "[turn] dropped a datagram to ", ua.String()) // ua may lie in a pooled buffer
 				}
 				return len(p), nil
 			}

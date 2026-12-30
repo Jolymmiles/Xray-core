@@ -156,8 +156,8 @@ func TestPeerBehindADialerProxyFollowsTheDomainStrategy(t *testing.T) {
 	}
 }
 
-// A DNS server behind the outbound itself never answers. The open ends with
-// its timeout and says what to do.
+// A DNS server behind the outbound itself never answers. The open ends
+// after a while and says what to do.
 func TestPeerWhoseNameIsBehindTheOutboundIsAnError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dest := xnet.UDPDestination(xnet.DomainAddress("localhost"), 443)
@@ -169,7 +169,7 @@ func TestPeerWhoseNameIsBehindTheOutboundIsAnError(t *testing.T) {
 		}})
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.ErrorContains(t, err, "hosts")
-		require.Equal(t, cfg.dialTimeout(), time.Since(start))
+		require.Equal(t, lookupTimeout, time.Since(start))
 	})
 }
 
@@ -179,4 +179,65 @@ func TestPeerWithoutADialerIsAnError(t *testing.T) {
 		_, err := newConfig("127.0.0.1:3478").WrapPacketConnClient(t.Context(), nil, &dest, dialer)
 		require.Error(t, err)
 	}
+}
+
+// A closed outbound asks no DNS.
+func TestClosedOutboundResolvesNothing(t *testing.T) {
+	owner, end := context.WithCancel(t.Context())
+	end()
+	dest := xnet.UDPDestination(xnet.DomainAddress("localhost"), 443)
+	_, err := newConfig("127.0.0.1:3478").WrapPacketConnClient(t.Context(), nil, &dest, &internet.MaskDialer{
+		OwnerCtx: owner,
+		LookupIP: func(context.Context, string) ([]net.IP, error) {
+			t.Error("asked")
+			return nil, dns.ErrEmptyResponse
+		},
+	})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// The timeout is that of the TURN server, and can be short to try the next soon.
+// A slow answer of the DNS is no reason to fail.
+func TestSlowLookupOutlastsTheTimeoutOfTheServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := newConfig("127.0.0.1:3478")
+		cfg.Timeout = 500
+		dest := xnet.UDPDestination(xnet.DomainAddress("localhost"), 443)
+		peer, err := cfg.resolvePeer(t.Context(), &dest, &internet.MaskDialer{LookupIP: func(ctx context.Context, _ string) ([]net.IP, error) {
+			select {
+			case <-time.After(8 * time.Second):
+				return []net.IP{{192, 0, 2, 1}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}})
+		require.NoError(t, err)
+		require.Equal(t, "192.0.2.1:443", peer.String())
+	})
+}
+
+// addressPortStrategy can replace the port of a domain. Freedom still sends to
+// the port that its client asked for, which means the conn's own peer.
+func TestReplacedPortIsThatOfThePeer(t *testing.T) {
+	server, stop := startServer(t, testUser, testPass)
+	defer stop()
+	dest, stopEcho := startEcho(t)
+	defer stopEcho()
+	plain := testDialer(mustAddr(t, server))
+	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, d xnet.Destination) (xnet.PacketConn, net.Addr, error) {
+		conn, addr, err := plain.DialUDP(ctx, d)
+		if d.Address.Family().IsDomain() {
+			addr = dest.RawNetAddr()
+		}
+		return conn, addr, err
+	}}
+	asked := xnet.UDPDestination(xnet.DomainAddress("srv.test"), 1)
+	pc := dialOne(t, newConfig(server), dialer, &asked)
+	defer pc.Close()
+	require.NoError(t, pc.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err := pc.WriteTo([]byte("x"), &net.UDPAddr{IP: net.IPv4zero, Port: 1})
+	require.NoError(t, err)
+	_, from, err := pc.ReadFrom(make([]byte, 64))
+	require.NoError(t, err)
+	require.Equal(t, dest.NetAddr(), from.String())
 }

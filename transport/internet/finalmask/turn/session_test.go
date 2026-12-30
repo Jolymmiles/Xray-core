@@ -110,7 +110,7 @@ func (s *scriptedSocket) Close() error {
 func testAllocation(sock xnet.PacketConn, server net.Addr) *allocation {
 	return &allocation{
 		cfg: &Config{Timeout: 2000}, sock: sock, server: server, done: make(chan struct{}),
-		txs: map[[stun.TransactionIDSize]byte]chan *stun.Message{}, peers: map[string]*peer{}, byChan: map[uint16]*peer{}, nextChan: channelMin,
+		txs: map[[stun.TransactionIDSize]byte]chan *stun.Message{}, peers: map[string]*peer{}, numbers: map[string]*binding{}, bindings: map[uint16]*binding{}, nextChan: channelMin,
 	}
 }
 
@@ -279,8 +279,7 @@ func TestCloseEndsAWaitingWrite(t *testing.T) {
 
 // The server keeps a channel bound to its peer for a while after the client
 // drops the peer, so its number goes to no other peer before that is over. A
-// peer with a bind in flight is not dropped: the bind would register the
-// channel on it.
+// peer with a bind in flight is not dropped.
 func TestEvictedChannelIsNotReusedWhileBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := testAllocation(newScriptedSocket(), nil)
@@ -290,31 +289,27 @@ func TestEvictedChannelIsNotReusedWhileBound(t *testing.T) {
 		p.binding = true
 		a.evict(p)
 		require.Len(t, a.snapshot(), 1, "a peer with a bind in flight")
-		p.binding = false
 
-		ch, ok := a.takeChannel(p.key)
-		require.True(t, ok)
-		bound := func() {
-			p.ch, p.chUntil, p.chHeld = ch, time.Now().Add(chanLifetime), time.Now().Add(chanLifetime+chanReuse)
-			a.byChan[ch] = p
-		}
-		bound()
-		a.evict(p)
-		require.Empty(t, a.snapshot())
 		take := func(key string) uint16 {
-			ch, ok := a.takeChannel(key)
-			require.True(t, ok)
+			ch, _ := a.takeChannel(key)
 			return ch
 		}
-		require.NotEqual(t, ch, take("other"), "the server has it bound")
-		require.Equal(t, ch, take(p.key), "the peer is back: the server refuses it any other")
-
-		p = a.peerFor(addr)
-		bound()
+		a.nextChan = channelMax // the last one
+		ch := take(p.key)
+		require.EqualValues(t, channelMax, ch)
+		a.bindingEnded(p, ch, nil)
+		time.Sleep(16 * time.Minute)
+		require.Zero(t, take("other"), "the peer is still here")
+		a.bindingEnded(p, ch, nil)
 		a.evict(p)
+		require.Empty(t, a.snapshot())
+		require.Zero(t, take("other"), "the server has it bound")
+		require.Equal(t, ch, take(p.key), "the peer is back: the server refuses it any other")
 		time.Sleep(15*time.Minute - time.Second) // RFC 8656, section 12
-		require.NotEqual(t, ch, take("other"), "the server may have it bound")
+		require.Zero(t, take("other"), "the server may have it bound")
 		time.Sleep(time.Second)
 		require.Equal(t, ch, take("other"), "the binding is over")
+		require.Zero(t, take(p.key))
+		require.Len(t, a.numbers, 1)
 	})
 }

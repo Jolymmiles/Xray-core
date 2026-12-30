@@ -12,6 +12,7 @@ import (
 
 	"github.com/pion/stun/v3"
 	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet"
@@ -26,6 +27,7 @@ var (
 // closingSocket is closed right after the answer to the first Allocate.
 type closingSocket struct {
 	*scriptedSocket
+	first  sync.Once
 	answer chan []byte
 }
 
@@ -37,9 +39,11 @@ func (s *closingSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
 	relayed := attrSetter(func(m *stun.Message) error {
 		return (stun.XORMappedAddress{IP: serverAddr.IP, Port: 5000}).AddToAs(m, stun.AttrXORRelayedAddress)
 	})
-	s.answer <- stun.MustBuild(stun.NewTransactionIDSetter(m.TransactionID),
-		stun.NewType(stun.MethodAllocate, stun.ClassSuccessResponse), relayed).Raw
-	close(s.answer)
+	s.first.Do(func() { // a slow host sees the request again
+		s.answer <- stun.MustBuild(stun.NewTransactionIDSetter(m.TransactionID),
+			stun.NewType(stun.MethodAllocate, stun.ClassSuccessResponse), relayed).Raw
+		close(s.answer)
+	})
 	return len(p), nil
 }
 
@@ -57,7 +61,7 @@ func TestAllocationsThatEndAtOnceAreNotBuiltForEver(t *testing.T) {
 	var dials atomic.Int32
 	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, _ xnet.Destination) (xnet.PacketConn, net.Addr, error) {
 		dials.Add(1)
-		return &closingSocket{newScriptedSocket(), make(chan []byte, 1)}, serverAddr, ctx.Err()
+		return &closingSocket{scriptedSocket: newScriptedSocket(), answer: make(chan []byte, 1)}, serverAddr, ctx.Err()
 	}}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -138,25 +142,30 @@ func TestStuckWriteEndsTheBuild(t *testing.T) {
 	})
 }
 
+// pooledAddress is an address whose owner uses it for another conn later.
+type pooledAddress struct{ xnet.Address }
+
 // The inbound of the conn that asked first uses the addresses of its metadata
 // for another conn once that has left. The build, which goes on, has its own.
 func TestBuildKeepsItsOwnMetadata(t *testing.T) {
-	local := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
-	addresses := xnet.AcquireTCPConnectionAddresses(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 1000}, local)
-	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{Source: addresses.Source(), Local: addresses.Local()})
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Gateway: addresses.Source().Address}})
+	first, second := xnet.IPAddress([]byte{127, 0, 0, 2}), xnet.IPAddress([]byte{127, 0, 0, 3})
+	pooled := &pooledAddress{first}
+	at := func() xnet.Destination { return xnet.UDPDestination(pooled, 1000) }
+	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{Source: at(), Local: at(), Gateway: at()})
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{nil, {OriginalTarget: at(), Target: at(), RouteTarget: at(), Gateway: pooled}})
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	dialing, left := make(chan struct{}), make(chan struct{})
-	gateways := make(chan string, 1)
-	var once sync.Once
+	seen := make(chan []xnet.Address, 1)
 	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, _ xnet.Destination) (xnet.PacketConn, net.Addr, error) {
-		once.Do(func() {
-			close(dialing)
-			<-left
-			gateways <- session.OutboundsFromContext(ctx)[0].Gateway.String() + " " + session.InboundFromContext(ctx).Source.String()
-		})
+		close(dialing)
+		<-left
+		in, out := session.InboundFromContext(ctx), session.OutboundsFromContext(ctx)[1]
+		seen <- []xnet.Address{
+			in.Source.Address, in.Local.Address, in.Gateway.Address,
+			out.OriginalTarget.Address, out.Target.Address, out.RouteTarget.Address, out.Gateway,
+		}
 		return nil, nil, net.ErrClosed
 	}}
 	result := make(chan error, 1)
@@ -167,11 +176,33 @@ func TestBuildKeepsItsOwnMetadata(t *testing.T) {
 	<-dialing
 	cancel()
 	require.ErrorIs(t, <-result, context.Canceled)
-	addresses.Release()
-	next := xnet.AcquireTCPConnectionAddresses(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 1001}, local)
-	defer next.Release()
+	pooled.Address = second
 	close(left)
-	require.Equal(t, "127.0.0.2 tcp:127.0.0.2:1000", <-gateways)
+	for i, address := range <-seen {
+		require.Equal(t, first.String(), address.String(), i)
+	}
+}
+
+// A dial of the TURN server that hangs, as a lookup of its name can, ends too,
+// and the next server is asked.
+func TestHangingDialEndsTheBuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var dials atomic.Int32
+		dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, _ xnet.Destination) (xnet.PacketConn, net.Addr, error) {
+			if dials.Add(1) == 1 {
+				<-ctx.Done()
+				return nil, nil, ctx.Err()
+			}
+			return nil, nil, net.ErrClosed
+		}}
+		cfg := newConfig(serverAddr.String())
+		cfg.Servers = append(cfg.Servers, cfg.Servers[0])
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		_, err := cfg.WrapPacketConnClient(ctx, nil, &peerDest, dialer)
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.EqualValues(t, 2, dials.Load())
+	})
 }
 
 // boundPeer returns a conn whose peer has the channel ch.
@@ -180,10 +211,8 @@ func boundPeer(t *testing.T, a *allocation) (*conn, uint16) {
 	p := c.peer
 	ch, ok := a.takeChannel(p.key)
 	require.True(t, ok)
-	now := time.Now()
-	p.ch, p.chUntil, p.chHeld = ch, now.Add(chanLifetime), now.Add(chanLifetime+chanReuse)
-	p.permUntil = now.Add(time.Hour)
-	a.byChan[ch] = p
+	a.bindingEnded(p, ch, nil)
+	p.permUntil = time.Now().Add(time.Hour)
 	return c, ch
 }
 
@@ -199,10 +228,19 @@ func TestChannelDataAfterALostBindAnswer(t *testing.T) {
 		a.handleChannel(encodeChannel(channelMin, []byte("reply")))
 		require.Len(t, c.q, 1)
 
-		// Nothing is left of the peer once it is evicted.
+		// Nor does a refusal of the next try unbind it.
+		a.bindingEnded(c.peer, channelMin, &refusedError{net.ErrClosed})
+		a.handleChannel(encodeChannel(channelMin, []byte("reply")))
+		require.Len(t, c.q, 2)
+
+		// And it is there for the peer that is evicted and comes back.
 		require.NoError(t, c.Close())
 		a.evict(c.peer)
-		require.Empty(t, a.byChan)
+		a.handleChannel(encodeChannel(channelMin, []byte("nobody's")))
+		c = a.newConn(peerAddr)
+		defer c.Close()
+		a.handleChannel(encodeChannel(channelMin, []byte("reply")))
+		require.Len(t, c.q, 1)
 	})
 }
 
@@ -212,17 +250,17 @@ func TestLostRefreshHoldsTheChannelNumber(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := testAllocation(newScriptedSocket(), serverAddr)
 		defer a.stop()
+		a.nextChan = channelMax
 		c, ch := boundPeer(t, a)
 		time.Sleep(chanLifetime - chanRenew + time.Second)
 		a.maintain(time.Now())
 		require.NoError(t, c.Close())
 		a.evict(c.peer)
 		time.Sleep(15*time.Minute - time.Second)
-		other, ok := a.takeChannel("other")
-		require.True(t, ok)
-		require.NotEqual(t, ch, other)
+		_, ok := a.takeChannel("other")
+		require.False(t, ok)
 		time.Sleep(time.Second)
-		other, ok = a.takeChannel("other")
+		other, ok := a.takeChannel("other")
 		require.True(t, ok)
 		require.Equal(t, ch, other)
 	})
@@ -287,3 +325,136 @@ func TestUnspecifiedAddressIsThatOfThePeer(t *testing.T) {
 		require.Equal(t, 3, c.peer.sent)
 	})
 }
+
+// The server sends the replies of a peer that is evicted and comes back on the
+// channel that it still has bound.
+func TestReturningPeerReadsItsOldChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAllocation(newScriptedSocket(), serverAddr)
+		defer a.stop()
+		c, ch := boundPeer(t, a)
+		require.NoError(t, c.Close())
+		a.evict(c.peer)
+		other := a.newConn(&net.UDPAddr{IP: peerAddr.IP, Port: 8443})
+		defer other.Close()
+		c = a.newConn(peerAddr)
+		defer c.Close()
+		a.handleChannel(encodeChannel(ch, []byte("reply")))
+		require.Len(t, c.q, 1)
+		require.Empty(t, other.q)
+	})
+}
+
+// laterStuckSocket takes writes until it is stuck.
+type laterStuckSocket struct {
+	*scriptedSocket
+	stuck atomic.Bool
+}
+
+func (s *laterStuckSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if s.stuck.Load() {
+		<-s.done
+		return 0, net.ErrClosed
+	}
+	return len(p), nil
+}
+
+// A link that gets stuck later ends the allocation, and with it the writes that
+// neither a deadline nor a Close can end. The next conn builds another.
+func TestStuckLinkEndsTheAllocation(t *testing.T) {
+	for name, stuck := range map[string]func(*allocation, *conn){
+		"data":    func(_ *allocation, c *conn) { _, _ = c.WriteTo([]byte("x"), nil) },
+		"refresh": func(a *allocation, _ *conn) { _ = a.refresh() },
+		"release": func(a *allocation, _ *conn) { a.deallocate() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sock := &laterStuckSocket{scriptedSocket: newScriptedSocket()}
+				a := testAllocation(sock, serverAddr)
+				defer a.stop()
+				c, _ := boundPeer(t, a)
+				defer c.Close()
+				go a.watch(t.Context())
+				for range 100 { // one write a second that gets through
+					_, err := c.WriteTo([]byte("x"), nil)
+					require.NoError(t, err)
+					time.Sleep(time.Second)
+				}
+				sock.stuck.Store(true)
+				ended := make(chan struct{})
+				go func() {
+					stuck(a, c)
+					close(ended)
+				}()
+				time.Sleep(stuckInterval - time.Second)
+				require.False(t, a.closed.Load())
+				time.Sleep(stuckInterval + 2*time.Second)
+				require.True(t, a.closed.Load())
+				<-ended
+			})
+		})
+	}
+}
+
+// A slow link is not a stuck one.
+func TestSlowLinkKeepsTheAllocation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAllocation(slowSocket{newScriptedSocket()}, serverAddr)
+		defer a.stop()
+		c, _ := boundPeer(t, a)
+		defer c.Close()
+		go a.watch(t.Context())
+		for range 20 {
+			_, err := c.WriteTo([]byte("x"), nil)
+			require.NoError(t, err)
+		}
+		require.False(t, a.closed.Load())
+	})
+}
+
+type slowSocket struct{ *scriptedSocket }
+
+func (s slowSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
+	time.Sleep(stuckInterval - time.Second)
+	return len(p), nil
+}
+
+// A conn whose write fails late can find its peer evicted. It binds no channel
+// for that, which nobody would give back.
+func TestEvictedPeerBindsNoChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAllocation(newScriptedSocket(), serverAddr)
+		defer a.stop()
+		c := a.newConn(peerAddr)
+		require.NoError(t, c.Close())
+		a.evict(c.peer)
+		a.bindAsync(c.peer)
+		synctest.Wait()
+		require.Empty(t, a.bindings)
+	})
+}
+
+type logRecorder chan log.Message
+
+func (r logRecorder) Handle(m log.Message) { r <- m }
+
+// The logger reads a message later, when the buffer that the address of the
+// datagram lies in may be another's.
+func TestLogKeepsNoPooledAddress(t *testing.T) {
+	recorder := make(logRecorder, 1)
+	log.RegisterHandler(recorder)
+	defer log.RegisterHandler(discardLog{})
+	a := testAllocation(newScriptedSocket(), serverAddr)
+	defer a.stop()
+	c := a.newConn(peerAddr)
+	defer c.Close()
+	address := &net.UDPAddr{IP: net.ParseIP("2001:db8::17"), Port: 443}
+	_, err := c.WriteTo([]byte("x"), address)
+	require.NoError(t, err)
+	clear(address.IP)
+	require.Contains(t, (<-recorder).String(), "2001:db8::17")
+}
+
+type discardLog struct{}
+
+func (discardLog) Handle(log.Message) {}

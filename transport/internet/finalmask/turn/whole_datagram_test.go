@@ -40,7 +40,7 @@ func TestConnDropsADatagramLongerThanTheRead(t *testing.T) {
 // full-cone reply, reads that peer's datagrams with that peer's address, so
 // the reply and a Firewall rule see the real source.
 func TestConnReportsThePeerADatagramCameFrom(t *testing.T) {
-	a := &allocation{done: make(chan struct{}), peers: map[string]*peer{}, byChan: map[uint16]*peer{}}
+	a := &allocation{done: make(chan struct{}), peers: map[string]*peer{}}
 	first := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
 	second := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 3478}
 	c := a.newConn(first)

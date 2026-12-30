@@ -136,8 +136,12 @@ func TestCanceledOpenLeavesTheSharedBuild(t *testing.T) {
 			open := func(ctx context.Context) <-chan opened {
 				result := make(chan opened, 1)
 				go func() {
-					pc, err := cfg.WrapPacketConnClient(ctx, nil, &dest, dialer)
-					result <- opened{pc, err}
+					a, err := acquire(ctx, cfg, false, dialer)
+					if err != nil {
+						result <- opened{nil, err}
+						return
+					}
+					result <- opened{a.newConn(dest.RawNetAddr().(*net.UDPAddr)), nil}
 				}()
 				return result
 			}
@@ -266,7 +270,7 @@ func TestFailedBindGivesItsChannelNumberBack(t *testing.T) {
 				server := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 3478}
 				var mu sync.Mutex
 				var asked []uint16
-				works := false
+				works, binds := false, 0
 				sock := &answeringSocket{scriptedSocket: newScriptedSocket(), from: server}
 				sock.answer = func(m *stun.Message) *stun.Message {
 					mu.Lock()
@@ -275,6 +279,7 @@ func TestFailedBindGivesItsChannelNumberBack(t *testing.T) {
 					if err != nil {
 						return nil
 					}
+					binds++
 					ch := uint16(v[0])<<8 | uint16(v[1])
 					if len(asked) == 0 || asked[len(asked)-1] != ch {
 						asked = append(asked, ch)
@@ -297,16 +302,25 @@ func TestFailedBindGivesItsChannelNumberBack(t *testing.T) {
 				go a.readLoop()
 				defer a.stop()
 				p := a.peerFor(&net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 443})
-				bind := func() uint16 {
+				bind := func(after time.Duration) uint16 {
+					time.Sleep(after)
 					a.bindAsync(p)
-					time.Sleep(40 * time.Second) // past the timeout and bindNext
+					time.Sleep(5 * time.Second) // past the timeout
 					p.mu.Lock()
 					defer p.mu.Unlock()
 					return p.ch
 				}
-				require.Zero(t, bind())
-				require.Zero(t, bind())
-				require.Zero(t, bind())
+				requests := func() int {
+					mu.Lock()
+					defer mu.Unlock()
+					return binds
+				}
+				require.Zero(t, bind(0))
+				once := requests()
+				require.Zero(t, bind(15*time.Second))
+				require.Equal(t, once, requests(), "no retry before 30 seconds")
+				require.Zero(t, bind(20*time.Second))
+				require.Zero(t, bind(40*time.Second))
 				want := []uint16{channelMax - 1}
 				if refused {
 					want = append(want, channelMax)
@@ -317,15 +331,12 @@ func TestFailedBindGivesItsChannelNumberBack(t *testing.T) {
 				mu.Unlock()
 				require.Equal(t, want, got)
 				if refused {
-					// The first was refused 3 binds of 40 seconds ago.
-					time.Sleep(15*time.Minute - 3*40*time.Second - time.Second)
-					a.peerMu.Lock()
-					free := a.freeChan[0]
-					a.peerMu.Unlock()
-					require.True(t, time.Now().Before(free.until), "a number that another peer may have")
-					time.Sleep(time.Minute)
+					require.Zero(t, bind(12*time.Minute), "a number that another peer may have")
+					time.Sleep(3 * time.Minute)
+					require.Contains(t, []uint16{channelMax - 1, channelMax}, bind(0))
+					return
 				}
-				require.Equal(t, uint16(channelMax-1), bind())
+				require.Equal(t, uint16(channelMax-1), bind(40*time.Second))
 			})
 		})
 	}
