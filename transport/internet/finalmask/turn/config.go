@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"net"
+	"slices"
 
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -26,6 +27,8 @@ func (c *Config) WrapPacketConnClient(ctx context.Context, _ xnet.PacketConn, de
 	return a.newConn(peer), nil
 }
 
+func isIPv6(ip net.IP) bool { return ip.To4() == nil }
+
 func (c *Config) WrapPacketConnServer(context.Context, xnet.PacketConn) (xnet.PacketConn, error) {
 	return nil, errors.New("turn: client only")
 }
@@ -38,24 +41,29 @@ func resolvePeer(ctx context.Context, dest *xnet.Destination, dialer *internet.M
 		return &net.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)}, nil
 	}
 	domain := dest.Address.Domain()
-	if dialer != nil && dialer.DialUDP != nil {
-		pc, addr, err := dialer.DialUDP(ctx, *dest)
-		if err == nil {
-			_ = pc.Close()
-			if ua, ok := addr.(*net.UDPAddr); ok && ua != nil && ua.IP != nil && !ua.IP.IsUnspecified() {
-				return &net.UDPAddr{IP: ua.IP, Port: ua.Port}, nil
-			}
-		}
+	if dialer == nil {
+		return nil, errors.New("turn: no dialer to resolve ", domain)
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(context.Background(), domain)
+	if dialer.LookupIP == nil {
+		// The dialer resolves it as for a connection without the mask.
+		pc, addr, err := dialer.DialUDP(ctx, *dest)
+		if err != nil {
+			return nil, errors.New("turn: resolve ", domain).Base(err)
+		}
+		_ = pc.Close()
+		if ua, ok := addr.(*net.UDPAddr); ok && ua != nil && ua.IP != nil && !ua.IP.IsUnspecified() {
+			return &net.UDPAddr{IP: ua.IP, Port: ua.Port}, nil
+		}
+		return nil, errors.New("turn: no address for ", domain)
+	}
+	ips, err := dialer.LookupIP(ctx, domain)
 	if err != nil {
 		return nil, errors.New("turn: resolve ", domain).Base(err)
 	}
-	for _, ip := range ips {
-		if ip.IP != nil {
-			return &net.UDPAddr{IP: ip.IP, Port: int(dest.Port)}, nil
-		}
+	if len(ips) == 0 {
+		return nil, errors.New("turn: no address for ", domain)
 	}
-	return nil, errors.New("turn: no address for ", domain)
+	// Not every TURN server has IPv6 relays.
+	i := max(0, slices.IndexFunc(ips, func(ip net.IP) bool { return !isIPv6(ip) }))
+	return &net.UDPAddr{IP: ips[i], Port: int(dest.Port)}, nil
 }
-func isIPv6(ip net.IP) bool { return ip.To4() == nil }

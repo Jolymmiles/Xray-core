@@ -826,6 +826,11 @@ guard it.
   without which every relay is an IPv4 one and refuses them; an allocation for
   IPv4 peers asks as before. A conn keeps the family it was opened for, and a
   datagram to a peer of the other fails at once (`errFamily`).
+  A peer given as a domain behind `sockopt.dialerProxy` is resolved by Xray's own
+  DNS, by `domainStrategy` if it is set and IPv4 first otherwise. Upstream asked
+  the system's DNS, which told it the name that the proxy was to hide, after it
+  had opened a link through the proxy to the peer itself. A dialer that fails to
+  resolve is an error, no reason to ask the system (`resolve_test.go`).
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used
