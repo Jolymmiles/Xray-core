@@ -287,7 +287,9 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	name, pass, _ := sconn.Request().BasicAuth()
 	user := s.validator.get(name, pass)
 	if user == nil {
-		sconn.Reject(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {authenticateHeader}})
+		if !sconn.Masquerade() {
+			sconn.Reject(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {authenticateHeader}})
+		}
 		log.Record(&log.AccessMessage{
 			From:   conn.RemoteAddr(),
 			To:     "",

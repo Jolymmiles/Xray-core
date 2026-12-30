@@ -30,10 +30,11 @@ import (
 )
 
 type Listener struct {
-	path    pathMatcher
-	addConn internet.ConnHandler
-	ctx     context.Context
-	cancel  context.CancelFunc
+	path       pathMatcher
+	masquerade http.Handler // answers everyone but the users; nil without a masquerade
+	addConn    internet.ConnHandler
+	ctx        context.Context
+	cancel     context.CancelFunc
 
 	quicServer   *http3.Server
 	quicListener *quic.Listener
@@ -65,10 +66,16 @@ func Listen(ctx context.Context, address net.Address, port net.Port, streamSetti
 		return nil, err
 	}
 
+	masquerade, err := newMasquerade(ctx, config.Masquerade)
+	if err != nil {
+		return nil, err
+	}
+
 	l := &Listener{
-		path:    path,
-		addConn: handler,
-		conns:   make(map[net.Conn]struct{}),
+		path:       path,
+		masquerade: masquerade,
+		addConn:    handler,
+		conns:      make(map[net.Conn]struct{}),
 	}
 	l.ctx, l.cancel = context.WithCancel(ctx)
 	h2, h3 := serverVersions(tlsConfig)
@@ -124,6 +131,22 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 	if err != nil {
 		return errors.New("failed to listen UDP on ", address, ":", port).Base(err)
 	}
+	return l.serveHTTP3(tlsConfig.GetTLSConfig(), quicConfig, quicParams)
+}
+
+// useCongestion gives a connection the configured congestion control. Tests replace it.
+var useCongestion = func(conn *quic.Conn, quicParams *internet.QuicParams) {
+	switch quicParams.Congestion {
+	case "reno":
+	case "", "bbr", "brutal":
+		congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
+	case "force-brutal":
+		congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
+	}
+}
+
+// serveHTTP3 serves what comes to pktConn.
+func (l *Listener) serveHTTP3(gotlsConfig *gotls.Config, quicConfig *quic.Config, quicParams *internet.QuicParams) error {
 	var resetKey *quic.StatelessResetKey
 	if !quicParams.DisableStatelessReset {
 		resetKey = &quic.StatelessResetKey{}
@@ -131,8 +154,8 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 	}
 	l.transport = &quic.Transport{Conn: l.pktConn, DisableGSO: quicParams.DisableGSO, StatelessResetKey: resetKey}
 
-	gotlsConfig := tlsConfig.GetTLSConfig()
 	gotlsConfig.NextProtos = []string{http3.NextProtoH3}
+	var err error
 	l.quicListener, err = l.transport.Listen(gotlsConfig, quicConfig)
 	if err != nil {
 		return err
@@ -141,14 +164,18 @@ func (l *Listener) listenHTTP3(address net.Address, port net.Port, streamSetting
 		Handler:         l,
 		EnableDatagrams: true,
 		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
-			switch quicParams.Congestion {
-			case "reno":
-			case "", "bbr", "brutal":
-				congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
-			case "force-brutal":
-				congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
+			// Only a tunnel takes it, as in Hysteria: a site that sends its pages
+			// with BBR or Brutal is told from one that does not.
+			ctx = context.WithValue(ctx, tunnelCongestionKey{}, sync.OnceFunc(func() {
+				useCongestion(conn, quicParams)
+			}))
+			ctx = context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
+			if l.masquerade != nil {
+				idle := newVisitorIdle(func(bool) time.Duration { return l.idleTimeout() }, func() { conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), l.idleReason()) })
+				context.AfterFunc(conn.Context(), idle.stop)
+				ctx = context.WithValue(ctx, visitorIdleKey{}, idle)
 			}
-			return context.WithValue(ctx, connAddrsKey{}, connAddrs{local: conn.LocalAddr(), remote: conn.RemoteAddr()})
+			return ctx
 		},
 	}
 	go func() {
@@ -168,6 +195,9 @@ func (l *Listener) listenHTTP2(ctx context.Context, address net.Address, port ne
 	}
 	gotlsConfig := tlsConfig.GetTLSConfig()
 	gotlsConfig.NextProtos = []string{http2.NextProtoTLS}
+	if l.masquerade != nil {
+		gotlsConfig.NextProtos = append(gotlsConfig.NextProtos, "http/1.1") // as any web site
+	}
 	go l.acceptHTTP2(gotlsConfig)
 	return nil
 }
@@ -190,13 +220,20 @@ func (l *Listener) acceptHTTP2(config *gotls.Config) {
 }
 
 func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
+	if l.masquerade != nil {
+		conn = newVisitorConn(conn)
+	}
 	tlsConn := tls.Server(conn, config).(*tls.Conn)
 	if !l.track(tlsConn, true) {
 		tlsConn.Close()
 		return
 	}
 	defer l.track(tlsConn, false)
-	ctx, cancel := context.WithTimeout(l.ctx, http2HandshakeTimeout)
+	timeout := http2HandshakeTimeout
+	if l.masquerade != nil {
+		timeout = firstRequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, timeout)
 	err := tlsConn.HandshakeContext(ctx)
 	cancel()
 	if err != nil {
@@ -205,11 +242,22 @@ func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 		return
 	}
 	if protocol := tlsConn.NegotiatedProtocol(); protocol != http2.NextProtoTLS {
+		if l.masquerade != nil {
+			if site, ok := l.masquerade.(*webSite); ok && site.handHTTP1(l.ctx, tlsConn) {
+				return
+			}
+			serveHTTP1(l.ctx, tlsConn, l.masquerade, l.idleTimeout)
+			return
+		}
 		errors.LogDebug(ctx, "MASQUE: the client negotiated ", protocol, " instead of h2")
 		tlsConn.Close()
 		return
 	}
-	serveHTTP2(l.ctx, tlsConn, l)
+	var idleTimeout func() time.Duration
+	if l.masquerade != nil {
+		idleTimeout = l.idleTimeout
+	}
+	serveHTTP2(l.ctx, tlsConn, l, idleTimeout)
 }
 
 func (l *Listener) track(conn net.Conn, add bool) bool {
@@ -260,11 +308,22 @@ func (l *Listener) Close() error {
 }
 
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !l.path.match(r.URL) {
+	if idle, ok := r.Context().Value(visitorIdleKey{}).(*visitorIdle); ok {
+		defer idle.end()
+		if !idle.begin() {
+			panic(http.ErrAbortHandler)
+		}
+	}
+	match := l.path.match(r.URL)
+	if !match && l.masquerade == nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	request, err := connectip.ParseProxyRequest(r)
+	if l.masquerade != nil && (!match || err != nil) {
+		l.masquerade.ServeHTTP(w, r)
+		return
+	}
 	if err != nil {
 		status := http.StatusBadRequest
 		if perr, ok := go_errors.AsType[*connectip.ProxyRequestParseError](err); ok {
@@ -278,6 +337,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w:            w,
 		request:      r,
 		proxyRequest: request,
+		masquerade:   l.masquerade,
 		local:        addrs.local,
 		remote:       addrs.remote,
 		done:         make(chan struct{}),
@@ -289,6 +349,9 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case <-conn.done:
 	case <-connCtx.Done():
 		conn.Close()
+	}
+	if conn.aborted {
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -313,9 +376,11 @@ type ServerConn struct {
 	w            http.ResponseWriter
 	request      *http.Request
 	proxyRequest *connectip.ProxyRequest
+	masquerade   http.Handler
 	local        net.Addr
 	remote       net.Addr
 	answer       sync.Once
+	aborted      bool // the masquerade gave up its answer; set within answer
 	mu           sync.Mutex
 	ipConn       *connectip.Conn
 	done         chan struct{}
@@ -334,6 +399,16 @@ func (c *ServerConn) Accept() (*connectip.Conn, error) {
 		c.mu.Lock()
 		c.ipConn = ipConn
 		c.mu.Unlock()
+		if err != nil {
+			return
+		}
+		// a user from now on
+		if idle, ok := c.request.Context().Value(visitorIdleKey{}).(*visitorIdle); ok {
+			idle.stop()
+		}
+		if use, ok := c.request.Context().Value(tunnelCongestionKey{}).(func()); ok {
+			use()
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -350,6 +425,26 @@ func (c *ServerConn) Reject(status int, header http.Header) {
 		}
 		c.w.WriteHeader(status)
 	})
+}
+
+// Masquerade answers a request that did not authenticate as the masquerade
+// answers any visitor, and reports whether the listener has a masquerade.
+func (c *ServerConn) Masquerade() bool {
+	if c.masquerade == nil {
+		return false
+	}
+	c.answer.Do(func() {
+		// The proxy calls this, so the server learns of an abort in ServeHTTP.
+		defer func() {
+			if p := recover(); p == http.ErrAbortHandler {
+				c.aborted = true
+			} else if p != nil {
+				panic(p)
+			}
+		}()
+		c.masquerade.ServeHTTP(c.w, c.request)
+	})
+	return true
 }
 
 func (c *ServerConn) tunnel() *connectip.Conn {

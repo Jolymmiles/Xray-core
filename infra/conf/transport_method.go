@@ -895,6 +895,8 @@ type MasqueConfig struct {
 	Headers map[string]string `json:"headers"`
 	Warp    *MasqueWarpConfig `json:"warp"`
 	Xmux    XmuxConfig        `json:"xmux"`
+
+	Masquerade *Masquerade `json:"masquerade"`
 }
 
 func (c *MasqueConfig) Build() (proto.Message, error) {
@@ -974,11 +976,29 @@ func (c *MasqueConfig) Build() (proto.Message, error) {
 		c.Xmux.HMaxReusableSecs.From = 1800
 		c.Xmux.HMaxReusableSecs.To = 3000
 	}
+	var masquerade *masque.Masquerade
+	if c.Masquerade != nil {
+		if c.Masquerade.Type == "" {
+			return nil, errors.New(`"masquerade" needs a "type": proxy, file, string or 404`)
+		}
+		masquerade = &masque.Masquerade{
+			Type:             c.Masquerade.Type,
+			File:             c.Masquerade.Dir,
+			Url:              c.Masquerade.Url,
+			UrlRewriteHost:   c.Masquerade.RewriteHost,
+			UrlXForwarded:    c.Masquerade.XForwarded,
+			UrlInsecure:      c.Masquerade.Insecure,
+			String_:          c.Masquerade.Content,
+			StringHeaders:    c.Masquerade.Headers,
+			StringStatusCode: c.Masquerade.StatusCode,
+		}
+	}
 	return &masque.Config{
-		Host:    host,
-		Path:    path,
-		Headers: headers,
-		Warp:    warp,
+		Host:       host,
+		Path:       path,
+		Headers:    headers,
+		Warp:       warp,
+		Masquerade: masquerade,
 		Xmux: &splithttp.XmuxConfig{
 			MaxConcurrency:   newRangeConfig(c.Xmux.MaxConcurrency),
 			MaxConnections:   newRangeConfig(c.Xmux.MaxConnections),
