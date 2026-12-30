@@ -14,11 +14,17 @@ import (
 const (
 	luaContextType    = "xray.router.Context"
 	luaAttributesType = "xray.router.Attributes"
+	luaBalancersKey   = "xray.router.balancers"
 )
 
 // RegisterLua makes xray.router available to routing scripts.
 func (r *Router) RegisterLua(L *lua.LState) {
 	registerLuaContext(L)
+
+	// The balancers of the decision that the state makes (pinBalancers).
+	balancers := L.NewUserData()
+	balancers.Value = r.balancers.Load()
+	L.SetField(L.Get(lua.RegistryIndex), luaBalancersKey, balancers)
 
 	L.PreloadModule("xray.router", func(L *lua.LState) int {
 		module := L.CreateTable(0, 7)
@@ -35,7 +41,7 @@ func (r *Router) RegisterLua(L *lua.LState) {
 				L.ArgError(1, "balancer tag must be a string")
 				return 0
 			}
-			balancer, found := (*r.balancers.Load())[string(tag)]
+			balancer, found := (*balancers.Value.(*map[string]*Balancer))[string(tag)]
 			if !found {
 				xlua.PushNil(L)
 				xlua.PushError(L, errors.New("balancer ", tag, " not found"))
@@ -59,6 +65,12 @@ func (r *Router) RegisterLua(L *lua.LState) {
 		L.Push(module)
 		return 1
 	})
+}
+
+// pinBalancers gives the script the current balancers for one decision, so that
+// a reload in between does not mix its picks.
+func (r *Router) pinBalancers(L *lua.LState) {
+	L.GetField(L.Get(lua.RegistryIndex), luaBalancersKey).(*lua.LUserData).Value = r.balancers.Load()
 }
 
 func registerLuaContext(L *lua.LState) {
@@ -106,6 +118,28 @@ func checkLuaContext(L *lua.LState) routing.Context {
 	}
 	return ctx
 }
+
+// scriptContext is the routing context that a script gets. It has the target
+// of the decision for good: the outbound writes the address that it dials into
+// the connection's, and a script may keep the context (docs/FORK.md).
+type scriptContext struct {
+	routing.Context
+	targetIPs    []net.IP
+	targetDomain string
+}
+
+func newScriptContext(ctx routing.Context) routing.Context {
+	if resolvable, ok := ctx.(*ResolvableContext); ok {
+		own := *resolvable
+		own.ctx = resolvable.queryContext()
+		own.Context = newScriptContext(resolvable.Context)
+		return &own
+	}
+	return &scriptContext{Context: ctx, targetIPs: ctx.GetTargetIPs(), targetDomain: ctx.GetTargetDomain()}
+}
+
+func (c *scriptContext) GetTargetIPs() []net.IP  { return c.targetIPs }
+func (c *scriptContext) GetTargetDomain() string { return c.targetDomain }
 
 // callLuaRoute runs HandleRoute and leaves (outboundTag, ruleTag, err) on the stack.
 func callLuaRoute(L *lua.LState, ctx routing.Context) error {
@@ -157,6 +191,9 @@ func readLuaRouteResult(L *lua.LState) (string, string, error) {
 func originalIPTarget(ctx routing.Context) (string, uint16) {
 	if resolved, ok := ctx.(*ResolvableContext); ok {
 		ctx = resolved.Context
+	}
+	if script, ok := ctx.(*scriptContext); ok {
+		ctx = script.Context
 	}
 	withOriginal, ok := ctx.(interface{ GetOriginalTarget() net.Destination })
 	if !ok {

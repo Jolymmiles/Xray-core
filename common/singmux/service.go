@@ -492,7 +492,7 @@ func (s *Service) streamDeadline(ctx context.Context) time.Time {
 //
 // The carrier context is shared by every stream of the session, and the
 // dispatcher, router and outbound handlers all write through those pointers
-// (Outbound.Target, Content.SkipSniffingAttributes, ...). Dispatching every
+// (Outbound.Target, Content.Protocol, ...). Dispatching every
 // stream on the carrier context makes those writes alias, which races reads in
 // the router matchers and the dialer, and can panic once a matcher observes an
 // IP target replaced by a domain between the family check and the read.

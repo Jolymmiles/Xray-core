@@ -203,16 +203,15 @@ func (r *cachedReader) Interrupt() {
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
-	ohm                 outbound.Manager
-	router              routeSource
-	routePicker         routeTagPicker
-	sniffingRequirement sniffingAttributeRequirement
-	policy              *policy.Instance
-	stats               *stats.Instance
-	fdns                dns.FakeDNSEngine
-	snifferTemplate     Sniffer
-	detourCache         atomic.Pointer[detourCache]
-	presenceProvider    session.PresenceProvider
+	ohm              outbound.Manager
+	router           routeSource
+	routePicker      routeTagPicker
+	policy           *policy.Instance
+	stats            *stats.Instance
+	fdns             dns.FakeDNSEngine
+	snifferTemplate  Sniffer
+	detourCache      atomic.Pointer[detourCache]
+	presenceProvider session.PresenceProvider
 }
 
 type detourCacheKey struct {
@@ -235,21 +234,6 @@ const detourIndexThreshold = 16
 
 type routeTagPicker interface {
 	PickRouteTag(ctx routing.Context) (outboundTag string, ruleTag string, err error)
-}
-
-type sniffingAttributeRequirement interface {
-	NeedsSniffingAttributes() bool
-}
-
-func (d *DefaultDispatcher) configureSniffingAttributes(content *session.Content) {
-	content.SkipSniffingAttributes = false
-	requirement := d.sniffingRequirement
-	if requirement == nil {
-		requirement, _ = d.router.(sniffingAttributeRequirement)
-	}
-	if requirement != nil {
-		content.SkipSniffingAttributes = !requirement.NeedsSniffingAttributes()
-	}
 }
 
 // routeSource is the part of the router the dispatcher calls; tests give
@@ -360,7 +344,6 @@ func (d *DefaultDispatcher) init(om outbound.Manager, source routeSource, pm *po
 	d.ohm = om
 	d.router = source
 	d.routePicker, _ = source.(routeTagPicker)
-	d.sniffingRequirement, _ = source.(sniffingAttributeRequirement)
 	d.policy = pm
 	d.stats = sm
 	d.fdns = fakeDNS
@@ -558,7 +541,6 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 		ctx = session.ContextWithContent(ctx, content)
 		routingLink = nil
 	}
-	d.configureSniffingAttributes(content)
 
 	sniffingRequest := content.SniffingRequest
 	inbound, outbound := d.getLinkWithInbound(ctx, sessionInbound)
@@ -616,7 +598,6 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		ctx = session.ContextWithContent(ctx, content)
 		routingLink = nil
 	}
-	d.configureSniffingAttributes(content)
 	sniffingRequest := content.SniffingRequest
 	outbound = wrapLinkWithInbound(ctx, d.policy, d.stats, outbound, sniffingRequest.Enabled, sessionInbound)
 	presenceScope, presence := d.directPresence(ctx)

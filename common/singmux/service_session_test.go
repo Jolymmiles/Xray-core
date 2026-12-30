@@ -44,7 +44,7 @@ func (d *sessionStateDispatcher) DispatchLink(ctx context.Context, destination X
 	ob.Name = "freedom"
 	content := session.ContentFromContext(ctx)
 	if content != nil {
-		content.SkipSniffingAttributes = true
+		content.Protocol = "http1"
 	}
 
 	// Widen the window between the dispatcher's write and the reads that

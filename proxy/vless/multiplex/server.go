@@ -34,25 +34,10 @@ func NewServerWorker(ctx context.Context, dispatch func(context.Context, net.Des
 // and one per XUDP flow while a session is bound to it (docs/FORK.md). track,
 // unless nil, is called for each session that outlasts the connection.
 func NewServerWorkerWithPresence(ctx context.Context, dispatch func(context.Context, net.Destination, *buf.Link) error, link *buf.Link, scope session.PresenceScope, track TrackFunc) *ServerWorker {
-	ctx = withOwnAddresses(ctx)
 	w := &ServerWorker{carrier: newCarrier(ctx, *link, 60*time.Second, false), dispatch: dispatch, presence: scope, track: track}
 	w.startKeepAlive(ctx)
 	go w.run(ctx, w.handleStatusNew)
 	return w
-}
-
-// withOwnAddresses gives the sessions of a connection their own copy of its
-// addresses: the inbound takes the ones it lent the connection back into a
-// pool when the connection ends, and a session can go on after that.
-func withOwnAddresses(ctx context.Context) context.Context {
-	inbound := session.InboundFromContext(ctx)
-	if inbound == nil {
-		return ctx
-	}
-	own := *inbound
-	own.Source.Address = net.OwnedAddress(own.Source.Address)
-	own.Local.Address = net.OwnedAddress(own.Local.Address)
-	return session.ContextWithInbound(ctx, &own)
 }
 
 // A non-nil dispatch return rejects admission of this session only; accepted

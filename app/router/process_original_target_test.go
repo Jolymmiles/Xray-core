@@ -26,7 +26,7 @@ func TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView(t *testing.T) {
 		"session":    &routing_session.Context{Inbound: &inbound, Outbound: &outbound},
 	}
 	for name, view := range views {
-		for _, wrapped := range []routing.Context{view, &ResolvableContext{Context: view}} {
+		for _, wrapped := range []routing.Context{view, &ResolvableContext{Context: view}, newScriptContext(view), newScriptContext(&ResolvableContext{Context: view})} {
 			_, _, _, err := findProcess(wrapped, func(_, _ string, _ uint16, target string, port uint16) (int, string, string, error) {
 				if target != "127.0.0.3" || port != 443 {
 					t.Errorf("%s view (%T): the finder got %s:%d, want the original target 127.0.0.3:443", name, wrapped, target, port)

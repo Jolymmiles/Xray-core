@@ -1034,14 +1034,48 @@ guard it.
   outbound, where upstream's assertion left them out
   (`TestWebhookEventCarriesSessionFieldsOnEveryRoutingView`,
   `app/router/webhook_routing_view_test.go`).
+  The source and local address in it are one allocation
+  (`net.TCPConnectionAddresses`) that stays the connection's. Until
+  2026-12-29 they came from a pool, and what outlived the connection, such as
+  a queued access log line, a dispatch under way or a context that a routing
+  script kept, could show a later client's address
+  (`TestConnectionAddressesOutliveTheConnection`, `app/proxyman/inbound`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's
   allocation-free picker, not `PickRoute`. A routing `script` (upstream
-  XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
-  true while a script is loaded because a script can read HTTP attributes.
+  XTLS/Xray-core#6823) decides in both.
   Mirror any new hook upstream adds to `PickRoute` in `PickRouteTag`. Covered
   by `app/router/script_fastpath_test.go` and upstream's
   `TestRouterScriptDNSDispatcherReentry`.
-  The scripts ship enabled, as upstream does, in upstream's sandbox of
+  The rules and the domain index built from them are one table
+  (`ruleTable`), published at once and read once per decision, so a reload
+  through the API cannot route a connection by the index of one rule set and
+  the rules of the other (`TestReloadRulesDuringADecision`). After the lookup of
+  `IPIfNonMatch` only the rules of the target's IP are compared with its
+  answer (`TestResolvedTargetIsNotTheSourceOrLocalIP`). The tests are in
+  `app/router/rule_table_test.go`.
+  The sniffer collects the attributes of an HTTP request whatever the rules
+  are, as upstream's does. The fork skipped them while no rule needed any, and
+  a connection that was being sniffed when the API added such a rule passed it
+  by (`TestRuleAddedWhileSniffingSeesTheAttributes`, `app/dispatcher`). Of
+  repeated `Host` headers the first is the domain, where upstream takes the
+  last (`TestSniffHTTPTakesTheFirstHostWithAttributes`, `common/protocol/http`).
+  A script gets a context that has the target of its decision for good
+  (`scriptContext`), since the outbound writes the address that it dials into
+  the connection's and a script may keep the context. All `PickOutbound` calls
+  of one decision use the same set of balancers, and `GetBalancerInfo` answers
+  from one balancer (`app/router/script_state_test.go`).
+  A webhook that fires while a reload closes it does so before `Close` waits,
+  or not at all; upstream's `Add` beside `Wait` can panic
+  (`TestWebhookFiresWhileItCloses`, run with `-race`).
+- The UDP link to a classic name server, which the queries of all connections
+  share, has a session content of its own. Upstream gives it the content of the
+  connection whose query opens it, so the queries of others were routed by that
+  client's protocol and HTTP attributes, and the link was sniffed as set for
+  its inbound. Only `SkipDNSResolve` is taken over. The protocol stays empty,
+  not "dns" as for TCP and DoH, so that no rule for that protocol takes queries
+  that it did not take before
+  (`TestUDPLinkDoesNotTakeTheContentOfItsFirstQuery`, `app/dns`).
+- The scripts ship enabled, as upstream does, in upstream's sandbox of
   whitelisted functions (XTLS/Xray-core#7136, which also refuses inline
   scripts for now), with two known risks the maintainer accepted on
   2026-10-10 (PR #33 review findings R1-1, R1-3).
@@ -1644,10 +1678,9 @@ guard it.
     The END and the end of the connection settle a session once, under its
     lock, and whichever comes first counts. Neither waits for the
     connection's `Close`, which can block.
-  - The sessions of a connection get their own copy of its addresses, since
-    the inbound takes the lent ones back into a pool at its end
-    (`net.TCPConnectionAddresses`), and a session, or an XUDP flow, that goes
-    on would be routed and logged with another client's.
+  - A session, or an XUDP flow, that goes on keeps the addresses of its
+    connection: no later connection uses them again
+    (`net.TCPConnectionAddresses`).
   - A reverse connection's sessions keep upstream's behavior, and XUDP flows
     theirs (above).
 

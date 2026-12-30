@@ -111,16 +111,28 @@ func (b *Balancer) SelectOutbounds() ([]string, error) {
 	return b.ohm.Select(b.selectors), nil
 }
 
-func (r *Router) GetPrincipleTarget(tag string) ([]string, error) {
-	if b, ok := r.balancer(tag); ok {
-		if s, ok := b.strategy.(BalancingPrincipleTarget); ok {
-			candidates, err := b.SelectOutbounds()
-			if err != nil {
-				return nil, errors.New("unable to select outbounds").Base(err)
-			}
-			return s.GetPrincipleTarget(candidates), nil
-		}
+// PrincipleTarget returns the outbounds that the strategy prefers.
+func (b *Balancer) PrincipleTarget() ([]string, error) {
+	s, ok := b.strategy.(BalancingPrincipleTarget)
+	if !ok {
 		return nil, errors.New("unsupported GetPrincipleTarget")
+	}
+	candidates, err := b.SelectOutbounds()
+	if err != nil {
+		return nil, errors.New("unable to select outbounds").Base(err)
+	}
+	return s.GetPrincipleTarget(candidates), nil
+}
+
+// OverrideTarget returns the outbound that replaces the strategy's choice, or
+// "".
+func (b *Balancer) OverrideTarget() string { return b.override.Get() }
+
+// GetBalancer returns the current balancer of tag, for calls that need more
+// than one answer of the same balancer: a reload replaces it.
+func (r *Router) GetBalancer(tag string) (*Balancer, error) {
+	if b, ok := r.balancer(tag); ok {
+		return b, nil
 	}
 	return nil, errors.New("cannot find tag")
 }
@@ -131,13 +143,6 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 		return nil
 	}
 	return errors.New("cannot find tag")
-}
-
-func (r *Router) GetOverrideTarget(tag string) (string, error) {
-	if b, ok := r.balancer(tag); ok {
-		return b.override.Get(), nil
-	}
-	return "", errors.New("cannot find tag")
 }
 
 func (r *Router) balancer(tag string) (*Balancer, bool) {

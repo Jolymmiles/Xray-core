@@ -165,20 +165,8 @@ func (r *fixedRouteTagRouter) PickRouteTag(routing.Context) (string, string, err
 	return r.outboundTag, r.ruleTag, nil
 }
 
-type fixedSniffingRequirementRouter struct {
-	needsAttributes bool
-}
-
-func (*fixedSniffingRequirementRouter) PickRoute(routing.Context) (routing.Route, error) {
-	return nil, common.ErrNoClue
-}
-
 func (*fixedRouteTagRouter) PickRoute(routing.Context) (routing.Route, error) {
 	return nil, common.ErrNoClue
-}
-
-func (r *fixedSniffingRequirementRouter) NeedsSniffingAttributes() bool {
-	return r.needsAttributes
 }
 
 func (*fixedOutboundManager) Start() error { return nil }
@@ -416,38 +404,6 @@ func BenchmarkDispatchLinkWithRouteTagPicker(b *testing.B) {
 	}
 }
 
-func BenchmarkConfigureSniffingAttributes(b *testing.B) {
-	dispatcher := new(DefaultDispatcher)
-	dispatcher.init(nil, &fixedSniffingRequirementRouter{}, &policy.Instance{}, nil, nil)
-	content := new(session.Content)
-	b.ReportAllocs()
-	for b.Loop() {
-		dispatcher.configureSniffingAttributes(content)
-	}
-}
-
-func TestConfigureSniffingAttributes(t *testing.T) {
-	for _, test := range []struct {
-		name            string
-		needsAttributes bool
-		wantSkip        bool
-	}{
-		{name: "no attribute rules", needsAttributes: false, wantSkip: true},
-		{name: "attribute rules", needsAttributes: true, wantSkip: false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			dispatcher := new(DefaultDispatcher)
-			router := &fixedSniffingRequirementRouter{needsAttributes: test.needsAttributes}
-			dispatcher.init(nil, router, &policy.Instance{}, nil, nil)
-			content := &session.Content{SkipSniffingAttributes: !test.wantSkip}
-			dispatcher.configureSniffingAttributes(content)
-			if content.SkipSniffingAttributes != test.wantSkip {
-				t.Fatalf("SkipSniffingAttributes = %t, want %t", content.SkipSniffingAttributes, test.wantSkip)
-			}
-		})
-	}
-}
-
 func TestDispatchLinkWithAccessMessageAllocationBudget(t *testing.T) {
 	handler := new(captureOutbound)
 	dispatcher := newPerformanceDispatcher(handler)
@@ -650,7 +606,6 @@ func BenchmarkSnifferCachedSingleBufferAttributes(b *testing.B) {
 	dispatcher := &DefaultDispatcher{snifferTemplate: newSniffer(nil)}
 	ctx := session.ContextWithConnection(parent, 42, session.Inbound{}, session.Outbound{}, session.Content{})
 	content := session.ContentFromContext(ctx)
-	content.SkipSniffingAttributes = true
 	payload := []byte("GET /index HTTP/1.1\r\nHost: example.com\r\nUser-Agent: benchmark\r\nAccept: */*\r\n\r\n")
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))

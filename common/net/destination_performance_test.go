@@ -36,11 +36,10 @@ func TestDestinationFromAddrPreservesBuiltinAddresses(t *testing.T) {
 func TestTCPConnectionAddressesOwnEndpoints(t *testing.T) {
 	source := &stdnet.TCPAddr{IP: stdnet.IP{192, 0, 2, 1}, Port: 12345}
 	local := &stdnet.TCPAddr{IP: stdnet.ParseIP("2001:db8::1"), Port: 443}
-	addresses := AcquireTCPConnectionAddresses(source, local)
+	addresses := NewTCPConnectionAddresses(source, local)
 	if addresses == nil {
-		t.Fatal("AcquireTCPConnectionAddresses returned nil")
+		t.Fatal("NewTCPConnectionAddresses returned nil")
 	}
-	defer addresses.Release()
 	source.IP[0] = 198
 	local.IP[len(local.IP)-1] = 2
 	if got := addresses.Source().String(); got != "tcp:192.0.2.1:12345" {
@@ -69,14 +68,13 @@ func TestTCPConnectionAddressesAddressForms(t *testing.T) {
 	local := &stdnet.TCPAddr{IP: stdnet.IP{127, 0, 0, 1}, Port: 443}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			addresses := AcquireTCPConnectionAddresses(&stdnet.TCPAddr{IP: test.ip, Port: 12345, Zone: test.zone}, local)
+			addresses := NewTCPConnectionAddresses(&stdnet.TCPAddr{IP: test.ip, Port: 12345, Zone: test.zone}, local)
 			if (addresses != nil) != test.ok {
-				t.Fatalf("AcquireTCPConnectionAddresses() success = %t, want %t", addresses != nil, test.ok)
+				t.Fatalf("NewTCPConnectionAddresses() success = %t, want %t", addresses != nil, test.ok)
 			}
 			if addresses == nil {
 				return
 			}
-			defer addresses.Release()
 			if got := addresses.Source().String(); got != test.want {
 				t.Fatalf("source = %q, want %q", got, test.want)
 			}
@@ -84,14 +82,13 @@ func TestTCPConnectionAddressesAddressForms(t *testing.T) {
 	}
 }
 
-func BenchmarkTCPConnectionAddressesLifecycle(b *testing.B) {
+func BenchmarkNewTCPConnectionAddresses(b *testing.B) {
 	source := &stdnet.TCPAddr{IP: stdnet.IP{192, 0, 2, 1}, Port: 12345}
 	local := &stdnet.TCPAddr{IP: stdnet.IP{127, 0, 0, 1}, Port: 443}
 	b.ReportAllocs()
 	for b.Loop() {
-		addresses := AcquireTCPConnectionAddresses(source, local)
+		addresses := NewTCPConnectionAddresses(source, local)
 		destinationBenchmarkSink = addresses.Source()
-		addresses.Release()
 	}
 }
 
@@ -268,12 +265,11 @@ func BenchmarkFormatAccessEndpoints(b *testing.B) {
 	}
 }
 
-func BenchmarkFormatAccessEndpointsPooledConnectionSource(b *testing.B) {
-	addresses := AcquireTCPConnectionAddresses(
+func BenchmarkFormatAccessEndpointsConnectionSource(b *testing.B) {
+	addresses := NewTCPConnectionAddresses(
 		&stdnet.TCPAddr{IP: stdnet.IP{192, 0, 2, 1}, Port: 12345},
 		&stdnet.TCPAddr{IP: stdnet.IP{127, 0, 0, 1}, Port: 443},
 	)
-	defer addresses.Release()
 	source := addresses.Source()
 	target := TCPDestination(DomainAddress("example.com"), 443)
 	b.ReportAllocs()
@@ -293,12 +289,11 @@ func BenchmarkFormatAccessEndpointsIPv6(b *testing.B) {
 	}
 }
 
-func BenchmarkFormatAccessEndpointsPooledConnectionSourceIPv6(b *testing.B) {
-	addresses := AcquireTCPConnectionAddresses(
+func BenchmarkFormatAccessEndpointsConnectionSourceIPv6(b *testing.B) {
+	addresses := NewTCPConnectionAddresses(
 		&stdnet.TCPAddr{IP: stdnet.ParseIP("2001:db8::1"), Port: 12345},
 		&stdnet.TCPAddr{IP: stdnet.ParseIP("2001:db8::2"), Port: 443},
 	)
-	defer addresses.Release()
 	source := addresses.Source()
 	target := TCPDestination(DomainAddress("example.com"), 443)
 	b.ReportAllocs()

@@ -53,9 +53,6 @@ func TestRouterRoutesByRulesBeforeScriptStarts(t *testing.T) {
 			if tag, err := route(); err != nil || tag != "json-out" {
 				t.Fatalf("before Start the route is %q, %v; want the JSON rule's json-out", tag, err)
 			}
-			if r.NeedsSniffingAttributes() {
-				t.Error("before Start a script that does not run asks for HTTP attributes")
-			}
 			if err := r.Start(); err != nil {
 				t.Fatal(err)
 			}

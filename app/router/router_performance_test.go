@@ -553,40 +553,6 @@ func TestRoutingRuleNeedsTargetIPs(t *testing.T) {
 	}
 }
 
-func TestRouterNeedsSniffingAttributesLifecycle(t *testing.T) {
-	router := new(Router)
-	if err := router.Init(context.Background(), &Config{Rule: []*RoutingRule{{
-		TargetTag: &RoutingRule_Tag{Tag: "DIRECT"},
-		RuleTag:   "domain-only",
-		Networks:  []net.Network{net.Network_TCP},
-	}}}, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if router.NeedsSniffingAttributes() {
-		t.Fatal("router without attribute rules requested HTTP attributes")
-	}
-
-	if err := router.ReloadRules(&Config{Rule: []*RoutingRule{{
-		TargetTag: &RoutingRule_Tag{Tag: "DIRECT"},
-		RuleTag:   "attribute-rule",
-		Attributes: map[string]string{
-			"user-agent": "benchmark",
-		},
-	}}}, true); err != nil {
-		t.Fatal(err)
-	}
-	if !router.NeedsSniffingAttributes() {
-		t.Fatal("router with attribute rule did not request HTTP attributes")
-	}
-
-	if err := router.RemoveRule("attribute-rule"); err != nil {
-		t.Fatal(err)
-	}
-	if router.NeedsSniffingAttributes() {
-		t.Fatal("router retained attribute requirement after rule removal")
-	}
-}
-
 func TestBenchmarkStaticRouterMatches(t *testing.T) {
 	router := new(Router)
 	common.Must(router.Init(context.Background(), &Config{

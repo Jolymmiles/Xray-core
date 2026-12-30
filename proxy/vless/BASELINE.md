@@ -467,6 +467,61 @@ measures is about 0.02% of a connection here; the process benchmark cannot
 show it. Not measured: contention on the worker context at accept rates
 above what one client process generates.
 
+## Connection addresses without a pool (2026-12-29)
+
+The inbound worker no longer takes the source and local address of a TCP
+connection back into a pool (`net.TCPConnectionAddresses`, docs/FORK.md): what
+outlived the connection could read a later client's address. Each accepted
+connection allocates them, 48 bytes. The routing decision reads its rules and
+their index from one table. Host and commands' conditions as in the previous
+section, baseline `7e7afd3d`, seven samples of each binary in turn.
+
+```sh
+go test ./app/proxyman/inbound -run '^$' \
+  -bench '^(BenchmarkTCPWorkerAcceptedConnection|BenchmarkTCPWorkerWithChildCancelContext)$' \
+  -benchmem -benchtime 300ms
+go test ./app/router -run '^$' -bench '^BenchmarkPickRoute' -benchmem -benchtime 150ms
+```
+
+| Benchmark | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| Accepted connection | 906 ns, 1081 B, 10 allocs | 891 ns, 1128 B, 11 allocs |
+| With child cancel context | 1000 ns, 1177 B, 12 allocs | 1011 ns, 1224 B, 13 allocs |
+| `PickRouteTag`, static rule | 8.6 ns, 0 allocs | 9.2 ns, 0 allocs |
+| `PickRouteTag`, connection context | 17.1 ns, 0 allocs | 17.6 ns, 0 allocs |
+| `PickRouteTag`, `IPIfNonMatch` | 53.3 ns, 0 allocs | 53.9 ns, 0 allocs |
+| `PickRouteTag`, domain rules | 50.0 ns, 0 allocs | 52.6 ns, 0 allocs |
+
+The ranges of the samples overlap in every row. An accepted connection
+now uses the whole budget of 11 allocations
+(`TestTCPWorkerAcceptedConnectionAllocationBudget`).
+
+## HTTP attributes always collected, a script's own context (2026-12-29)
+
+The sniffer collects the attributes of a plain HTTP request whatever the rules
+are, and a routing script gets a context of its own (docs/FORK.md). Host as in
+the previous section, baseline `620f81bf`, seven samples of each binary in
+turn.
+
+```sh
+go test ./app/dispatcher -run '^$' -bench '^BenchmarkSnifferCachedSingleBuffer' \
+  -benchmem -benchtime 60ms
+go test ./app/router -run '^$' -bench '^BenchmarkLuaRoute$' -benchmem -benchtime 60ms
+```
+
+| Benchmark | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| Sniffing an HTTP request of three headers | 272 ns, 216 B, 6 allocs | 597 ns, 568 B, 8 allocs |
+| Script, scalar rule | 1178 ns, 13 allocs | 1316 ns, 16 allocs |
+| Script, IP rule | 1643 ns, 17 allocs | 1734 ns, 18 allocs |
+| Script, domain rule | 1472 ns, 14 allocs | 1612 ns, 15 allocs |
+| Script, last of 32 domains | 7313 ns, 14 allocs | 7558 ns, 15 allocs |
+
+The first row is paid once by a connection whose sniffed payload is plain HTTP,
+and by no other. The attributes live as long as the connection, as upstream's
+do: 4.6 KB of heap for a 3 KB browser request with a cookie, up to 349 KB for
+32 KB of 6059 tiny headers. JSON rules without a script do not change.
+
 ## UDP packet readers and writers: how to measure (2026-12-21)
 
 The fork keeps a UDP datagram whole up to the 65535 bytes the framings allow

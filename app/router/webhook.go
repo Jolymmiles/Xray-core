@@ -45,9 +45,9 @@ type WebhookNotifier struct {
 	client        *http.Client
 	seen          sync.Map
 	lastSweep     atomic.Int64
-	done          chan struct{}
+	mu            sync.Mutex
+	closed        bool
 	wg            sync.WaitGroup
-	closeOnce     sync.Once
 }
 
 func NewWebhookNotifier(ctx context.Context, cfg *WebhookConfig) (*WebhookNotifier, error) {
@@ -65,7 +65,6 @@ func NewWebhookNotifier(ctx context.Context, cfg *WebhookConfig) (*WebhookNotifi
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 		},
-		done: make(chan struct{}),
 	}
 
 	if socketPath != "" {
@@ -99,13 +98,15 @@ func (h *WebhookNotifier) Fire(ctx routing.Context, outboundTag string) {
 		return
 	}
 
-	h.wg.Add(1)
-	select {
-	case <-h.done:
-		h.wg.Done()
+	// A connection routed before a reload can fire while the reload closes
+	// the notifier: no Add may come beside the Wait of Close.
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
 		return
-	default:
 	}
+	h.wg.Add(1)
+	h.mu.Unlock()
 	go func() {
 		defer h.wg.Done()
 		h.post(ev)
@@ -241,10 +242,10 @@ func (h *WebhookNotifier) maybeSweep(now time.Time, ttl time.Duration) {
 
 // Only need to call if the Notifier is really used, otherwise GC can clean it
 func (h *WebhookNotifier) Close() error {
-	h.closeOnce.Do(func() {
-		h.cancel()
-		close(h.done)
-	})
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
+	h.cancel()
 	h.wg.Wait()
 	h.client.CloseIdleConnections()
 	return nil
