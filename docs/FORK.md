@@ -810,11 +810,11 @@ guard it.
   the mask for a passive observer; only the TURN server's packets are read,
   unless the dialer cannot tell its address; a deadline ends the calls that
   wait already, as quic-go's `Transport.Close` relies on; an open whose
-  shared allocation is gone when it wakes builds another, once, where
-  upstream's panicked; an idle peer that a conn joins as it is evicted stays, and the
-  channel number of an evicted one goes to no other peer while the server
-  may have it bound; and a peer keeps a copy of its address, which freedom
-  passes inside the datagram's pooled buffer.
+  shared allocation is gone when it wakes builds another, once, unless it
+  built that one itself, where upstream's panicked; an idle peer that a conn
+  joins as it is evicted stays, and the channel number of an evicted one goes
+  to no other peer while the server may have it bound; and a peer keeps a copy
+  of its address, which freedom passes inside the datagram's pooled buffer.
   More of its faults in upstream are fixed here (`shared_test.go` and
   `build_test.go` there). A conn that opens while the idle allocation is given
   back gets a new one, not that whose socket is about to close. The allocation
@@ -828,9 +828,12 @@ guard it.
   such a channel are read, as are those on the channel of an evicted peer that
   comes back, and an error of the local socket does not cost a peer its
   channel. Behind a `dialerProxy` whose link takes no more data a write waits
-  past the deadline and the `Close` of its conn, as it does without the mask;
-  the allocation ends when no write gets through for 30 to 60 seconds, and the
-  writes with it. A datagram for another port of the conn's domain goes to that
+  past the deadline of its conn, as it does without the mask, and here past its
+  `Close` too, since others share the link; the allocation ends when no write
+  gets through for 30 to 60 seconds, and the writes with it. A server that
+  does not answer the permission requests for many peers no longer delays the
+  refresh until the allocation expires, and a channel bind that fails to
+  renew is tried again after 30 seconds and not every 2. A datagram for another port of the conn's domain goes to that
   port.
   Peers with IPv6 addresses get an allocation of their own with
   `REQUESTED-ADDRESS-FAMILY`, without which every relay is an IPv4 one and

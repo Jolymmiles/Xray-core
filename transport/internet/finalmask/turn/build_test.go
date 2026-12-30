@@ -205,6 +205,43 @@ func TestHangingDialEndsTheBuild(t *testing.T) {
 	})
 }
 
+// A dial that gives its socket only after its time is up leaves none open.
+func TestLateDialIsClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		late := newScriptedSocket()
+		dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, _ xnet.Destination) (xnet.PacketConn, net.Addr, error) {
+			<-ctx.Done()
+			return late, serverAddr, nil
+		}}
+		_, err := newConfig(serverAddr.String()).WrapPacketConnClient(t.Context(), nil, &peerDest, dialer)
+		require.ErrorIs(t, err, errTimeout)
+		select {
+		case <-late.done:
+		default:
+			t.Error("the socket is still open")
+		}
+	})
+}
+
+// A peer that no channel number is left for looks again after bindRetry, and
+// not with each datagram.
+func TestPeerWithoutAChannelNumberWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAllocation(newScriptedSocket(), serverAddr)
+		defer a.stop()
+		a.nextChan = channelMax + 1
+		p := a.peerFor(peerAddr)
+		a.bindAsync(p)
+		a.nextChan = channelMax
+		a.bindAsync(p)
+		require.Empty(t, a.numbers)
+		time.Sleep(bindRetry)
+		a.bindAsync(p)
+		require.Len(t, a.numbers, 1)
+		time.Sleep(time.Minute) // the bind ends unanswered
+	})
+}
+
 // boundPeer returns a conn whose peer has the channel ch.
 func boundPeer(t *testing.T, a *allocation) (*conn, uint16) {
 	c := a.newConn(peerAddr)
@@ -458,3 +495,73 @@ func TestLogKeepsNoPooledAddress(t *testing.T) {
 type discardLog struct{}
 
 func (discardLog) Handle(log.Message) {}
+
+// writeSocket hands each write to write.
+type writeSocket struct {
+	*scriptedSocket
+	write func([]byte) (int, error)
+}
+
+func (s *writeSocket) WriteTo(p []byte, _ net.Addr) (int, error) { return s.write(p) }
+
+// While the link takes no write the maintenance tried a bind again each two
+// seconds, where a peer's first bind waits bindRetry.
+func TestFailedRebindWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var binds atomic.Int32
+		a := testAllocation(&writeSocket{newScriptedSocket(), func([]byte) (int, error) {
+			binds.Add(1)
+			return 0, syscall.ENOBUFS
+		}}, serverAddr)
+		defer a.stop()
+		c, _ := boundPeer(t, a)
+		defer c.Close()
+		start := time.Now()
+		for time.Since(start) < chanLifetime {
+			a.maintain(time.Now())
+			time.Sleep(tickInterval)
+		}
+		require.EqualValues(t, chanRenew/bindRetry, binds.Load())
+	})
+}
+
+// A server that leaves the permission requests of many peers unanswered does
+// not keep the allocation from its refresh.
+func TestLostPermissionsDoNotDelayTheRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testAllocation(newScriptedSocket(), serverAddr)
+		a.cfg.Timeout = 10000
+		defer a.stop()
+		for i := range maxPermBatch {
+			c := a.newConn(&net.UDPAddr{IP: net.IPv4(198, 51, 100, byte(i+1)), Port: 443})
+			defer c.Close()
+		}
+		due := time.Now().Add(40 * time.Second)
+		a.nextRefresh.Store(due.UnixNano())
+		a.maintain(time.Now())
+		require.LessOrEqual(t, time.Since(due), a.timeout())
+	})
+}
+
+// Writes that fail are no sign that a link takes data on which another waits.
+func TestFailedWritesDoNotHideAStuckLink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sock := newScriptedSocket()
+		a := testAllocation(&writeSocket{sock, func(p []byte) (int, error) {
+			if isChannelData(p) {
+				return 0, syscall.ENOBUFS
+			}
+			<-sock.done
+			return 0, net.ErrClosed
+		}}, serverAddr)
+		defer a.stop()
+		go a.watch(t.Context())
+		go a.deallocate()
+		start := time.Now()
+		for !a.closed.Load() && time.Since(start) < 5*stuckInterval {
+			_ = a.writeChannel(channelMin, []byte("x"))
+			time.Sleep(time.Second)
+		}
+		require.True(t, a.closed.Load())
+	})
+}

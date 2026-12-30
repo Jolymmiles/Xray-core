@@ -93,7 +93,7 @@ type allocation struct {
 	nextRefresh atomic.Int64
 
 	writing atomic.Int32  // writes that wait for the socket
-	written atomic.Uint64 // and those that have ended
+	written atomic.Uint64 // and those that got through
 
 	closed atomic.Bool
 	done   chan struct{}
@@ -402,7 +402,8 @@ func (a *allocation) watch(ctx context.Context) {
 		case <-a.done:
 			return
 		case <-ticker.C:
-			waits, written := a.writing.Load() > 0, a.written.Load()
+			written := a.written.Load()
+			waits := a.writing.Load() > 0
 			if waits && waited && written == before {
 				a.stop()
 				return
@@ -415,8 +416,10 @@ func (a *allocation) watch(ctx context.Context) {
 func (a *allocation) write(p []byte) error {
 	a.writing.Add(1)
 	_, err := a.sock.WriteTo(p, a.server)
-	a.written.Add(1)
-	a.writing.Add(-1)
+	a.writing.Add(-1) // first, and watch reads it last: between the two none waits
+	if err == nil {
+		a.written.Add(1)
+	}
 	return err
 }
 
@@ -638,6 +641,9 @@ func (a *allocation) refreshPerms(peers []*peer) {
 		return
 	}
 	for _, p := range peers {
+		if time.Now().UnixNano() >= a.nextRefresh.Load() {
+			return // the allocation comes first, the rest have their turn after it
+		}
 		if a.permission(p.addr) == nil {
 			p.mu.Lock()
 			p.permUntil = time.Now().Add(permLifetime)
@@ -711,7 +717,7 @@ func (a *allocation) takeChannel(key string) (uint16, bool) {
 		a.nextChan++
 	} else {
 		for ch, old := range a.bindings {
-			if a.peers[old.key] == nil && !now.Before(old.until) {
+			if !now.Before(old.until) && a.peers[old.key] == nil {
 				b.ch = ch
 				delete(a.numbers, old.key)
 				break
@@ -1043,7 +1049,7 @@ func (a *allocation) maintain(now time.Time) {
 		active := len(p.conns) > 0
 		lastUsed := p.lastUsed
 		needPerm := active && (p.permUntil.IsZero() || now.Add(permRenew).After(p.permUntil)) && p.pending == nil
-		rebind := active && p.ch != 0 && now.Add(chanRenew).After(p.chUntil) && chanPeer == nil
+		rebind := active && p.ch != 0 && now.Add(chanRenew).After(p.chUntil) && !now.Before(p.bindNext) && chanPeer == nil
 		idleOut := !active && now.Sub(lastUsed) > idle
 		if rebind {
 			chanPeer = p
