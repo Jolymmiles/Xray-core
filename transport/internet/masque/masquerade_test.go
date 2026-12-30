@@ -431,7 +431,8 @@ func TestMasqueradeStringHasOneStatus(t *testing.T) {
 
 	p := dialHTTP2Peer(t, addr)
 	p.writeHeaders(1, true, ":method", "GET", ":scheme", "https", ":authority", addr, ":path", "/")
-	_, headers, body := p.readResponse(1)
+	informational, headers, body := p.readResponse(1)
+	require.Empty(t, informational)
 	require.Equal(t, "200", headers.PseudoValue("status"))
 	require.Equal(t, "page", string(body))
 }
