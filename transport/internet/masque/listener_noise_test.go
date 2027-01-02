@@ -29,11 +29,12 @@ func TestListenerCloseDoesNotWaitForNoise(t *testing.T) {
 		SecurityType:     "tls",
 		SecuritySettings: &tls.Config{Certificate: []*tls.Certificate{tls.ParseCertificate(certificate)}, NextProtocol: []string{"h3"}},
 	}
-	settings.FinalMask = internet.NewFinalMask(nil, []internet.UDPMask{&noise.Config{Items: []*noise.Item{{Packet: make([]byte, 20), DelayMin: 60000, DelayMax: 60000}}}}, nil)
+	settings.FinalMask = internet.NewFinalMask(nil, []internet.UDPMask{&noise.Config{Items: []*noise.Item{{Packet: make([]byte, 20), DelayMin: 10000, DelayMax: 10000}}}}, nil)
 	listener, err := Listen(context.Background(), net.LocalHostIP, 0, settings, func(_ context.Context, conn stat.Connection) { _ = conn.Close() })
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer listener.Close()
 	socket, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

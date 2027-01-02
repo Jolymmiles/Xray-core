@@ -153,7 +153,8 @@ func TestHysteriaListenerCloseDoesNotWaitForAMask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { mask.closeOnce.Do(func() { close(mask.closed) }) })
+	defer listener.Close()
+	defer mask.closeOnce.Do(func() { close(mask.closed) }) // before the listener
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	conn, err := quic.DialAddr(ctx, listener.Addr().(*stdnet.UDPAddr).String(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, &quic.Config{EnableDatagrams: true})

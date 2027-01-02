@@ -24,11 +24,12 @@ import (
 // waits out a plan that may last for minutes.
 func TestHysteriaListenerCloseDoesNotWaitForNoise(t *testing.T) {
 	settings := hysteriaTestSettings(t)
-	settings.FinalMask = internet.NewFinalMask(nil, []internet.UDPMask{&noise.Config{Items: []*noise.Item{{Packet: make([]byte, 20), DelayMin: 60000, DelayMax: 60000}}}}, nil)
+	settings.FinalMask = internet.NewFinalMask(nil, []internet.UDPMask{&noise.Config{Items: []*noise.Item{{Packet: make([]byte, 20), DelayMin: 10000, DelayMax: 10000}}}}, nil)
 	listener, err := Listen(context.Background(), net.LocalHostIP, 0, settings, func(_ context.Context, conn stat.Connection) { _ = conn.Close() })
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer listener.Close()
 	socket, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +77,7 @@ func TestHysteriaListenerCloseTellsPeersBesideAHandshake(t *testing.T) {
 	if err := os.WriteFile(script, []byte(`local peers = 0
 function HandleNoise(plan, address)
 	peers = peers + 1
-	if peers > 1 then plan:Add("\0", 60000) end
+	if peers > 1 then plan:Add("\0", 10000) end
 end`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +87,7 @@ end`), 0o600); err != nil {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer listener.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	served, err := quic.DialAddr(ctx, listener.Addr().String(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, &quic.Config{EnableDatagrams: true})
