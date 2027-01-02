@@ -824,17 +824,23 @@ guard it.
   an allocation is not kept, nor its credentials. The channel number of a
   failed bind is used again, by the same peer from its next try 30 seconds
   later if the server's answer was lost, and by others 15 minutes after the
-  last request that may have bound it; upstream's numbers ran out. Replies on
+  last request that may have bound it, also while the peer is there without a
+  channel; upstream's numbers ran out. Replies on
   such a channel are read, as are those on the channel of an evicted peer that
   comes back, and an error of the local socket does not cost a peer its
   channel. Behind a `dialerProxy` whose link takes no more data a write waits
   past the deadline of its conn, as it does without the mask, and here past its
   `Close` too, since others share the link; the allocation ends when no write
-  gets through for 30 to 60 seconds, and the writes with it. A server that
-  does not answer the permission requests for many peers no longer delays the
-  refresh until the allocation expires, and a channel bind that fails to
-  renew is tried again after 30 seconds and not every 2. A datagram for another port of the conn's domain goes to that
-  port.
+  gets through for 30 to 60 seconds, and the writes with it. The refresh of the
+  allocation has a loop of its own, so a server that does not answer the
+  requests for its peers no longer delays it until the allocation expires, and
+  a channel bind that fails to renew is tried again after 30 seconds and not
+  every 2. A conn or an outbound that ends while it waits for the shared
+  allocation, or in the dial, opens and sends nothing (`lifecycle_test.go`
+  there). A datagram for another port of the conn's domain goes to that port.
+  A DNS query has its own copy of the session's content, to which the
+  dispatcher writes: the queries to several servers at once shared it with the
+  session that asked (`TestQueriesHaveTheirOwnContent` in `app/dns`).
   Peers with IPv6 addresses get an allocation of their own with
   `REQUESTED-ADDRESS-FAMILY`, without which every relay is an IPv4 one and
   refuses them; a relay of the other family is given back and the next server
