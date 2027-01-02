@@ -706,8 +706,12 @@ func TestHTTP2ServerCreditWaitsForTheWriter(t *testing.T) {
 			err = p.fr.WriteRSTStream(id, http2.ErrCodeCancel)
 		}
 	}
-	require.Error(t, err, "the server took %d bytes on a window of %d", sent, http2ConnectionWindow)
-	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	// The sockets may hold all of it before the server has read past the window.
+	client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for err == nil {
+		_, err = p.fr.ReadFrame()
+	}
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the server took %d bytes on a window of %d", sent, http2ConnectionWindow)
 }
 
 func TestHTTP2ServerStatusWithoutABody(t *testing.T) {
