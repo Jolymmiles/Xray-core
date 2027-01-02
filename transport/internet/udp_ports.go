@@ -2,7 +2,6 @@ package internet
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
@@ -33,21 +32,26 @@ func (fm FinalMask) WithListenPorts(ports []net.Port) FinalMask {
 	return fm
 }
 
-// The connection of WithListenPorts notes in the zone of a client's address
-// which port the datagram came to, "@" and the port after the zone proper, and
-// sends what goes to that address from there. So whoever keeps the address of a
-// client keeps the way to it: QUIC takes over the address of a packet that it
-// has decrypted, and nobody else can turn the answers to another port. The
-// first port is not noted in an address without a zone.
-const udpPortMark = '@'
+// The connection of WithListenPorts notes in the address of a client which port
+// the datagram came to, above the 16 bits of the client's own port, and sends
+// what goes to that address from there. So whoever keeps the address of a client
+// keeps the way to it: QUIC takes over the address of a packet that it has
+// decrypted, and nobody else can turn the answers to another port. It looks at
+// the IP and the port alone to tell whether that address is another one
+// (quic-go v0.67). The first port is not noted.
+const udpPortShift = 16
+
+// udpPortMark returns the note of a port, or that in the port of an address.
+func udpPortMark(port net.Port) int { return int(uint32(port) << udpPortShift) }
+func udpPortMarkOf(port int) int    { return port &^ (1<<udpPortShift - 1) }
 
 // UDPPortsPeer returns the address of a client without the note of the port it
 // came to, for whoever shows it or compares it.
 func UDPPortsPeer(addr net.Addr) net.Addr {
 	if udpAddr, ok := addr.(*net.UDPAddr); ok {
-		if mark := strings.LastIndexByte(udpAddr.Zone, udpPortMark); mark >= 0 {
+		if mark := udpPortMarkOf(udpAddr.Port); mark != 0 {
 			peer := *udpAddr
-			peer.Zone = udpAddr.Zone[:mark]
+			peer.Port -= mark
 			return &peer
 		}
 	}

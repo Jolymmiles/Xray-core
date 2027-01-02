@@ -127,10 +127,9 @@ func TestUDPPortsPeer(t *testing.T) {
 			t.Errorf("on port %d the client is %q, want %q", port, got, client.LocalAddr())
 		}
 	}
-	for _, zone := range []string{"", "eth0"} {
-		tagged := &net.UDPAddr{IP: stdnet.ParseIP("fe80::1"), Port: 1, Zone: zone + "@2"}
-		if got := UDPPortsPeer(tagged).(*net.UDPAddr); got.Zone != zone || tagged.Zone != zone+"@2" {
-			t.Errorf("zone %q became %q", zone, got.Zone)
-		}
+	// quic-go v0.67 takes over an address only if the IP or the port is another.
+	tagged := &net.UDPAddr{IP: stdnet.ParseIP("fe80::1"), Port: 65535 | udpPortMark(65534), Zone: "eth0"}
+	if got := UDPPortsPeer(tagged).(*net.UDPAddr); got.Port != 65535 || got.Zone != "eth0" || tagged.Port == got.Port {
+		t.Errorf("%v became %v", tagged, got)
 	}
 }

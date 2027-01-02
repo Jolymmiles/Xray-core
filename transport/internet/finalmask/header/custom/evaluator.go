@@ -6,6 +6,7 @@ import (
 
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type evalValue struct {
@@ -596,7 +597,7 @@ func loadMetadata(dst map[string]evalValue, prefix string, addr net.Addr) {
 		return
 	}
 
-	switch value := addr.(type) {
+	switch value := internet.UDPPortsPeer(addr).(type) {
 	case *net.UDPAddr:
 		loadIPPortMetadata(dst, prefix, value.IP, value.Port)
 	case *net.TCPAddr:

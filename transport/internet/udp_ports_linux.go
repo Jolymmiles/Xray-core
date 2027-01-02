@@ -6,7 +6,6 @@ import (
 	stdnet "net"
 	"net/netip"
 	"os"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -46,7 +45,7 @@ func newUDPBatch() *udpBatch {
 // udpPortSocket is the socket of one port.
 type udpPortSocket struct {
 	*net.UDPConn
-	mark string // in the zone of the addresses of its clients
+	mark int // in the port of the addresses of its clients, 0 for the first
 }
 
 // udpPortsConn is one packet connection on several ports of an address. It
@@ -55,7 +54,7 @@ type udpPortSocket struct {
 // reads batches with control messages and sends with segmentation offload.
 type udpPortsConn struct {
 	sockets  []udpPortSocket
-	byMark   map[string]*net.UDPConn
+	byMark   map[int]*net.UDPConn
 	idle     chan *udpBatch // nil for one not made yet
 	batches  chan *udpBatch
 	closed   chan struct{}
@@ -69,7 +68,7 @@ type udpPortsConn struct {
 
 func listenUDPPorts(ctx context.Context, addr *net.UDPAddr, ports []net.Port, sockopt *SocketConfig) (net.PacketConn, error) {
 	c := &udpPortsConn{
-		byMark:   make(map[string]*net.UDPConn, len(ports)),
+		byMark:   make(map[int]*net.UDPConn, len(ports)),
 		idle:     make(chan *udpBatch, udpBatches),
 		batches:  make(chan *udpBatch),
 		closed:   make(chan struct{}),
@@ -91,19 +90,22 @@ func listenUDPPorts(ctx context.Context, addr *net.UDPAddr, ports []net.Port, so
 			_ = c.Close()
 			return nil, errors.New("not a UDP socket on port ", port)
 		}
-		mark := string(udpPortMark) + port.String()
+		mark := 0
+		if len(c.sockets) > 0 {
+			mark = udpPortMark(port)
+		}
 		c.sockets = append(c.sockets, udpPortSocket{socket, mark})
 		c.byMark[mark] = socket
 	}
 	for i := range c.sockets {
-		c.readers.Go(func() { c.read(c.sockets[i], i == 0) })
+		c.readers.Go(func() { c.read(c.sockets[i]) })
 	}
 	return c, nil
 }
 
 // read hands on what comes in on one socket. It takes a batch when there is
 // something to read: most ports of a wide range are silent.
-func (c *udpPortsConn) read(socket udpPortSocket, first bool) {
+func (c *udpPortsConn) read(socket udpPortSocket) {
 	raw, err := socket.SyscallConn()
 	if err != nil {
 		return
@@ -128,8 +130,8 @@ func (c *udpPortsConn) read(socket udpPortSocket, first bool) {
 			return
 		}
 		for i := range b.messages[:max(b.n, 0)] {
-			if client, ok := b.messages[i].Addr.(*net.UDPAddr); ok && (!first || client.Zone != "") {
-				client.Zone += socket.mark
+			if client, ok := b.messages[i].Addr.(*net.UDPAddr); ok {
+				client.Port |= socket.mark
 			}
 		}
 		select {
@@ -147,16 +149,14 @@ func readable(fd uintptr) bool {
 
 // way returns the socket for an address and the address without its mark.
 func (c *udpPortsConn) way(addr *net.UDPAddr) (*net.UDPConn, netip.AddrPort) {
-	socket, zone := c.sockets[0].UDPConn, addr.Zone
-	if mark := strings.LastIndexByte(zone, udpPortMark); mark >= 0 {
-		if noted := c.byMark[zone[mark:]]; noted != nil {
-			socket, zone = noted, zone[:mark]
-		}
+	socket := c.byMark[udpPortMarkOf(addr.Port)]
+	if socket == nil {
+		socket = c.sockets[0].UDPConn
 	}
 	ip, _ := netip.AddrFromSlice(addr.IP)
 	ip = ip.Unmap()
-	if zone != "" {
-		ip = ip.WithZone(zone)
+	if addr.Zone != "" {
+		ip = ip.WithZone(addr.Zone)
 	}
 	return socket, netip.AddrPortFrom(ip, uint16(addr.Port))
 }

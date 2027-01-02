@@ -935,9 +935,10 @@ guard it.
   iptables redirect the others to it.
   - Each port keeps its socket. A client is answered from the port it sent to
     last, the only one a NAT or a firewall on the way lets through. The port is
-    noted in the zone of the client's address (`internet.UDPPortsPeer` takes it
-    off again), and QUIC takes over the address of a packet only when it has
-    decrypted it. So a datagram with a forged source address does not move the
+    noted above the 16 bits of the port in the client's address
+    (`internet.UDPPortsPeer` takes it off again; quic-go v0.67 compares the IP
+    and the port alone), and QUIC takes over the address of a packet only when
+    it has decrypted it. So a datagram with a forged source address does not move the
     answers, and nothing is remembered for a stranger.
   - A stateless reset is made with one key for all ports, as with the one
     listener of the official server; with a listener for each port the keys
