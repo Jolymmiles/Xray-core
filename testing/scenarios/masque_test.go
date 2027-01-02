@@ -7,10 +7,12 @@ import (
 	"crypto/rand"
 	gotls "crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	go_errors "errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -30,6 +32,7 @@ import (
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
+	xhttp2 "github.com/xtls/xray-core/common/http2"
 	clog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -467,6 +470,10 @@ func testMasque(t *testing.T, h2 bool) {
 }
 
 func masqueServerInbound(serverPort net.Port, certificate *tls.Certificate, alpn ...string) *core.InboundHandlerConfig {
+	return masqueServerInboundWith(serverPort, certificate, nil, alpn...)
+}
+
+func masqueServerInboundWith(serverPort net.Port, certificate *tls.Certificate, masquerade *transmasque.Masquerade, alpn ...string) *core.InboundHandlerConfig {
 	return &core.InboundHandlerConfig{
 		ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
 			PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(serverPort)}},
@@ -474,7 +481,7 @@ func masqueServerInbound(serverPort net.Port, certificate *tls.Certificate, alpn
 			StreamSettings: masqueStreamSettings(&tls.Config{
 				Certificate:  []*tls.Certificate{certificate},
 				NextProtocol: alpn,
-			}, &transmasque.Config{Path: transmasque.DefaultPath}),
+			}, &transmasque.Config{Path: transmasque.DefaultPath, Masquerade: masquerade}),
 		}),
 		ProxySettings: serial.ToTypedMessage(&masque.ServerConfig{
 			Users: []*protocol.User{{
@@ -659,6 +666,84 @@ func TestMasqueServerClientToClient(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatalf("no packet from %s to %s", src, dst)
+			}
+		}
+	}
+}
+
+// With a masquerade a user gets the tunnel, and a wrong password on the same
+// server gets what any other request gets: the answer of the site.
+func TestMasqueServerMasquerade(t *testing.T) {
+	t.Parallel()
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "site")
+		if r.Method == http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+		io.WriteString(w, "the site")
+	}))
+	defer site.Close()
+	masquerade := &transmasque.Masquerade{Type: "proxy", Url: site.URL}
+	basic := func(user, password string) string {
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+password))
+	}
+	unknownUser, wrongPassword := basic("nobody", "bad"), basic("u@example.com", "bad")
+
+	for _, h2 := range []bool{false, true} {
+		tcpServer := tcp.Server{MsgProcessor: xor}
+		tcpDest, err := tcpServer.Start()
+		common.Must(err)
+		defer tcpServer.Close()
+		udpServer := udp.Server{MsgProcessor: xor}
+		udpDest, err := udpServer.Start()
+		common.Must(err)
+		defer udpServer.Close()
+
+		ct, ctHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
+		serverPort, tcpPort, tcp6Port, udpPort := pickPort(t), pickPort(t), pickPort(t), pickPort(t)
+		serverConfig := masqueServerConfig(serverPort, tls.ParseCertificate(ct), h2, tcpDest, udpDest)
+		serverConfig.Inbound[0] = masqueServerInboundWith(serverPort, tls.ParseCertificate(ct), masquerade, http3.NextProtoH3, http2.NextProtoTLS)
+		servers, err := InitializeServerConfigs(
+			serverConfig,
+			masqueClientConfig(serverPort, ctHash, h2, masqueAuthorization, tcpPort, tcp6Port, udpPort, netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")),
+		)
+		common.Must(err)
+		defer CloseAllServers(servers)
+		testMasqueTraffic(t, tcpPort, tcp6Port, udpPort)
+
+		transport := &http3.Transport{TLSClientConfig: &gotls.Config{InsecureSkipVerify: true}, EnableDatagrams: true, QUICConfig: &quic.Config{EnableDatagrams: true}} // #nosec G402 -- generated test certificate
+		defer transport.Close()
+		ask := func(path, authorization string) (int, string, string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			r, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://127.0.0.1:"+serverPort.String()+path, nil)
+			common.Must(err)
+			r.Header.Set("Capsule-Protocol", "?1")
+			r.Header.Set("Authorization", authorization)
+			var visitor http.RoundTripper = transport
+			if h2 {
+				h2Transport := &xhttp2.Transport{TLSClientConfig: &gotls.Config{InsecureSkipVerify: true}} // #nosec G402 -- generated test certificate
+				defer h2Transport.CloseIdleConnections()
+				visitor = h2Transport
+				r.Header.Set(":protocol", "connect-ip")
+			} else {
+				r.Proto = "connect-ip"
+			}
+			rsp, err := visitor.RoundTrip(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rsp.Body.Close()
+			if want := map[bool]int{false: 3, true: 2}[h2]; rsp.ProtoMajor != want {
+				t.Fatalf("asked over HTTP/%d, not HTTP/%d", rsp.ProtoMajor, want)
+			}
+			body, err := io.ReadAll(rsp.Body)
+			common.Must(err)
+			return rsp.StatusCode, rsp.Header.Get("Server") + rsp.Header.Get("WWW-Authenticate"), string(body)
+		}
+		for _, c := range [][2]string{{transmasque.DefaultPath, unknownUser}, {transmasque.DefaultPath, wrongPassword}, {transmasque.DefaultPath, ""}, {"/other", masqueAuthorization}} {
+			if status, headers, body := ask(c[0], c[1]); status != http.StatusMethodNotAllowed || headers != "site" || body != "the site" {
+				t.Errorf("%q with %q got %d %q %q, not the answer of the site", c[0], c[1], status, headers, body)
 			}
 		}
 	}

@@ -1,0 +1,658 @@
+package masque
+
+import (
+	"bufio"
+	"context"
+	gotls "crypto/tls"
+	"fmt"
+	"io"
+	stdnet "net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// bareSite is a site of which the test sees and says every byte. It serves each
+// connection with serve.
+func bareSite(t *testing.T, network, addr string, serve func(conn stdnet.Conn)) stdnet.Listener {
+	t.Helper()
+	listener, err := stdnet.Listen(network, addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(10 * time.Second))
+				serve(conn)
+			}()
+		}
+	}()
+	return listener
+}
+
+// receive takes what comes on ch, within the time a test may wait.
+func receive[T any](t *testing.T, ch <-chan T) (v T) {
+	t.Helper()
+	select {
+	case v = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing came for 5 seconds")
+	}
+	return v
+}
+
+func dialHTTP1(t *testing.T, addr string) *gotls.Conn {
+	t.Helper()
+	conn, err := gotls.Dial("tcp", addr, clientTLS("http/1.1"))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	return conn
+}
+
+// No tunnel begins over HTTP/1.1, so the site gets all a visitor says, and he
+// all the site says: what is malformed, and how a connection ends, is up to it.
+func TestMasqueradeHandsHTTP1ToTheSite(t *testing.T) {
+	const page = "HTTP/1.1 400 Bad Request\r\nserver: raw\r\nETag: \"1\"\r\nConnection: close\r\nContent-Length: 2\r\n\r\nno"
+	requests := []string{
+		"GET / HTTP/1.1\r\n\r\n",
+		"GET / HTTP/1.0\r\n\r\n",
+		"GET /%zz HTTP/1.1\r\nHost: a b\r\nX A: b\r\n\r\n",
+		"\x16\x03\x01 no HTTP\r\n\r\n",
+	}
+	got := make(chan string, 1)
+	serve := func(conn stdnet.Conn) {
+		var request strings.Builder
+		for b := bufio.NewReader(conn); !strings.HasSuffix(request.String(), "\r\n\r\n"); {
+			c, err := b.ReadByte()
+			if err != nil {
+				break
+			}
+			request.WriteByte(c)
+		}
+		got <- request.String()
+		io.WriteString(conn, page)
+	}
+	socket := filepath.Join(t.TempDir(), "site.sock")
+	bareSite(t, "unix", socket, serve)
+	for name, url := range map[string]string{
+		"TCP":    "http://" + bareSite(t, "tcp", "127.0.0.1:0", serve).Addr().String(),
+		"socket": "unix://" + socket,
+	} {
+		t.Run(name, func(t *testing.T) {
+			addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: url})
+			for _, request := range requests {
+				conn := dialHTTP1(t, addr)
+				_, err := io.WriteString(conn, request)
+				require.NoError(t, err)
+				answer, err := io.ReadAll(conn)
+				require.NoError(t, err)
+				require.Equal(t, page, string(answer))
+				require.Equal(t, request, receive(t, got))
+			}
+		})
+	}
+}
+
+// A visitor who is still sending gets the answer that ended his connection.
+func TestMasqueradeHTTP1AnswerBeforeTheUploadEnds(t *testing.T) {
+	const page = "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		io.ReadFull(conn, make([]byte, 10))
+		io.WriteString(conn, page)
+		conn.(*stdnet.TCPConn).CloseWrite()
+		io.Copy(io.Discard, conn) // as nginx, for some seconds
+	})
+	conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()}))
+	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000000\r\n\r\n")
+	require.NoError(t, err)
+	for range 100 {
+		_, err := conn.Write(make([]byte, 16384))
+		require.NoError(t, err)
+	}
+	answer, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Equal(t, page, string(answer))
+}
+
+// The end of either side ends the other.
+func TestMasqueradeHTTP1ConnectionsEndTogether(t *testing.T) {
+	begun, ended := make(chan struct{}, 1), make(chan error, 1)
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		io.ReadFull(conn, make([]byte, 1))
+		begun <- struct{}{}
+		_, err := io.Copy(io.Discard, conn)
+		ended <- err
+	})
+	masquerade := &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()}
+	t.Run("the visitor leaves", func(t *testing.T) {
+		conn := dialHTTP1(t, listenMasquerade(t, masquerade))
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\n")
+		require.NoError(t, err)
+		receive(t, begun)
+		conn.Close()
+		require.NoError(t, receive(t, ended))
+	})
+	t.Run("the listener closes", func(t *testing.T) {
+		listener, addr := newMasqueradeListener(t, masquerade)
+		conn := dialHTTP1(t, addr)
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\n")
+		require.NoError(t, err)
+		receive(t, begun)
+		listener.Close()
+		_, err = conn.Read(make([]byte, 1))
+		require.Error(t, err)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.NotErrorIs(t, receive(t, ended), os.ErrDeadlineExceeded)
+	})
+}
+
+// What the site breaks off does not reach the visitor as a whole, nor what he
+// breaks off the site.
+func TestMasqueradeHTTP1PassesOnABreak(t *testing.T) {
+	broken := func(t *testing.T, conn stdnet.Conn) {
+		t.Helper()
+		_, err := io.Copy(io.Discard, conn)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	}
+	reset := func(conn stdnet.Conn) {
+		conn.(*stdnet.TCPConn).SetLinger(0)
+		conn.Close()
+	}
+	t.Run("answer", func(t *testing.T) {
+		read := make(chan struct{})
+		site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+			io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\nhalf")
+			select {
+			case <-read:
+				reset(conn)
+			case <-time.After(5 * time.Second):
+			}
+		})
+		conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()}))
+		_, err := io.ReadFull(conn, make([]byte, len("HTTP/1.1 200 OK\r\n\r\nhalf")))
+		require.NoError(t, err)
+		close(read)
+		broken(t, conn)
+	})
+	t.Run("upload", func(t *testing.T) {
+		begun, ended := make(chan struct{}, 1), make(chan error, 1)
+		site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, 1))
+			begun <- struct{}{}
+			_, err := io.Copy(io.Discard, conn)
+			ended <- err
+		})
+		conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()}))
+		_, err := io.WriteString(conn, "POST / HTTP/1.1\r\n")
+		require.NoError(t, err)
+		receive(t, begun)
+		reset(conn.NetConn())
+		err = receive(t, ended)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	})
+}
+
+// Where the requests have to be changed on their way, or the site is asked over
+// TLS, the answers still say about the connection what the site says.
+func TestMasqueradeHTTP1NamesTheConnectionAsTheSite(t *testing.T) {
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		for b := bufio.NewReader(conn); ; {
+			r, err := http.ReadRequest(b)
+			if err != nil {
+				return
+			}
+			answer := "HTTP/1.1 200 OK\r\nServer: nginx\r\nConnection: " + strings.TrimPrefix(r.URL.Path, "/") + "\r\nContent-Length: 2\r\n\r\nok"
+			if r.URL.Path == "/" {
+				answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+			}
+			io.WriteString(conn, answer)
+			if r.URL.Path == "/close" {
+				return
+			}
+		}
+	})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String(), UrlXForwarded: true})
+	for path, want := range map[string]string{"/keep-alive": "keep-alive", "/close": "close", "/": ""} {
+		conn := dialHTTP1(t, addr)
+		_, err := io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: a\r\n\r\n")
+		require.NoError(t, err)
+		b := bufio.NewReader(conn)
+		rsp, err := http.ReadResponse(b, nil)
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, want == "close", rsp.Close, path) // ReadResponse takes this header away
+		if want != "close" {
+			require.Equal(t, want, rsp.Header.Get("Connection"), path)
+		}
+		if want == "close" {
+			_, err = b.ReadByte()
+			require.ErrorIs(t, err, io.EOF)
+		}
+	}
+}
+
+// A site that takes HTTP/2 without TLS would answer the preface of HTTP/2 in
+// HTTP/2, which no server does on a connection that is for HTTP/1.1.
+func TestMasqueradeHTTP1NeverBecomesHTTP2(t *testing.T) {
+	const rest = "\r\n\r\nSM\r\n\r\n"
+	got := make(chan string, 1)
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		b, _ := io.ReadAll(conn)
+		got <- string(b)
+	})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
+	for sent, want := range map[string]string{
+		"PRI * HTTP/2.0" + rest: "PRI * HTTP/1.1" + rest,
+		"PRI / HTTP/2.0" + rest: "PRI / HTTP/2.0" + rest,
+		"PRI * HTTP/2.1" + rest: "PRI * HTTP/2.1" + rest,
+		"PRI * HTTP/2":          "PRI * HTTP/2",
+		"P":                     "P",
+		"GET / HTTP/1.1\r\n\r\nPRI * HTTP/2.0" + rest: "GET / HTTP/1.1\r\n\r\nPRI * HTTP/2.0" + rest,
+	} {
+		for _, step := range []int{1, len(sent)} {
+			conn := dialHTTP1(t, addr)
+			for part := range slices.Chunk([]byte(sent), step) {
+				_, err := conn.Write(part)
+				require.NoError(t, err)
+			}
+			require.NoError(t, conn.Close()) // the end of TLS alone leaves a site its time to answer
+			require.Equal(t, want, receive(t, got), "in steps of %d", step)
+		}
+	}
+}
+
+// A visitor who has gone, or a listener that has closed, leaves nothing to a site
+// that is still at work and does not look at its connection.
+func TestMasqueradeHTTP1ConnectionDoesNotOutliveItsVisitor(t *testing.T) {
+	for _, how := range []string{"the visitor resets", "the listener closes", "the listener closes on an upload"} {
+		t.Run(how, func(t *testing.T) {
+			begun, end := make(chan struct{}, 1), make(chan struct{})
+			defer close(end)
+			site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+				io.ReadFull(conn, make([]byte, 1))
+				begun <- struct{}{}
+				<-end
+			})
+			listener, addr := newMasqueradeListener(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
+			conn := dialHTTP1(t, addr)
+			_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+			require.NoError(t, err)
+			receive(t, begun)
+			if how == "the listener closes on an upload" { // which the site does not take
+				conn.SetWriteDeadline(time.Now().Add(time.Second))
+				_, err := conn.Write(make([]byte, 64<<20))
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			}
+			if how == "the visitor resets" {
+				breakOff(conn)
+			} else {
+				listener.Close()
+			}
+			require.Eventually(t, func() bool {
+				l := listener.(*Listener)
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				return len(l.conns) == 0
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+// A Unix socket that is closed with a part of the request unread says that it was
+// reset, also if all of the answer has come. nginx closes it so after a 414.
+func TestMasqueradeHTTP1SiteRefusesOnAUnixSocket(t *testing.T) {
+	const page = "HTTP/1.1 414 Request-URI Too Large\r\nConnection: close\r\nContent-Length: 2\r\n\r\nno"
+	socket := filepath.Join(t.TempDir(), "site.sock")
+	bareSite(t, "unix", socket, func(conn stdnet.Conn) {
+		io.ReadFull(conn, make([]byte, 5))
+		io.WriteString(conn, page)
+	})
+	conn := dialHTTP1(t, listenMasquerade(t, &Masquerade{Type: "proxy", Url: "unix://" + socket}))
+	_, err := io.WriteString(conn, "GET /long HTTP/1.1\r\nHost: a\r\n\r\n")
+	require.NoError(t, err)
+	answer, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Equal(t, page, string(answer))
+}
+
+// A visitor can end his side of TLS and go on reading. nginx gives him the rest of the
+// answer; without one to give it closes, and does so on an end of TCP in any case.
+func TestMasqueradeHTTP1AnswersAfterTheEndOfTLS(t *testing.T) {
+	const size = 32 << 20 // more than sockets hold
+	ended := make(chan struct{}, 1)
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		r, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return
+		}
+		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size+8)
+		select {
+		case <-ended:
+		case <-t.Context().Done():
+			return
+		}
+		conn.Write(make([]byte, size))
+		for range 2 {
+			time.Sleep(answerPause / 4)
+			conn.SetReadDeadline(time.Now().Add(time.Millisecond))
+			if _, err := conn.Read(make([]byte, 1)); err == io.EOF {
+				return
+			}
+			io.WriteString(conn, "tail")
+		}
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		conn.Read(make([]byte, 1))
+	})
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://" + site.Addr().String()})
+	conn := dialHTTP1(t, addr)
+	_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+	require.NoError(t, err)
+	b := bufio.NewReader(conn)
+	rsp, err := http.ReadResponse(b, nil)
+	require.NoError(t, err)
+	require.NoError(t, conn.CloseWrite())
+	ended <- struct{}{}
+	time.Sleep(answerPause * 2) // the visitor stops, and not the site
+	page, err := io.ReadAll(rsp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "tailtail", string(page[size:]))
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = b.ReadByte()
+	require.ErrorIs(t, err, io.EOF)
+
+	const upload = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n"
+	for _, half := range []string{"GET / HT", upload, upload + "ab\r\n\r\n", "\r\n\r\n"} {
+		conn = dialHTTP1(t, addr)
+		_, err = io.WriteString(conn, half)
+		require.NoError(t, err)
+		require.NoError(t, conn.CloseWrite())
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = conn.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF, "after %q", half)
+	}
+}
+
+// handInBubble hands a visitor's connection to a site that is the other end of a
+// pipe, where every write waits for its reader, and returns the visitor's end.
+func handInBubble(t *testing.T, site func(conn stdnet.Conn)) (visitor stdnet.Conn, handed <-chan struct{}) {
+	t.Helper()
+	siteEnd, atSite := stdnet.Pipe()
+	visitor, conn := stdnet.Pipe()
+	var served sync.WaitGroup
+	t.Cleanup(func() {
+		for _, end := range []stdnet.Conn{siteEnd, atSite, visitor, conn} {
+			end.Close()
+		}
+		served.Wait()
+	})
+	s := &webSite{dial: func(context.Context) (stdnet.Conn, error) { return siteEnd, nil }}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handHTTP1(t.Context(), conn)
+	}()
+	served.Go(func() { site(atSite) })
+	return visitor, done
+}
+
+// letGo waits for the end of a connection by the clock of the bubble.
+func letGo(t *testing.T, handed <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-handed:
+	case <-time.After(time.Hour):
+		t.Fatal("the connection is held for an hour")
+	}
+}
+
+// endedSite is a site that ends its side at once and reads no more.
+type endedSite struct{ stdnet.Conn }
+
+func (endedSite) Read([]byte) (int, error) { return 0, io.EOF }
+
+// A site that has ended its side while a write to it is under way has some seconds
+// to take the rest.
+func TestMasqueradeHTTP1SiteThatHasEndedIsLetGo(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		siteEnd, atSite := stdnet.Pipe()
+		visitor, conn := stdnet.Pipe()
+		t.Cleanup(func() {
+			for _, end := range []stdnet.Conn{siteEnd, atSite, visitor, conn} {
+				end.Close()
+			}
+		})
+		s := &webSite{dial: func(context.Context) (stdnet.Conn, error) { return endedSite{siteEnd}, nil }}
+		handed := make(chan struct{})
+		go func() {
+			defer close(handed)
+			s.handHTTP1(t.Context(), conn)
+		}()
+		go io.Copy(io.Discard, visitor)
+		go func() {
+			io.WriteString(visitor, uploadHeader)
+			visitor.Write(make([]byte, 64<<10))
+		}()
+		start := time.Now()
+		letGo(t, handed)
+		require.LessOrEqual(t, time.Since(start), 2*lingerTimeout)
+	})
+}
+
+const uploadHeader = "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000\r\n\r\n"
+
+// A site that takes no more of an upload and says nothing would hold the
+// connection for ever: nobody reads from the visitor, who may be gone.
+func TestMasqueradeHTTP1StuckUploadEnds(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		visitor, handed := handInBubble(t, func(conn stdnet.Conn) { io.ReadFull(conn, make([]byte, 10)) })
+		go io.WriteString(visitor, uploadHeader)
+		synctest.Wait()
+		visitor.Close()
+		start := time.Now()
+		letGo(t, handed)
+		require.Equal(t, 5*time.Minute, time.Since(start))
+	})
+}
+
+// The answer of a site that leaves the upload unread goes on for as long as it takes.
+func TestMasqueradeHTTP1LongAnswerBesideAnUploadLeftUnread(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		const parts = 60
+		visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, 10))
+			for range parts {
+				time.Sleep(time.Minute)
+				io.WriteString(conn, "part")
+			}
+			conn.Close()
+		})
+		go io.WriteString(visitor, uploadHeader)
+		got := make([]byte, parts*len("part"))
+		_, err := io.ReadFull(visitor, got)
+		require.NoError(t, err)
+		receive(t, handed)
+	})
+}
+
+// A visitor who leaves in the middle of the answer takes his unread upload with him.
+func TestMasqueradeHTTP1UploadLeftUnreadEndsWithItsVisitor(t *testing.T) {
+	captureLogs(t)
+	synctest.Test(t, func(t *testing.T) {
+		visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
+			io.ReadFull(conn, make([]byte, 10))
+			for {
+				if _, err := io.WriteString(conn, "part"); err != nil {
+					return
+				}
+				time.Sleep(time.Second)
+			}
+		})
+		go io.WriteString(visitor, uploadHeader)
+		_, err := io.ReadFull(visitor, make([]byte, 4))
+		require.NoError(t, err)
+		visitor.Close()
+		select {
+		case <-handed:
+		case <-time.After(10 * time.Second):
+			t.Error("the connection is still held")
+		}
+	})
+}
+
+// A site that reads slowly gets all of the upload, however long that takes. It is let
+// go only when it takes nothing more.
+func TestMasqueradeHTTP1SlowUploadGoesOn(t *testing.T) {
+	for name, stops := range map[string]bool{"to the end": false, "until it stops": true} {
+		t.Run(name, func(t *testing.T) {
+			captureLogs(t)
+			synctest.Test(t, func(t *testing.T) {
+				const pause, answer = 20 * time.Second, "HTTP/1.1 200 OK\r\n\r\n"
+				body := make([]byte, 40<<10) // more than goes into one write
+				stopped := make(chan time.Time, 1)
+				visitor, handed := handInBubble(t, func(conn stdnet.Conn) {
+					for left := len(uploadHeader) + len(body); left > 0; {
+						time.Sleep(pause)
+						n, err := conn.Read(make([]byte, min(left, 1<<10)))
+						if left -= n; err != nil {
+							t.Errorf("the upload broke off with %d bytes left: %v", left, err)
+							return
+						}
+						if stops && left < 20<<10 {
+							stopped <- time.Now()
+							return
+						}
+					}
+					io.WriteString(conn, answer)
+					conn.Close()
+				})
+				go func() {
+					io.WriteString(visitor, uploadHeader)
+					visitor.Write(body)
+				}()
+				if stops {
+					letGo(t, handed)
+					require.InDelta(t, siteStallTimeout, time.Since(receive(t, stopped)), float64(stallStep))
+					return
+				}
+				got := make([]byte, len(answer))
+				_, err := io.ReadFull(visitor, got)
+				require.NoError(t, err)
+				require.Equal(t, answer, string(got))
+			})
+		})
+	}
+}
+
+// The user and password in the url go nowhere, as in upstream: Go's proxy leaves them
+// out over every version, so they are no reason to ask the site for each request.
+func TestMasqueradeProxyKeepsThePasswordOfTheURL(t *testing.T) {
+	logs := captureLogs(t)
+	asked := make(chan string, 1)
+	site := bareSite(t, "tcp", "127.0.0.1:0", func(conn stdnet.Conn) {
+		var request strings.Builder
+		for b := bufio.NewReader(conn); !strings.HasSuffix(request.String(), "\r\n\r\n"); {
+			line, err := b.ReadString('\n')
+			if err != nil {
+				return
+			}
+			request.WriteString(line)
+		}
+		asked <- request.String()
+		io.WriteString(conn, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	})
+	for _, forwarded := range []bool{false, true} { // HTTP/1.1 is handed over, or asked for each request
+		addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://user:geheim@" + site.Addr().String(), UrlXForwarded: forwarded})
+		p := probe{method: http.MethodGet, path: "/"}
+		for version, ask := range map[string]func() answer{
+			"HTTP/1.1": func() answer { return askHTTP1(t, addr, []string{"http/1.1"}, p) },
+			"HTTP/2":   func() answer { return askHTTP2(t, addr, p) },
+			"HTTP/3":   func() answer { return askHTTP3(t, addr, p) },
+		} {
+			got := ask()
+			require.Equal(t, http.StatusUnauthorized, got.status, version)
+			require.NotContains(t, fmt.Sprint(got), "geheim", version)
+			request := receive(t, asked)
+			require.Contains(t, request, "GET / HTTP/1.1\r\n", version)
+			require.NotContains(t, request, "Authorization", version)
+			require.NotContains(t, request, "geheim", version)
+		}
+	}
+	site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: "http://user:geheim@" + site.Addr().String()})
+	require.Equal(t, http.StatusBadGateway, askHTTP1(t, addr, []string{"http/1.1"}, probe{method: http.MethodGet, path: "/"}).status)
+	require.Contains(t, logs.String(), "site is not there")
+	require.NotContains(t, logs.String(), "geheim")
+	_, err := newMasquerade(context.Background(), &Masquerade{Type: "proxy", Url: "http://user:geheim%zz@localhost"})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "geheim")
+}
+
+// Over HTTP/1.1 a request that does not say how long its body is has one all the same.
+func TestMasqueradeProxyKeepsChunkedBodies(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		fmt.Fprint(w, r.Method, " ", string(body), " ", err)
+	}))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "/base"}) // is asked for each request
+	for _, method := range []string{http.MethodGet, http.MethodOptions, "MKCOL", http.MethodPost} {
+		conn := dialHTTP1(t, addr)
+		_, err := io.WriteString(conn, method+" / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n")
+		require.NoError(t, err)
+		rsp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		require.NoError(t, err)
+		got, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, method+" body <nil>", string(got))
+	}
+}
+
+// A visitor who writes a body that cannot be understood is told so, as by a web
+// server. One who has gone in the middle of it is not.
+func TestMasqueradeProxyRefusesMalformedChunks(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) }))
+	defer site.Close()
+	addr := listenMasquerade(t, &Masquerade{Type: "proxy", Url: site.URL + "/base"})
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		for body, status := range map[string]int{"0x4\r\nbody\r\n0\r\n\r\n": http.StatusBadRequest, "2\r\nbody\r\n0\r\n\r\n": http.StatusBadRequest, "4\r\nbo": 0} {
+			conn := dialHTTP1(t, addr)
+			_, err := io.WriteString(conn, method+" / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"+body)
+			require.NoError(t, err)
+			require.NoError(t, conn.CloseWrite())
+			got, err := io.ReadAll(conn)
+			require.NoError(t, err)
+			if status == 0 {
+				require.Empty(t, string(got), "%s %q", method, body)
+				continue
+			}
+			rsp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(string(got))), nil)
+			require.NoError(t, err, "%s %q", method, body)
+			require.Equal(t, status, rsp.StatusCode)
+			require.True(t, rsp.Close)
+		}
+	}
+}

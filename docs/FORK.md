@@ -925,6 +925,276 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- The MASQUE inbound can answer strangers as a web site: `masqueSettings.masquerade`
+  takes the fields of Hysteria's `masquerade` (`type` is `proxy`, `file`,
+  `string` or `404`). Without it, as in upstream, a stranger gets empty 404,
+  405, 501 and 400 answers, and a 401 with `realm="masque"` for a wrong
+  password. With it every request but a CONNECT-IP with a valid password goes
+  to the masquerade, a wrong password like any other. The TCP port of an
+  inbound with `h2` then also speaks HTTP/1.1.
+  - Over HTTP/2 and HTTP/3 the site is asked for each request, not handed
+    the connection as a VLESS fallback does: an HTTP/2 client may ask for a
+    tunnel only after the server's SETTINGS allow it, and QUIC has no byte
+    stream to hand on. No tunnel begins over HTTP/1.1, so such a connection is
+    handed to the site as it is (`masquerade_http1.go`), if its `url` is `http`
+    without a path and query or a Unix socket, no `HTTP_PROXY` applies to it,
+    and neither `rewriteHost` nor `xForwarded` is set.  The site then sees all
+    a visitor sends, and its own answers, times and ends of connections reach
+    him, a broken one as broken. What this entry says below about CONNECT
+    and time limits then holds for the site and not for Xray. The site also
+    gets headers such as `X-Forwarded-For` as the visitor wrote them, so
+    it must not trust them from this address: with nginx, set `xForwarded` if it
+    has a `set_real_ip_from` for it. A visitor may end his side of TLS
+    but not of TCP. The site can only be told of an end of TCP, which nginx takes
+    for the end of the visitor, so both sides are followed to where each message
+    ends (`masquerade_http1_messages.go`), and the site is told as soon as it owes
+    no answer: nginx closes such a connection at once, and does so here too
+    (`TestMasqueradeHTTP1TellsTheSiteWhenItOwesNothing`). Where the messages
+    cannot be told apart, it is told when it has said nothing for 200 ms. A site
+    known as Caddy is told at once: Caddy gives up its answer on the end of TLS
+    as well, with a 499 of its own. Before the first answer the site is taken for
+    nginx.
+    Otherwise Go's server speaks
+    to him, and passes on whether the site says `Connection: keep-alive` or
+    `close`. On 2026-12-27, 53 HTTP/1.1 probes, malformed ones among them,
+    got the same from nginx 1.31.11 and through the masquerade; when every
+    request was asked for, 1 of them did, since nginx names the connection
+    in each answer and Go does not. A site that is not there still makes an
+    empty 502. The preface of HTTP/2 becomes a request of HTTP/1.1 on such a
+    connection, since Caddy would take it on a port without TLS. The site's
+    `Server` and `Via` are read there too, so such an answer can change the idle
+    times as one over HTTP/2 or HTTP/3 does. A user and password in the `url` are not
+    sent to the site over any version, as in upstream
+    (`TestMasqueradeProxyKeepsThePasswordOfTheURL`). Covered by `masquerade_http1_test.go`.
+  - A stranger's CONNECT is sent to the site as CONNECT, so that the refusal
+    is the site's own; Hysteria's proxy masquerade answers 502. Only the
+    `User-Agent` goes along, so a mistyped password does not reach the site. A
+    2xx of the site becomes 405.
+  - For nginx: `set_real_ip_from 127.0.0.1` and
+    `real_ip_header X-Forwarded-For` with `xForwarded` give the visitor's
+    address, and
+    `absolute_redirect off` keeps a plain HTTP port of the site out of its
+    redirects. WebSockets of the site work over HTTP/1.1 only. The `url` may
+    name a Unix socket (`unix:///run/site.sock` or `/run/site.sock`); nginx
+    then needs `set_real_ip_from unix:`.
+  - Limits and schemes of the site's plain port apply. nginx takes headers of
+    32 KB in all over HTTP/2 and HTTP/3, but over HTTP/1.1 none above 8 KB:
+    `large_client_header_buffers 4 32k` keeps a long cookie or path from a 400 or
+    414. An application that makes its redirects from the scheme sees `http`:
+    set `X-Forwarded-Proto` to `https` for it in the site's config, or
+    `xForwarded` here and trust it there (Caddy: `trusted_proxies`, or
+    `trusted_proxies_unix`).
+  - For Caddy: it announces HTTP/3 in `Alt-Svc` over TLS only, so a plain site
+    needs `header Alt-Svc "h3=\":443\"; ma=2592000"` for that. It refuses an
+    unknown server name with alert 80 (`internal_error`), which
+    `rejectUnknownSni` makes 112, as nginx has it.
+  - Camouflage: this is about an active prober that completes TLS and sends
+    HTTP requests with no password. It does not hide that the server offers
+    tunnels: its SETTINGS carry ENABLE_CONNECT_PROTOCOL and, over HTTP/3,
+    datagrams, before any request, and stock clients refuse a server without
+    them. Neither is MASQUE's alone: on 2026-12-23 Google, YouTube and Fastly
+    announced both over HTTP/3, Facebook, HAProxy and Wikipedia the first over
+    HTTP/2, and Caddy v2.11.9 the first over HTTP/3. nginx announces neither
+    over HTTP/2, so SETTINGS that carry them contradict a `Server: nginx`
+    header. The HTTP/2 and HTTP/3 frames and the answers to malformed HTTP are those of Xray and Go, not of
+    the site's server, so a prober that sends malformed requests can tell this
+    listener from nginx. Compared with nginx 1.31.11: pages, 404 and refused
+    tunnels are the same, while nginx answers most malformed HTTP/2 and HTTP/3
+    requests with its 400 page and this listener resets the stream. With
+    `xForwarded`, `rewriteHost` or an `https` site a malformed HTTP/1.1 request,
+    such as one without `Host`, gets the text of Go's server. In front of
+    Caddy v2.11.9, which uses quic-go as well, 59 of 68 HTTP/3 and QUIC probes
+    got the same result, against 22 of 68 with nginx. Plain HTTP on the TLS
+    port gets a 400 page from nginx and no answer here: Go's own 400 text for
+    plain HTTP is not sent, as it would name Go. With `alpn` `h3` alone the
+    site's own server can keep TCP 443. The TCP port accepts the ALPN
+    `http/1.1` and keeps such connections open, which it did not before.
+  - A passive observer (measured on 2026-12-23 on loopback with 10 ms each way,
+    the same quic-go client for every server, 10 handshakes each) sees neither
+    the path nor the user and password, which TLS encrypts, and the same
+    handshake with and without a masquerade. The ServerHello equals that of
+    nginx 1.31.11 and Caddy v2.11.9. The first flight does not: it starts with
+    an Initial of 1350 bytes, where nginx and Caddy send two of 1200, and the
+    server's connection ID has 4 bytes, as Caddy's, against nginx's 20. The
+    masquerade does not change the traffic of a tunnel, which a classifier of
+    packet sizes can tell from page loads: each packet inside makes one
+    datagram, so during a download 43% of the client's packets had 60 to 199
+    bytes (acknowledgements of the inner TCP), against less than 1% for a page
+    of 3 MB from nginx or Caddy over HTTP/3. An idle tunnel of upstream Xray
+    exchanges a keep-alive every 10 s.
+  - Classifiers, on 2026-12-26: Chromium 156 loaded 12 synthetic sites on 120
+    emulated paths (10 to 80 ms RTT, 30 to 300 Mbit/s, up to 0.3% loss), each
+    time over a new connection, straight from nginx, Caddy and this listener's
+    masquerade and through tunnels of Mihomo and PrizrakCore builds with
+    user and password added. nDPI 6.0 took all 600 tunnels for plain QUIC or TLS web
+    traffic, with no risk noted. A random forest that saw only sizes, directions
+    and times, tested on sites it was not trained on, told every tunnel from
+    every page load, from 100 packets after the handshake as well: the packets
+    inside have few sizes (over HTTP/3 69% of the server's packets had 1322
+    bytes and 62% of the client's 79), which is MASQUE's own and the masquerade
+    cannot hide. Whether a tunnel's server has a masquerade it could not tell
+    (AUC 0.51). It also told pages of this listener from those of nginx and
+    Caddy, whose QUIC packets start at 1200 bytes instead of 1350.
+  - Real network, on 2026-12-27: one server, one home connection, 29 ms RTT.
+    The masquerade answered, tunnels of Mihomo and PrizrakCore worked over
+    HTTP/3 and HTTP/2, and one of each lived through 200 s of silence. With the
+    clients' default `mtu` of 1280 the first request over HTTP/3 took 3.4 to
+    3.6 s in 4 of 6 tunnels: their QUIC packets start too small for a full
+    packet inside. `mtu: 1200` in the client avoids it (0.4 s). A tunnel over
+    HTTP/3 was slower than over HTTP/2 (28 to 35 against 75 Mbit/s down), as on
+    an emulated path without loss; the cause is not known. No network with a
+    censor was tested.
+  - The congestion control of the inbound (BBR unless `quicParams` names `reno`
+    or `force-brutal`) is given to a connection when its first tunnel opens, as
+    Hysteria does after the authentication
+    (`TestCongestionControlIsForTunnels`). Until then it has the one of quic-go,
+    as Caddy. With BBR for everyone a visitor had in the median 2.8 MB of a page
+    of 4 MB after 0.8 s, against 0.9 from nginx and 1.1 from Caddy, on 20
+    emulated paths; without it 1.0 MB from a site in Caddy and 2.4 from one in
+    nginx, with a spread as wide as that of Caddy. On a path without loss there
+    is no such difference between BBR, quic-go's own and Caddy, and nginx is
+    several times slower than all of them.
+  - BBR and Brutal learn the size of the packets from those that arrive, for
+    MASQUE, Hysteria and XHTTP. quic-go tells it only while path MTU discovery
+    goes on, and a control given after that kept 1280 bytes for packets of 1439:
+    Brutal then sent one packet at a time on a path with a very short round trip,
+    64 datagrams of 1280 bytes in 1.6 s instead of 0.04 to 0.08 s (2 MB/s
+    configured, loopback on linux/amd64, five runs of each in turn, 2026-12-28; on
+    a longer path the window is larger than a packet anyway). The code of the
+    original Hysteria does the same after a late authentication (read, not run)
+    (`TestSenderLearnsThePacketSize`).
+  - Over HTTP/2 the site's trailers follow the body, as over HTTP/1.1 and
+    HTTP/3 (nginx drops them unless `proxy_pass_trailers` is on, Caddy passes
+    them), an answer without a body (HEAD, 204, 304) ends with its headers, as
+    nginx's and Go's do, where an empty DATA frame followed before, and what the
+    site sent before it broke off reaches the visitor, as with nginx.
+    A header or trailer of the site with a space in its name, which Go's client
+    accepts, is left out: over HTTP/2 and HTTP/3 it would cost the visitor the
+    answer. Covered by `masquerade_trailer_test.go` and `masquerade_wire_test.go`.
+  - Trailers of a visitor's request do not reach a site that is asked for each
+    request: Go's `ReverseProxy` leaves them out.
+  - A request for `*`, such as `OPTIONS *`, reaches the site as it is, and nginx
+    answers it with its 400 page. Before, the site was asked for `/%2A`. Over
+    HTTP/1.1 Go's server does not answer it itself with an empty 200, as it
+    does in Caddy. A site in Go answers `OPTIONS *` with that empty 200 before it
+    gets there; over HTTP/3, where Caddy has its own answer, the site is then
+    asked for `/%2A` (`TestMasqueradeProxyOptionsAsteriskOfAGoSite`). Over HTTP/3 quic-go refuses `*` with a method other than
+    OPTIONS as malformed, without asking the site
+    (`TestMasqueradeLeavesTheAsteriskToTheSite`).
+  - Preliminary answers of the site (103, over HTTP/2 and HTTP/3 also 100) are
+    not passed on, as by nginx, where `early_hints` can turn on a 103. Caddy
+    passes them. Go's HTTP/2 client would write them
+    to the visitor from the loop that reads the site's connection, so that one
+    visitor who does not take his holds up all others. When the site hangs up on
+    a request without a body, Go's client may send it again: a GET, but no POST
+    that has gone out. An HTTP/3 visitor always got a 502, since HTTP/3 does not
+    say beforehand that there is no body. Both hold for the masquerade of Hysteria too.
+  - The site is asked for what the visitor asked for, here and behind Hysteria
+    (`masquerade_site_test.go` in `transport/internet/hysteria`). Go's client
+    asked for gzip on its own and unpacked the answer: from a site that
+    compresses, whoever did not ask for it got a page without its length and
+    `Accept-Ranges` and with another `ETag`. `ReverseProxy` sorted a query and
+    left out parameters with `;` or a wrong `%`, which a redirect shows. Both are
+    so in upstream and in Hysteria 2.14. A type is no longer guessed for an
+    answer without one.
+  - A GET, HEAD, OPTIONS, MKCOL, MOVE or COPY over HTTP/2 or HTTP/3 that does not say
+    how long its body is goes to
+    the site without one, as soon as its header is there. Go would wait 200 ms
+    for a body, and Caddy behind it answered only when the visitor had ended the
+    stream; both answer at once themselves. A POST without its body still waits
+    for a site in Go. A site that reads such bodies does not get them. nginx 1.31.11
+    itself (2026-12-28) answers for a file at once as well, but gives an application
+    the body, and refuses MKCOL, MOVE and COPY of `dav_methods` with 415. Whether a body
+    follows shows only when it comes, and to wait for it, however shortly, would tell
+    this server from nginx for every site. A body in chunks over HTTP/1.1 is passed on
+    (`TestMasqueradeProxyKeepsChunkedBodies`).
+  - An upload that breaks off or is malformed after its header resets the stream;
+    it was answered with an empty 502, which the site never gives. nginx and Caddy
+    often answer it with a page. Over HTTP/1.1 a body whose chunks are malformed gets
+    an empty 400 and the end of the connection, where nginx has a page with its 400
+    (`TestMasqueradeProxyRefusesMalformedChunks`).
+  - A site that hangs up without an answer (`return 444` of nginx, `abort` of
+    Caddy) resets the stream, or ends the connection over HTTP/1.1, for the
+    visitor as well (`TestMasqueradeProxyHangsUpAsTheSite`). He got an empty 502,
+    as from upstream and Hysteria 2.14. A site that is not there still makes one.
+  - A visitor who names no host (over HTTP/2, or with an empty `Host`) is taken to
+    mean the name of his TLS handshake. Go named the host of the `url`, and a
+    redirect of the site told him that.
+  - Over HTTP/2 to an `https` site all visitors share a connection, which nginx
+    ends for a header above its limits (16 KB for a field, 32 KB in all). Such a
+    request goes over a connection of its own, with HTTP/1.1
+    (`TestMasqueradeProxyKeepsLongHeadersApart`): one visitor could break off the
+    answers of the others.
+  - The path reaches the site as the visitor wrote it: Go made `%7C` of a `|`,
+    which a redirect shows. Behind an `HTTP_PROXY` it still does.
+  - What Go refuses in a request over HTTP/1.1 and web servers over HTTP/3 do not is
+    not asked of the site, or the visitor would get an error of Go: a `Trailer` that
+    names `Content-Length` (an empty 502), an `Expect` other than `100-continue` (a
+    417 of a site in Go), a space in the path, which goes as `%20`
+    (`TestMasqueradeProxyAsksNothingGoRefuses`).
+  - A site over `https` that speaks HTTP/2 sends up to 128 KiB ahead of a visitor,
+    not Go's 4 MiB, which one visitor with a thousand streams that he hardly reads
+    could make gigabytes. The `file` type needs a `dir`: without one it showed the
+    directory that Xray was started in.
+  - What still tells the masquerade from the site: the order of the header fields
+    (by name over HTTP/2 and over HTTP/1.1 with `xForwarded`, at random over
+    HTTP/3, as in Caddy); no end of a connection after nginx's 1000 requests; and
+    behind Hysteria its QUIC transport parameters. An inbound also takes every
+    server name unless `rejectUnknownSni` is set, where nginx may refuse them
+    (`ssl_reject_handshake`).
+  - In both modes the HTTP/2 server drops the headers of HTTP/1.1 connections
+    (`Connection`, `Upgrade`, `Transfer-Encoding` and the like) and answers, as
+    nginx 1.26.3 does; nginx 1.31.11 answers 400. It resets a request whose
+    body does not match its Content-Length or whose headers exceed the
+    announced limit; upstream answers those.
+  - A visitor over HTTP/1.1 who stops for 60 s in the middle of an upload, or
+    takes no data for 60 s, is disconnected, as by nginx. An upload that the
+    site leaves unread has 60 s in all, after which the connection closes. Where
+    the connection is handed to the site this is up to the site, but if it
+    neither takes more of an upload nor says anything for 5 minutes, both
+    connections are broken off: nobody reads from the visitor then, who may be
+    gone (`TestMasqueradeHTTP1StuckUploadEnds`). A site that is only slow gets all
+    of it (`TestMasqueradeHTTP1SlowUploadGoesOn`). What it reads shows only when the
+    buffers of TCP have room again: on Linux one that read 1000 bytes a second was
+    kept, and one that read 200 was not.
+  - With a masquerade an idle visitor is left as a web server leaves one. The
+    TLS handshake and the first request have 60 s each (over HTTP/3 the first
+    request 75 s; quic-go gives the handshake 10 s at most), and after an answer
+    the connection closes in 75 s, as with nginx without a
+    `keepalive_timeout` (the nginx.conf of its own packages has 65 s, which
+    HTTP/1.1 connections handed to it keep). If the site's last `Server`
+    header (or the one configured for a `string`) or its `Via` says Caddy, its
+    times apply (an answer with neither changes nothing; Caddy with
+    `header -Server` is not known as one):
+    10 s for the HTTP/2 preface, then 5 minutes, also after an answer and over
+    HTTP/3. Until the site has answered once after a start, it is taken for
+    nginx; connections that are open then change over within 10 s, those over
+    HTTP/1.1 with their next answer. HTTP/2
+    connections end with a GOAWAY (a missing or wrong preface: only as nginx;
+    Caddy also sends its WINDOW_UPDATE only after the preface), HTTP/3 with the
+    reason that either gives. HTTP/3 visitors who also send no PINGs meet the
+    QUIC idle timeout first, 30 s by default, and are dropped without a word: so
+    are Caddy's, and nginx's after 75 s. HTTP/2 SETTINGS go out before the
+    client speaks and connection errors are named in a GOAWAY. PINGs are for
+    users only: without a masquerade the HTTP/2 server still sends everyone a
+    PING in silence and keeps whoever answers for ever, which neither nginx nor
+    Caddy does. A connection that has carried a tunnel is kept alive as before.
+    Covered by `masquerade_idle_test.go` and `masquerade_http3_test.go`.
+  - A visitor who sends nothing of an upload for 60 s, or takes nothing of an
+    answer for 60 s, loses the stream over HTTP/2 and HTTP/3 and the connection
+    over HTTP/1.1; one who is only slow does not, unless the headers of an
+    HTTP/3 answer, with a body under 4096 bytes, take that long, or one TLS
+    record under a TCP mask of `finalmask`, which cannot say how much was taken.
+    HTTP/3 answers that fit into what quic-go buffers, and trailers that do not
+    fit, end without a reset. Over HTTP/2 the reset says PROTOCOL_ERROR and over
+    HTTP/3 H3_GENERAL_PROTOCOL_ERROR, as with nginx, except for an HTTP/3 answer
+    already begun, which ends with H3_INTERNAL_ERROR. Caddy v2.11.9 has the same
+    60 s but answers a stopped HTTP/3 upload with 504. Whoever takes nothing
+    from the TCP connection for 60 to 65 s loses it. A tunnel has no such limits.
+  - Covered by `transport/internet/masque/masquerade_test.go`,
+    `http2_server_test.go` there, `TestMasqueServerMasquerade` in
+    `testing/scenarios/masque_test.go` and `TestMasqueMasqueradeConfig` in
+    `infra/conf/masque_test.go`.
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
   and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
   (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding
