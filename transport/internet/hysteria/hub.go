@@ -220,7 +220,9 @@ func (l *Listener) handleClient(conn *quic.Conn) {
 func (l *Listener) keepAccepting() {
 	defer close(l.acceptDone)
 	for {
-		conn, err := l.listener.Accept(l.ctx)
+		// Close ends this, not l.ctx, which its worker cancels first: the
+		// connections still in the queue are to be told too.
+		conn, err := l.listener.Accept(context.Background())
 		if err != nil {
 			if err != quic.ErrServerClosed && l.ctx.Err() == nil {
 				errors.LogErrorInner(l.ctx, err, "failed to serve hysteria")

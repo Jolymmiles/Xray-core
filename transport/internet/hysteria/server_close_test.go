@@ -55,3 +55,51 @@ func TestHysteriaListenerCloseTellsItsPeers(t *testing.T) {
 		}
 	}
 }
+
+// tokenSignal is a client's token store that reports each token it is given.
+type tokenSignal chan struct{}
+
+func (tokenSignal) Pop(string) *quic.ClientToken { return nil }
+
+func (s tokenSignal) Put(string, *quic.ClientToken) {
+	select {
+	case s <- struct{}{}:
+	default:
+	}
+}
+
+// The worker of an inbound cancels its context before it closes the listener.
+// The listener stopped to accept with the context, so a connection that
+// finished its handshake after that was dropped without a word.
+func TestHysteriaListenerCloseTellsAPeerItHasNotAccepted(t *testing.T) {
+	worker, stop := context.WithCancel(context.Background())
+	defer stop()
+	listener, err := Listen(worker, net.LocalHostIP, 0, hysteriaTestSettings(t), func(_ context.Context, conn stat.Connection) { _ = conn.Close() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	tokens := make(tokenSignal, 8)
+	conn, err := quic.DialAddr(ctx, listener.Addr().(*stdnet.UDPAddr).String(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, &quic.Config{EnableDatagrams: true, TokenStore: tokens})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "")
+	// The server sends a token once its side of the handshake is complete.
+	select {
+	case <-tokens:
+	case <-ctx.Done():
+		t.Fatal("the server does not complete the handshake")
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-conn.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the listener closed and told its peer nothing")
+	}
+}
