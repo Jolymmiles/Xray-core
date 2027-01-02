@@ -921,6 +921,14 @@ guard it.
   what the XHTTP and MASQUE listeners send already. Covered by
   `TestHysteriaListenerCloseTellsItsPeers`
   (`transport/internet/hysteria/server_close_test.go`).
+- From the same release, BBR does not leave STARTUP while this side sends
+  little but ACKs (apernet/hysteria#1764, XTLS/Xray-core#7678). The trickle
+  of a receiver filled its own tiny bandwidth-delay product, and the next
+  transfer in that direction started at its rate. Every QUIC transport with
+  `congestion: bbr` has this sender, and Hysteria without a given rate. An
+  observer sees such a transfer grow as any other does in STARTUP. Covered by
+  `bbr_startup_test.go` (`transport/internet/hysteria/congestion/bbr`), the
+  original's test.
 - From Hysteria 2.14.1 (apernet/hysteria#1744) the string and file
   masquerades answer CONNECT with 405 Method Not Allowed, as a web server
   that is no forward proxy does; their 200 read as an open tunnel to a
