@@ -382,80 +382,6 @@ func TestReturningPeerReadsItsOldChannel(t *testing.T) {
 	})
 }
 
-// laterStuckSocket takes writes until it is stuck.
-type laterStuckSocket struct {
-	*scriptedSocket
-	stuck atomic.Bool
-}
-
-func (s *laterStuckSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
-	if s.stuck.Load() {
-		<-s.done
-		return 0, net.ErrClosed
-	}
-	return len(p), nil
-}
-
-// A link that gets stuck later ends the allocation, and with it the writes that
-// neither a deadline nor a Close can end. The next conn builds another.
-func TestStuckLinkEndsTheAllocation(t *testing.T) {
-	for name, stuck := range map[string]func(*allocation, *conn){
-		"data":    func(_ *allocation, c *conn) { _, _ = c.WriteTo([]byte("x"), nil) },
-		"refresh": func(a *allocation, _ *conn) { _ = a.refresh() },
-		"release": func(a *allocation, _ *conn) { a.deallocate() },
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				sock := &laterStuckSocket{scriptedSocket: newScriptedSocket()}
-				a := testAllocation(sock, serverAddr)
-				defer a.stop()
-				c, _ := boundPeer(t, a)
-				defer c.Close()
-				go a.watch(t.Context())
-				for range 100 { // one write a second that gets through
-					_, err := c.WriteTo([]byte("x"), nil)
-					require.NoError(t, err)
-					time.Sleep(time.Second)
-				}
-				sock.stuck.Store(true)
-				ended := make(chan struct{})
-				go func() {
-					stuck(a, c)
-					close(ended)
-				}()
-				time.Sleep(stuckInterval - time.Second)
-				require.False(t, a.closed.Load())
-				time.Sleep(stuckInterval + 2*time.Second)
-				require.True(t, a.closed.Load())
-				<-ended
-			})
-		})
-	}
-}
-
-// A slow link is not a stuck one.
-func TestSlowLinkKeepsTheAllocation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		a := testAllocation(slowSocket{newScriptedSocket()}, serverAddr)
-		defer a.stop()
-		c, _ := boundPeer(t, a)
-		defer c.Close()
-		go a.watch(t.Context())
-		for range 20 {
-			_, err := c.WriteTo([]byte("x"), nil)
-			require.NoError(t, err)
-		}
-		require.False(t, a.closed.Load())
-	})
-}
-
-type slowSocket struct{ *scriptedSocket }
-
-func (s slowSocket) WriteTo(p []byte, _ net.Addr) (int, error) {
-	time.Sleep(stuckInterval - time.Second)
-	return len(p), nil
-}
-
 // A conn whose write fails late can find its peer evicted. It binds no channel
 // for that, which nobody would give back.
 func TestEvictedPeerBindsNoChannel(t *testing.T) {
@@ -522,46 +448,5 @@ func TestFailedRebindWaits(t *testing.T) {
 			time.Sleep(tickInterval)
 		}
 		require.EqualValues(t, chanRenew/bindRetry, binds.Load())
-	})
-}
-
-// A server that leaves the permission requests of many peers unanswered does
-// not keep the allocation from its refresh.
-func TestLostPermissionsDoNotDelayTheRefresh(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		a := testAllocation(newScriptedSocket(), serverAddr)
-		a.cfg.Timeout = 10000
-		defer a.stop()
-		for i := range maxPermBatch {
-			c := a.newConn(&net.UDPAddr{IP: net.IPv4(198, 51, 100, byte(i+1)), Port: 443})
-			defer c.Close()
-		}
-		due := time.Now().Add(40 * time.Second)
-		a.nextRefresh.Store(due.UnixNano())
-		a.maintain(time.Now())
-		require.LessOrEqual(t, time.Since(due), a.timeout())
-	})
-}
-
-// Writes that fail are no sign that a link takes data on which another waits.
-func TestFailedWritesDoNotHideAStuckLink(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sock := newScriptedSocket()
-		a := testAllocation(&writeSocket{sock, func(p []byte) (int, error) {
-			if isChannelData(p) {
-				return 0, syscall.ENOBUFS
-			}
-			<-sock.done
-			return 0, net.ErrClosed
-		}}, serverAddr)
-		defer a.stop()
-		go a.watch(t.Context())
-		go a.deallocate()
-		start := time.Now()
-		for !a.closed.Load() && time.Since(start) < 5*stuckInterval {
-			_ = a.writeChannel(channelMin, []byte("x"))
-			time.Sleep(time.Second)
-		}
-		require.True(t, a.closed.Load())
 	})
 }

@@ -148,8 +148,8 @@ func (c *conn) Close() error {
 	c.once.Do(func() {
 		c.closed.Store(true)
 		close(c.done)
-		c.rdead.set(time.Time{})
-		c.wdead.set(time.Time{})
+		c.rdead.close()
+		c.wdead.close()
 		c.mu.Lock()
 		for p := range c.peers {
 			p.mu.Lock()
@@ -170,19 +170,18 @@ func (c *conn) LocalAddr() net.Addr {
 }
 
 func (c *conn) SetDeadline(t time.Time) error {
-	c.rdead.set(t)
-	c.wdead.set(t)
-	return nil
+	if err := c.rdead.set(t); err != nil {
+		return err
+	}
+	return c.wdead.set(t)
 }
 
 func (c *conn) SetReadDeadline(t time.Time) error {
-	c.rdead.set(t)
-	return nil
+	return c.rdead.set(t)
 }
 
 func (c *conn) SetWriteDeadline(t time.Time) error {
-	c.wdead.set(t)
-	return nil
+	return c.wdead.set(t)
 }
 
 var (
@@ -196,11 +195,28 @@ type deadline struct {
 	mu      sync.Mutex
 	timer   *time.Timer
 	expired chan struct{} // closed at the deadline
+	closed  bool          // with the conn
 }
 
-func (d *deadline) set(t time.Time) {
+// close takes the deadline away and lets no other be set.
+func (d *deadline) close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.setLocked(time.Time{})
+	d.closed = true
+}
+
+func (d *deadline) set(t time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return errClosed
+	}
+	d.setLocked(t)
+	return nil
+}
+
+func (d *deadline) setLocked(t time.Time) {
 	if d.timer != nil {
 		if !d.timer.Stop() {
 			<-d.expired // the timer has fired and closes it

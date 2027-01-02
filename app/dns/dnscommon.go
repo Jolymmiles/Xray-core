@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"maps"
 	"math"
 	"strings"
 	"time"
@@ -263,7 +264,13 @@ func toDnsContext(ctx context.Context, addr string) context.Context {
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
 	}
-	dnsCtx = session.ContextWithContent(dnsCtx, session.ContentFromContext(ctx))
+	if content := session.ContentFromContext(ctx); content != nil {
+		// The dispatcher writes to it, and the queries to several servers run
+		// at once, beside the session that asks.
+		own := *content
+		own.Attributes = maps.Clone(content.Attributes)
+		dnsCtx = session.ContextWithContent(dnsCtx, &own)
+	}
 	dnsCtx = log.ContextWithAccessMessage(dnsCtx, &log.AccessMessage{
 		From:   "DNS",
 		To:     addr,
