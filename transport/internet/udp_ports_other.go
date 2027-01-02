@@ -12,6 +12,6 @@ import (
 // CanListenPorts reports whether WithListenPorts works on this system.
 const CanListenPorts = false
 
-func listenUDPPorts(context.Context, *net.UDPAddr, []net.Port, *SocketConfig) (net.PacketConn, error) {
+func listenUDPPorts(context.Context, *net.UDPAddr, []net.Port, int, *SocketConfig) (net.PacketConn, error) {
 	return nil, errors.New("one connection for several ports needs Linux")
 }

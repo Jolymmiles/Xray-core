@@ -26,8 +26,14 @@ func ListenPortsFromContext(ctx context.Context) []net.Port {
 // address, whose ListenUDP gives one connection for all of them. CanListenPorts
 // must hold.
 func (fm FinalMask) WithListenPorts(ports []net.Port) FinalMask {
+	// A QUIC packet is up to 1472 bytes, but a mask may make it longer: sudoku
+	// makes up to nine bytes of one, and masks can be stacked.
+	datagramSize := 8 << 10
+	if len(fm.udpMasks) > 0 {
+		datagramSize = 1<<16 - 1
+	}
 	fm.baseListenUDP = func(ctx context.Context, addr net.Addr) (net.PacketConn, error) {
-		return listenUDPPorts(ctx, addr.(*net.UDPAddr), ports, fm.SocketSettings)
+		return listenUDPPorts(ctx, addr.(*net.UDPAddr), ports, datagramSize, fm.SocketSettings)
 	}
 	return fm
 }

@@ -21,10 +21,8 @@ const CanListenPorts = true
 
 const (
 	udpBatchSize = 8
-	// udpDatagramSize has room for a datagram that a mask has made longer: a QUIC
-	// packet is up to 1472 bytes, and sudoku makes nine of one.
-	udpDatagramSize = 16 << 10
-	// udpBatches bounds the batches of a connection, some 130 KB each. A socket
+	// udpBatches bounds the batches of a connection, each of udpBatchSize
+	// datagrams (WithListenPorts says how long they can be). A socket
 	// whose datagrams find none keeps them, as when nobody reads.
 	udpBatches = 16
 )
@@ -36,10 +34,10 @@ type udpBatch struct {
 	err      error
 }
 
-func newUDPBatch() *udpBatch {
+func newUDPBatch(datagramSize int) *udpBatch {
 	b := &udpBatch{messages: make([]ipv4.Message, udpBatchSize)}
 	for i := range b.messages {
-		b.messages[i].Buffers = [][]byte{make([]byte, udpDatagramSize)}
+		b.messages[i].Buffers = [][]byte{make([]byte, datagramSize)}
 		b.messages[i].OOB = make([]byte, 128)
 	}
 	return b
@@ -56,26 +54,28 @@ type udpPortSocket struct {
 // NAT or a firewall on the way lets through. QUIC takes it for a UDP socket: it
 // reads batches with control messages and sends with segmentation offload.
 type udpPortsConn struct {
-	sockets  []udpPortSocket
-	byMark   map[int]*net.UDPConn
-	idle     chan *udpBatch // nil for one not made yet
-	batches  chan *udpBatch
-	closed   chan struct{}
-	readers  sync.WaitGroup
-	close    func() error
-	deadline *readDeadline
+	sockets      []udpPortSocket
+	byMark       map[int]*net.UDPConn
+	idle         chan *udpBatch // nil for one not made yet
+	datagramSize int
+	batches      chan *udpBatch
+	closed       chan struct{}
+	readers      sync.WaitGroup
+	close        func() error
+	deadline     *readDeadline
 
 	reading sync.Mutex
 	batch   *udpBatch // the rest of the last one, under reading
 }
 
-func listenUDPPorts(ctx context.Context, addr *net.UDPAddr, ports []net.Port, sockopt *SocketConfig) (net.PacketConn, error) {
+func listenUDPPorts(ctx context.Context, addr *net.UDPAddr, ports []net.Port, datagramSize int, sockopt *SocketConfig) (net.PacketConn, error) {
 	c := &udpPortsConn{
-		byMark:   make(map[int]*net.UDPConn, len(ports)),
-		idle:     make(chan *udpBatch, udpBatches),
-		batches:  make(chan *udpBatch),
-		closed:   make(chan struct{}),
-		deadline: newReadDeadline(),
+		byMark:       make(map[int]*net.UDPConn, len(ports)),
+		idle:         make(chan *udpBatch, udpBatches),
+		datagramSize: datagramSize,
+		batches:      make(chan *udpBatch),
+		closed:       make(chan struct{}),
+		deadline:     newReadDeadline(),
 	}
 	for range udpBatches {
 		c.idle <- nil
@@ -133,7 +133,7 @@ func (c *udpPortsConn) receive(reader *ipv4.PacketConn, mark int) bool {
 		return false
 	}
 	if b == nil {
-		b = newUDPBatch()
+		b = newUDPBatch(c.datagramSize)
 	}
 	b.next = 0
 	b.n, b.err = reader.ReadBatch(b.messages, unix.MSG_DONTWAIT)

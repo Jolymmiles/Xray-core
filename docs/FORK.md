@@ -944,11 +944,12 @@ guard it.
     port that is read after the first to the new one takes the answers back
     until the client sends again. The official server has the same rule, but
     there one socket keeps the order in which packets arrived.
-  - 16 batches of buffers, 130 KB each, serve all ports, and a port has one only
-    while there is something to read. A datagram of up to 16 KB fits, as sudoku
-    makes of a QUIC packet with all its padding. Linux looks at the checksum of a datagram when it is
-    read and drops a wrong one, so the read does not wait: a stranger could
-    otherwise take a batch for each port with one such datagram.
+  - 16 batches of 8 datagrams serve all ports, and a port has one only while
+    there is something to read. They take up to 1 MB, or 8 MB with masks, which
+    may make a datagram of any length of a QUIC packet: sudoku makes up to nine
+    bytes of one. Linux looks at the checksum of a datagram when it is read and
+    drops a wrong one, so the read does not wait: a stranger could otherwise
+    take a batch for each port with one such datagram.
   - A stateless reset is made with one key for all ports, as with the one
     listener of the official server; with a listener for each port the keys
     differed. With a mask (Salamander, Gecko) and a wildcard address the kernel
@@ -956,8 +957,9 @@ guard it.
   - The local address of a connection, as in logs and as the routing's local
     port, has the port the client used when the connection began
     (`internet.UDPPortsLocal`), and so have `local_port` and `dst_port_u16` of a
-    `header-custom` mask for each packet. A port that cannot be opened fails the
-    inbound, as before.
+    `header-custom` mask for each packet. Behind an `xdns` mask, which makes up
+    the addresses of its clients, it is the first port of the list. A port that
+    cannot be opened fails the inbound, as before.
   - An inbound with one port is untouched, and so are other systems and
     transports. With ten ports and a client that stays on one, the server took
     8% more CPU for an upload and 2% more for a download, at the same speed
