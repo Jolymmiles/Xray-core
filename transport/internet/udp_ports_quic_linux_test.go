@@ -79,7 +79,12 @@ func TestUDPPortsFollowTheClientOnly(t *testing.T) {
 			client.port.Store(int32(ports[0]))
 			transport := &quic.Transport{Conn: struct{ stdnet.PacketConn }{client}}
 			defer transport.Close()
-			session, err := transport.Dial(ctx, &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(ports[0])}, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"x"}}, nil)
+			session, err := transport.Dial(ctx, &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(ports[0])}, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"x"}}, &quic.Config{
+				// A packet sent just before the client changes its port can be read
+				// after the first one to the new port, and QUIC goes by the packet it
+				// read last (docs/FORK.md). The next keep-alive turns it back.
+				KeepAlivePeriod: 50 * time.Millisecond,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}

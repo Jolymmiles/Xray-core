@@ -940,6 +940,10 @@ guard it.
     and the port alone), and QUIC takes over the address of a packet only when
     it has decrypted it. So a datagram with a forged source address does not move the
     answers, and nothing is remembered for a stranger.
+    QUIC goes by the packet it read last, not by the newest: one to the old
+    port that is read after the first to the new one takes the answers back
+    until the client sends again. The official server has the same rule, but
+    there one socket keeps the order in which packets arrived.
   - A stateless reset is made with one key for all ports, as with the one
     listener of the official server; with a listener for each port the keys
     differed. With a mask (Salamander, Gecko) and a wildcard address the kernel

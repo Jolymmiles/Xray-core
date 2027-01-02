@@ -143,8 +143,12 @@ func (c *udpPortsConn) read(socket udpPortSocket) {
 }
 
 func readable(fd uintptr) bool {
-	n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
-	return n != 0 || err != nil
+	for {
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
+		if err != unix.EINTR { // Go signals its own threads
+			return n != 0 || err != nil
+		}
+	}
 }
 
 // way returns the socket for an address and the address without its mark.

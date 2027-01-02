@@ -7,11 +7,14 @@ import (
 	"fmt"
 	stdnet "net"
 	"os"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/sys/unix"
 )
 
 // freeUDPPorts returns ports of 127.0.0.1 that were free just now.
@@ -228,6 +231,45 @@ func TestUDPPortsBoundTheirBatches(t *testing.T) {
 	for deadline := time.Now().Add(5 * time.Second); len(conn.idle) < udpBatches; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d of %d batches came back", len(conn.idle), udpBatches)
+		}
+	}
+}
+
+// Go interrupts its threads with signals. A poll that one ended said that a
+// silent port can be read, and its reader kept a batch until something came to
+// that port; on a wide range that could be all of them.
+func TestUDPPortsKeepNoBatchForASilentPort(t *testing.T) {
+	conn := newUDPClient(t)
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	tid := make(chan int, 1)
+	var wrong atomic.Int32
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		tid <- unix.Gettid()
+		_ = raw.Control(func(fd uintptr) {
+			for range 3000 {
+				if readable(fd) {
+					wrong.Add(1)
+				}
+			}
+		})
+	}()
+	thread := <-tid
+	for signals := 0; ; signals++ {
+		select {
+		case <-done:
+			if n := wrong.Load(); n != 0 {
+				t.Errorf("a silent socket was readable %d times in %d signals", n, signals)
+			}
+			return
+		default:
+			_ = unix.Tgkill(unix.Getpid(), thread, unix.SIGURG)
 		}
 	}
 }
