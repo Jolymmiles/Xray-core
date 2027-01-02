@@ -929,6 +929,19 @@ guard it.
   observer sees such a transfer grow as any other does in STARTUP. Covered by
   `bbr_startup_test.go` (`transport/internet/hysteria/congestion/bbr`), the
   original's test.
+- quic-go is apernet's v0.67 of the same release; upstream still has v0.65.
+  Its client turns ECN marks off with the Chrome parrot, as Chrome sends none,
+  and the HTTP/3 server no longer panics when it shuts down during a request.
+  Every QUIC server of Xray now sends the `version_information` transport
+  parameter (RFC 9368), 12 bytes in the encrypted part of its handshake.
+  Neither nginx 1.31.11 nor Caddy 2.11.9 sends it, but a client that reads the
+  parameters could tell both from quic-go's before as well: by their order, the
+  8 MiB windows and the GREASE parameter. `HTTPStreamer.HTTPStream` no
+  longer sends the response header, so the CONNECT-IP proxy flushes it first
+  and returns the error of that; without the flush the client waits for the
+  header forever. Covered by `TestProxyReturnsTheErrorOfItsResponseHeader`
+  (`transport/internet/masque/connectip/proxy_stream_error_test.go`) and by
+  the package's tests of a tunnel over HTTP/3.
 - From Hysteria 2.14.1 (apernet/hysteria#1744) the string and file
   masquerades answer CONNECT with 405 Method Not Allowed, as a web server
   that is no forward proxy does; their 200 read as an open tunnel to a

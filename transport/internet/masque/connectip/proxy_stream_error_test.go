@@ -10,15 +10,18 @@ import (
 )
 
 // failingHTTPStreamer is an HTTP/3 response writer whose response header
-// cannot be sent, as quic-go reports it from HTTPStream since v0.65.
+// cannot be sent. Since quic-go v0.67 HTTPStream sends none and returns no
+// error, so the proxy flushes the header before it takes the stream.
 type failingHTTPStreamer struct {
 	*httptest.ResponseRecorder
 	err error
 }
 
-func (w failingHTTPStreamer) HTTPStream() (*http3.Stream, error) { return nil, w.err }
+func (w failingHTTPStreamer) FlushError() error { return w.err }
 
-func TestProxyReturnsHTTPStreamError(t *testing.T) {
+func (w failingHTTPStreamer) HTTPStream() *http3.Stream { return nil }
+
+func TestProxyReturnsTheErrorOfItsResponseHeader(t *testing.T) {
 	headerErr := errors.New("sending the response header failed")
 	w := failingHTTPStreamer{ResponseRecorder: httptest.NewRecorder(), err: headerErr}
 

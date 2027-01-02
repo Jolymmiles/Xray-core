@@ -28,11 +28,11 @@ func (s *Proxy) Proxy(w http.ResponseWriter, r *ProxyRequest) (*Conn, error) {
 	w.WriteHeader(http.StatusOK)
 
 	if ok {
-		str, err := streamer.HTTPStream()
-		if err != nil {
+		// The stream does not send the response header that is still buffered.
+		if err := http.NewResponseController(w).Flush(); err != nil {
 			return nil, err
 		}
-		return newProxiedConn(str), nil
+		return newProxiedConn(streamer.HTTPStream()), nil
 	}
 	controller := http.NewResponseController(w)
 	if err := controller.Flush(); err != nil {
