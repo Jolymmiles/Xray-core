@@ -44,7 +44,7 @@ func trustsXForwardedFor(stream *internet.MemoryStreamConfig) bool {
 // source; otherwise provenance is resolved as before.
 func physicalPeerFromConn(conn net.Conn, stream *internet.MemoryStreamConfig) netip.Addr {
 	if trustsXForwardedFor(stream) {
-		if peer, ok := net.CanonicalPhysicalPeer(net.EffectiveAddress(conn.RemoteAddr())); ok {
+		if peer, ok := net.CanonicalPhysicalPeer(conn.RemoteAddr()); ok {
 			return peer
 		}
 	}

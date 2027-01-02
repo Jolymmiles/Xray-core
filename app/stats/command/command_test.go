@@ -44,9 +44,9 @@ func TestRVSDataSlotIsVisibleThroughStatsService(t *testing.T) {
 
 	requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
 	_, responseWriter := pipe.New(pipe.WithoutSizeLimit())
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: X.TCPDestination(X.DomainAddress("public.example"), 443),
-	}})
+	})
 	dispatched := make(chan error, 1)
 	go func() {
 		dispatched <- endpoint.HandleConnection(ctx, &buf.Link{Reader: requestReader, Writer: responseWriter})

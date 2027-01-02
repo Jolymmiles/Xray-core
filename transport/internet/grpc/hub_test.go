@@ -2,16 +2,20 @@ package grpc
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"fmt"
 	"io"
 	stdnet "net"
+	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
@@ -19,9 +23,9 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-// The gRPC server reads each connection's address in its accept loop, and that
-// waits for the connection's PROXY header. A connection that sent nothing held
-// up all others for 10 s.
+// A server that reads a connection's address in its accept loop waits there for
+// the connection's PROXY header. A connection that sent nothing held up all
+// others for 10 s.
 func TestListenerServesPastASilentProxiedConnection(t *testing.T) {
 	rules, err := geodata.ParseIPRules([]string{"198.51.100.0/24"})
 	if err != nil {
@@ -82,9 +86,9 @@ func TestListenerServesPastASilentProxiedConnection(t *testing.T) {
 	}
 }
 
-// Only the end of the RPC wakes a Recv that waits for the client, so Close
-// must end the RPC while the handler still runs: a SMUX server, for one,
-// returns only after its reader has (docs/FORK.md).
+// Close must wake a read that waits for the client and end the RPC while the
+// handler still runs: a SMUX server, for one, returns only after its reader has
+// (docs/FORK.md).
 func TestServerCloseEndsAReadThatWaitsForTheClient(t *testing.T) {
 	for name, multiMode := range map[string]bool{"Tun": false, "TunMulti": true} {
 		t.Run(name, func(t *testing.T) {
@@ -170,6 +174,70 @@ func TestServerCloseEndsAReadThatWaitsForTheClient(t *testing.T) {
 			}
 			if err := awaitRead(otherStream); err != nil {
 				t.Fatalf("the other stream of the connection ended: %v", err)
+			}
+		})
+	}
+}
+
+// A connection keeps its physical peer and the source of its PROXY header
+// after a trusted X-Forwarded-For has replaced its address: online counting
+// reads them (docs/FORK.md).
+func TestServerConnectionKeepsItsPeers(t *testing.T) {
+	for name, trusted := range map[string]bool{"trusted": true, "untrusted": false} {
+		t.Run(name, func(t *testing.T) {
+			type peers struct{ effective, physical, accepted string }
+			got := make(chan peers, 1)
+			socket := &internet.SocketConfig{AcceptProxyProtocol: true}
+			want := peers{"198.51.100.7:1234", "127.0.0.1:", "198.51.100.7"}
+			if trusted {
+				socket.TrustedXForwardedFor = []string{"X-Forwarded-For"}
+				want.effective = "203.0.113.99:0"
+			}
+			port := tcp.PickPort()
+			listener, err := Listen(context.Background(), net.LocalHostIP, port, &internet.MemoryStreamConfig{
+				ProtocolName:     "grpc",
+				ProtocolSettings: &Config{ServiceName: "service"},
+				FinalMask:        internet.NewFinalMask(nil, nil, socket),
+			}, func(_ context.Context, conn stat.Connection) {
+				p := peers{effective: conn.RemoteAddr().String()}
+				if peer, ok := net.PhysicalPeer(conn); ok {
+					p.physical = peer.String()
+				}
+				if peer, ok := net.AcceptedProxyPeer(conn); ok {
+					p.accepted = peer.String()
+				}
+				got <- p
+				_ = conn.Close()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+
+			transport := &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, address string, _ *gotls.Config) (stdnet.Conn, error) {
+				conn, err := new(stdnet.Dialer).DialContext(ctx, network, address)
+				if err == nil {
+					_, err = io.WriteString(conn, "PROXY TCP4 198.51.100.7 203.0.113.1 1234 443\r\n")
+				}
+				return conn, err
+			}}
+			t.Cleanup(transport.CloseIdleConnections)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+listener.Addr().String()+"/service/Tun", http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Content-Type", "application/grpc")
+			request.Header.Set("X-Forwarded-For", "203.0.113.99, 192.0.2.1")
+			response, err := transport.RoundTrip(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = response.Body.Close()
+			p := <-got
+			if p.effective != want.effective || !strings.HasPrefix(p.physical, want.physical) || p.accepted != want.accepted {
+				t.Fatalf("peers = %+v, want %+v", p, want)
 			}
 		})
 	}

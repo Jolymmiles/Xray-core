@@ -115,20 +115,3 @@ func TestAcceptedProxyPeerSurvivesConnectionWrappers(t *testing.T) {
 		t.Fatalf("effective remote = %s, want rewritten address", got)
 	}
 }
-
-func TestPeerProvenanceAddressSeparatesAcceptedProxyFromEffectiveRemote(t *testing.T) {
-	effective := &net.TCPAddr{IP: net.ParseIP("203.0.113.99"), Port: 0}
-	physical := &net.TCPAddr{IP: net.ParseIP("192.0.2.9"), Port: 54321}
-	accepted := netip.MustParseAddr("198.51.100.7")
-	address := WithPeerProvenanceAddress(effective, physical, accepted)
-
-	if got := EffectiveAddress(address).String(); got != effective.String() {
-		t.Fatalf("effective address = %s, want %s", got, effective)
-	}
-	if got, ok := PhysicalPeerFromAddress(address); !ok || got.String() != physical.String() {
-		t.Fatalf("physical peer = %v, ok=%v", got, ok)
-	}
-	if got, ok := AcceptedProxyPeerFromAddress(address); !ok || got != accepted {
-		t.Fatalf("accepted PROXY peer = %s, ok=%v, want %s", got, ok, accepted)
-	}
-}

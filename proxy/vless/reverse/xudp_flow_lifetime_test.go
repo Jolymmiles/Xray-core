@@ -42,7 +42,7 @@ func TestPublicEndpointTakesAnXUDPFlowAfterItsConnectionClosed(t *testing.T) {
 	uplink, client := pipe.New(pipe.WithoutSizeLimit())
 	worker := multiplex.NewServerWorker(ctx, func(ctx context.Context, dest X.Destination, link *buf.Link) error {
 		<-closed
-		endpoint.Dispatch(session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}}), link)
+		endpoint.Dispatch(session.ContextWithOutbound(ctx, &session.Outbound{Target: dest}), link)
 		return nil
 	}, &buf.Link{Reader: uplink, Writer: buf.Discard})
 	var globalID [8]byte

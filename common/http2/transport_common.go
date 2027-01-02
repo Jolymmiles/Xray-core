@@ -100,6 +100,18 @@ type Transport struct {
 	// Deprecated: Use [http.Transport.Protocols] instead.
 	AllowHTTP bool
 
+	// Browser is whose HTTP/2 this one looks like: the settings and windows, when the windows are given back,
+	// the priority of requests and the order of headers. What is set in HTTP2 still applies.
+	Browser Browser
+
+	// CreditAsRead gives the windows of streams back as their data is read, as Go does, whatever Browser; that
+	// of the connection stays Browser's. Fork: for a governor between this transport and the connection that
+	// shows the peer smaller stream windows and hands on the credit given back, such as XHTTP's h2Flow; held
+	// back to half a window, the peer would stop.
+	CreditAsRead bool
+	// MaxWindowUpdate, if set, gives windows back at least this often, more often than the browser does.
+	MaxWindowUpdate int32
+
 	// MaxHeaderListSize is the http2 SETTINGS_MAX_HEADER_LIST_SIZE to
 	// send in the initial settings frame. It is how many bytes
 	// of response headers are allowed. Unlike the http2 spec, zero here
@@ -369,7 +381,7 @@ func (t *Transport) roundTripViaPool(req *http.Request, opt RoundTripOpt, pool C
 				}
 			}
 		}
-		if err == errClientConnNotEstablished {
+		if errors.Is(err, errClientConnNotEstablished) {
 			// This ClientConn was created recently,
 			// this is the first request to use it,
 			// and the connection is closed and not usable.

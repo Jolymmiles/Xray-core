@@ -59,9 +59,9 @@ func TestReplyOutlivesTheConnectionOfItsBridge(t *testing.T) {
 				uploaded, upload := pipe.New(pipe.WithoutSizeLimit())
 				reply, output := pipe.New(pipe.WithSizeLimit(0))
 				defer reply.Interrupt()
-				ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+				ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 					Target: X.TCPDestination(X.LocalHostIP, 80),
-				}})
+				})
 				handled := make(chan error, 1)
 				go func() { handled <- endpoint.HandleConnection(ctx, &buf.Link{Reader: uploaded, Writer: output}) }()
 				// The opening frame waits 100 ms for data to go with it.
@@ -125,9 +125,9 @@ func TestBridgeConnectionEndsAtOnceWithItsContext(t *testing.T) {
 		<-registered
 		uploaded, _ := pipe.New(pipe.WithoutSizeLimit())
 		_, output := pipe.New(pipe.WithoutSizeLimit())
-		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 			Target: X.TCPDestination(X.LocalHostIP, 80),
-		}})
+		})
 		handled := make(chan error, 1)
 		go func() { handled <- endpoint.HandleConnection(ctx, &buf.Link{Reader: uploaded, Writer: output}) }()
 		synctest.Wait()
@@ -164,9 +164,9 @@ func TestRemovedBridgeUserEndsASessionThatStillGetsItsReply(t *testing.T) {
 		}()
 		<-registered
 
-		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 			Target: X.TCPDestination(X.LocalHostIP, 80),
-		}})
+		})
 		open := func() (upload *pipe.Writer, handled chan error) {
 			uploaded, upload := pipe.New(pipe.WithoutSizeLimit())
 			reply, output := pipe.New(pipe.WithSizeLimit(0))
@@ -240,9 +240,9 @@ func TestBridgeUserIsOfflineOnceTheConnectionEnded(t *testing.T) {
 		}()
 		<-registered
 
-		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 			Target: X.TCPDestination(X.LocalHostIP, 80),
-		}})
+		})
 		open := func() (upload *pipe.Writer, handled chan error) {
 			uploaded, upload := pipe.New(pipe.WithoutSizeLimit())
 			reply, output := pipe.New(pipe.WithSizeLimit(0))

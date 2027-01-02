@@ -164,21 +164,12 @@ func (d *smuxOutboundDialer) DialContext(ctx context.Context, destination X.Dest
 		controller = newSMUXCarrierController(ctx, carrierCtx)
 		carrierCtx = context.WithValue(carrierCtx, smuxCarrierControllerContextKey{}, controller)
 	}
-	parentOutbounds := session.OutboundsFromContext(ctx)
-	outbounds := make([]*session.Outbound, len(parentOutbounds))
-	for index, outbound := range parentOutbounds {
-		if outbound == nil {
-			outbounds[index] = &session.Outbound{}
-			continue
-		}
-		clone := *outbound
-		outbounds[index] = &clone
+	ob := new(session.Outbound)
+	if parent := session.OutboundFromContext(ctx); parent != nil {
+		*ob = *parent
 	}
-	if len(outbounds) == 0 {
-		outbounds = append(outbounds, &session.Outbound{})
-	}
-	carrierCtx = session.ContextWithOutbounds(carrierCtx, outbounds)
-	outbounds[len(outbounds)-1].Target = destination
+	ob.Target = destination
+	carrierCtx = session.ContextWithOutbound(carrierCtx, ob)
 
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	// Keep the first SMUX carrier request in its own read. Some outbound

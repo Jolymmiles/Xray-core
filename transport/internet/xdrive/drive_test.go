@@ -118,7 +118,7 @@ func (d *fakeDrive) RoundTrip(r *http.Request) (*http.Response, error) {
 func (d *fakeDrive) CloseIdleConnections() {}
 
 func (d *fakeDrive) storage(t *testing.T) *driveStorage {
-	s, err := newDriveStorage(nil, &Config{RemoteFolder: "folder", Secrets: []string{"id", "secret", "refresh"}})
+	s, err := newDriveStorage(nil, &Config{Endpoint: "folder", Secrets: []string{"id", "secret", "refresh"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,9 +154,10 @@ func TestDriveCooldownCapsRetryAfter(t *testing.T) {
 	})
 }
 
-// A bad announcement stays bad: the listener reports it once and downloads it
-// once. One that it could not download is tried again.
-func TestListenerReadsABadDriveAnnouncementOnce(t *testing.T) {
+// The listener reports a bad announcement once and downloads it again only after
+// a pause, for a valid copy may show up later; upstream's pause did not cover one
+// over the size limit. One that it could not download is tried at every poll.
+func TestListenerRereadsABadDriveAnnouncementAfterAPause(t *testing.T) {
 	const polls = 5
 	for name, c := range map[string]struct {
 		description string
@@ -179,13 +180,25 @@ func TestListenerReadsABadDriveAnnouncementOnce(t *testing.T) {
 				ctx: context.Background(), storage: &storageOwner{backend: drive.storage(t), sessions: map[string]int{"": 1}},
 				params: paramsFromConfig(&Config{}), handled: make(map[string]time.Time), announcements: make(map[string]seenAnnouncement),
 			}
-			for range polls {
+			poll := func() {
+				t.Helper()
 				if accepted, err := l.acceptPending(context.Background()); accepted || err != nil {
 					t.Fatalf("acceptPending returned %v, %v", accepted, err)
 				}
 			}
+			for range polls {
+				poll()
+			}
 			if drive.downloads != c.downloads {
 				t.Errorf("%d polls downloaded the announcement %d times, want %d", polls, drive.downloads, c.downloads)
+			}
+			for name, a := range l.announcements { // The pause is over.
+				a.retryAt = time.Now()
+				l.announcements[name] = a
+			}
+			poll()
+			if want := min(c.downloads+1, c.downloads*2); drive.downloads != want {
+				t.Errorf("the poll after the pause left %d downloads, want %d", drive.downloads, want)
 			}
 			if warnings := logged.containing("failed to accept the announcement"); len(warnings) != 1 {
 				t.Errorf("%d polls logged %d warnings, want 1: %q", polls, len(warnings), warnings)

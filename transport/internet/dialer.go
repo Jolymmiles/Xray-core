@@ -85,12 +85,14 @@ func LookupForIP(ctx context.Context, domain string, strategy DomainStrategy, lo
 
 func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.Handler) net.Conn {
 	errors.LogInfo(ctx, "redirecting request "+dst.String()+" to "+obt)
-	outbounds := session.OutboundsFromContext(ctx)
-	ctx = session.ContextWithOutbounds(ctx, append(slices.Clone(outbounds), &session.Outbound{
-		Target:  dst,
-		Gateway: nil,
-		Tag:     obt,
-	})) // add another outbound in session ctx
+	ctx = session.ContextWithOutbound(ctx, &session.Outbound{Target: dst, Tag: obt})
+	// The next outbound must write back through the pipe, even if it can splice.
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		child := *inbound
+		child.Conn, child.Timer = nil, nil
+		child.CanSpliceCopy = 3
+		ctx = session.ContextWithInbound(ctx, &child)
+	}
 
 	ur, uw := pipe.New(pipe.OptionsFromContext(ctx)...)
 	dr, dw := pipe.New(pipe.OptionsFromContext(ctx)...)
@@ -198,21 +200,29 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 	return nil, nil
 }
 
+// udpDomainStrategy returns strategy with the address family that the client of
+// freedom asked for first, whose UDP session is to stay in it.
+func udpDomainStrategy(ctx context.Context, strategy DomainStrategy) DomainStrategy {
+	ob := session.OutboundFromContext(ctx)
+	if ob == nil || ob.Name != "freedom" {
+		return strategy
+	}
+	target := ob.OriginalTarget.Address
+	if target == nil {
+		target = ob.Target.Address
+	}
+	if target == nil {
+		return strategy
+	}
+	return strategy.GetDynamicStrategy(target.Family())
+}
+
 // DialSystem calls system dialer to create a network connection.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	var src net.Address
-	outbounds := session.OutboundsFromContext(ctx)
-	var outboundName string
-	var origTargetAddr net.Address
-	if len(outbounds) > 0 {
-		ob := outbounds[len(outbounds)-1]
+	if ob := session.OutboundFromContext(ctx); ob != nil {
 		if sockopt == nil || len(sockopt.DialerProxy) == 0 {
 			src = ob.Gateway
-		}
-		outboundName = ob.Name
-		origTargetAddr = ob.OriginalTarget.Address
-		if origTargetAddr == nil {
-			origTargetAddr = ob.Target.Address
 		}
 	}
 	if sockopt == nil {
@@ -226,8 +236,8 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 
 	if sockopt.DomainStrategy.HasStrategy() && dest.Address.Family().IsDomain() {
 		finalStrategy := sockopt.DomainStrategy
-		if outboundName == "freedom" && dest.Network == net.Network_UDP && origTargetAddr != nil && src == nil {
-			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
+		if dest.Network == net.Network_UDP && src == nil {
+			finalStrategy = udpDomainStrategy(ctx, finalStrategy)
 		}
 		ips, err := LookupForIP(ctx, dest.Address.Domain(), finalStrategy, src)
 		if err != nil {

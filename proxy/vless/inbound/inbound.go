@@ -761,14 +761,14 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	trafficState := encoding.NewTrafficStateForVision(userSentID[:], vision)
 	clientReader := encoding.DecodeBody(reader, request)
 	if vision {
-		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, ctx, connection, input, rawInput, nil)
+		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, ctx, connection, input, rawInput)
 	}
 
 	bufferWriter, err := buf.NewPrefixWriter(buf.NewWriter(connection), []byte{request.Version, 0})
 	if err != nil {
 		return errors.New("failed to encode response header").Base(err).AtWarning()
 	}
-	clientWriter := encoding.EncodeBody(bufferWriter, request, vision, trafficState, false, ctx, connection, nil)
+	clientWriter := encoding.EncodeBody(bufferWriter, request, vision, trafficState, false, ctx, connection)
 	link := &buf.Link{Reader: clientReader, Writer: clientWriter}
 
 	if request.Command == protocol.RequestCommandRvs {

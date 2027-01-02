@@ -206,7 +206,7 @@ func TestVLESSMuxSessionLinkRemainsUsableAfterDispatchReturns(t *testing.T) {
 	})
 
 	ctx := c.ContextWithID(context.Background(), 1)
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
+	ctx = session.ContextWithOutbound(ctx, new(session.Outbound))
 	ctx = session.ContextWithInbound(
 		ctx,
 		&session.Inbound{

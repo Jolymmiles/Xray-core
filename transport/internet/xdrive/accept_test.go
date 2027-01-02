@@ -15,7 +15,7 @@ func localSettings(folder string) *internet.MemoryStreamConfig {
 	return &internet.MemoryStreamConfig{
 		ProtocolName: protocolName,
 		ProtocolSettings: &Config{
-			RemoteFolder:      folder,
+			Endpoint:          folder,
 			Service:           "local",
 			FlushIntervalMs:   5,
 			PollIntervalMs:    5,

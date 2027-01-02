@@ -233,8 +233,7 @@ func TestProxiedAbstractUnixSocketServesPastASilentConnection(t *testing.T) {
 }
 
 // A header without a source leaves the address of the socket, and that of an
-// abstract Unix socket is no host's. It must reach the inbound all the same,
-// also through the address that gRPC carries.
+// abstract Unix socket is no host's. It must reach the inbound all the same.
 func TestAbstractUnixSocketKeepsItsAddressWithoutASource(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("abstract Unix sockets are Linux only")
@@ -244,7 +243,7 @@ func TestAbstractUnixSocketKeepsItsAddressWithoutASource(t *testing.T) {
 	if _, err := io.WriteString(dialNetwork(t, "unix", address), "PROXY UNKNOWN\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	remote := net.EffectiveAddress(net.CarryPhysicalPeerInRemoteAddr(nextAccepted(t, accepted)).RemoteAddr())
+	remote := nextAccepted(t, accepted).RemoteAddr()
 	if remote == nil {
 		t.Fatal("the connection has no address")
 	}

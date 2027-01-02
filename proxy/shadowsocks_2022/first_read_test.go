@@ -45,7 +45,7 @@ func TestClientFirstReadEndsTheRequest(t *testing.T) {
 	for _, tc := range []string{"normal", "empty", "empty-slice", "trailing", "reset"} {
 		t.Run(tc, func(t *testing.T) {
 			dest := net.TCPDestination(net.LocalHostIP, 80)
-			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+			ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 4*time.Second)
 			defer cancel()
 			m, err := GetCipherMethod(MethodAES128GCM)
 			if err != nil {
@@ -152,7 +152,7 @@ func TestClientSendsALongFirstPayload(t *testing.T) {
 	for _, size := range []int{buf.Size, buf.Size + 1, maxEarly, maxEarly + 1, MaxPacketSize} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
 			dest := net.TCPDestination(net.DomainAddress(domain), 80)
-			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+			ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 4*time.Second)
 			defer cancel()
 			m, err := GetCipherMethod(MethodAES128GCM)
 			if err != nil {

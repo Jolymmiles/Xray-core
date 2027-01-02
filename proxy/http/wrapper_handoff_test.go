@@ -43,7 +43,7 @@ func (rejectingDownload) WriteMultiBuffer(mb buf.MultiBuffer) error {
 // has taken that read, whose batch would then be dropped (docs/FORK.md).
 func TestClientHandsTheTimeoutWrapperToItsCopy(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, 80)
-	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 1500*time.Millisecond)
 	defer cancel()
 	c := &Client{server: protocol.NewServerSpec(dest, nil), policyManager: &policy.Instance{}}
 	a, b := n.Pipe()
@@ -110,7 +110,7 @@ func (c *lateUploadConn) Write(p []byte) (int, error) {
 func TestClientProcessReturnEndsTheCopyOfAPendingRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dest := net.TCPDestination(net.LocalHostIP, 80)
-		ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 3*time.Second)
+		ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 3*time.Second)
 		defer cancel()
 		c := &Client{server: protocol.NewServerSpec(dest, nil), policyManager: &policy.Instance{}}
 		a, b := n.Pipe()

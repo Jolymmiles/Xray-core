@@ -27,12 +27,11 @@ type sessionStateDispatcher struct {
 
 func (d *sessionStateDispatcher) DispatchLink(ctx context.Context, destination X.Destination, _ *buf.Link) error {
 	defer d.dispatched.Done()
-	outbounds := session.OutboundsFromContext(ctx)
-	if len(outbounds) == 0 {
+	ob := session.OutboundFromContext(ctx)
+	if ob == nil {
 		d.mismatches.Add(1)
 		return nil
 	}
-	ob := outbounds[len(outbounds)-1]
 	if _, loaded := d.seen.LoadOrStore(ob, destination); loaded {
 		d.shared.Add(1)
 	}

@@ -85,7 +85,7 @@ func TestVLESSMuxXUDPFlowTakesPresenceFromTheDispatcher(t *testing.T) {
 		_ = client.Close()
 	})
 	ctx := c.ContextWithID(context.Background(), 1)
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
+	ctx = session.ContextWithOutbound(ctx, new(session.Outbound))
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{
 		Source:       X.TCPDestination(X.ParseAddress("198.51.100.7"), 12345),
 		PhysicalPeer: netip.MustParseAddr("192.0.2.9"),

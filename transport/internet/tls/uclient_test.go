@@ -9,7 +9,6 @@ import (
 	"io"
 	stdnet "net"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -191,37 +190,6 @@ func TestUClientECH(t *testing.T) {
 				t.Fatalf("negotiated %q, want %q", got, want)
 			}
 		})
-	}
-}
-
-// closeRecorder reports whether the connection it wraps was closed.
-type closeRecorder struct {
-	stdnet.Conn
-	closed atomic.Bool
-}
-
-func (c *closeRecorder) Close() error {
-	c.closed.Store(true)
-	return c.Conn.Close()
-}
-
-// The gRPC credentials own the connection they are given: when the hello
-// cannot be built they close it, as they do when the handshake fails.
-func TestGrpcUtlsClosesOnConstructionFailure(t *testing.T) {
-	client, server := stdnet.Pipe()
-	raw := &closeRecorder{Conn: client}
-	defer raw.Close()
-	defer server.Close()
-	credentials := xraytls.NewGrpcUtls(&gotls.Config{ServerName: "localhost"}, &utls.HelloChrome_100_PSK)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	conn, _, err := credentials.ClientHandshake(ctx, "localhost:443", raw)
-	if err == nil {
-		conn.Close()
-		t.Fatal("a PSK fingerprint without a session built a hello")
-	}
-	if !raw.closed.Load() {
-		t.Fatalf("ClientHandshake failed with %v and left its connection open", err)
 	}
 }
 

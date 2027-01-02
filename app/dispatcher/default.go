@@ -11,8 +11,6 @@ import (
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/router"
-	routing_session "github.com/xtls/xray-core/app/router/session"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -234,7 +232,7 @@ type detourCache struct {
 const detourIndexThreshold = 16
 
 type routeTagPicker interface {
-	PickRouteTag(ctx routing.Context) (outboundTag string, ruleTag string, err error)
+	PickRouteTag(ctx context.Context) (outboundTag string, ruleTag string, err error)
 }
 
 type sniffingAttributeRequirement interface {
@@ -255,7 +253,7 @@ func (d *DefaultDispatcher) configureSniffingAttributes(content *session.Content
 // routeSource is the part of the router the dispatcher calls; tests give
 // their own.
 type routeSource interface {
-	PickRoute(ctx routing.Context) (routing.Route, error)
+	PickRoute(ctx *router.Context) (*router.Route, error)
 }
 
 func (d *DefaultDispatcher) connectionSniffer(ctx context.Context) Sniffer {
@@ -544,19 +542,16 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
-	sessionInbound, outbounds, content, routingLink := session.ConnectionMetadataFromContext(ctx)
-	if len(outbounds) == 0 {
-		outbounds = []*session.Outbound{{}}
-		ctx = session.ContextWithOutbounds(ctx, outbounds)
-		routingLink = nil
+	sessionInbound, ob, content := session.ConnectionMetadataFromContext(ctx)
+	if ob == nil {
+		ob = new(session.Outbound)
+		ctx = session.ContextWithOutbound(ctx, ob)
 	}
-	ob := outbounds[len(outbounds)-1]
 	ob.OriginalTarget = destination
 	ob.Target = destination
 	if content == nil {
 		content = new(session.Content)
 		ctx = session.ContextWithContent(ctx, content)
-		routingLink = nil
 	}
 	d.configureSniffingAttributes(content)
 
@@ -564,7 +559,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	inbound, outbound := d.getLinkWithInbound(ctx, sessionInbound)
 	presenceScope, presence := d.directPresence(ctx)
 	if !sniffingRequest.Enabled {
-		go d.routedDispatch(ctx, outbound, destination, ob, content, routingLink, presenceScope, presence)
+		go d.routedDispatch(ctx, outbound, destination, ob, content, presenceScope, presence)
 	} else {
 		go func() {
 			cReader := newCachedReader(outbound.Reader.(*pipe.Reader))
@@ -591,7 +586,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 					}
 				}
 			}
-			d.routedDispatch(ctx, outbound, destination, ob, content, routingLink, presenceScope, presence)
+			d.routedDispatch(ctx, outbound, destination, ob, content, presenceScope, presence)
 		}()
 	}
 	return inbound, nil
@@ -602,26 +597,23 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
-	sessionInbound, outbounds, content, routingLink := session.ConnectionMetadataFromContext(ctx)
-	if len(outbounds) == 0 {
-		outbounds = []*session.Outbound{{}}
-		ctx = session.ContextWithOutbounds(ctx, outbounds)
-		routingLink = nil
+	sessionInbound, ob, content := session.ConnectionMetadataFromContext(ctx)
+	if ob == nil {
+		ob = new(session.Outbound)
+		ctx = session.ContextWithOutbound(ctx, ob)
 	}
-	ob := outbounds[len(outbounds)-1]
 	ob.OriginalTarget = destination
 	ob.Target = destination
 	if content == nil {
 		content = new(session.Content)
 		ctx = session.ContextWithContent(ctx, content)
-		routingLink = nil
 	}
 	d.configureSniffingAttributes(content)
 	sniffingRequest := content.SniffingRequest
 	outbound = wrapLinkWithInbound(ctx, d.policy, d.stats, outbound, sniffingRequest.Enabled, sessionInbound)
 	presenceScope, presence := d.directPresence(ctx)
 	if !sniffingRequest.Enabled {
-		d.routedDispatch(ctx, outbound, destination, ob, content, routingLink, presenceScope, presence)
+		d.routedDispatch(ctx, outbound, destination, ob, content, presenceScope, presence)
 	} else {
 		cReader := newCachedReader(outbound.Reader.(buf.TimeoutReader))
 		outbound.Reader = cReader
@@ -647,7 +639,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 				}
 			}
 		}
-		d.routedDispatch(ctx, outbound, destination, ob, content, routingLink, presenceScope, presence)
+		d.routedDispatch(ctx, outbound, destination, ob, content, presenceScope, presence)
 	}
 
 	return nil
@@ -727,7 +719,7 @@ func (d *DefaultDispatcher) directPresence(ctx context.Context) (session.Presenc
 	return scope, scope.Prepare()
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination, ob *session.Outbound, content *session.Content, routingLink routing.Context, presenceScope session.PresenceScope, presence session.PresenceReservation) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination, ob *session.Outbound, content *session.Content, presenceScope session.PresenceScope, presence session.PresenceReservation) {
 	accepted := false
 	if presence != nil {
 		defer func() {
@@ -738,10 +730,10 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, 
 	}
 	var handler outbound.Handler
 
-	if routingLink == nil {
-		routingLink = routing_session.AsRoutingContext(ctx)
+	var inTag string
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		inTag = inbound.Tag
 	}
-	inTag := routingLink.GetInboundTag()
 	isPickRoute := 0
 	if forcedOutboundTag := session.TakeForcedOutboundTagFromContent(content); forcedOutboundTag != "" {
 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
@@ -764,13 +756,12 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, 
 			picker, _ = d.router.(routeTagPicker)
 		}
 		if picker != nil {
-			outTag, ruleTag, err = picker.PickRouteTag(routingLink)
+			outTag, ruleTag, err = picker.PickRouteTag(ctx)
 		} else {
-			var route routing.Route
-			route, err = d.router.PickRoute(routingLink)
+			var route *router.Route
+			route, err = d.router.PickRoute(router.ContextFromSession(ctx))
 			if err == nil {
-				outTag = route.GetOutboundTag()
-				ruleTag = route.GetRuleTag()
+				outTag, ruleTag = route.OutboundTag, route.RuleTag
 			}
 		}
 		if err == nil {

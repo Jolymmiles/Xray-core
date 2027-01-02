@@ -1,12 +1,14 @@
 package router
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	featureDNS "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 )
 
 // The dispatcher routes through PickRouteTag, the fork's allocation-free
@@ -41,8 +43,7 @@ end
 		{inbound: "failed", wantMessage: "blocked"},
 	} {
 		t.Run(tc.inbound, func(t *testing.T) {
-			ctx := newLuaRouteTestContext()
-			ctx.Inbound.Tag = tc.inbound
+			ctx := luaRouteTestSession(tc.inbound)
 			tag, rule, err := r.PickRouteTag(ctx)
 			switch {
 			case tc.wantErr != nil:
@@ -60,15 +61,41 @@ end
 				t.Fatalf("PickRouteTag = %q, %q; want %q, %q", tag, rule, tc.wantTag, tc.wantRule)
 			}
 
-			route, routeErr := r.PickRoute(ctx)
+			route, routeErr := r.PickRoute(ContextFromSession(ctx))
 			routeTag, routeRule := "", ""
 			if route != nil {
-				routeTag, routeRule = route.GetOutboundTag(), route.GetRuleTag()
+				routeTag, routeRule = route.OutboundTag, route.RuleTag
 			}
 			if routeTag != tag || routeRule != rule || (routeErr == nil) != (err == nil) {
 				t.Fatalf("PickRoute = %q, %q, %v; PickRouteTag = %q, %q, %v", routeTag, routeRule, routeErr, tag, rule, err)
 			}
 		})
+	}
+}
+
+// luaRouteTestSession is the context of a connection of the inbound tag.
+func luaRouteTestSession(tag string) context.Context {
+	return session.ContextWithConnection(context.Background(), 1, session.Inbound{Tag: tag},
+		session.Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 443)}, session.Content{})
+}
+
+// A script may keep the context it was given, so PickRouteTag gives each call
+// one of its own instead of the context it reuses for the JSON rules.
+func TestRouterScriptKeepsItsContext(t *testing.T) {
+	r := startLuaRouter(t, `
+function HandleRoute(ctx, inbound)
+    if kept == nil then kept = ctx end
+    return kept:GetAttributes()["name"]
+end
+`, nil, &Config{})
+	for _, name := range []string{"first", "second"} {
+		ctx := session.ContextWithConnection(t.Context(), 1, session.Inbound{},
+			session.Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 443)},
+			session.Content{Attributes: map[string]string{"name": name}})
+		tag, _, err := r.PickRouteTag(ctx)
+		if err != nil || tag != "first" {
+			t.Fatalf("the context kept from the first call gave %q, %v on the %s call", tag, err, name)
+		}
 	}
 }
 

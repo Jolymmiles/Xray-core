@@ -5,12 +5,15 @@
 package httpcommon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,6 +50,89 @@ type EncodeHeadersParam struct {
 	// DefaultUserAgent is the User-Agent header to send when the request
 	// neither contains a User-Agent nor disables it.
 	DefaultUserAgent string
+
+	// Browser is whose order the pseudo-headers and headers are in.
+	Browser Browser
+}
+
+// Browser is whose HTTP/2 a client looks like.
+type Browser uint8
+
+const (
+	Golang Browser = iota
+	Chromium
+	Firefox
+	Safari
+)
+
+// chromiumOrder is the order in which Chromium sends the headers of a fetch(). Others go after cache-control.
+var chromiumOrder = []string{
+	"content-length", "pragma", "cache-control", "", "sec-ch-ua-platform", "user-agent", "sec-ch-ua", "dnt", "content-type", "sec-ch-ua-mobile",
+	"accept", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "referer", "accept-encoding", "accept-language",
+	"cookie", "priority",
+}
+
+// firefoxOrder is the same for Firefox, its te comes with every request.
+var firefoxOrder = []string{
+	"user-agent", "accept", "accept-language", "accept-encoding", "referer", "", "content-type", "authorization", "content-length",
+	"origin", "cookie", "upgrade-insecure-requests", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user",
+	"priority", "pragma", "cache-control", "te",
+}
+
+// The order of Safari depends on which headers there are. These were captured on macOS for a fetch() with cache: "no-store",
+// with and without a body, and for a navigation, all without other headers.
+var (
+	safariBodyOrder = []string{
+		"accept", "content-type", "origin", "pragma", "", "sec-fetch-site", "content-length", "sec-fetch-mode", "user-agent", "referer",
+		"sec-fetch-dest", "authorization", "cache-control", "accept-language", "priority", "accept-encoding", "cookie",
+	}
+	safariOrder = []string{
+		"accept", "sec-fetch-site", "pragma", "", "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest", "authorization",
+		"cache-control", "accept-language", "priority", "accept-encoding", "cookie",
+	}
+	safariNavigationOrder = []string{
+		"sec-fetch-dest", "user-agent", "accept", "sec-fetch-site", "", "sec-fetch-mode", "accept-language", "priority", "accept-encoding", "cookie",
+	}
+)
+
+func headerKeys(param *EncodeHeadersParam) []string {
+	keys := slices.Collect(maps.Keys(param.Request.Header))
+	if param.Browser != Golang {
+		order := chromiumOrder
+		keys = slices.DeleteFunc(keys, func(k string) bool {
+			return asciiEqualFold(k, "content-length") || param.Browser == Firefox && asciiEqualFold(k, "te")
+		})
+		keys = append(keys, "Content-Length")
+		switch param.Browser {
+		case Firefox:
+			order = firefoxOrder
+			keys = append(keys, "Te")
+		case Safari:
+			order = safariOrder
+			if slices.Equal(param.Request.Header["Sec-Fetch-Mode"], []string{"navigate"}) {
+				order = safariNavigationOrder
+			} else if param.Request.ActualContentLength != 0 {
+				order = safariBodyOrder
+			}
+		}
+		if _, ok := param.Request.Header["Accept-Encoding"]; param.AddGzipHeader && !ok {
+			keys = append(keys, "Accept-Encoding")
+		}
+		rank := func(k string) int {
+			if i := slices.Index(order, strings.ToLower(k)); i >= 0 {
+				return i
+			}
+			return slices.Index(order, "")
+		}
+		ranks := make(map[string]int, len(keys))
+		for _, k := range keys {
+			ranks[k] = rank(k)
+		}
+		slices.SortFunc(keys, func(a, b string) int {
+			return cmp.Or(cmp.Compare(ranks[a], ranks[b]), cmp.Compare(a, b))
+		})
+	}
+	return keys
 }
 
 // EncodeHeadersResult is the result of EncodeHeaders.
@@ -127,21 +213,50 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 		return res, err
 	}
 
+	keys := headerKeys(&param)
 	enumerateHeaders := func(f func(name, value string)) {
 		// 8.1.2.3 Request Pseudo-Header Fields
 		// The :path pseudo-header field includes the path and query parts of the
 		// target URI (the path-absolute production and optionally a '?' character
 		// followed by the query production, see Sections 3.3 and 3.4 of
 		// [RFC3986]).
-		f(":authority", host)
 		m := req.Method
 		if m == "" {
 			m = "GET"
 		}
-		f(":method", m)
-		if !isNormalConnect {
-			f(":path", path)
-			f(":scheme", req.URL.Scheme)
+		switch param.Browser {
+		case Firefox:
+			f(":method", m)
+			if !isNormalConnect {
+				f(":path", path)
+			}
+			f(":authority", host)
+			if !isNormalConnect {
+				f(":scheme", req.URL.Scheme)
+			}
+		case Safari:
+			f(":method", m)
+			if !isNormalConnect {
+				f(":scheme", req.URL.Scheme)
+			}
+			f(":authority", host)
+			if !isNormalConnect {
+				f(":path", path)
+			}
+		case Chromium:
+			f(":method", m)
+			f(":authority", host)
+			if !isNormalConnect {
+				f(":scheme", req.URL.Scheme)
+				f(":path", path)
+			}
+		default:
+			f(":authority", host)
+			f(":method", m)
+			if !isNormalConnect {
+				f(":path", path)
+				f(":scheme", req.URL.Scheme)
+			}
 		}
 		if protocol != "" {
 			f(":protocol", protocol)
@@ -150,8 +265,26 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 			f("trailer", trailers)
 		}
 
+		sendContentLength := shouldSendReqContentLength(req.Method, req.ActualContentLength)
+
 		var didUA bool
-		for k, vv := range req.Header {
+		for _, k := range keys {
+			vv := req.Header[k]
+			if param.Browser != Golang && k == "Content-Length" {
+				if sendContentLength {
+					f("content-length", strconv.FormatInt(req.ActualContentLength, 10))
+				}
+				continue
+			}
+			if param.Browser == Firefox && k == "Te" {
+				if !isNormalConnect && protocol == "" {
+					f("te", "trailers")
+				}
+				continue
+			}
+			if param.Browser != Golang && param.AddGzipHeader && k == "Accept-Encoding" {
+				vv = append(slices.Clip(vv), "gzip")
+			}
 			if asciiEqualFold(k, "host") || asciiEqualFold(k, "content-length") {
 				// Host is :authority, already sent.
 				// Content-Length is automatic, set below.
@@ -211,10 +344,10 @@ func EncodeHeaders(ctx context.Context, param EncodeHeadersParam, headerf func(n
 				f(k, v)
 			}
 		}
-		if shouldSendReqContentLength(req.Method, req.ActualContentLength) {
+		if sendContentLength && param.Browser == Golang {
 			f("content-length", strconv.FormatInt(req.ActualContentLength, 10))
 		}
-		if param.AddGzipHeader {
+		if param.AddGzipHeader && param.Browser == Golang {
 			f("accept-encoding", "gzip")
 		}
 		if !didUA {

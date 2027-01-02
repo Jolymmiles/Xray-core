@@ -65,7 +65,7 @@ func startFirstRead(t *testing.T, ctx context.Context, input buf.Reader) (*recor
 func TestClientWritesNothingWhenTheFirstReadFails(t *testing.T) {
 	for _, mode := range []string{"reset", "interrupt"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}}), 4*time.Second)
+			ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: net.TCPDestination(net.LocalHostIP, 80)}), 4*time.Second)
 			defer cancel()
 			first := buf.New()
 			if _, err := first.WriteString("last"); err != nil {
@@ -100,7 +100,7 @@ func TestClientWritesNothingWhenTheFirstReadFails(t *testing.T) {
 // reply to a server-first protocol still comes back.
 func TestClientSendsTheHeaderAloneWhenTheInputEndsEmpty(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, 80)
-	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+	ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 4*time.Second)
 	defer cancel()
 	upR, upW := pipe.New()
 	upW.Close()
@@ -157,7 +157,7 @@ func (r *lateInput) ReadMultiBuffer() (buf.MultiBuffer, error) {
 // header goes alone and the request goes on (docs/FORK.md).
 func TestClientSendsWhatFollowsAnEmptyFirstRead(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, 80)
-	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+	ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 4*time.Second)
 	defer cancel()
 	empty := buf.New()
 	defer empty.Release()

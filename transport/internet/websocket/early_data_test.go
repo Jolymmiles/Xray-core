@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	gorillaws "github.com/gorilla/websocket"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/websocket"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -231,8 +231,7 @@ func newGatedUpgradeServer(t *testing.T) *gatedUpgradeServer {
 		default:
 		}
 		<-s.release
-		upgrader := gorillaws.Upgrader{}
-		conn, err := upgrader.Upgrade(w, r, nil)
+		conn, err := websocket.Upgrade(w, r, r.Header.Get("Sec-WebSocket-Protocol"))
 		if err != nil {
 			return
 		}
@@ -242,7 +241,7 @@ func newGatedUpgradeServer(t *testing.T) *gatedUpgradeServer {
 		defer conns.done()
 		defer conn.Close()
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			if _, err := conn.Read(make([]byte, 64)); err != nil {
 				endOnce.Do(func() { close(s.ended) })
 				return
 			}

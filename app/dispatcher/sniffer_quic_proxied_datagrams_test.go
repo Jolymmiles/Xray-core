@@ -159,7 +159,7 @@ func vlessRoundTrip(t *testing.T, sent buf.MultiBuffer) [][]byte {
 	var stream buf.MultiBufferContainer
 	defer stream.Close()
 	size := sent.Len()
-	write(t, vlessencoding.EncodeBody(buf.NewWriter(&stream), request, false, nil, true, context.Background(), nil, nil), sent)
+	write(t, vlessencoding.EncodeBody(buf.NewWriter(&stream), request, false, nil, true, context.Background(), nil), sent)
 	return readBuffers(t, vlessencoding.DecodeBody(&stream, request), size)
 }
 
@@ -212,7 +212,7 @@ func muxCoolRoundTrip(t *testing.T, sent buf.MultiBuffer) [][]byte {
 	defer worker.Close()
 	inputReader, inputWriter := pipe.New(pipe.WithoutSizeLimit())
 	defer common.Close(inputWriter)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: longestTarget}})
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Target: longestTarget})
 	go multiplex.Dispatch(ctx, &buf.Link{Reader: inputReader, Writer: buf.Discard}, func(ctx context.Context, s *multiplex.Session) error {
 		if !worker.TryAdmit(ctx, s) {
 			return io.ErrClosedPipe

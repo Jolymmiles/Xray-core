@@ -7,10 +7,8 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"runtime/debug"
-	"strings"
 	"syscall"
 	"time"
 
@@ -81,10 +79,20 @@ const closeTimeout = 10 * time.Second
 const exitMessageTimeout = time.Second
 
 func executeRun(cmd *base.Command, args []string) {
+	if len(args) > 0 {
+		base.Errorf("unexpected argument %q (use -c for each config file)", args[0])
+		cmd.Usage()
+	}
 	if *dump {
 		clog.ReplaceWithSeverityLogger(clog.Severity_Warning)
-		errCode := dumpConfig()
-		os.Exit(errCode)
+		config, err := core.GetMergedConfigWithFormat(getConfigFormat(), getConfigFilePath(false))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(23)
+		}
+		_, err = fmt.Print(config)
+		base.CheckWrite(err)
+		return
 	}
 
 	printVersion()
@@ -147,18 +155,6 @@ func exitWithMessage(message ...interface{}) {
 	os.Exit(1)
 }
 
-func dumpConfig() int {
-	files := getConfigFilePath(false)
-	if config, err := core.GetMergedConfig(files); err != nil {
-		fmt.Println(err)
-		time.Sleep(1 * time.Second)
-		return 23
-	} else {
-		fmt.Print(config)
-	}
-	return 0
-}
-
 func fileExists(file string) bool {
 	info, err := os.Stat(file)
 	return err == nil && !info.IsDir()
@@ -172,30 +168,18 @@ func dirExists(file string) bool {
 	return err == nil && info.IsDir()
 }
 
-func getRegepxByFormat() string {
-	switch strings.ToLower(*format) {
-	case "json":
-		return `^.+\.(json|jsonc)$`
-	case "toml":
-		return `^.+\.toml$`
-	case "yaml", "yml":
-		return `^.+\.(yaml|yml)$`
-	default:
-		return `^.+\.(json|jsonc|toml|yaml|yml)$`
-	}
-}
-
 func readConfDir(dirPath string) {
 	confs, err := os.ReadDir(dirPath)
 	if err != nil {
 		log.Fatalln(err)
 	}
+	format := getConfigFormat()
 	for _, f := range confs {
-		matched, err := regexp.MatchString(getRegepxByFormat(), f.Name())
-		if err != nil {
-			log.Fatalln(err)
+		if f.IsDir() {
+			continue
 		}
-		if matched {
+		fileFormat := core.GetFormat(f.Name())
+		if fileFormat != "" && fileFormat != "protobuf" && (format == "auto" || format == fileFormat) {
 			configFiles.Set(path.Join(dirPath, f.Name()))
 		}
 	}
@@ -206,12 +190,21 @@ func getConfigFilePath(verbose bool) cmdarg.Arg {
 		if verbose {
 			log.Println("Using confdir from arg:", configDir)
 		}
+		before := len(configFiles)
 		readConfDir(configDir)
-	} else if envConfDir := platform.GetConfDirPath(); dirExists(envConfDir) {
-		if verbose {
-			log.Println("Using confdir from env:", envConfDir)
+		if len(configFiles) == before {
+			log.Printf("No matching config files in -confdir %q", configDir)
 		}
-		readConfDir(envConfDir)
+	} else {
+		if configDir != "" {
+			log.Printf("Ignoring invalid -confdir %q", configDir)
+		}
+		if envConfDir := platform.GetConfDirPath(); dirExists(envConfDir) {
+			if verbose {
+				log.Println("Using confdir from env:", envConfDir)
+			}
+			readConfDir(envConfDir)
+		}
 	}
 
 	if len(configFiles) > 0 {

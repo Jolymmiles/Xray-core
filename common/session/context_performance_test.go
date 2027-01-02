@@ -47,9 +47,8 @@ func TestContextWithConnectionMetadata(t *testing.T) {
 	if got := InboundFromContext(combined); got == nil || got.Tag != "server" {
 		t.Fatalf("inbound = %+v", got)
 	}
-	outbounds := OutboundsFromContext(combined)
-	if len(outbounds) != 1 || outbounds[0].Target.Port != 443 {
-		t.Fatalf("outbounds = %+v", outbounds)
+	if got := OutboundFromContext(combined); got == nil || got.Target.Port != 443 {
+		t.Fatalf("outbound = %+v", got)
 	}
 	if got := ContentFromContext(combined); got == nil || got.Protocol != "tls" {
 		t.Fatalf("content = %+v", got)
@@ -65,29 +64,22 @@ func TestContextWithConnectionMetadata(t *testing.T) {
 	}
 }
 
-func TestContextWithConnectionRoutingViewThroughWrapper(t *testing.T) {
+func TestConnectionMetadataThroughWrapper(t *testing.T) {
 	parent := ContextWithConnection(
-		context.Background(),
-		42,
-		Inbound{
-			Tag:    "vless-in",
-			Source: net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 10}), 12345),
-			Local:  net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 20}), 443),
-		},
+		context.Background(), 42, Inbound{Tag: "vless-in"},
 		Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 8443)},
 		Content{Protocol: "tls"},
 	)
 	wrapped := context.WithValue(parent, struct{ name string }{"wrapper"}, true)
-	routingContext := RoutingContextFromContext(wrapped)
-	if routingContext == nil {
-		t.Fatal("routing context not found through wrapper")
+	inbound, outbound, content := ConnectionMetadataFromContext(wrapped)
+	if inbound == nil || inbound.Tag != "vless-in" {
+		t.Errorf("inbound = %+v", inbound)
 	}
-	if routingContext.GetInboundTag() != "vless-in" || routingContext.GetSourcePort() != 12345 ||
-		routingContext.GetLocalPort() != 443 || routingContext.GetTargetPort() != 8443 ||
-		routingContext.GetTargetDomain() != "example.com" || routingContext.GetProtocol() != "tls" {
-		t.Fatalf("unexpected routing context: inbound=%q source=%d local=%d target=%d domain=%q protocol=%q",
-			routingContext.GetInboundTag(), routingContext.GetSourcePort(), routingContext.GetLocalPort(),
-			routingContext.GetTargetPort(), routingContext.GetTargetDomain(), routingContext.GetProtocol())
+	if outbound == nil || outbound.Target.Port != 8443 {
+		t.Errorf("outbound = %+v", outbound)
+	}
+	if content == nil || content.Protocol != "tls" {
+		t.Errorf("content = %+v", content)
 	}
 }
 
@@ -104,26 +96,20 @@ func TestContextWithAccessMessagePreservesWrapperSemantics(t *testing.T) {
 	}
 }
 
-func TestConnectionRoutingViewDoesNotBypassMetadataOverride(t *testing.T) {
+func TestConnectionContextDoesNotBypassMetadataOverride(t *testing.T) {
 	base := ContextWithConnection(
 		context.Background(), 42, Inbound{Tag: "base"},
 		Outbound{Target: net.TCPDestination(net.DomainAddress("base.example"), 443)},
 		Content{Protocol: "base"},
 	)
-	override := []*Outbound{{Target: net.TCPDestination(net.DomainAddress("mux.example"), 8443)}}
-	ctx := ContextWithOutbounds(base, override)
-	if direct := RoutingContextFromContext(ctx); direct != nil {
-		t.Fatal("base routing context bypassed outbound override")
-	}
-	if got := OutboundsFromContext(ctx); len(got) != 1 || got[0] != override[0] {
-		t.Fatalf("outbounds = %+v, want override %+v", got, override)
+	override := &Outbound{Target: net.TCPDestination(net.DomainAddress("mux.example"), 8443)}
+	ctx := ContextWithOutbound(base, override)
+	if got := OutboundFromContext(ctx); got != override {
+		t.Fatalf("outbound = %+v, want override %+v", got, override)
 	}
 
 	content := &Content{Protocol: "mux"}
 	ctx = ContextWithContent(base, content)
-	if direct := RoutingContextFromContext(ctx); direct != nil {
-		t.Fatal("base routing context bypassed content override")
-	}
 	if got := ContentFromContext(ctx); got != content {
 		t.Fatalf("content = %p, want override %p", got, content)
 	}
@@ -135,39 +121,33 @@ func TestConnectionMetadataFromContext(t *testing.T) {
 		Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 443)},
 		Content{Protocol: "tls"},
 	)
-	inbound, outbounds, content, routingContext := ConnectionMetadataFromContext(ctx)
+	inbound, outbound, content := ConnectionMetadataFromContext(ctx)
 	if inbound == nil || inbound.Tag != "vless-in" {
 		t.Fatalf("inbound = %+v", inbound)
 	}
-	if len(outbounds) != 1 || outbounds[0].Target.Port != 443 {
-		t.Fatalf("outbounds = %+v", outbounds)
+	if outbound == nil || outbound.Target.Port != 443 {
+		t.Fatalf("outbound = %+v", outbound)
 	}
 	if content == nil || content.Protocol != "tls" {
 		t.Fatalf("content = %+v", content)
-	}
-	if routingContext == nil || routingContext.GetInboundTag() != "vless-in" {
-		t.Fatalf("routing context = %+v", routingContext)
 	}
 }
 
 func TestConnectionMetadataFromContextHonorsOverride(t *testing.T) {
 	base := ContextWithConnection(context.Background(), 42, Inbound{Tag: "base"}, Outbound{}, Content{Protocol: "base"})
-	override := []*Outbound{{Target: net.TCPDestination(net.DomainAddress("mux.example"), 8443)}}
+	override := &Outbound{Target: net.TCPDestination(net.DomainAddress("mux.example"), 8443)}
 	contentOverride := &Content{Protocol: "mux"}
-	ctx := ContextWithContent(ContextWithOutbounds(base, override), contentOverride)
+	ctx := ContextWithContent(ContextWithOutbound(base, override), contentOverride)
 
-	inbound, outbounds, content, routingContext := ConnectionMetadataFromContext(ctx)
+	inbound, outbound, content := ConnectionMetadataFromContext(ctx)
 	if inbound == nil || inbound.Tag != "base" {
 		t.Fatalf("inbound = %+v", inbound)
 	}
-	if len(outbounds) != 1 || outbounds[0] != override[0] {
-		t.Fatalf("outbounds = %+v, want override", outbounds)
+	if outbound != override {
+		t.Fatalf("outbound = %+v, want override", outbound)
 	}
 	if content != contentOverride {
 		t.Fatalf("content = %p, want %p", content, contentOverride)
-	}
-	if routingContext != nil {
-		t.Fatalf("routing context bypassed metadata override: %+v", routingContext)
 	}
 }
 

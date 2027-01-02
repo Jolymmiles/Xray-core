@@ -22,11 +22,11 @@ type wholeDatagramConn struct {
 }
 
 // DropCutDatagrams returns conn reading as wholeDatagramConn does if it is a
-// UDP socket, and conn itself otherwise. A listener that reads its socket with
-// ReadFrom calls it on the conn of ListenRawPacket, which returns a socket
-// without masks as it is.
+// UDP socket (SystemUDPConn), and conn itself otherwise. A listener that reads
+// its socket with ReadFrom calls it on the conn of ListenRawPacket, which
+// returns a socket without masks as it is.
 func DropCutDatagrams(conn net.PacketConn) net.PacketConn {
-	socket, ok := conn.(*net.UDPConn)
+	socket, ok := SystemUDPConn(conn)
 	if !ok {
 		return conn
 	}

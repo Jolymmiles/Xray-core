@@ -175,12 +175,20 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 	}
 
 	var gotlsConfig *gotls.Config
+	browser, userAgent := http2.Chromium, "chrome"
 
 	if tlsConfig != nil {
 		gotlsConfig = tlsConfig.GetClientTLSConfig(tls.WithDestination(dest))
+		browser, userAgent = tls.GetBrowser(tlsConfig.Fingerprint)
+	}
+	if realityConfig != nil {
+		browser, userAgent = tls.GetBrowser(realityConfig.Fingerprint)
 	}
 
 	transportConfig := streamSettings.ProtocolSettings.(*Config)
+	if browser != http2.Chromium && httpVersion != "3" {
+		transportConfig = transportConfig.withUserAgent(userAgent)
+	}
 	// The client's lifetime: its Close cancels it, which ends its requests and
 	// closes every connection of its transport (ownByClient).
 	clientCtx, cancel := context.WithCancel(parentCtx)
@@ -276,13 +284,18 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 		Dial:            dial,
 		HTTP2:           transportConfig.clientHTTP2Config(h2Config),
 		IdleConnTimeout: net.ConnIdleTimeout,
-		ReadIdleTimeout: max(keepAlivePeriod, 0),
+		ReadIdleTimeout: keepAlivePeriod,
 		// Keep-alives break chunked downloads with our custom dialer.
 		DisableHTTP1KeepAlives: true,
+		Browser:                browser,
+		// The governor shows the server windows of its own and hands on
+		// the credit the stack returns; a browser's, held to a part of a
+		// window, would never come for the small window it shows.
+		CreditAsRead: governed,
 	}
 
 	if keepAlivePeriod == 0 {
-		httpConfig.ReadIdleTimeout = net.ChromeH2KeepAlivePeriod
+		httpConfig.ReadIdleTimeout = tls.BrowserKeepAlivePeriod(browser)
 	}
 
 	var transport http.RoundTripper

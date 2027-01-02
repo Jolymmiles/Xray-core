@@ -127,19 +127,17 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 
 	destinationOverridden := false
 	if d.config.FollowRedirect {
-		outbounds := session.OutboundsFromContext(ctx)
-		if len(outbounds) > 0 {
-			ob := outbounds[len(outbounds)-1]
-			if ob.Target.IsValid() {
-				dest = ob.Target
-				destinationOverridden = true
-			}
+		if ob := session.OutboundFromContext(ctx); ob != nil && ob.Target.IsValid() {
+			dest = ob.Target
+			destinationOverridden = true
 		}
 		iConn := stat.TryUnwrapStatsConn(conn)
-		if tlsConn, ok := iConn.(tls.Interface); ok && !destinationOverridden {
+		if tlsConn, ok := iConn.(tls.Interface); ok {
 			if serverName := tlsConn.HandshakeContextServerName(ctx); serverName != "" {
-				dest.Address = net.DomainAddress(serverName)
-				destinationOverridden = true
+				if !destinationOverridden { // original dest is unknown, use SNI instead
+					dest.Address = net.DomainAddress(serverName)
+					destinationOverridden = true
+				}
 				ctx = session.ContextWithMitmServerName(ctx, serverName)
 			}
 			if tlsConn.NegotiatedProtocol() != "h2" {

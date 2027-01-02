@@ -52,7 +52,7 @@ func TestDNSOutboundDropsQueriesTheSocketRefusesAsTooLong(t *testing.T) {
 				Tag:    path.inboundTag,
 				Source: net.UDPDestination(net.LocalHostIP, 5353),
 			})
-			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: upstream}})
+			ctx = session.ContextWithOutbound(ctx, &session.Outbound{Target: upstream})
 
 			uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 			downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -166,7 +166,7 @@ func TestDNSOutboundDropsRepliesLongerThanARead(t *testing.T) {
 	upstream, wroteLarge := startRawUpstream(t)
 	handler, _ := newDNSOutbound(t, directAll(), &ownLinkClient{}, timeoutOnlyPolicy(time.Minute))
 	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "socks-in", Source: net.UDPDestination(net.LocalHostIP, 5353)})
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: upstream}})
+	ctx = session.ContextWithOutbound(ctx, &session.Outbound{Target: upstream})
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	done := make(chan error, 1)

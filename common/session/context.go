@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -20,7 +19,7 @@ const (
 	allowedNetworkKey         ctx.SessionKey = 9  // muxcool server control incoming request tcp/udp
 	mitmAlpn11Key             ctx.SessionKey = 11 // used by TLS dialer
 	mitmServerNameKey         ctx.SessionKey = 12 // used by TLS dialer
-	routingContextKey         ctx.SessionKey = 14 // allocation-free routing view of a connection
+	connectionContextKey      ctx.SessionKey = 14 // the connection context, unless a wrapper changed its metadata
 	presenceModeKey           ctx.SessionKey = 15 // online presence lifecycle owner
 	presenceScopeKey          ctx.SessionKey = 16 // immutable structural presence scope
 )
@@ -31,7 +30,6 @@ type connectionContext struct {
 	inbound       Inbound
 	outbound      Outbound
 	content       Content
-	outbounds     [1]*Outbound
 	accessMessage *log.AccessMessage
 }
 
@@ -45,7 +43,7 @@ var connectionContextPool sync.Pool
 
 func (c *metadataContext) Value(key any) any {
 	if sessionKey, ok := key.(ctx.SessionKey); ok {
-		if sessionKey == routingContextKey {
+		if sessionKey == connectionContextKey {
 			return nil
 		}
 		if sessionKey == c.key {
@@ -68,10 +66,10 @@ func (c *connectionContext) Value(key any) any {
 		case inboundSessionKey:
 			return &c.inbound
 		case outboundSessionKey:
-			return c.outbounds[:]
+			return &c.outbound
 		case contentSessionKey:
 			return &c.content
-		case routingContextKey:
+		case connectionContextKey:
 			return c
 		}
 	}
@@ -89,11 +87,11 @@ func (c *connectionContext) GetAccessMessage() *log.AccessMessage {
 // ConnectionMetadataFromContext returns the metadata read together by the
 // dispatcher. The standard connection context needs only one type assertion;
 // wrapper contexts retain the individual lookup semantics.
-func ConnectionMetadataFromContext(parent context.Context) (*Inbound, []*Outbound, *Content, routing.Context) {
+func ConnectionMetadataFromContext(parent context.Context) (*Inbound, *Outbound, *Content) {
 	if combined, ok := parent.(*connectionContext); ok {
-		return &combined.inbound, combined.outbounds[:], &combined.content, combined
+		return &combined.inbound, &combined.outbound, &combined.content
 	}
-	return InboundFromContext(parent), OutboundsFromContext(parent), ContentFromContext(parent), RoutingContextFromContext(parent)
+	return InboundFromContext(parent), OutboundFromContext(parent), ContentFromContext(parent)
 }
 
 // AccessMessageFromContext avoids the generic carrier lookup on the standard
@@ -118,96 +116,6 @@ func ContextWithAccessMessage(parent context.Context, message *log.AccessMessage
 	return log.ContextWithAccessMessage(parent, message)
 }
 
-// RoutingContextFromContext returns the allocation-free routing view carried
-// by a connection context, including through intervening context wrappers.
-func RoutingContextFromContext(parent context.Context) routing.Context {
-	if combined, ok := parent.(*connectionContext); ok {
-		return combined
-	}
-	routingContext, _ := parent.Value(routingContextKey).(routing.Context)
-	return routingContext
-}
-
-func (c *connectionContext) GetInboundTag() string { return c.inbound.Tag }
-
-func (c *connectionContext) GetSourceIPs() []net.IP {
-	if !c.inbound.Source.IsValid() || !c.inbound.Source.Address.Family().IsIP() {
-		return nil
-	}
-	return []net.IP{c.inbound.Source.Address.IP()}
-}
-
-func (c *connectionContext) GetSourcePort() net.Port {
-	if !c.inbound.Source.IsValid() {
-		return 0
-	}
-	return c.inbound.Source.Port
-}
-
-func (c *connectionContext) GetTargetIPs() []net.IP {
-	if !c.outbound.Target.IsValid() || !c.outbound.Target.Address.Family().IsIP() {
-		return nil
-	}
-	return []net.IP{c.outbound.Target.Address.IP()}
-}
-
-func (c *connectionContext) GetTargetPort() net.Port {
-	if !c.outbound.Target.IsValid() {
-		return 0
-	}
-	return c.outbound.Target.Port
-}
-
-func (c *connectionContext) GetLocalIPs() []net.IP {
-	if !c.inbound.Local.IsValid() || !c.inbound.Local.Address.Family().IsIP() {
-		return nil
-	}
-	return []net.IP{c.inbound.Local.Address.IP()}
-}
-
-func (c *connectionContext) GetLocalPort() net.Port {
-	if !c.inbound.Local.IsValid() {
-		return 0
-	}
-	return c.inbound.Local.Port
-}
-
-func (c *connectionContext) GetTargetDomain() string {
-	destination := c.outbound.RouteTarget
-	if destination.IsValid() && destination.Address.Family().IsDomain() {
-		return destination.Address.Domain()
-	}
-	destination = c.outbound.Target
-	if !destination.IsValid() || !destination.Address.Family().IsDomain() {
-		return ""
-	}
-	return destination.Address.Domain()
-}
-
-func (c *connectionContext) GetNetwork() net.Network { return c.outbound.Target.Network }
-
-// GetOriginalTarget returns the target before sniffing or routing changed
-// it, which the process lookup matches against the system's sockets.
-func (c *connectionContext) GetOriginalTarget() net.Destination { return c.outbound.OriginalTarget }
-func (c *connectionContext) GetProtocol() string                { return c.content.Protocol }
-
-func (c *connectionContext) GetUser() string {
-	if c.inbound.User == nil {
-		return ""
-	}
-	return c.inbound.User.Email
-}
-
-func (c *connectionContext) GetVlessRoute() net.Port { return c.inbound.VlessRoute }
-func (c *connectionContext) GetAttributes() map[string]string {
-	return c.content.Attributes
-}
-func (c *connectionContext) GetSkipDNSResolve() bool { return c.content.SkipDNSResolve }
-
-func (c *connectionContext) GetSourceAddress() net.Address { return c.inbound.Source.Address }
-func (c *connectionContext) GetTargetAddress() net.Address { return c.outbound.Target.Address }
-func (c *connectionContext) GetLocalAddress() net.Address  { return c.inbound.Local.Address }
-
 // ContextWithConnection installs the per-connection metadata used by inbound
 // workers in one context node instead of a chain of independent value nodes.
 func ContextWithConnection(parent context.Context, id ctx.ID, inbound Inbound, outbound Outbound, content Content) context.Context {
@@ -218,7 +126,6 @@ func ContextWithConnection(parent context.Context, id ctx.ID, inbound Inbound, o
 		outbound: outbound,
 		content:  content,
 	}
-	combined.outbounds[0] = &combined.outbound
 	return combined
 }
 
@@ -234,7 +141,6 @@ func NewPooledConnectionContext(parent context.Context, id ctx.ID, inbound Inbou
 	combined.inbound = inbound
 	combined.outbound = outbound
 	combined.content = content
-	combined.outbounds[0] = &combined.outbound
 	return combined
 }
 
@@ -262,13 +168,11 @@ func InboundFromContext(ctx context.Context) *Inbound {
 	return nil
 }
 
-func ContextWithOutbounds(ctx context.Context, outbounds []*Outbound) context.Context {
-	return &metadataContext{Context: ctx, key: outboundSessionKey, value: outbounds}
+func ContextWithOutbound(ctx context.Context, outbound *Outbound) context.Context {
+	return &metadataContext{Context: ctx, key: outboundSessionKey, value: outbound}
 }
 
 func SubContextFromMuxInbound(ctx context.Context) context.Context {
-	newOutbounds := []*Outbound{{}}
-
 	content := ContentFromContext(ctx)
 	newContent := Content{}
 	if content != nil {
@@ -277,20 +181,15 @@ func SubContextFromMuxInbound(ctx context.Context) context.Context {
 			panic("content.Attributes != nil")
 		}
 	}
-	return ContextWithContent(ContextWithOutbounds(ctx, newOutbounds), &newContent)
+	return ContextWithContent(ContextWithOutbound(ctx, new(Outbound)), &newContent)
 }
 
-func OutboundsFromContext(ctx context.Context) []*Outbound {
+func OutboundFromContext(ctx context.Context) *Outbound {
 	if combined, ok := ctx.(*connectionContext); ok {
-		return combined.outbounds[:]
+		return &combined.outbound
 	}
-	if combined, ok := ctx.Value(routingContextKey).(*connectionContext); ok {
-		return combined.outbounds[:]
-	}
-	if outbounds, ok := ctx.Value(outboundSessionKey).([]*Outbound); ok {
-		return outbounds
-	}
-	return nil
+	ob, _ := ctx.Value(outboundSessionKey).(*Outbound)
+	return ob
 }
 
 func ContextWithContent(ctx context.Context, content *Content) context.Context {

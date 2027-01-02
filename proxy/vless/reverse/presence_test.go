@@ -40,9 +40,9 @@ func TestRVSThousandSlotsEndAtZero(t *testing.T) {
 		t.Fatal("the endpoint did not register the bridge's connection")
 	}
 
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: X.TCPDestination(X.DomainAddress("public.example"), 443),
-	}})
+	})
 	for index := range 1000 {
 		requestReader, requestWriter := pipe.New(pipe.WithoutSizeLimit())
 		_, responseWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -128,9 +128,9 @@ func TestRVSSlotCountsTheIPOfItsCarrier(t *testing.T) {
 		}
 	}
 
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: X.TCPDestination(X.DomainAddress("public.example"), 443),
-	}})
+	})
 	// open starts a data session and returns a function that ends it and
 	// checks that it ended without an error.
 	open := func(want ...string) func() {

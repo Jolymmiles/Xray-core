@@ -12,7 +12,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
 	custommask "github.com/xtls/xray-core/transport/internet/finalmask/header/custom"
-	"github.com/xtls/xray-core/transport/internet/finalmask/sudoku"
+	"github.com/xtls/xray-core/transport/internet/finalmask/tsudoku"
 )
 
 // TestTcpmaskProxyRealityContractChain drives the exact production composition
@@ -27,7 +27,7 @@ func TestTcpmaskProxyRealityContractChain(t *testing.T) {
 		mask internet.TCPMask
 	}{
 		{name: "fragment", mask: &fragment.Config{}},
-		{name: "sudoku", mask: &sudoku.Config{Password: "tcpmask-contract-secret", Ascii: "prefer_entropy"}},
+		{name: "tsudoku", mask: &tsudoku.Config{Key: []byte("tcpmask-contract-secret")}},
 		{name: "custom", mask: &custommask.TCPConfig{}},
 	}
 

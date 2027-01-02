@@ -176,15 +176,16 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 	}, nil
 }
 
+func (h *Handler) Name() string {
+	return "wireguard"
+}
+
 // Process implements proxy.Outbound.Process.
 func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
+	ob := session.OutboundFromContext(ctx)
 	if !ob.Target.IsValid() {
 		return errors.New("target not specified")
 	}
-	ob.Name = "wireguard"
-	ob.CanSpliceCopy = 3
 
 	if err := h.up(ctx); err != nil {
 		return err
@@ -223,6 +224,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 		c := &UDPConnClient{
 			PacketConn: conn.(*net.PacketConnWrapper).PacketConn,
 			Dest:       conn.RemoteAddr().(*net.UDPAddr),
+			DialAddr:   ob.Target.Address,
 		}
 		reader = c
 		writer = c
@@ -331,7 +333,8 @@ func MakeResolveLocal(d dns.Client, streamSettings *internet.MemoryStreamConfig)
 
 type UDPConnClient struct {
 	net.PacketConn
-	Dest *net.UDPAddr
+	Dest     *net.UDPAddr
+	DialAddr net.Address
 	// scratch takes a read, one byte longer than a Buffer, so that a reply
 	// the read cuts shows
 	scratch [buf.Size + 1]byte
@@ -357,9 +360,14 @@ func (c *UDPConnClient) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		}
 		b := buf.New()
 		common.Must2(b.Write(c.scratch[:n]))
+		udpAddr := addr.(*net.UDPAddr)
+		sourceAddr := c.DialAddr
+		if sourceAddr == nil || !udpAddr.IP.Equal(c.Dest.IP) {
+			sourceAddr = net.IPAddress(udpAddr.IP)
+		}
 		b.UDP = &net.Destination{
-			Address: net.IPAddress(addr.(*net.UDPAddr).IP),
-			Port:    net.Port(addr.(*net.UDPAddr).Port),
+			Address: sourceAddr,
+			Port:    net.Port(udpAddr.Port),
 			Network: net.Network_UDP,
 		}
 		return buf.MultiBuffer{b}, nil

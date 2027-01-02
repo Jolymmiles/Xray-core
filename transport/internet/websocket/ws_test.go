@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	gorillaws "github.com/gorilla/websocket"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/websocket"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -164,28 +164,20 @@ func TestAcceptedProxyPeerSurvivesTrustedXFFRewrite(t *testing.T) {
 	common.Must(err)
 	t.Cleanup(func() { _ = listen.Close() })
 
-	dialer := gorillaws.Dialer{
-		NetDialContext: func(ctx context.Context, network, address string) (stdnet.Conn, error) {
-			conn, err := (&stdnet.Dialer{}).DialContext(ctx, network, address)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := fmt.Fprintf(conn, "PROXY TCP4 198.51.100.7 127.0.0.1 12345 %d\r\n", listenPort); err != nil {
-				_ = conn.Close()
-				return nil, err
-			}
-			return conn, nil
-		},
-	}
-	header := http.Header{"X-Forwarded-For": []string{"203.0.113.99"}}
-	conn, response, err := dialer.DialContext(context.Background(), fmt.Sprintf("ws://127.0.0.1:%d/ws", listenPort), header)
-	if response != nil {
-		defer response.Body.Close()
-	}
+	raw, err := stdnet.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { _ = raw.Close() })
+	if _, err := fmt.Fprintf(raw, "PROXY TCP4 198.51.100.7 127.0.0.1 12345 %d\r\n", listenPort); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	header := http.Header{"Host": {"127.0.0.1"}, "X-Forwarded-For": {"203.0.113.99"}}
+	if _, err := websocket.Client(ctx, raw, "/ws", header); err != nil {
+		t.Fatal(err)
+	}
 
 	got := <-results
 	if got.accepted != "198.51.100.7" {

@@ -76,8 +76,7 @@ guard it.
   panicking for a fingerprint whose hello cannot carry the session ID (the
   `*_psk` forms), reads the server's certificates through `VerifyConnection`
   instead of reflection, and closes the connection on failure except when it
-  hands it to the spider. The gRPC dialer completes the uTLS handshake under
-  gRPC's connect context instead of on gRPC's first write. Building the
+  hands it to the spider. Building the
   hello at creation takes a resumption ticket from the cache then, and with
   ECH the hello is built once more. Covered by
   `transport/internet/tls/hello_snapshot_test.go` and
@@ -302,7 +301,7 @@ guard it.
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
 - Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and, as
   upstream's do, no `http2legacy` tag: x/net's `http2.Transport` and
-  `http2.Server` wrap net/http (H2MUX and DoH among them; MASQUE uses only
+  `http2.Server` wrap net/http (H2MUX among them; the MASQUE server uses only
   x/net's framer). The XHTTP client uses neither since 58d5fcd6: it runs on
   `common/http2`, upstream's copy of x/net's own HTTP/2 client (below).
   From b98f8a0a until this sync the fork built with the tag, which keeps
@@ -310,19 +309,17 @@ guard it.
   client dialed once per waiting request while a TLS handshake hung, which
   defeated XHTTP `xmux.maxConnections` and made the connection burst a
   censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
-  again, and `go.mod` requires v0.65.0. XHTTP no longer depends on that
-  floor; it holds for the x/net HTTP/2 clients that remain and dial through
-  its pool, which wrap net/http: DoH, geodata downloads, REALITY's spider
-  and ECH config fetches. H2MUX and the HTTP proxy client pass x/net a
-  connection they dialed (`NewClientConn`), so the pool never dials for
-  them. No behavioral test covers a dial burst behind a hung handshake on
-  the pooled clients; `TestXNetCoalescesHTTP2Dials` checks the
-  floor. What changes without the tag:
-  - The first SETTINGS frame of every HTTP/2 client that leaves the frame
-    size at its default advertises `MAX_FRAME_SIZE` 1048576 instead of
-    16384: H2MUX, DoH, geodata downloads, the HTTP proxy client, ECH config
-    fetches and REALITY's HTTP/2 client; the XHTTP client on `common/http2`
-    advertises the same. The HTTP/2 peer sees it,
+  again, and `go.mod` requires v0.65.0. Since 0d9a2f51 no client dials
+  through that pool: XHTTP, gRPC, MASQUE, DoH, geodata downloads, REALITY's
+  spider, ECH config fetches and the HTTP proxy client run on `common/http2`, and H2MUX
+  passes x/net a connection it dialed (`NewClientConn`). The floor stays for
+  a later pooled x/net client; `TestXNetCoalescesHTTP2Dials` checks it.
+  What changes without the tag:
+  - The first SETTINGS frame of H2MUX's client, when it leaves the frame
+    size at its default, advertises `MAX_FRAME_SIZE` 1048576 instead of
+    16384. The clients on `common/http2` send the SETTINGS of the browser
+    their TLS fingerprint is of (next entry), Chromium's without
+    `MAX_FRAME_SIZE`. The HTTP/2 peer sees it,
     a TLS terminator such as a CDN for XHTTP, even under a uTLS handshake;
     an observer outside the encryption does not. It is what upstream's
     builds send.
@@ -335,7 +332,7 @@ guard it.
     path before it is read. The first eligible retry is immediate.
     Further eligible retries wait 1, 2, 4, 8, 16 and 32 seconds unless
     the request context is canceled.
-  - H2MUX and DoH run on net/http's HTTP/2 server and client. The XHTTP
+  - H2MUX runs on net/http's HTTP/2 server and client. The XHTTP
     server always ran on net/http and does not change: it advertises
     `MAX_FRAME_SIZE` 1048576, or 16384 with the h2Flow governor
     (`xhttpSettings.extra.h2Flow`). The H2MUX server advertises
@@ -353,7 +350,7 @@ guard it.
   `testing/release/structural_presence.sh`, AGENTS.md and TESTING.md),
   since an explicit `-tags` replaces the tags in `GOFLAGS`; and turn
   `TestShippedBuildsUseOneHTTP2Stack` around to require the tag.
-  The tag does not reach the XHTTP client. Covered by
+  The tag does not reach the clients on `common/http2`. Covered by
   `transport/internet/splithttp/http2_dial_test.go` (one dial while a
   handshake hangs), `transport/internet/splithttp/http2_preface_test.go`
   (the XHTTP client's SETTINGS) and `testing/release/build_contract_test.go` (Go
@@ -410,8 +407,9 @@ guard it.
   when an upstream sync rewrites `dialContext`. Covered by
   `Test_DialBlackholedHandshake` (one case per branch).
 - The XHTTP client runs on upstream's `common/http2` (58d5fcd6), a copy of
-  x/net's own HTTP/2 client that holds at most 8 KiB of a streamed request
-  body per stream. In TLS auto mode the first connection selects HTTP/2
+  x/net's own HTTP/2 client that holds at most 16375 bytes of a streamed
+  request body per stream, one DATA frame that fills a TLS record (8 KiB
+  before 0d9a2f51). In TLS auto mode the first connection selects HTTP/2
   or HTTP/1.1 by ALPN. Only negotiated h2 connections get HTTP/2 wrappers
   in this mode. REALITY forces HTTP/2 even without ALPN and applies its
   browser startup shaping when configured. Both HTTP/2 paths use the
@@ -419,16 +417,22 @@ guard it.
   needed for negotiation and closes transport sockets with the client.
   Explicit HTTP/1.1 packet uploads use `pooledUploadConn` directly.
   A receive window set in `h2Flow` overrides the client's `h2Params`
-  (`clientHTTP2Config`), as on the server. By default, the first connection
-  WINDOW_UPDATE adds 1073676289 to 65535 for a total of 1 GiB. Previously
-  net/http added 1 GiB. A configured connection window also specifies the
-  total. The default SETTINGS are those of net/http's wrapped client; against
-  the `http2legacy` builds before this sync `MAX_FRAME_SIZE` grew from 16384 to
-  1048576 (above). Explicit
+  (`clientHTTP2Config`), as on the server. The client imitates the browser
+  its uTLS fingerprint is of, as upstream's does (0d9a2f51, 9ace5d9c):
+  Firefox, Safari or, for every other one, Chromium. Chromium's SETTINGS are sent in
+  its order (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE`
+  6 MiB, `MAX_HEADER_LIST_SIZE` 256 KiB, no `MAX_FRAME_SIZE`), the first
+  connection WINDOW_UPDATE raises 65535 to 15 MiB, and requests carry
+  Chromium's priority and header order. Before, the client sent Go's
+  defaults and a 1 GiB window. With a Firefox or Safari fingerprint the
+  User-Agent and its headers are that browser's too, unless the config has a
+  User-Agent. A configured connection window
+  also specifies the total. Explicit
   `h2Params` can now change SETTINGS, including `MAX_FRAME_SIZE`. The
   HTTP/2 peer, such as a terminating CDN, sees these frames inside TLS.
   Covered by `TestHTTP2ClientPrefaceSettings`,
-  `TestH2TransportGrantsWindows` and the XHTTP process gates.
+  `TestH2TransportGrantsWindows`, `TestBrowserOfFingerprint` and the XHTTP
+  process gates.
 - Keep the following changes to upstream's copy of x/net in
   `common/http2/transport.go` when syncing XHTTP. Reader cleanup stops the
   idle timer under the connection lock. The last writer cannot restart it
@@ -449,6 +453,29 @@ guard it.
   rejected request closes it once it has no stream, as `forgetStreamID`
   does; x/net v0.65.0 leaves it open with no idle timer
   (`TestRejectedReservationClosesConnThatMustNotBeReused`).
+- `common/http2`'s `Transport.CreditAsRead` (and `ClientConfig`'s) is the
+  fork's: with it a transport gives its stream windows back as it reads, as
+  Go does, whatever browser it imitates, instead of once half of one is read
+  as Chromium does or a third as Firefox; the connection's stays held as the
+  browser's. The XHTTP client sets it
+  under its h2Flow governor, which shows the server windows of its own and
+  hands on only the credit the stack returns: held until half of Chromium's
+  6 MiB is read, that credit never came for the 65535 bytes the governor showed, and
+  every download from a stock server stopped there. On the wire a governed
+  client credits a stream as it is read, as it
+  did before the sync; without h2Flow the XHTTP client credits as its browser
+  does. With Chromium's fingerprint and reads of 8 KiB that is some 30 writes
+  in a 64 MiB download where the governed one makes some 8200, so an
+  observer of record sizes can tell the two apart. Without a confirmed floor the
+  client governor keeps a download where the stack itself would, at the
+  stack's own stream window (Chromium's 6 MiB, Firefox's 12 MiB, most of
+  which it gives each stream in a WINDOW_UPDATE as it opens it) where Go's
+  4 MiB held it before (`unconfirmedDown`). Covered by
+  `TestGovernedXHTTPClientDownloadsFromAStockServer` (the real dialer
+  against a stock TLS server) and `TestFlowClientKeepsThroughput`,
+  and by `TestFlowKeepsThroughputOfEveryBrowser` for Firefox's and Safari's
+  stacks, the server's governor included. Keep both
+  when syncing `common/http2` or the XHTTP dialer.
 - In packet-up and stream-up an XHTTP server can poke an
   idle downlink with a Mux.Cool KeepAlive (`xhttpSettings.muxKeepAliveSecs`
   and `muxKeepAliveBytes`, off by default); stream-one is never poked. Fields
@@ -485,11 +512,20 @@ guard it.
   (`TestListenerAcceptsWhileAnEarlierSessionIsServed`,
   `transport/internet/xdrive/accept_test.go`). A gRPC or XHTTP stream-one
   connection reads the request that carries it, and on the server a read that
-  waits for the client ended only with the RPC method or with `ServeHTTP`. A
+  waits for the client ended only with `ServeHTTP`. A
   SMUX or H2MUX server returns only after its reader has, so a `Close`, as in
   `RemoveUser`, left the carrier open for as long as the client kept it. The
-  gRPC handler runs in a goroutine of its own now, and the RPC returns as soon
-  as the connection is closed. An XHTTP `Close` wakes the read with a read
+  gRPC handler runs in a goroutine of its own, since `ServeHTTP` itself writes
+  the downlink. Since upstream's 632c549b the server is net/http's: a `Close`
+  closes the request body, which ends the read, and `ServeHTTP` returns once
+  the client has taken what was written before. A client that takes nothing
+  held the stream for as long as it kept its HTTP/2 connection, so the fork
+  ends it with RST_STREAM once a write after the `Close` has waited 30 seconds.
+  After the `Close` it writes 16 KiB at a time, so a client that is slow but
+  reads gets the rest; the write under way at the `Close` can be 64 KiB or more,
+  which takes some 2 KiB/s (`TestServerCloseEndsAWriteThatWaitsForTheClient`,
+  `TestServerCloseLetsASlowClientFinish` and `TestServerCloseDeliversTheEnd`,
+  `transport/internet/grpc/server_end_test.go`). An XHTTP `Close` wakes the read with a read
   deadline instead (over HTTP/1.1 it then closes the connection after the end
   of the response, since net/http cancels the later requests on it), and
   `ServeHTTP`
@@ -727,6 +763,24 @@ guard it.
   dropped, where upstream's readers pass its start on or end the session, and
   the Shadowsocks reader fails the cut packet's authentication and ends the
   session.
+  On Windows `ListenSystemUDP` returns its socket in upstream's
+  `windowsUDPConn` (a9f182b3), which skips a datagram the socket fails with
+  `WSAEMSGSIZE`. It keeps serving the xdns server, which reads 512 bytes and
+  backs off after a failed read. The mKCP listener reads through
+  `DropCutDatagrams` and goes on past a datagram too long for its socket
+  (`net.IsMessageTooLong`), so it no longer reads through the wrapper. The
+  hub, `DropCutDatagrams` and `TempUDPConn` read the
+  socket under it through `internet.SystemUDPConn`, an exact type match, so
+  the hub still takes the source of a read as the physical peer and each
+  keeps its own logged drop. Covered on Linux by
+  `TestDropCutDatagramsReadsTheSocketUnderTheWindowsWrapper`,
+  `TestListenRawPacketKeepsTheSocketUnderTheWindowsWrapper`,
+  `TestSystemUDPConn` and `TestOnlyListedCodeAssertsUDPConn`, which fails
+  when code other than the listed sites asserts `*net.UDPConn`, as the hub
+  and `TempUDPConn` did; upstream's Windows loop runs in no test here. On
+  Windows the xdns server ignores a query longer than 512 bytes, which Linux
+  cuts to 512 bytes and parses: a prober can tell the two systems apart, as
+  with upstream's builds.
   A UDP mask (`finalmask.udp`) hides the socket from the hub and from these
   readers, on every system, and what it takes off a packet hides the cut from
   a spare byte above it: behind Salamander a reply of 9000 bytes comes out as
@@ -737,10 +791,84 @@ guard it.
   whole one. The mKCP listener reads its socket the same way, with masks and
   without (`internet.DropCutDatagrams`), on every system: mKCP has no
   checksum, so upstream's listener takes the segments in the start of a cut
-  datagram, and on Windows it stops serving after one. The QUIC transports and
-  WireGuard, which reject a damaged packet themselves, and mKCP's dialer keep
-  the plain socket (`ListenUDP`, `DialUDP`). The xdns server consumes DNS messages on the hub socket and keeps its
-  native read behavior. The xdns client, xicmp and udphop use their own sockets.
+  datagram, and on Windows it stops serving after one. The QUIC transports
+  and WireGuard, which reject a damaged packet themselves, and mKCP's dialer
+  keep the plain socket (`ListenUDP`, `DialUDP`). The xdns server consumes
+  DNS messages on the hub socket and keeps its native read behavior. The
+  xdns client, xicmp, udphop and turn use their own sockets. A conn of the
+  TURN mask (d936ae39) drops a relayed datagram longer than the read and
+  reads the next, where upstream's fails the read (`errShortPacket`), which
+  ends the session of a raw path such as freedom
+  (`TestConnDropsADatagramLongerThanTheRead`). It reads each datagram with
+  the address of the peer that sent it, where upstream's gives every
+  datagram the address of the conn's first peer, so a reply that freedom's
+  unconnected UDP gets from a second peer carries its real source
+  (`TestConnReportsThePeerADatagramCameFrom`). As upstream, the conns of one
+  TURN mask config share an allocation, and so its relayed address, here one
+  for each address family of their peers, and
+  each conn dialed to a peer, or that wrote to it, gets a copy of every
+  datagram from it: concurrent sessions to one peer read each other's
+  replies, which behind freedom may belong to different users. TURN cannot
+  tell them apart; an allocation per conn would multiply the allocations a
+  TURN server sees and counts against its quota, so the fork keeps
+  upstream's.
+  The fork also fixes in the mask (`session_test.go` there): each STUN
+  message has a transaction ID of its own, where upstream's all have the
+  zero one, which mixes up the responses to requests in flight and marks
+  the mask for a passive observer; only the TURN server's packets are read,
+  unless the dialer cannot tell its address; a deadline ends the calls that
+  wait already, as quic-go's `Transport.Close` relies on; an open whose
+  shared allocation is gone when it wakes builds another, once, unless it
+  built that one itself, where upstream's panicked; an idle peer that a conn
+  joins as it is evicted stays, and the channel number of an evicted one goes
+  to no other peer while the server may have it bound; and a peer keeps a copy
+  of its address, which freedom passes inside the datagram's pooled buffer.
+  More of its faults in upstream are fixed here (`shared_test.go` and
+  `build_test.go` there). A conn that opens while the idle allocation is given
+  back gets a new one, not that whose socket is about to close. The allocation
+  is built for all conns that wait: each leaves when its context ends, where
+  upstream's waited on, and one that was canceled failed the build of the
+  others. A build ends when a write to a stuck link does not. A config without
+  an allocation is not kept, nor its credentials. The channel number of a
+  failed bind is used again, by the same peer from its next try 30 seconds
+  later if the server's answer was lost, and by others 15 minutes after the
+  last request that may have bound it, also while the peer is there without a
+  channel; upstream's numbers ran out. Replies on
+  such a channel are read, as are those on the channel of an evicted peer that
+  comes back, and an error of the local socket does not cost a peer its
+  channel. Behind a `dialerProxy` whose link takes no more data a write waits
+  past the deadline of its conn, as it does without the mask, and here past its
+  `Close` too, since others share the link; the allocation ends when no write
+  gets through for 30 to 60 seconds, and the writes with it. The refresh of the
+  allocation, the permissions and the channels have a loop each, so a server
+  that does not answer the requests for one no longer delays the others until
+  they expire, and
+  a channel bind that fails to renew is tried again after 30 seconds and not
+  every 2. A conn or an outbound that ends while it waits for the shared
+  allocation, or in the dial, opens and sends nothing (`lifecycle_test.go`
+  there). A datagram for another port of the conn's domain goes to that port.
+  A DNS query has its own copy of the session's content, to which the
+  dispatcher writes: the queries to several servers at once shared it with the
+  session that asked (`TestQueriesHaveTheirOwnContent` in `app/dns`).
+  Peers with IPv6 addresses get an allocation of their own with
+  `REQUESTED-ADDRESS-FAMILY`, without which every relay is an IPv4 one and
+  refuses them; a relay of the other family is given back and the next server
+  asked. A conn keeps the family it was opened for, and drops a datagram to a
+  peer of the other. A passive observer of the path to the TURN server sees no
+  new bytes for IPv4 peers. A client that has peers of both families shows a
+  second flow with an Allocate exchange of its own, and the attribute in it,
+  which is in the clear as all of STUN is. How the mask compares with a
+  browser's TURN traffic was not measured.
+  A peer given as a domain behind `sockopt.dialerProxy` is resolved by Xray's
+  own DNS, by `domainStrategy` or for both families without one, and an IPv4
+  address is taken if there is any among the answers. `addressPortStrategy`
+  does not apply to it there. Upstream asked the system's DNS, which told
+  it the name that the proxy was to hide, after it had opened a link through the
+  proxy to the peer itself. A dialer that fails to resolve is an error, no
+  reason to ask the system (`resolve_test.go`). So the name needs a DNS server
+  that is not behind this very outbound, or an entry in `hosts`; otherwise the
+  open fails after 10 seconds, or `timeout` if that is longer, and freedom tries
+  five times. `localhost` among the servers of `dns` still is the system's DNS.
   A pass-through mask preserves the hub's socket control messages. A decoded
   header-mask datagram larger than the raw reader's destination is dropped.
   An active sender can observe missing replies where a truncated prefix used
@@ -828,7 +956,17 @@ guard it.
   A governed server lets one connection's client hold 4 MiB of its data,
   unread or as window still open; `h2Flow.maxConnectionSendWindow` sets it
   and `-1` lifts that limit, nothing else. The limit does not hold a client
-  with a governor of its own, which its own governor bounds; it loses count
+  with a governor of its own, which its own governor bounds, nor one that
+  credits only once half of its window is read, as Chromium does: the first
+  guard round lifts it. The XHTTP client's stack credits that way since the
+  upstream sync (#7674), so a default XHTTP client holds up to its 6 MiB
+  stream window on each download, as it would from a stock server. For the
+  same reason a governed server does not keep small requests fast beside a
+  default XHTTP client's download, as it did before that sync: it may not
+  hold the download under some 3 MiB, more than most paths need, and the
+  rest waits in the path's queue, as from a stock server ("Network
+  measurements" in the `BASELINE.md` below). Turned on at the client as
+  well, h2Flow brings back both. The limit loses count
   of unread data when a client raises its connection window after the
   start; and a connection whose reader pauses before the client's first
   credit loses the limit for good, even under it.
@@ -852,8 +990,33 @@ guard it.
   to carry, and none if another of the governor's on its way will do. Rounds
   that count silence and park send nothing and back off to 5s, and a
   download the server has window left on does not bring the guard back: a
-  reader that paces its download, or an idle stream, draws no PING, and one
-  that stopped for good draws 8 at most. Keep it so: a PING per round beats
+  reader that credits as it reads (Go's x/net) and paces its download, or an
+  idle stream, draws no PING, and one that stopped for good draws 8 at most.
+  The XHTTP client under its own governor is an exception, and was before
+  the sync: read at 10 to 200 KiB/s, its download draws one every 6 to 14 s
+  for as long as it lasts (known, not fixed). A reader that credits at
+  half its window, as Chromium does and as the default XHTTP client does
+  since the upstream sync (#7674), draws one to three as a download first
+  outgrows its window, each after a stall of a guard delay (the larger of
+  200 ms and four round trips), at most one for a download whose reader keeps
+  up, and none after that. So a connection's first download of more than
+  208 KiB takes a guard delay longer than before the sync. A download that is
+  read slower than some 13 KiB/s is an exception for a client that, as Chrome
+  does, also returns what was read 5 s after its last credit, which the XHTTP
+  client does since upstream's 8f054468: in simulated time the guard takes that
+  small credit for the level its reader credits at, and the download draws a
+  PING about every 50 s. On a real connection none was seen in 170 s at 5 and
+  at 10 KiB/s, with Mihomo 1.19.35, PrizrakCore and Xray as the client. The round that
+  raises it also teaches the connection where such a reader credits
+  (`downStart`), so the next downloads start there and do not stall, also
+  those that end before the client's first credit at about 3 MiB. Once a credit
+  of that timer was less than 64 KiB, what the
+  connection learned fades within minutes and a later download may stall
+  again, as before the sync. A slow reader's download may still draw up to two
+  PINGs at its start
+  (`TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart`,
+  `TestFlowShortChromiumDownloadsStallOnlyOnce`,
+  `TestFlowIdleResponsesBesideChromiumDownloads`). Keep it so: a PING per round beats
   beside every slow download, for an observer of a REALITY connection to
   see. Covered by `h2flow_guard_pings_test.go`.
   A client that credits as it reads (four stream credits in a row under
@@ -1019,24 +1182,33 @@ guard it.
   (`common/protocol/tls/sniff_records_test.go`) and
   `TestSniffStopsCachingOnceTheSnifferSeesNoMore`
   (`app/dispatcher/sniff_cache_bound_test.go`).
-- The routing view of a TCP connection from an inbound worker is the fork's
-  per-connection context (`session.ContextWithConnection`), not upstream's
-  `routing/session.Context`. Both expose `GetOriginalTarget`, and the
-  `process` rule and the script's process lookup read the original target
-  through it; upstream's 43b357a1 asserts `routing/session.Context`, which
-  gave the finder no destination here
-  (`TestProcessLookupSeesTheOriginalTargetOfEveryRoutingView` and
-  `TestProcessRuleSeesTheOriginalTargetOfEveryRoutingView`,
-  `app/router/process_original_target_test.go`).
-  The rule webhook reads the inbound name, user level and original and
-  route targets from either view too: the connection view is also the
-  connection's context, so the event takes them from its inbound and
-  outbound, where upstream's assertion left them out
-  (`TestWebhookEventCarriesSessionFieldsOnEveryRoutingView`,
-  `app/router/webhook_routing_view_test.go`).
-- The dispatcher routes through `Router.PickRouteTag`, the fork's
-  allocation-free picker, not `PickRoute`. A routing `script` (upstream
-  XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
+- The inbound workers keep the session of a TCP connection in the fork's
+  per-connection context (`session.ContextWithConnection`), one allocation
+  for the inbound, outbound and content. Routing reads it through upstream's
+  `router.ContextFromSession` (567dbc26) as it does a session apart in the
+  context, so the `process` rule, a script's process lookup and the rule
+  webhook have the original target, the inbound name and the user level of
+  both (`TestProcessLookupSeesTheOriginalTargetOfEverySession` and
+  `TestProcessRuleSeesTheOriginalTargetOfEverySession`,
+  `app/router/process_original_target_test.go`;
+  `TestWebhookEventCarriesSessionFieldsOnEverySession`,
+  `app/router/webhook_session_test.go`). The IP rules compare the one
+  address of an endpoint without a slice (`Context.directIP`), which the
+  slice of upstream's `GetSourceIPs` and its siblings allocates
+  (`TestDirectIPIsTheOneOfTheEndpoint`).
+- The `userLevel` of a routing rule is a number up to 65535, as upstream means it
+  (567dbc26), while an account can have a 32-bit level. Upstream compares its
+  low 16 bits, so level 65537 takes the rule of level 1; here it takes that of
+  no other level (`TestUserLevelDoesNotWrap`, `app/router/condition_test.go`).
+  A rule whose levels include 0 is for every level, as upstream.
+- The dispatcher routes through `Router.PickRouteTag`, the fork's picker, not
+  `PickRoute`. It takes the connection's context and fills a `router.Context`
+  it reuses, with the target's lookup in it, so a decision by rules allocates
+  nothing once that context exists (a lookup, a webhook event, a rule of
+  attributes and a target domain in capitals do);
+  a script, which could keep its context, gets one of its own
+  (`TestPickRouteTagDecidesAsPickRoute`, `TestRouterScriptKeepsItsContext`).
+  A routing `script` (upstream XTLS/Xray-core#6823) decides in both, and `NeedsSniffingAttributes` reports
   true while a script is loaded because a script can read HTTP attributes.
   Mirror any new hook upstream adds to `PickRoute` in `PickRouteTag`. Covered
   by `app/router/script_fastpath_test.go` and upstream's
@@ -1160,7 +1332,7 @@ guard it.
   reads the PROXY header with the fork's wrapper, the one behind sockopt
   `acceptProxyProtocol` (`internet.AcceptProxyProtocol`), where upstream
   returns a bare `proxyproto.Conn`. That type has no `CloseWrite`, so under
-  another mask (`fragment`, `custom`, `xmc`, `sudoku`) REALITY's half-close
+  another mask (`fragment`, `custom`, `xmc`, `tsudoku`) REALITY's half-close
   of a failed probe sent no FIN, and no accepted peer, so the inbound
   counted the user online at the reverse proxy's address. The mask listener
   carries the header's source past the masks wrapped around it, and the
@@ -1221,10 +1393,9 @@ guard it.
   is upstream's. A peer that reaches the port past the reverse proxy gets no
   byte: the connection closes after 10 s of silence, and at once after a
   malformed header or a refused source, as before for the first two. The gRPC
-  server had the same stall without a filter: the fork carries each
-  connection's peers in its address (`net.CarryPhysicalPeerInRemoteAddr`) and
-  read the address in the accept loop. It now reads it when gRPC asks for it,
-  in the connection's goroutine. The peers of an abstract Unix socket have no
+  server takes each connection's peers in its HTTP server's `ConnContext`, as
+  the XHTTP one does, and not in its accept loop, which one connection without
+  a header would stall. The peers of an abstract Unix socket have no
   address, and an accept loop that looked for one asked the PROXY header again;
   `net.CapturePhysicalPeer` leaves a connection with a header alone now.
   Covered by
@@ -1381,17 +1552,18 @@ guard it.
   account that `Process` derives its own from; the fork keeps its tracker for
   VLESS, Trojan and VMess, which also closes the connection itself, and does
   not wire upstream's context there (the VLESS validator is the fork's and
-  sets none). Shadowsocks, Shadowsocks 2022, Hysteria, WireGuard and MASQUE
+  sets none). Shadowsocks, Shadowsocks 2022, WireGuard and MASQUE
   take upstream's: their connections end with the context. Hysteria
-  authenticates once per QUIC connection, so the fork also closes that
-  connection when its user's context ends, with application error 0x107
+  authenticates once per QUIC connection, so the server closes that
+  connection when its user's context ends, and every stream and UDP session
+  ends with it. Upstream does so too since e57ca61c, with 0x100
+  (H3_NO_ERROR); the fork closes with application error 0x107
   (H3_EXCESSIVE_LOAD), the code apernet/hysteria closes a kicked client
   with (`transport/internet/hysteria/hub.go`). The CONNECTION_CLOSE frame
   travels in encrypted 1-RTT packets: a passive observer sees no code, only
   the client that held the user's auth does. A stream or UDP session opened
-  between the removal and that close is dispatched as upstream's are, under
-  the user's context, which is already done. Upstream's left the connection
-  open and served every new stream
+  between the removal and that close is dispatched, as upstream's is, and
+  ends with the connection
   (`TestRemoveUserClosesTheUsersQUICConnection`,
   `proxy/hysteria/remove_user_quic_test.go`). A Shadowsocks UDP session
   checks its user's context at each packet and ends at the first one after
@@ -1478,8 +1650,8 @@ guard it.
   (`delayDialConn` in `transport/internet/websocket/dialer.go`), which dials on
   its first write, may be read from one goroutine, written from another and
   closed from any, as a proxy does with every carrier; upstream's reads and
-  writes its connection and closed flag unsynchronized. Concurrent writers or
-  readers after the dial keep Gorilla's one-reader, one-writer limit. A dial
+  writes its connection and closed flag unsynchronized. After the dial the
+  connection takes one reader and any writers (`common/websocket`). A dial
   that completes after `Close` closes the connection it dialed instead of
   publishing it, `Close` runs once, and a deadline set before the first write
   returns an error. Upstream rewrote this connection in 9e4260f6 and applies
@@ -1489,6 +1661,45 @@ guard it.
   `TestEarlyDataCloseDuringDialClosesTheDialedConnection` and
   `TestEarlyDataDeadlines` (`transport/internet/websocket/early_data_test.go`)
   and `TestReverseCloseOverWebSocketEarlyData` (`proxy/vless/outbound`).
+- The gRPC server of upstream's 632c549b answers an unknown path with an
+  empty 404. gRPC-Go named itself to anyone who asked: 415 with
+  `invalid gRPC request content-type`, and 200 with `unknown service` for a
+  call. nginx answers 403 or 404 with a page and its name, so a prober can
+  still tell a server without a proxy in front from a web site. Upstream
+  starts a session for any request to the path of the tunnel and answers 200;
+  the fork takes only a POST with a gRPC content type for a call and answers
+  404 to the rest, so that such a request does not tell that the path is
+  right. Xray, sing-box, Mihomo and nginx's `grpc_pass` send both. Covered by
+  `TestOnlyGRPCCallsReachTheInbound`
+  (`transport/internet/grpc/server_end_test.go`).
+  The server on net/http takes more CPU for a download than gRPC-Go's, since
+  net/http hands each DATA frame to a goroutine: behind REALITY on loopback
+  7.0 s per GiB and not 4.1 with one stream, 6.6 and not 5.4 with sixteen
+  (Mihomo 1.19.35, medians of three). Uploads are faster than before.
+  A connection without a call is closed after 330 seconds by a timer of the
+  fork and not by `IdleTimeout` of net/http (Go 1.27.5), which starts anew when
+  a connection ends with a call open and then holds it in memory, some 7 KB or
+  18 KB with TLS, for the 300 seconds upstream sets. nginx's `grpc_pass`
+  without `keepalive` opens a connection for each call, and a server behind it
+  held 100 MB where gRPC-Go held 6. The connection ends without the GOAWAY
+  that net/http sends a second before. Anyone who completes TLS and stays idle
+  can see that, without knowing the path, and can tell the server from one of
+  upstream's by it; gRPC-Go did not close such a connection at all. Behind
+  REALITY only a client with the key reaches this server. On the path it is one
+  short record less. The 404 above tells more. Xray's client closes an idle
+  connection after 300 seconds, before the server; Mihomo and sing-box do not,
+  and a call they send within a round trip of the close is lost, as with
+  upstream at 300 seconds. Covered by
+  `TestServerKeepsNothingOfAClosedConnection`,
+  `TestIdleConnsForgetAClosedConnection` and `TestServerClosesAnIdleConnection`.
+- A gRPC dial ends with its caller; upstream's 632c549b lets it go on for up to
+  ten seconds (`TestDialEndsWithItsCaller`, `transport/internet/grpc/dial_test.go`).
+- The WebSocket server of upstream's `common/websocket` gives a client four
+  seconds to take the answer to its handshake, as gorilla's did; upstream
+  waits without a limit (`TestUpgradeGivesUpOnAClientThatTakesNoAnswer`,
+  `common/websocket/upgrade_timeout_test.go`). To a client that knows the
+  path, that server differs from others: it reads frames that are not masked,
+  have reserved bits or an unknown opcode, which RFC 6455 wants refused.
 - A WebSocket connection with `heartbeatPeriod` stops its heartbeat only
   after it has sent its close frame and closed the socket
   (`connection.Close` in `transport/internet/websocket/connection.go`).
@@ -1950,8 +2161,12 @@ guard it.
 - Data read for a link and left unread returns to the buffer pool when the
   link ends early; upstream leaves it to the garbage collector.
   `buf.TimeoutWrapperReader` abandons a read its timeout left pending on
-  `Interrupt` too, so the sniff cache's and the outbound handler's
-  `common.Interrupt` reach it, without interrupting the inbound's reader;
+  `Interrupt` and `Close` too, so the sniff cache's and the outbound handler's
+  `common.Interrupt` reach it, and then ends the wrapped reader, as upstream
+  does (XTLS/Xray-core#7787): the fork did not before, and a `DropUDP` that had
+  timed out or was canceled still waited for the next packet of a WireGuard,
+  MASQUE or TUN flow
+  (`TestDropUDPEndsAFlowUnderTimeoutWrappers`, `proxy/drop_test.go`).
   `Abandon` may run while another goroutine reads, and every read after it,
   also one already waiting on the pending read, ends with an error instead
   of skipping the abandoned batch (`TestSniffCacheInterruptAbandonsAPendingRead`,
@@ -2155,10 +2370,12 @@ guard it.
   shares that cooldown, and upstream took any value, so one answer could stop
   them all until the restart; the cooldown that XDRIVE doubles by itself still
   goes up to 30 s. A Drive announcement that is not Base64, describes no slot
-  ring or exceeds 1 MiB is reported once and then left alone, where upstream
-  downloaded it again at every poll until the session TTL. Covered by
+  ring or exceeds 1 MiB is reported once and read again every 2 s at most, until
+  the session TTL. That is upstream's rule since 2d8cff74, which replaces the
+  fork's single read, since a valid copy may follow a damaged one; upstream
+  leaves the one over 1 MiB out of it and downloads it at every poll. Covered by
   `TestDriveCooldownCapsRetryAfter` and
-  `TestListenerReadsABadDriveAnnouncementOnce`
+  `TestListenerRereadsABadDriveAnnouncementAfterAPause`
   (`transport/internet/xdrive/drive_test.go`).
 - Closing an XDRIVE S3 or template storage closes the connections of its root
   client, which serves the listener and the token requests, as Drive's does.
@@ -2185,8 +2402,9 @@ guard it.
   (`transport/internet/xdrive/s3_test.go`).
 - XDRIVE takes upstream's HTTP/2 PING periods (c932fd8f), and they cost
   camouflage. The client sends a PING after 1.5 s without a frame on a
-  connection to S3 or template storage and after 10 s on one to Google Drive,
-  where the fork waited 45 s before, as Chrome does. It does so on a connection
+  connection to S3 or template storage and after 10 s on one to Google Drive.
+  Chromium sends none in silence, only one with its next frame after 10 s of it,
+  as upstream's other clients do since 8f054468. XDRIVE does so on a connection
   without a request too, so an observer of the path sees a pair of small
   records at that fixed period until the connection has been idle for 300 s,
   which no browser shows. The short periods stay because only an unanswered
@@ -2195,8 +2413,8 @@ guard it.
   missing segment after 30 s and Drive's full slot ring after a minute. A
   positive `xmux.hKeepAlivePeriod` sets another period and a negative one turns
   the PINGs off, for a client that would rather lose such a session. A PING
-  only while a request waits for its answer would serve both, but net/http
-  offers none. Covered by `TestSessionSurvivesASilentlyCutConnection`
+  only while a request waits for its answer would serve both, but the
+  `common/http2` client offers none. Covered by `TestSessionSurvivesASilentlyCutConnection`
   (`transport/internet/xdrive/silent_cut_test.go`).
 - XDRIVE over HTTP/3 has Chrome's ClientHello and transport parameters and its
   zero-length source connection ID (ChromeParrot) for S3 and template storage,
@@ -2206,7 +2424,9 @@ guard it.
   Drive only, so only Drive goes without it: its HTTP/3 connections have
   quic-go's own ClientHello, transport parameters and 4-byte connection ID,
   and an observer can tell them from a browser's. HTTP/2, the default, is not
-  affected. Covered by
+  affected. With HTTP/3 the default User-Agent is Chrome's, whatever the
+  fingerprint, which QUIC does not use; upstream's follows the fingerprint
+  since 9ace5d9c (`TestServiceClientIsChromeOverH3`). Covered by
   `TestServiceClientParrotsChromeOverH3ExceptForDrive`
   (`transport/internet/xdrive/client_test.go`).
 - XDRIVE puts native multiplex on every non-reverse VLESS client connection,

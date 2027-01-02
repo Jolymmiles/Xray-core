@@ -46,7 +46,7 @@ func TestClientSettlesItsFirstRead(t *testing.T) {
 		t.Run(which, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				dest := net.TCPDestination(net.LocalHostIP, 80)
-				ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 5*time.Second)
+				ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 5*time.Second)
 				defer cancel()
 				client := &Client{server: protocol.NewServerSpec(dest, nil), policyManager: &policy.Instance{}}
 				a, b := n.Pipe()

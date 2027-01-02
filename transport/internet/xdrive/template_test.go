@@ -92,7 +92,7 @@ func newTestTemplate(t *testing.T, template map[string]any, secrets ...string) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := newTemplateStorage(nil, &Config{RemoteFolder: "folder", Template: string(raw), Secrets: secrets})
+	s, err := newTemplateStorage(nil, &Config{Endpoint: "folder", Template: string(raw), Secrets: secrets})
 	if err != nil {
 		t.Fatal(err)
 	}

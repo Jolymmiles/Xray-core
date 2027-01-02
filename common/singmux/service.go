@@ -507,7 +507,7 @@ func streamContext(parent context.Context) context.Context {
 		content = *carrier
 		content.Attributes = maps.Clone(carrier.Attributes)
 	}
-	return session.ContextWithContent(session.ContextWithOutbounds(parent, []*session.Outbound{{}}), &content)
+	return session.ContextWithContent(session.ContextWithOutbound(parent, new(session.Outbound)), &content)
 }
 
 func (s *Service) handshakeStream(ctx context.Context, stream net.Conn) (uint16, X.Destination, error) {

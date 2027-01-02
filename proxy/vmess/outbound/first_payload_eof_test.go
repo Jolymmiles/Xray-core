@@ -71,7 +71,7 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	for _, mode := range []string{"last", "termination", "writeEOF"} {
 		t.Run(mode, func(t *testing.T) {
 			dest := net.TCPDestination(net.LocalHostIP, 80)
-			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+			ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 4*time.Second)
 			defer cancel()
 
 			acc, err := (&vmess.Account{Id: "11223344-5566-7788-9900-112233445566", SecuritySettings: &protocol.SecurityConfig{Type: protocol.SecurityType_AES128_GCM}}).AsAccount()

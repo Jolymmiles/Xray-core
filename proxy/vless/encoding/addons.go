@@ -8,7 +8,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 	"google.golang.org/protobuf/proto"
@@ -106,22 +105,22 @@ func decodeHeaderAddonsValue(buffer *buf.Buffer, reader io.Reader) (HeaderAddons
 }
 
 // EncodeBodyAddons returns a Writer that auto-encrypt content written by caller.
-func EncodeBodyAddons(writer buf.Writer, request *protocol.RequestHeader, requestAddons flowAddons, state *proxy.TrafficState, isUplink bool, context context.Context, conn net.Conn, ob *session.Outbound) buf.Writer {
-	return EncodeBodyAddonsFlow(writer, request, requestAddons.GetFlow(), state, isUplink, context, conn, ob)
+func EncodeBodyAddons(writer buf.Writer, request *protocol.RequestHeader, requestAddons flowAddons, state *proxy.TrafficState, isUplink bool, context context.Context, conn net.Conn) buf.Writer {
+	return EncodeBodyAddonsFlow(writer, request, requestAddons.GetFlow(), state, isUplink, context, conn)
 }
 
 // EncodeBodyAddonsFlow avoids boxing the server's lock-free HeaderAddons value.
-func EncodeBodyAddonsFlow(writer buf.Writer, request *protocol.RequestHeader, flow string, state *proxy.TrafficState, isUplink bool, context context.Context, conn net.Conn, ob *session.Outbound) buf.Writer {
-	return EncodeBody(writer, request, flow == vless.XRV, state, isUplink, context, conn, ob)
+func EncodeBodyAddonsFlow(writer buf.Writer, request *protocol.RequestHeader, flow string, state *proxy.TrafficState, isUplink bool, context context.Context, conn net.Conn) buf.Writer {
+	return EncodeBody(writer, request, flow == vless.XRV, state, isUplink, context, conn)
 }
 
 // EncodeBody uses the caller's already-classified Vision mode.
-func EncodeBody(writer buf.Writer, request *protocol.RequestHeader, vision bool, state *proxy.TrafficState, isUplink bool, context context.Context, conn net.Conn, ob *session.Outbound) buf.Writer {
+func EncodeBody(writer buf.Writer, request *protocol.RequestHeader, vision bool, state *proxy.TrafficState, isUplink bool, context context.Context, conn net.Conn) buf.Writer {
 	if request.Command == protocol.RequestCommandUDP {
 		return NewMultiLengthPacketWriter(writer)
 	}
 	if vision {
-		return proxy.NewVisionWriter(writer, state, isUplink, context, conn, ob, request.User.Account.(*vless.MemoryAccount).Testseed)
+		return proxy.NewVisionWriter(writer, state, isUplink, context, conn, request.User.Account.(*vless.MemoryAccount).Testseed)
 	}
 	return writer
 }

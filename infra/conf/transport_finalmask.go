@@ -33,7 +33,8 @@ import (
 	"github.com/xtls/xray-core/transport/internet/finalmask/proxyprotocol"
 	"github.com/xtls/xray-core/transport/internet/finalmask/realm"
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
-	"github.com/xtls/xray-core/transport/internet/finalmask/sudoku"
+	"github.com/xtls/xray-core/transport/internet/finalmask/tsudoku"
+	"github.com/xtls/xray-core/transport/internet/finalmask/turn"
 	"github.com/xtls/xray-core/transport/internet/finalmask/udphop"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xicmp"
@@ -85,7 +86,7 @@ var (
 		"header-custom":  func() interface{} { return new(HeaderCustomTCP) },
 		"proxy-protocol": func() interface{} { return new(ProxyProtocol) },
 		"fragment":       func() interface{} { return new(FragmentMask) },
-		"sudoku":         func() interface{} { return new(Sudoku) },
+		"tsudoku":        func() interface{} { return new(Tsudoku) },
 		"xmc":            func() interface{} { return new(XMC) },
 	}, "type", "settings")
 
@@ -95,11 +96,12 @@ var (
 		"mkcp-legacy":   func() interface{} { return new(MkcpLegacy) },
 		"noise":         func() interface{} { return new(NoiseMask) },
 		"salamander":    func() interface{} { return new(Salamander) },
-		"sudoku":        func() interface{} { return new(Sudoku) },
+		"tsudoku":       func() interface{} { return new(Tsudoku) },
 		"xdns":          func() interface{} { return new(XDNS) },
 		"xicmp":         func() interface{} { return new(Xicmp) },
 		"realm":         func() interface{} { return new(Realm) },
 		"udphop":        func() interface{} { return new(UDPHop) },
+		"turn":          func() interface{} { return new(Turn) },
 	}, "type", "settings")
 )
 
@@ -818,50 +820,6 @@ func (c *Salamander) Build() (proto.Message, error) {
 	}
 	return &salamander.Config{
 		Password: c.Password,
-	}, nil
-}
-
-type Sudoku struct {
-	Password string `json:"password"`
-	ASCII    string `json:"ascii"`
-
-	CustomTable       string   `json:"customTable"`
-	LegacyCustomTable string   `json:"custom_table"`
-	CustomTables      []string `json:"customTables"`
-	LegacyCustomSets  []string `json:"custom_tables"`
-
-	PaddingMin       uint32 `json:"paddingMin"`
-	LegacyPaddingMin uint32 `json:"padding_min"`
-	PaddingMax       uint32 `json:"paddingMax"`
-	LegacyPaddingMax uint32 `json:"padding_max"`
-}
-
-func (c *Sudoku) Build() (proto.Message, error) {
-	customTable := c.CustomTable
-	if customTable == "" {
-		customTable = c.LegacyCustomTable
-	}
-	customTables := c.CustomTables
-	if len(customTables) == 0 {
-		customTables = c.LegacyCustomSets
-	}
-
-	paddingMin := c.PaddingMin
-	if paddingMin == 0 {
-		paddingMin = c.LegacyPaddingMin
-	}
-	paddingMax := c.PaddingMax
-	if paddingMax == 0 {
-		paddingMax = c.LegacyPaddingMax
-	}
-
-	return &sudoku.Config{
-		Password:     c.Password,
-		Ascii:        c.ASCII,
-		CustomTable:  customTable,
-		CustomTables: customTables,
-		PaddingMin:   paddingMin,
-		PaddingMax:   paddingMax,
 	}, nil
 }
 
@@ -1588,4 +1546,67 @@ type FinalMask struct {
 	Tcp        []Mask            `json:"tcp"`
 	Udp        []Mask            `json:"udp"`
 	QuicParams *QuicParamsConfig `json:"quicParams"`
+}
+
+type Turn struct {
+	Servers       []*TurnServer `json:"servers"`
+	Timeout       int64         `json:"timeout"`
+	Lifetime      int64         `json:"lifetime"`
+	Idle          int64         `json:"idle"`
+	NoChannelBind bool          `json:"noChannelBind"`
+}
+
+type TurnServer struct {
+	Server   string `json:"server"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+func (c *Turn) Build() (proto.Message, error) {
+	if len(c.Servers) == 0 {
+		return nil, errors.New(`"servers" cannot be empty`)
+	}
+	servers := make([]*turn.Server, 0, len(c.Servers))
+	for _, s := range c.Servers {
+		if s == nil {
+			return nil, errors.New(`empty entry in "servers"`)
+		}
+		v, err := turn.ParseServer(s.Server)
+		if err != nil {
+			return nil, errors.New(`invalid "servers" entry: `, s.Server).Base(err)
+		}
+		if s.Username == "" || s.Password == "" {
+			return nil, errors.New(`"username" and "password" are required for `, s.Server)
+		}
+		servers = append(servers, &turn.Server{Server: v, Username: s.Username, Password: s.Password})
+	}
+	return &turn.Config{
+		Servers:            servers,
+		Timeout:            c.Timeout,
+		Lifetime:           c.Lifetime,
+		Idle:               c.Idle,
+		DisableChannelBind: c.NoChannelBind,
+	}, nil
+}
+
+// Tsudoku is the finalmask settings of tsudoku.
+type Tsudoku struct {
+	Password    string  `json:"password"`
+	PaddingRate float64 `json:"paddingRate"`
+	LowEntropy  bool    `json:"lowEntropy"`
+}
+
+func (c *Tsudoku) Build() (proto.Message, error) {
+	id, err := googleuuid.Parse(c.Password)
+	if err != nil {
+		return nil, errors.New(`tsudoku: "password" must be a UUID`).Base(err)
+	}
+	if c.PaddingRate < 0 || c.PaddingRate > 1 {
+		return nil, errors.New(`tsudoku: "paddingRate" must be between 0 and 1`)
+	}
+	return &tsudoku.Config{
+		Key:         id[:],
+		PaddingRate: c.PaddingRate,
+		LowEntropy:  c.LowEntropy,
+	}, nil
 }
