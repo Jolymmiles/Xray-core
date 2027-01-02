@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,14 +49,20 @@ func TestNoiseForOnePeerDoesNotHoldTheOthers(t *testing.T) {
 		}()
 		return done
 	}
+	release := sync.OnceFunc(func() { close(raw.release) })
+	t.Cleanup(release)
 	held := write(first)
-	<-raw.writing
+	select {
+	case <-raw.writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first peer is sent nothing")
+	}
 	select {
 	case <-write(second):
 	case <-time.After(5 * time.Second):
 		t.Error("a peer waits for the noise of another one")
 	}
-	close(raw.release)
+	release()
 	select {
 	case <-held:
 	case <-time.After(5 * time.Second):
