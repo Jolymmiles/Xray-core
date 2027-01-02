@@ -1671,6 +1671,15 @@ guard it.
   net/http hands each DATA frame to a goroutine: behind REALITY on loopback
   7.0 s per GiB and not 4.1 with one stream, 6.6 and not 5.4 with sixteen
   (Mihomo 1.19.35, medians of three). Uploads are faster than before.
+  A connection without a call is closed after 330 seconds by a timer of the
+  fork and not by `IdleTimeout` of net/http (Go 1.27.5), which starts anew when
+  a connection ends with a call open and then holds some 7 KB of it for the
+  300 seconds upstream sets. nginx's `grpc_pass` without `keepalive` opens a
+  connection for each call, and a server behind it held 100 MB where gRPC-Go
+  held 6. The connection ends without a GOAWAY, which net/http would send;
+  Xray's client closes its own after 300 seconds, so before that. Covered by
+  `TestServerKeepsNothingOfAClosedConnection` and
+  `TestServerClosesAnIdleConnection`.
 - The WebSocket server of upstream's `common/websocket` gives a client four
   seconds to take the answer to its handshake, as gorilla's did; upstream
   waits without a limit (`TestUpgradeGivesUpOnAClientThatTakesNoAnswer`,

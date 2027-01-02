@@ -28,6 +28,38 @@ import (
 // connection is closed.
 var closeTimeout = 30 * time.Second
 
+// idleTimeout is how long a connection may stay without a call. It is longer
+// than that of Xray's client, which so closes first and never opens a call on a
+// connection that is being closed.
+var idleTimeout = net.ConnIdleTimeout + 30*time.Second
+
+// idleConns closes the connections without a call, in place of
+// http.Server.IdleTimeout: net/http starts that timer anew when a connection
+// ends with a call open, and it then holds the closed connection in memory until
+// it has passed.
+type idleConns struct {
+	mu     sync.Mutex
+	timers map[net.Conn]*time.Timer
+}
+
+// connState is a hook for http.Server.ConnState. The last state is StateClosed.
+func (c *idleConns) connState(conn net.Conn, state http.ConnState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	timer := c.timers[conn]
+	switch {
+	case state == http.StateIdle && timer == nil:
+		c.timers[conn] = time.AfterFunc(idleTimeout, func() { _ = conn.Close() })
+	case state == http.StateIdle:
+		timer.Reset(idleTimeout)
+	case timer != nil:
+		timer.Stop()
+		if state == http.StateClosed {
+			delete(c.timers, conn)
+		}
+	}
+}
+
 type Listener struct {
 	ctx                  context.Context
 	handler              internet.ConnHandler
@@ -210,7 +242,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, settings *i
 		Handler:           l,
 		Protocols:         protocols,
 		ReadHeaderTimeout: 4 * time.Second,
-		IdleTimeout:       net.ConnIdleTimeout,
+		ConnState:         (&idleConns{timers: make(map[net.Conn]*time.Timer)}).connState,
 		ConnContext:       internet.ContextWithPhysicalPeer,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          1 << 20, // old clients have only one connection

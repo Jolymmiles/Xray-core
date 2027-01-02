@@ -1,9 +1,13 @@
 package grpc
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	stdnet "net"
 	"net/http"
+	"runtime"
 	"testing"
 	"time"
 
@@ -11,6 +15,8 @@ import (
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // serveRaw starts a server whose connections go to handler, and returns a
@@ -174,5 +180,126 @@ func TestOnlyGRPCCallsReachTheInbound(t *testing.T) {
 	}
 	if len(called) != 0 {
 		t.Error("a request that is no call reached the inbound")
+	}
+}
+
+// openCall sends the server a call over a connection of its own, and returns
+// when the answer has begun. The call stays open.
+func openCall(t *testing.T, server string) (stdnet.Conn, *http2.Framer) {
+	t.Helper()
+	conn, err := stdnet.Dial("tcp", server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	var block bytes.Buffer
+	encoder := hpack.NewEncoder(&block)
+	for _, field := range [][2]string{{":method", "POST"}, {":scheme", "http"}, {":authority", "a"}, {":path", "/service/Tun"}, {"content-type", "application/grpc"}} {
+		_ = encoder.WriteField(hpack.HeaderField{Name: field[0], Value: field[1]})
+	}
+	_, _ = io.WriteString(conn, http2.ClientPreface)
+	framer := http2.NewFramer(conn, conn)
+	_ = framer.WriteSettings()
+	if err := framer.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		frame, err := framer.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frame.Header().Type == http2.FrameHeaders {
+			return conn, framer
+		}
+	}
+}
+
+func listenService(t *testing.T, handler internet.ConnHandler) string {
+	t.Helper()
+	listener, err := Listen(t.Context(), net.LocalHostIP, tcp.PickPort(), &internet.MemoryStreamConfig{
+		ProtocolName: "grpc", ProtocolSettings: &Config{ServiceName: "service"}, FinalMask: internet.NewFinalMask(nil, nil, nil),
+	}, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener.Addr().String()
+}
+
+// A connection that ended in the middle of a call stayed in memory until the
+// idle timeout of net/http had passed, which it starts anew while it ends the
+// calls of a closed connection. A proxy in front of the server can open a
+// connection for each call.
+func TestServerKeepsNothingOfAClosedConnection(t *testing.T) {
+	server := listenService(t, func(ctx context.Context, conn stat.Connection) {
+		<-ctx.Done() // the call lasts as long as the connection
+		_ = conn.Close()
+	})
+	call := func() {
+		conn, _ := openCall(t, server)
+		_ = conn.Close()
+	}
+	heap := func() uint64 {
+		var stats runtime.MemStats
+		runtime.GC()
+		runtime.GC()
+		runtime.ReadMemStats(&stats)
+		return stats.HeapAlloc
+	}
+	for range 50 {
+		call()
+	}
+	before := heap()
+	const calls = 500
+	for range calls {
+		call()
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) { // the last ones are still ending
+		after := heap()
+		if after < before+calls*1024 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server holds %d bytes for each closed connection", (after-before)/calls)
+		}
+	}
+}
+
+// A connection without calls is closed, and one with a call is not.
+func TestServerClosesAnIdleConnection(t *testing.T) {
+	defer func(d time.Duration) { idleTimeout = d }(idleTimeout)
+	idleTimeout = 200 * time.Millisecond
+	release := make(chan struct{})
+	server := listenService(t, func(ctx context.Context, conn stat.Connection) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		_ = conn.Close()
+	})
+	conn, framer := openCall(t, server)
+	defer conn.Close()
+	ended := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := framer.ReadFrame(); err != nil {
+				ended <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-ended:
+		t.Fatalf("a connection with a call ended: %v", err)
+	case <-time.After(3 * idleTimeout):
+	}
+	close(release)
+	select {
+	case err := <-ended:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("an idle connection ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("an idle connection stays open")
 	}
 }
