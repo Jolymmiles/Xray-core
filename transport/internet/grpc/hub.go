@@ -24,7 +24,8 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-// closeTimeout is how long a closed connection may still write what it has.
+// closeTimeout is how long one write may wait for the client after the
+// connection is closed.
 var closeTimeout = 30 * time.Second
 
 type Listener struct {
@@ -84,7 +85,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b := bytespool.Alloc(mb.Len()) // one Write is much faster than many small ones
 		n := mb.Copy(b)
 		buf.ReleaseMulti(mb)
-		_, err = w.Write(b[:n])
+		err = end.write(w, b[:n])
 		bytespool.Free(b)
 		if err != nil {
 			break
@@ -94,8 +95,8 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
 }
 
-// streamEnd ends the stream of a closed connection: its read at once, and what
-// it still writes after closeTimeout, when the client takes no more data.
+// streamEnd ends the stream of a closed connection: its read at once, and its
+// writes when the client has taken nothing for closeTimeout.
 type streamEnd struct {
 	body     io.Closer
 	response *http.ResponseController
@@ -118,6 +119,32 @@ func (e *streamEnd) Close() error {
 	}
 	e.mu.Unlock()
 	return e.body.Close()
+}
+
+// closing reports whether the connection is closed, and if so gives the next
+// write its full time.
+func (e *streamEnd) closing() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.timer != nil {
+		e.timer.Reset(closeTimeout)
+	}
+	return e.timer != nil
+}
+
+// write writes b, after Close in parts that a slow client takes in time.
+func (e *streamEnd) write(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n := len(b)
+		if e.closing() {
+			n = min(n, 16<<10)
+		}
+		if _, err := w.Write(b[:n]); err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
 }
 
 func (e *streamEnd) stop() {

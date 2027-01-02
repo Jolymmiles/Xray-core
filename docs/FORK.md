@@ -520,9 +520,12 @@ guard it.
   closes the request body, which ends the read, and `ServeHTTP` returns once
   the client has taken what was written before. A client that takes nothing
   held the stream for as long as it kept its HTTP/2 connection, so the fork
-  ends it with RST_STREAM 30 seconds after the `Close`
-  (`TestServerCloseEndsAWriteThatWaitsForTheClient` and
-  `TestServerCloseDeliversTheEnd`, `transport/internet/grpc/server_end_test.go`). An XHTTP `Close` wakes the read with a read
+  ends it with RST_STREAM once a write after the `Close` has waited 30 seconds.
+  After the `Close` it writes 16 KiB at a time, so a client that is slow but
+  reads gets the rest; the write under way at the `Close` can be 64 KiB or more,
+  which takes some 2 KiB/s (`TestServerCloseEndsAWriteThatWaitsForTheClient`,
+  `TestServerCloseLetsASlowClientFinish` and `TestServerCloseDeliversTheEnd`,
+  `transport/internet/grpc/server_end_test.go`). An XHTTP `Close` wakes the read with a read
   deadline instead (over HTTP/1.1 it then closes the connection after the end
   of the response, since net/http cancels the later requests on it), and
   `ServeHTTP`

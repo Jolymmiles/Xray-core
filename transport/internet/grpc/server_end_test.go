@@ -82,6 +82,44 @@ func TestServerCloseEndsAWriteThatWaitsForTheClient(t *testing.T) {
 	}
 }
 
+// A client that takes the rest slowly but without a pause gets all of it, also
+// when that lasts longer than closeTimeout.
+func TestServerCloseLetsASlowClientFinish(t *testing.T) {
+	defer func(d time.Duration) { closeTimeout = d }(closeTimeout)
+	closeTimeout = 1600 * time.Millisecond // some 85 KiB at the pace of the client below
+	const size = 256 << 10
+	closed := make(chan struct{})
+	request := serveRaw(t, func(_ context.Context, conn stat.Connection) {
+		for range size / 8192 {
+			if _, err := conn.Write(make([]byte, 8192)); err != nil {
+				t.Error(err)
+			}
+		}
+		_ = conn.Close()
+		close(closed)
+	})
+	resp := request(http.MethodPost, "/service/Tun", "application/grpc")
+	got, part := 0, make([]byte, 8192)
+	for {
+		select {
+		case <-closed:
+			time.Sleep(150 * time.Millisecond) // the pace once the server has closed
+		case <-time.After(20 * time.Millisecond):
+		}
+		n, err := resp.Body.Read(part)
+		got += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("cut after %d of %d bytes: %v", got, size, err)
+		}
+	}
+	if status := resp.Trailer.Get("Grpc-Status"); got < size || status != "0" {
+		t.Fatalf("got %d of %d bytes, grpc-status %q", got, size, status)
+	}
+}
+
 // What a closed connection wrote before still reaches a client that reads, and
 // the status of the call after it.
 func TestServerCloseDeliversTheEnd(t *testing.T) {
