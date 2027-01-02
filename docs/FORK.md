@@ -912,6 +912,15 @@ guard it.
   `TestCanceledDialGetsNoConnection` and
   `TestRejectedAuthenticationClosesWithProtocolError` in
   `transport/internet/hysteria/dial_cancel_test.go`.
+- From Hysteria 2.14.2, which upstream does not have yet: a listener that
+  closes tells each client, and each visitor of the masquerade, with a
+  CONNECTION_CLOSE of H3_NO_ERROR (apernet/hysteria#1760). Upstream closes the
+  QUIC transport alone, without a packet, so a client learned of a restarted
+  server from its idle timeout, 30 seconds by default. A passive observer sees
+  one more packet for each connection when the server stops; a visitor sees
+  what the XHTTP and MASQUE listeners send already. Covered by
+  `TestHysteriaListenerCloseTellsItsPeers`
+  (`transport/internet/hysteria/server_close_test.go`).
 - From Hysteria 2.14.1 (apernet/hysteria#1744) the string and file
   masquerades answer CONNECT with 405 Method Not Allowed, as a web server
   that is no forward proxy does; their 200 read as an open tunnel to a
