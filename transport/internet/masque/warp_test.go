@@ -230,7 +230,10 @@ func TestDialWarpHTTP3(t *testing.T) {
 					t.Errorf("unexpected request %s %s %s%s", r.Method, r.Proto, r.Host, r.URL.Path)
 				}
 				w.WriteHeader(http.StatusOK)
-				w.(http.Flusher).Flush()
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Error(err)
+					return
+				}
 				str := w.(http3.HTTPStreamer).HTTPStream()
 				go func() { capsules <- readCapsuleTypes(str, nil) }()
 				b, err := str.ReceiveDatagram(r.Context())

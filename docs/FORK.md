@@ -914,34 +914,62 @@ guard it.
   `transport/internet/hysteria/dial_cancel_test.go`.
 - From Hysteria 2.14.2, which upstream does not have yet: a listener that
   closes tells each client, and each visitor of the masquerade, with a
-  CONNECTION_CLOSE of H3_NO_ERROR (apernet/hysteria#1760). Upstream closes the
+  CONNECTION_CLOSE of H3_NO_ERROR (apernet/hysteria#1760). (Behind the XDNS
+  mask the notice is normally lost: that mask keeps a packet for the client's
+  next poll, and its socket closes at once.) Upstream closes the
   QUIC transport alone, without a packet, so a client learned of a restarted
-  server from its idle timeout, 30 seconds by default. A passive observer sees
-  one more packet for each connection when the server stops; a visitor sees
-  what the XHTTP and MASQUE listeners send already. Covered by
-  `TestHysteriaListenerCloseTellsItsPeers`
+  server from its idle timeout, 30 seconds by default. That includes a
+  connection which completed its handshake while the server was stopping, so
+  the listener accepts until it is closed, not until its context ends. A
+  passive observer sees a packet of the server on each connection when it
+  stops, and the same one again if the client sends more meanwhile; a visitor
+  sees what the XHTTP and MASQUE listeners send already. Covered by
+  `TestHysteriaListenerCloseTellsItsPeers` and
+  `TestHysteriaListenerCloseTellsAPeerItHasNotAccepted`
   (`transport/internet/hysteria/server_close_test.go`).
+- The noise mask holds its lock for one address while it sends the noise and
+  waits out the delays; upstream holds one lock for all. A server sent nobody
+  anything while a new client got its noise, and a listener that closes would
+  take the delays of all idle clients one after the other. Covered by
+  `TestNoiseForOnePeerDoesNotHoldTheOthers`
+  (`transport/internet/finalmask/noise/peers_test.go`).
 - From the same release, BBR does not leave STARTUP while this side sends
   little but ACKs (apernet/hysteria#1764, XTLS/Xray-core#7678). The trickle
   of a receiver filled its own tiny bandwidth-delay product, and the next
   transfer in that direction started at its rate. Every QUIC transport with
-  `congestion: bbr` has this sender, and Hysteria without a given rate. An
+  `congestion: bbr` has this sender, and so have by default Hysteria without a
+  given rate, XHTTP over HTTP/3 and MASQUE. An
   observer sees such a transfer grow as any other does in STARTUP. Covered by
   `bbr_startup_test.go` (`transport/internet/hysteria/congestion/bbr`), the
   original's test.
 - quic-go is apernet's v0.67 of the same release; upstream still has v0.65.
   Its client turns ECN marks off with the Chrome parrot, as Chrome sends none,
-  and the HTTP/3 server no longer panics when it shuts down during a request.
-  Every QUIC server of Xray now sends the `version_information` transport
-  parameter (RFC 9368), 12 bytes in the encrypted part of its handshake.
-  Neither nginx 1.31.11 nor Caddy 2.11.9 sends it, but a client that reads the
-  parameters could tell both from quic-go's before as well: by their order, the
-  8 MiB windows and the GREASE parameter. `HTTPStreamer.HTTPStream` no
+  and the HTTP/3 server no longer closes a channel twice when its last
+  connection ends while another one arrives. `HTTPStreamer.HTTPStream` no
   longer sends the response header, so the CONNECT-IP proxy flushes it first
   and returns the error of that; without the flush the client waits for the
   header forever. Covered by `TestProxyReturnsTheErrorOfItsResponseHeader`
   (`transport/internet/masque/connectip/proxy_stream_error_test.go`) and by
   the package's tests of a tunnel over HTTP/3.
+  What a prober sees of it, compared with nginx 1.31.11 and Caddy 2.11.9:
+  - Every QUIC server sends the `version_information` transport parameter
+    (RFC 9368), 14 bytes in the encrypted part of its handshake. Neither web
+    server sends it. A client that reads the parameters could tell both from
+    quic-go's before as well: by their order, the windows and the GREASE
+    parameter. Clients without the Chrome parrot, MASQUE and DNS over QUIC,
+    send it in their Initial too; the parrot did before.
+  - A packet of an unknown version whose connection ID is longer than 20 bytes
+    gets a Version Negotiation packet, as RFC 8999 wants; v0.65 and both web
+    servers say nothing. nginx could be told from quic-go by the same probe
+    with a shorter ID before: its answer lists one version, and it answers
+    packets under 1200 bytes.
+  - An HTTP/3 request whose `:scheme` is missing or neither http nor https,
+    or whose `:authority` has a byte no host can have, ends with a reset of its
+    stream. Before, it reached the masquerade, which answered as the site:
+    Caddy serves the page for the first, nginx answers 400 to a missing one and
+    serves the page for `ftp`, both answer 400 to the second. The check is in
+    the library, before any handler. Most other malformed requests were reset
+    before as well, by Caddy too, where nginx answers 400.
 - From Hysteria 2.14.1 (apernet/hysteria#1744) the string and file
   masquerades answer CONNECT with 405 Method Not Allowed, as a web server
   that is no forward proxy does; their 200 read as an open tunnel to a
