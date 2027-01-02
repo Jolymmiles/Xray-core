@@ -1198,8 +1198,9 @@ guard it.
   (`TestDirectIPIsTheOneOfTheEndpoint`).
 - The `userLevel` of a routing rule is a number up to 65535, as upstream means it
   (567dbc26), while an account can have a 32-bit level. Upstream compares its
-  low 16 bits, so level 65537 takes the rule of level 1; here it matches no
-  level of a rule (`TestUserLevelDoesNotWrap`, `app/router/condition_test.go`).
+  low 16 bits, so level 65537 takes the rule of level 1; here it takes that of
+  no other level (`TestUserLevelDoesNotWrap`, `app/router/condition_test.go`).
+  A rule whose levels include 0 is for every level, as upstream.
 - The dispatcher routes through `Router.PickRouteTag`, the fork's picker, not
   `PickRoute`. It takes the connection's context and fills a `router.Context`
   it reuses, with the target's lookup in it, so a decision by rules allocates
