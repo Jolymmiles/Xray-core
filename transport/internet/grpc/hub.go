@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"context"
 	gotls "crypto/tls"
+	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	goreality "github.com/xtls/reality"
@@ -21,6 +24,9 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
+// closeTimeout is how long a closed connection may still write what it has.
+var closeTimeout = 30 * time.Second
+
 type Listener struct {
 	ctx                  context.Context
 	handler              internet.ConnHandler
@@ -32,8 +38,9 @@ type Listener struct {
 }
 
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.RequestURI != l.tun && r.RequestURI != l.tunMulti {
-		errors.LogInfo(l.ctx, "unknown gRPC path ", r.RequestURI, " from ", r.RemoteAddr)
+	// Anything but a call gets the answer of an unknown path on every path.
+	if r.RequestURI != l.tun && r.RequestURI != l.tunMulti || r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+		errors.LogInfo(l.ctx, "unknown gRPC request ", r.Method, " ", r.RequestURI, " from ", r.RemoteAddr)
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -46,6 +53,9 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pipeReader, pipeWriter := pipe.New(pipe.WithSizeLimit(64 << 10))
 	context.AfterFunc(ctx, pipeReader.Interrupt)
 
+	end := &streamEnd{body: r.Body, response: http.NewResponseController(w)}
+	defer end.stop()
+
 	remoteAddr, err := net.ResolveTCPAddr("tcp", r.RemoteAddr)
 	if err != nil {
 		remoteAddr = &net.TCPAddr{IP: []byte{0, 0, 0, 0}}
@@ -53,7 +63,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn := cnc.NewConnection(
 		cnc.ConnectionInputMulti(&writer{pipeWriter}),
 		cnc.ConnectionOutputMulti(&reader{Reader: bufio.NewReaderSize(r.Body, 16<<10)}),
-		cnc.ConnectionOnClose(r.Body),
+		cnc.ConnectionOnClose(end),
 		cnc.ConnectionRemoteAddr(http_proto.ApplyTrustedXForwardedFor(r.Header, l.trustedXForwardedFor, remoteAddr)),
 		cnc.ConnectionLocalAddr(r.Context().Value(http.LocalAddrContextKey).(net.Addr)),
 	)
@@ -82,6 +92,41 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.(http.Flusher).Flush()
 	}
 	w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
+}
+
+// streamEnd ends the stream of a closed connection: its read at once, and what
+// it still writes after closeTimeout, when the client takes no more data.
+type streamEnd struct {
+	body     io.Closer
+	response *http.ResponseController
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopped bool // the response must not be used any more
+}
+
+func (e *streamEnd) Close() error {
+	e.mu.Lock()
+	if e.timer == nil && !e.stopped {
+		e.timer = time.AfterFunc(closeTimeout, func() {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if !e.stopped {
+				_ = e.response.SetWriteDeadline(time.Now())
+			}
+		})
+	}
+	e.mu.Unlock()
+	return e.body.Close()
+}
+
+func (e *streamEnd) stop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stopped = true
+	if e.timer != nil {
+		e.timer.Stop()
+	}
 }
 
 func (l *Listener) Close() error {

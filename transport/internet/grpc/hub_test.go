@@ -228,6 +228,7 @@ func TestServerConnectionKeepsItsPeers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			request.Header.Set("Content-Type", "application/grpc")
 			request.Header.Set("X-Forwarded-For", "203.0.113.99, 192.0.2.1")
 			response, err := transport.RoundTrip(request)
 			if err != nil {

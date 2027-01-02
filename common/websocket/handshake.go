@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 	"golang.org/x/net/http/httpguts"
@@ -102,6 +103,9 @@ func accept(key string) string {
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
+// upgradeTimeout is how long a client has to take the answer to its handshake.
+const upgradeTimeout = 4 * time.Second
+
 // Upgrade answers the handshake of a client, protocol is its Sec-WebSocket-Protocol or empty.
 func Upgrade(w http.ResponseWriter, r *http.Request, protocol string) (*Conn, error) {
 	key := r.Header.Get("Sec-WebSocket-Key")
@@ -120,9 +124,12 @@ func Upgrade(w http.ResponseWriter, r *http.Request, protocol string) (*Conn, er
 	if protocol != "" {
 		resp += "Sec-WebSocket-Protocol: " + protocol + "\r\n"
 	}
+	// The deadlines of net/http end with Hijack.
+	_ = conn.SetWriteDeadline(time.Now().Add(upgradeTimeout))
 	if _, err := conn.Write([]byte(resp + "\r\n")); err != nil {
 		conn.Close()
 		return nil, err
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
 	return &Conn{Conn: conn, reader: rw.Reader}, nil
 }

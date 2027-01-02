@@ -301,8 +301,8 @@ guard it.
   `transport/internet/reality/spider_test.go` and `spider_lease_test.go`.
 - Every shipped and release-tested build uses Go 1.27.5 (`go.mod`) and, as
   upstream's do, no `http2legacy` tag: x/net's `http2.Transport` and
-  `http2.Server` wrap net/http (H2MUX among them; MASQUE uses only x/net's
-  framer). The XHTTP client uses neither since 58d5fcd6: it runs on
+  `http2.Server` wrap net/http (H2MUX among them; the MASQUE server uses only
+  x/net's framer). The XHTTP client uses neither since 58d5fcd6: it runs on
   `common/http2`, upstream's copy of x/net's own HTTP/2 client (below).
   From b98f8a0a until this sync the fork built with the tag, which keeps
   x/net's own HTTP/2 stack: Go 1.27's wrapped
@@ -310,8 +310,8 @@ guard it.
   defeated XHTTP `xmux.maxConnections` and made the connection burst a
   censor blocks on (XTLS/Xray-core#6797). x/net v0.60.0 coalesces those dials
   again, and `go.mod` requires v0.65.0. Since 0d9a2f51 no client dials
-  through that pool: XHTTP, DoH, geodata downloads, REALITY's spider, ECH
-  config fetches and the HTTP proxy client run on `common/http2`, and H2MUX
+  through that pool: XHTTP, gRPC, MASQUE, DoH, geodata downloads, REALITY's
+  spider, ECH config fetches and the HTTP proxy client run on `common/http2`, and H2MUX
   passes x/net a connection it dialed (`NewClientConn`). The floor stays for
   a later pooled x/net client; `TestXNetCoalescesHTTP2Dials` checks it.
   What changes without the tag:
@@ -516,9 +516,13 @@ guard it.
   SMUX or H2MUX server returns only after its reader has, so a `Close`, as in
   `RemoveUser`, left the carrier open for as long as the client kept it. The
   gRPC handler runs in a goroutine of its own, since `ServeHTTP` itself writes
-  the downlink, and `ServeHTTP` returns as soon as the connection is closed;
-  since upstream's 632c549b the server is net/http's, and a `Close` closes the
-  request body, which ends the read. An XHTTP `Close` wakes the read with a read
+  the downlink. Since upstream's 632c549b the server is net/http's: a `Close`
+  closes the request body, which ends the read, and `ServeHTTP` returns once
+  the client has taken what was written before. A client that takes nothing
+  held the stream for as long as it kept its HTTP/2 connection, so the fork
+  ends it with RST_STREAM 30 seconds after the `Close`
+  (`TestServerCloseEndsAWriteThatWaitsForTheClient` and
+  `TestServerCloseDeliversTheEnd`, `transport/internet/grpc/server_end_test.go`). An XHTTP `Close` wakes the read with a read
   deadline instead (over HTTP/1.1 it then closes the connection after the end
   of the response, since net/http cancels the later requests on it), and
   `ServeHTTP`
@@ -1647,6 +1651,23 @@ guard it.
   `TestEarlyDataCloseDuringDialClosesTheDialedConnection` and
   `TestEarlyDataDeadlines` (`transport/internet/websocket/early_data_test.go`)
   and `TestReverseCloseOverWebSocketEarlyData` (`proxy/vless/outbound`).
+- The gRPC server of upstream's 632c549b answers an unknown path with an
+  empty 404. gRPC-Go named itself to anyone who asked: 415 with
+  `invalid gRPC request content-type`, and 200 with `unknown service` for a
+  call. nginx answers 403 or 404 with a page and its name, so a prober can
+  still tell a server without a proxy in front from a web site. Upstream
+  starts a session for any request to the path of the tunnel and answers 200;
+  the fork takes only a POST with a gRPC content type for a call and answers
+  404 to the rest, so that such a request does not tell that the path is
+  right. Xray, sing-box, Mihomo and nginx's `grpc_pass` send both. Covered by
+  `TestOnlyGRPCCallsReachTheInbound`
+  (`transport/internet/grpc/server_end_test.go`).
+- The WebSocket server of upstream's `common/websocket` gives a client four
+  seconds to take the answer to its handshake, as gorilla's did; upstream
+  waits without a limit (`TestUpgradeGivesUpOnAClientThatTakesNoAnswer`,
+  `common/websocket/upgrade_timeout_test.go`). To a client that knows the
+  path, that server differs from others: it reads frames that are not masked,
+  have reserved bits or an unknown opcode, which RFC 6455 wants refused.
 - A WebSocket connection with `heartbeatPeriod` stops its heartbeat only
   after it has sent its close frame and closed the socket
   (`connection.Close` in `transport/internet/websocket/connection.go`).
