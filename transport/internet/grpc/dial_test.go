@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"io"
 	stdnet "net"
 	"strings"
@@ -72,5 +73,64 @@ func TestDialCompletesUTLSHandshake(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to dial gRPC") || !strings.Contains(err.Error(), "first record does not look like a TLS handshake") {
 		t.Fatalf("the TLS failure was not reported by the dialer: %v", err)
+	}
+}
+
+// A caller that gives up gets its answer at once and ends the connection it
+// waited for, also when the peer never answers the TLS handshake.
+func TestDialEndsWithItsCaller(t *testing.T) {
+	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	hello, closed := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(closed)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.ReadFull(conn, make([]byte, 1))
+		close(hello)
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	d, err := NewDialer(context.Background(), &internet.MemoryStreamConfig{
+		ProtocolName:     "grpc",
+		ProtocolSettings: &Config{ServiceName: "silent"},
+		SecurityType:     "tls",
+		SecuritySettings: &tls.Config{ServerName: "localhost", Fingerprint: "chrome"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.(io.Closer).Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := d.Dial(ctx, net.TCPDestination(net.LocalHostIP, net.Port(listener.Addr().(*stdnet.TCPAddr).Port)))
+		result <- err
+	}()
+	wait := time.After(5 * time.Second)
+	select {
+	case <-hello:
+	case <-wait:
+		t.Fatal("no ClientHello came")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("the dial ended with %v", err)
+		}
+	case <-wait:
+		t.Fatal("the dial goes on without its caller")
+	}
+	select {
+	case <-closed:
+	case <-wait:
+		t.Fatal("the connection stays open without its caller")
 	}
 }

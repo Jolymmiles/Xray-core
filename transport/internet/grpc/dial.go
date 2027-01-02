@@ -130,7 +130,7 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 	}
 	errors.LogDebug(ctx, "using gRPC URL ", url)
 
-	s := &stream{done: make(chan struct{})}
+	s, caller := &stream{done: make(chan struct{})}, ctx
 	ctx, s.cancel = xctx.ContextWithParents(context.WithoutCancel(ctx), d.ctx)
 	var conn net.Conn
 	gotConn := done.New()
@@ -179,6 +179,9 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 			s.cancel()
 			return nil, s.err
 		}
+	case <-caller.Done():
+		s.cancel()
+		return nil, errors.New("failed to dial gRPC").Base(caller.Err())
 	}
 	return cnc.NewConnection(
 		cnc.ConnectionInputMulti(&writer{pipeWriter}),
