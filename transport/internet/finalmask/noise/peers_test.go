@@ -104,3 +104,59 @@ end`), 0o600))
 type discardPacketConn struct{ net.PacketConn }
 
 func (discardPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+
+// closablePacketConn is a socket that takes writes until it is closed.
+type closablePacketConn struct {
+	discardPacketConn
+	wrote  chan string
+	closed chan struct{}
+}
+
+func (c *closablePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	case c.wrote <- string(p):
+		return len(p), nil
+	}
+}
+
+func (c *closablePacketConn) Close() error {
+	close(c.closed)
+	return nil
+}
+
+// The delays of a plan can add up to minutes; a write in them ends with the
+// connection, and nothing more of the plan is made.
+func TestCloseEndsTheNoise(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "noise.lua")
+	require.NoError(t, os.WriteFile(script, []byte(`function HandleNoise(plan, address)
+	for i = 1, 3 do plan:Add("noise", 60000) end
+end`), 0o600))
+	item := &Item{Packet: []byte("noise"), DelayMin: 60000, DelayMax: 60000}
+	for name, config := range map[string]*Config{"items": {Items: []*Item{item, item, item}}, "script": {Script: script}} {
+		t.Run(name, func(t *testing.T) {
+			raw := &closablePacketConn{wrote: make(chan string, 8), closed: make(chan struct{})}
+			conn, err := NewConnServer(config, raw)
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() {
+				_, err := conn.WriteTo([]byte("data"), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1})
+				done <- err
+			}()
+			select {
+			case <-raw.wrote:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no noise is sent")
+			}
+			require.NoError(t, conn.Close())
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, net.ErrClosed)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the write waits out the delays of a closed connection")
+			}
+			require.Empty(t, raw.wrote)
+		})
+	}
+}

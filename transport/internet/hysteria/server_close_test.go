@@ -5,12 +5,15 @@ import (
 	gotls "crypto/tls"
 	"errors"
 	stdnet "net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/apernet/quic-go"
 
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -101,5 +104,75 @@ func TestHysteriaListenerCloseTellsAPeerItHasNotAccepted(t *testing.T) {
 	case <-conn.Context().Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the listener closed and told its peer nothing")
+	}
+	var closed *quic.ApplicationError
+	if err := context.Cause(conn.Context()); !errors.As(err, &closed) || !closed.Remote || closed.ErrorCode != closeErrCodeOK {
+		t.Errorf("the connection ended with %v, want the server's close with %#x", err, closeErrCodeOK)
+	}
+}
+
+// heldWrites is a mask whose writes wait, once held, until the socket closes.
+// The noise mask does so for as long as the delays of its plan last.
+type heldWrites struct {
+	stdnet.PacketConn
+	held      atomic.Bool
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (*heldWrites) UDP() {}
+
+func (h *heldWrites) WrapPacketConnClient(context.Context, stdnet.PacketConn, *net.Destination, *internet.MaskDialer) (stdnet.PacketConn, error) {
+	return nil, errors.ErrUnsupported
+}
+
+func (h *heldWrites) WrapPacketConnServer(_ context.Context, conn stdnet.PacketConn) (stdnet.PacketConn, error) {
+	h.PacketConn = conn
+	return h, nil
+}
+
+func (h *heldWrites) WriteTo(p []byte, addr stdnet.Addr) (int, error) {
+	if h.held.Load() {
+		<-h.closed
+	}
+	return h.PacketConn.WriteTo(p, addr)
+}
+
+func (h *heldWrites) Close() error {
+	h.closeOnce.Do(func() { close(h.closed) })
+	return h.PacketConn.Close()
+}
+
+// A restart of the server waits for the word to its clients, but not for as
+// long as a mask holds it back.
+func TestHysteriaListenerCloseDoesNotWaitForAMask(t *testing.T) {
+	mask := &heldWrites{closed: make(chan struct{})}
+	settings := hysteriaTestSettings(t)
+	settings.FinalMask = internet.NewFinalMask(nil, []internet.UDPMask{mask}, nil)
+	listener, err := Listen(context.Background(), net.LocalHostIP, 0, settings, func(_ context.Context, conn stat.Connection) { _ = conn.Close() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mask.closeOnce.Do(func() { close(mask.closed) }) })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, listener.Addr().(*stdnet.UDPAddr).String(), &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, &quic.Config{EnableDatagrams: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(0, "")
+	if _, err := conn.AcceptUniStream(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mask.held.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- listener.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Close = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the listener waits for the mask")
 	}
 }

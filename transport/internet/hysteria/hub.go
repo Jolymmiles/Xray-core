@@ -170,6 +170,9 @@ var readStatelessResetKey = func(key []byte) error {
 	return err
 }
 
+// tellTimeout is how long a listener that closes may take to tell its clients.
+const tellTimeout = time.Second
+
 type Listener struct {
 	ctx         context.Context
 	validator   *account.Validator
@@ -249,8 +252,13 @@ func (l *Listener) Close() error {
 		// The transport drops its connections without a word, and their peers
 		// would wait for the idle timeout.
 		l.tellAll()
+		// The noise mask may hold that back for minutes, and the transport
+		// waits for it too. The end of the socket ends both.
+		closeSocket := sync.OnceValue(l.pktConn.Close)
+		tooLong := time.AfterFunc(tellTimeout, func() { _ = closeSocket() })
 		l.untold.Wait()
-		l.closeErr = errors.Combine(err, l.tr.Close(), l.pktConn.Close())
+		l.closeErr = errors.Combine(err, l.tr.Close(), closeSocket())
+		tooLong.Stop()
 		l.clients.Wait()
 	})
 	return l.closeErr

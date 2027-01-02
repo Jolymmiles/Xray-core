@@ -923,23 +923,34 @@ guard it.
   the listener accepts until it is closed, not until its context ends. A
   passive observer sees a packet of the server on each connection when it
   stops, and the same one again if the client sends more meanwhile; a visitor
-  sees what the XHTTP and MASQUE listeners send already. Covered by
-  `TestHysteriaListenerCloseTellsItsPeers` and
-  `TestHysteriaListenerCloseTellsAPeerItHasNotAccepted`
+  sees what the XHTTP and MASQUE listeners send already. The server gives that
+  a second: the noise mask puts its plan before the packet, and the delays of a
+  plan can add up to minutes and more. A client behind a longer plan is not told, as before. Covered by
+  `TestHysteriaListenerCloseTellsItsPeers`,
+  `TestHysteriaListenerCloseTellsAPeerItHasNotAccepted` and
+  `TestHysteriaListenerCloseDoesNotWaitForAMask`
   (`transport/internet/hysteria/server_close_test.go`).
 - The noise mask holds its lock for one address while it sends the noise and
   waits out the delays; upstream holds one lock for all. A server sent nobody
   anything while a new client got its noise, and a listener that closes would
   take the delays of all idle clients one after the other. Covered by
   `TestNoiseForOnePeerDoesNotHoldTheOthers`
-  (`transport/internet/finalmask/noise/peers_test.go`).
+  (`transport/internet/finalmask/noise/peers_test.go`). Closing the socket ends
+  the noise under way (`TestCloseEndsTheNoise`).
+- The `dtls`, `srtp` and `wechat` headers of `mkcp-legacy` count packets for all
+  connections of a listener, which write at once. Upstream counts without a
+  lock, so packets sent together could carry one number twice, and an observer
+  could see that; the bytes are the same otherwise
+  (`TestHeadersOfConcurrentWrites`, `transport/internet/finalmask/mkcp/header`).
 - From the same release, BBR does not leave STARTUP while this side sends
   little but ACKs (apernet/hysteria#1764, XTLS/Xray-core#7678). The trickle
   of a receiver filled its own tiny bandwidth-delay product, and the next
   transfer in that direction started at its rate. Every QUIC transport with
   `congestion: bbr` has this sender, and so have by default Hysteria without a
   given rate, XHTTP over HTTP/3 and MASQUE. An
-  observer sees such a transfer grow as any other does in STARTUP. Covered by
+  observer sees such a transfer grow as any other does in STARTUP. As in the
+  original, a sender of little data among many ACKs stays in STARTUP on a path
+  with loss too; a transfer that fills the path ends it then. Covered by
   `bbr_startup_test.go` (`transport/internet/hysteria/congestion/bbr`), the
   original's test.
 - quic-go is apernet's v0.67 of the same release; upstream still has v0.65.

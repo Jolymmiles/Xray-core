@@ -23,6 +23,9 @@ type noiseConn struct {
 	peers   map[string]*noisePeer
 	mu      sync.Mutex // guards peers
 	counter atomic.Uint32
+
+	closed    chan struct{} // ends the delays of the noise under way
+	closeOnce sync.Once
 }
 
 // noisePeer is an address noise goes to. Its lock is held while the noise is
@@ -48,6 +51,7 @@ func NewConnClient(c *Config, raw net.PacketConn) (net.PacketConn, error) {
 		PacketConn: raw,
 		config:     c,
 		peers:      make(map[string]*noisePeer),
+		closed:     make(chan struct{}),
 	}
 	if c.Script != "" {
 		engine, err := c.engine()
@@ -130,7 +134,33 @@ func (c *noiseConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 
 	peer.expiry = time.Now().Add(time.Duration(crypto.RandBetween(c.config.ResetMin, c.config.ResetMax)) * time.Second)
 
+	if !c.wait(0) {
+		return 0, net.ErrClosed
+	}
 	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *noiseConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.PacketConn.Close()
+}
+
+// wait reports whether the connection is still open after the delay.
+func (c *noiseConn) wait(delay time.Duration) bool {
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-c.closed:
+		}
+	}
+	select {
+	case <-c.closed:
+		return false
+	default:
+		return true
+	}
 }
 
 func (c *noiseConn) sendNoise(addr net.Addr) {
@@ -142,12 +172,16 @@ func (c *noiseConn) sendNoise(addr net.Addr) {
 		}
 		for _, packet := range packets {
 			c.PacketConn.WriteTo(packet.packet, addr)
-			time.Sleep(packet.delay)
+			if !c.wait(packet.delay) {
+				return
+			}
 		}
 		return
 	}
 	for _, item := range c.config.Items {
 		c.PacketConn.WriteTo(c.buildPacket(item), addr)
-		time.Sleep(time.Duration(crypto.RandBetween(item.DelayMin, item.DelayMax)) * time.Millisecond)
+		if !c.wait(time.Duration(crypto.RandBetween(item.DelayMin, item.DelayMax)) * time.Millisecond) {
+			return
+		}
 	}
 }
