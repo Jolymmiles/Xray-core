@@ -443,3 +443,10 @@ func TestServiceTestRoute(t *testing.T) {
 		}
 	}
 }
+
+// The API tests a route with the level it is given, as it is.
+func TestRoutingContextKeepsTheUserLevel(t *testing.T) {
+	if got := AsRoutingContext(&RoutingContext{UserLevel: 65537}).UserLevel; got != 65537 {
+		t.Errorf("level 65537 became %d", got)
+	}
+}
