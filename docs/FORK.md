@@ -837,8 +837,9 @@ guard it.
   past the deadline of its conn, as it does without the mask, and here past its
   `Close` too, since others share the link; the allocation ends when no write
   gets through for 30 to 60 seconds, and the writes with it. The refresh of the
-  allocation has a loop of its own, so a server that does not answer the
-  requests for its peers no longer delays it until the allocation expires, and
+  allocation, the permissions and the channels have a loop each, so a server
+  that does not answer the requests for one no longer delays the others until
+  they expire, and
   a channel bind that fails to renew is tried again after 30 seconds and not
   every 2. A conn or an outbound that ends while it waits for the shared
   allocation, or in the dial, opens and sends nothing (`lifecycle_test.go`

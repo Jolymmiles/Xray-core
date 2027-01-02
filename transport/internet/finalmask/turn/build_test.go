@@ -290,7 +290,7 @@ func TestLostRefreshHoldsTheChannelNumber(t *testing.T) {
 		a.nextChan = channelMax
 		c, ch := boundPeer(t, a)
 		time.Sleep(chanLifetime - chanRenew + time.Second)
-		a.maintain(time.Now())
+		a.renewChannel(time.Now())
 		require.NoError(t, c.Close())
 		a.evict(c.peer)
 		time.Sleep(15*time.Minute - time.Second)
@@ -444,7 +444,7 @@ func TestFailedRebindWaits(t *testing.T) {
 		defer c.Close()
 		start := time.Now()
 		for time.Since(start) < chanLifetime {
-			a.maintain(time.Now())
+			a.renewChannel(time.Now())
 			time.Sleep(tickInterval)
 		}
 		require.EqualValues(t, chanRenew/bindRetry, binds.Load())

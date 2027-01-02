@@ -207,6 +207,40 @@ func TestLostAnswersDoNotDelayTheRefresh(t *testing.T) {
 	})
 }
 
+// Permissions whose answers are lost take longer to ask for than the channels
+// have left when it is time to renew them.
+func TestLostAnswersDoNotDelayTheChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lost atomic.Bool
+		var binds atomic.Int32
+		dialer := grantingDialer(t, func(_ *grantingSocket, method stun.Method) (bool, error) {
+			if method == stun.MethodChannelBind {
+				binds.Add(1)
+			}
+			return lost.Load() && method == stun.MethodCreatePermission, nil
+		})
+		cfg := newConfig(serverAddr.String())
+		cfg.Timeout = int64(maxTimeout / time.Millisecond)
+		var conns []*conn
+		for i := range maxPermBatch {
+			c := dialOne(t, cfg, dialer, &xnet.Destination{Network: xnet.Network_UDP, Address: xnet.IPAddress([]byte{198, 51, 100, byte(i + 1)}), Port: 443}).(*conn)
+			defer c.Close()
+			require.NoError(t, c.a.ensurePermission(c.peer, nil, nil))
+			conns = append(conns, c)
+		}
+		a := conns[0].a
+		defer a.stop()
+		// The channel is a few seconds younger than the permissions.
+		time.Sleep(3 * tickInterval)
+		a.bindAsync(conns[0].peer)
+		synctest.Wait()
+		require.EqualValues(t, 1, binds.Load())
+		lost.Store(true)
+		time.Sleep(chanLifetime - time.Second)
+		require.EqualValues(t, 2, binds.Load(), "the channel was not renewed in its time")
+	})
+}
+
 // waitForBlocked waits until a goroutine waits for a mutex in fn.
 func waitForBlocked(t *testing.T, fn string) {
 	t.Helper()
