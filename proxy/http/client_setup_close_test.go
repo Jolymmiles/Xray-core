@@ -281,8 +281,13 @@ func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if active := cc.State().StreamsActive; active != 1 {
-		t.Fatalf("%d active streams, want only the tunnel's", active)
+	// The call returns before its stream is reset.
+	for cc.State().StreamsActive != 1 {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("%d active streams, want only the tunnel's", cc.State().StreamsActive)
+		case <-time.After(time.Millisecond):
+		}
 	}
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
