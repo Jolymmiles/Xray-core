@@ -40,7 +40,7 @@ func (d connDialer) SetOutboundGateway(context.Context, *session.Outbound)      
 // that payload with the request header and ends cleanly (docs/FORK.md).
 func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	dest := net.TCPDestination(net.LocalHostIP, 80)
-	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+	ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 4*time.Second)
 	defer cancel()
 	client := &Client{server: protocol.NewServerSpec(dest, nil), policyManager: &policy.Instance{}}
 	a, b := n.Pipe()

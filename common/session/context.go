@@ -30,7 +30,6 @@ type connectionContext struct {
 	inbound       Inbound
 	outbound      Outbound
 	content       Content
-	outbounds     [1]*Outbound
 	accessMessage *log.AccessMessage
 }
 
@@ -67,7 +66,7 @@ func (c *connectionContext) Value(key any) any {
 		case inboundSessionKey:
 			return &c.inbound
 		case outboundSessionKey:
-			return c.outbounds[:]
+			return &c.outbound
 		case contentSessionKey:
 			return &c.content
 		case connectionContextKey:
@@ -88,11 +87,11 @@ func (c *connectionContext) GetAccessMessage() *log.AccessMessage {
 // ConnectionMetadataFromContext returns the metadata read together by the
 // dispatcher. The standard connection context needs only one type assertion;
 // wrapper contexts retain the individual lookup semantics.
-func ConnectionMetadataFromContext(parent context.Context) (*Inbound, []*Outbound, *Content) {
+func ConnectionMetadataFromContext(parent context.Context) (*Inbound, *Outbound, *Content) {
 	if combined, ok := parent.(*connectionContext); ok {
-		return &combined.inbound, combined.outbounds[:], &combined.content
+		return &combined.inbound, &combined.outbound, &combined.content
 	}
-	return InboundFromContext(parent), OutboundsFromContext(parent), ContentFromContext(parent)
+	return InboundFromContext(parent), OutboundFromContext(parent), ContentFromContext(parent)
 }
 
 // AccessMessageFromContext avoids the generic carrier lookup on the standard
@@ -127,7 +126,6 @@ func ContextWithConnection(parent context.Context, id ctx.ID, inbound Inbound, o
 		outbound: outbound,
 		content:  content,
 	}
-	combined.outbounds[0] = &combined.outbound
 	return combined
 }
 
@@ -143,7 +141,6 @@ func NewPooledConnectionContext(parent context.Context, id ctx.ID, inbound Inbou
 	combined.inbound = inbound
 	combined.outbound = outbound
 	combined.content = content
-	combined.outbounds[0] = &combined.outbound
 	return combined
 }
 
@@ -171,13 +168,11 @@ func InboundFromContext(ctx context.Context) *Inbound {
 	return nil
 }
 
-func ContextWithOutbounds(ctx context.Context, outbounds []*Outbound) context.Context {
-	return &metadataContext{Context: ctx, key: outboundSessionKey, value: outbounds}
+func ContextWithOutbound(ctx context.Context, outbound *Outbound) context.Context {
+	return &metadataContext{Context: ctx, key: outboundSessionKey, value: outbound}
 }
 
 func SubContextFromMuxInbound(ctx context.Context) context.Context {
-	newOutbounds := []*Outbound{{}}
-
 	content := ContentFromContext(ctx)
 	newContent := Content{}
 	if content != nil {
@@ -186,20 +181,15 @@ func SubContextFromMuxInbound(ctx context.Context) context.Context {
 			panic("content.Attributes != nil")
 		}
 	}
-	return ContextWithContent(ContextWithOutbounds(ctx, newOutbounds), &newContent)
+	return ContextWithContent(ContextWithOutbound(ctx, new(Outbound)), &newContent)
 }
 
-func OutboundsFromContext(ctx context.Context) []*Outbound {
+func OutboundFromContext(ctx context.Context) *Outbound {
 	if combined, ok := ctx.(*connectionContext); ok {
-		return combined.outbounds[:]
+		return &combined.outbound
 	}
-	if combined, ok := ctx.Value(connectionContextKey).(*connectionContext); ok {
-		return combined.outbounds[:]
-	}
-	if outbounds, ok := ctx.Value(outboundSessionKey).([]*Outbound); ok {
-		return outbounds
-	}
-	return nil
+	ob, _ := ctx.Value(outboundSessionKey).(*Outbound)
+	return ob
 }
 
 func ContextWithContent(ctx context.Context, content *Content) context.Context {

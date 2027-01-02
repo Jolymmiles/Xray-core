@@ -13,7 +13,7 @@ import (
 func TestStorageCloseEndsTheRootConnections(t *testing.T) {
 	for name, open := range map[string]func(url string) (backend, error){
 		"s3": func(url string) (backend, error) {
-			return newS3Storage(nil, &Config{RemoteFolder: "folder", Secrets: []string{"key", "secret"}, S3: &S3Config{Endpoint: url, Bucket: "bucket", PathStyle: true}})
+			return newS3Storage(nil, &Config{Endpoint: url + "/bucket", Secrets: []string{"key", "secret"}})
 		},
 		"template": func(url string) (backend, error) {
 			op := `{"url":"` + url + `/{name}"}`

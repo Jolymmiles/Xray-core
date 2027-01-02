@@ -152,7 +152,7 @@ func TestBuildKeepsItsOwnMetadata(t *testing.T) {
 	pooled := &pooledAddress{first}
 	at := func() xnet.Destination { return xnet.UDPDestination(pooled, 1000) }
 	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{Source: at(), Local: at(), Gateway: at()})
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{nil, {OriginalTarget: at(), Target: at(), RouteTarget: at(), Gateway: pooled}})
+	ctx = session.ContextWithOutbound(ctx, &session.Outbound{OriginalTarget: at(), Target: at(), RouteTarget: at(), Gateway: pooled})
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -161,7 +161,7 @@ func TestBuildKeepsItsOwnMetadata(t *testing.T) {
 	dialer := &internet.MaskDialer{DialUDP: func(ctx context.Context, _ xnet.Destination) (xnet.PacketConn, net.Addr, error) {
 		close(dialing)
 		<-left
-		in, out := session.InboundFromContext(ctx), session.OutboundsFromContext(ctx)[1]
+		in, out := session.InboundFromContext(ctx), session.OutboundFromContext(ctx)
 		seen <- []xnet.Address{
 			in.Source.Address, in.Local.Address, in.Gateway.Address,
 			out.OriginalTarget.Address, out.Target.Address, out.RouteTarget.Address, out.Gateway,

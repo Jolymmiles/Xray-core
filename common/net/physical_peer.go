@@ -3,7 +3,6 @@ package net
 import (
 	"net/netip"
 	"slices"
-	"sync"
 	"syscall"
 )
 
@@ -14,19 +13,9 @@ type physicalPeerConn struct {
 	acceptedProxyPeerSource acceptedProxyPeerSource
 }
 
-type physicalPeerAddress struct {
-	effective               Addr
-	peer                    Addr
-	acceptedProxyPeer       netip.Addr
-	acceptedProxyPeerSource acceptedProxyPeerSource
-}
-
 type acceptedProxyPeerSource interface {
 	AcceptedProxyPeer() netip.Addr
 }
-
-func (a *physicalPeerAddress) Network() string { return a.effective.Network() }
-func (a *physicalPeerAddress) String() string  { return a.effective.String() }
 
 func (c *physicalPeerConn) PhysicalPeer() Addr {
 	return clonePhysicalPeer(c.peer)
@@ -258,107 +247,6 @@ func CopyPhysicalPeer(peer Addr) (Addr, bool) {
 	peer = clonePhysicalPeer(peer)
 	return peer, peer != nil
 }
-
-// WithPhysicalPeerAddress carries provenance through APIs that retain only a
-// connection's RemoteAddr, such as gRPC peer contexts.
-func WithPhysicalPeerAddress(effective, peer Addr) Addr {
-	return withPeerProvenanceAddress(effective, peer, netip.Addr{}, nil)
-}
-
-// WithPeerProvenanceAddress carries fixed peer provenance through APIs such as
-// gRPC that retain only a connection's RemoteAddr.
-func WithPeerProvenanceAddress(effective, peer Addr, acceptedProxyPeer netip.Addr) Addr {
-	return withPeerProvenanceAddress(effective, peer, acceptedProxyPeer, nil)
-}
-
-func withPeerProvenanceAddress(effective, peer Addr, acceptedProxyPeer netip.Addr, acceptedProxyPeerSource acceptedProxyPeerSource) Addr {
-	effective = ownedAddress(effective)
-	peer = clonePhysicalPeer(peer)
-	if effective == nil {
-		return nil
-	}
-	acceptedProxyPeer = canonicalAcceptedProxyPeer(acceptedProxyPeer)
-	if peer == nil && !acceptedProxyPeer.IsValid() && acceptedProxyPeerSource == nil {
-		return effective
-	}
-	return &physicalPeerAddress{
-		effective:               effective,
-		peer:                    peer,
-		acceptedProxyPeer:       acceptedProxyPeer,
-		acceptedProxyPeerSource: acceptedProxyPeerSource,
-	}
-}
-
-// PhysicalPeerFromAddress reads provenance from a carrier address.
-func PhysicalPeerFromAddress(addr Addr) (Addr, bool) {
-	carrier, ok := addr.(*physicalPeerAddress)
-	if !ok {
-		return nil, false
-	}
-	return CopyPhysicalPeer(carrier.peer)
-}
-
-// AcceptedProxyPeerFromAddress reads accepted PROXY provenance from an address
-// carrier after the connection-context protocol has processed its header.
-func AcceptedProxyPeerFromAddress(addr Addr) (netip.Addr, bool) {
-	carrier, ok := addr.(*physicalPeerAddress)
-	if !ok {
-		return netip.Addr{}, false
-	}
-	if peer := canonicalAcceptedProxyPeer(carrier.acceptedProxyPeer); peer.IsValid() {
-		return peer, true
-	}
-	if carrier.acceptedProxyPeerSource == nil {
-		return netip.Addr{}, false
-	}
-	peer := canonicalAcceptedProxyPeer(carrier.acceptedProxyPeerSource.AcceptedProxyPeer())
-	return peer, peer.IsValid()
-}
-
-// EffectiveAddress removes the provenance carrier without changing the
-// routing-visible remote address.
-func EffectiveAddress(addr Addr) Addr {
-	carrier, ok := addr.(*physicalPeerAddress)
-	if !ok {
-		return addr
-	}
-	return ownedAddress(carrier.effective)
-}
-
-// ownedAddress copies an address of a network host. Another one, such as that
-// of a Unix socket, has no part that its connection changes.
-func ownedAddress(addr Addr) Addr {
-	if owned := clonePhysicalPeer(addr); owned != nil {
-		return owned
-	}
-	return addr
-}
-
-// CarryPhysicalPeerInRemoteAddr preserves a captured peer in RemoteAddr for
-// connection-context APIs.
-func CarryPhysicalPeerInRemoteAddr(conn Conn) Conn {
-	conn = CapturePhysicalPeer(conn)
-	peer, hasPhysicalPeer := PhysicalPeer(conn)
-	acceptedProxyPeerSource := acceptedProxyPeerSourceFromConn(conn)
-	if !hasPhysicalPeer && acceptedProxyPeerSource == nil {
-		return conn
-	}
-	return &physicalPeerRemoteAddrConn{
-		Conn: conn,
-		// RemoteAddr waits for a PROXY header, and the caller may be the
-		// accept loop that all connections of a listener share.
-		remote: sync.OnceValue(func() Addr {
-			return withPeerProvenanceAddress(conn.RemoteAddr(), peer, netip.Addr{}, acceptedProxyPeerSource)
-		}),
-	}
-}
-
-type physicalPeerRemoteAddrConn struct {
-	Conn
-	remote func() Addr
-}
-
-func (c *physicalPeerRemoteAddrConn) RemoteAddr() Addr { return c.remote() }
 
 // CanonicalPhysicalPeer removes transport details and rejects peers that
 // cannot identify a remote network host.

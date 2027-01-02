@@ -228,20 +228,13 @@ func detach(ctx context.Context) context.Context {
 		}
 		detached = session.ContextWithInbound(detached, &own)
 	}
-	if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
-		copies := make([]*session.Outbound, len(outbounds))
-		for i, outbound := range outbounds {
-			if outbound == nil {
-				continue
-			}
-			own := *outbound
-			for _, d := range []*xnet.Destination{&own.OriginalTarget, &own.Target, &own.RouteTarget} {
-				d.Address = xnet.OwnedAddress(d.Address)
-			}
-			own.Gateway = xnet.OwnedAddress(own.Gateway)
-			copies[i] = &own
+	if outbound := session.OutboundFromContext(ctx); outbound != nil {
+		own := *outbound
+		for _, d := range []*xnet.Destination{&own.OriginalTarget, &own.Target, &own.RouteTarget} {
+			d.Address = xnet.OwnedAddress(d.Address)
 		}
-		detached = session.ContextWithOutbounds(detached, copies)
+		own.Gateway = xnet.OwnedAddress(own.Gateway)
+		detached = session.ContextWithOutbound(detached, &own)
 	}
 	return detached
 }

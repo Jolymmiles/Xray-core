@@ -60,10 +60,10 @@ func (*ssFreedomDispatcher) DispatchLink(context.Context, net.Destination, *buf.
 func (d *ssFreedomDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	upR, upW := pipe.New(pipe.WithoutSizeLimit())
 	downR, downW := pipe.New(pipe.WithoutSizeLimit())
-	outCtx := session.ContextWithOutbounds(ctx, []*session.Outbound{{
+	outCtx := session.ContextWithOutbound(ctx, &session.Outbound{
 		OriginalTarget: dest,
 		Target:         dest,
-	}})
+	})
 	go func() {
 		_ = d.freedom.Process(outCtx, &buf.Link{Reader: upR, Writer: downW})
 		_ = downW.Close()

@@ -25,7 +25,7 @@ var (
 
 // sessionContext is the context of a connection as the dispatcher gives it.
 func sessionContext(inbound *session.Inbound, outbound *session.Outbound) context.Context {
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{outbound})
+	ctx := session.ContextWithOutbound(context.Background(), outbound)
 	if inbound != nil {
 		ctx = session.ContextWithInbound(ctx, inbound)
 	}
@@ -57,9 +57,9 @@ func benchmarkStaticRouter(tb testing.TB) (*Router, context.Context) {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-	}})
+	})
 	return router, ctx
 }
 
@@ -91,9 +91,9 @@ func BenchmarkPickRouteTagStaticTag(b *testing.B) {
 
 func BenchmarkPickRouteTagFromSessionContextLegacy(b *testing.B) {
 	router, _ := benchmarkStaticRouter(b)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-	}})
+	})
 	b.ReportAllocs()
 	for b.Loop() {
 		outboundTag, ruleTag, err := router.PickRouteTag(ctx)
@@ -157,9 +157,9 @@ func BenchmarkPickRouteTagIPIfNonMatch(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-	}})
+	})
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -463,9 +463,9 @@ func BenchmarkTargetIPMatcherDirectIP(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.IPAddress([]byte{192, 0, 2, 1}), 443),
-	}})
+	})
 	routingContext := ContextFromSession(ctx)
 
 	b.ReportAllocs()
@@ -595,9 +595,9 @@ func TestBenchmarkStaticRouterMatches(t *testing.T) {
 			Networks:  []net.Network{net.Network_TCP},
 		}},
 	}, nil, nil, nil))
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-	}})
+	})
 	if _, err := router.PickRoute(ContextFromSession(ctx)); err != nil {
 		t.Fatal(err)
 	}
@@ -760,7 +760,7 @@ func TestContextFromSessionReadsTheWholeConnection(t *testing.T) {
 		session.Content{Protocol: "tls"},
 	)
 	wrapped := context.WithValue(connection, struct{ name string }{"wrapper"}, true)
-	overridden := session.ContextWithOutbounds(wrapped, []*session.Outbound{{Target: net.UDPDestination(net.DomainAddress("mux.example"), 53)}})
+	overridden := session.ContextWithOutbound(wrapped, &session.Outbound{Target: net.UDPDestination(net.DomainAddress("mux.example"), 53)})
 	for name, c := range map[string]struct {
 		ctx     context.Context
 		domain  string

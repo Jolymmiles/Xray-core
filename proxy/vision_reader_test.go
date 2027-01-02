@@ -40,7 +40,7 @@ func readVisionSwitch(t *testing.T, input *bytes.Reader, rawInput **bytes.Buffer
 		_ = peer.Close()
 	})
 	trafficState := NewTrafficState(userUUID)
-	reader := NewVisionReader(&visionFrameReader{mb: buf.MultiBuffer{frame}}, trafficState, true, context.Background(), connection, input, rawInput, nil)
+	reader := NewVisionReader(&visionFrameReader{mb: buf.MultiBuffer{frame}}, trafficState, true, context.Background(), connection, input, rawInput)
 	mb, err := reader.ReadMultiBuffer()
 	if err != nil {
 		t.Fatal(err)

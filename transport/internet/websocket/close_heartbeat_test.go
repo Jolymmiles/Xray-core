@@ -5,12 +5,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	ws "github.com/gorilla/websocket"
+	"github.com/xtls/xray-core/common/websocket"
 )
 
 // heldPingConn holds a ping write until the socket closes, as a peer that
@@ -41,10 +40,9 @@ func (c *heldPingConn) Close() error {
 // socket ends that write (docs/FORK.md). Before the fix Close waited until
 // something else closed the socket.
 func TestCloseDoesNotWaitForAHeldHeartbeat(t *testing.T) {
-	upgraded := make(chan *ws.Conn, 1)
-	up := ws.Upgrader{}
+	upgraded := make(chan *websocket.Conn, 1)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := up.Upgrade(w, r, nil)
+		conn, err := websocket.Upgrade(w, r, "")
 		if err != nil {
 			t.Error(err)
 			return
@@ -52,20 +50,18 @@ func TestCloseDoesNotWaitForAHeldHeartbeat(t *testing.T) {
 		upgraded <- conn
 	}))
 	defer s.Close()
-	held := &heldPingConn{writing: make(chan struct{}), closed: make(chan struct{})}
-	d := ws.Dialer{HandshakeTimeout: 3 * time.Second, NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		raw, err := new(net.Dialer).DialContext(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		held.Conn = raw
-		return held, nil
-	}}
-	cl, _, err := d.Dial("ws"+strings.TrimPrefix(s.URL, "http"), nil)
+	raw, err := net.Dial("tcp", s.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
+	held := &heldPingConn{Conn: raw, writing: make(chan struct{}), closed: make(chan struct{})}
 	defer held.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cl, err := websocket.Client(ctx, held, "/", http.Header{"Host": {"localhost"}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case peer := <-upgraded:
 		defer peer.Close()

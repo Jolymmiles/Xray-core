@@ -292,5 +292,4 @@ func TestForkClientWorkerLargestBudgetNeverWrapsIDs(t *testing.T) {
 	if worker.TryAdmit(ctx, NewSession(ctx, &buf.Link{Writer: buf.Discard})) {
 		t.Fatal("a session past the ID space was admitted")
 	}
-	_ = session.ContextWithOutbounds
 }

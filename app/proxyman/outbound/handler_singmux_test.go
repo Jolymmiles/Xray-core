@@ -14,7 +14,7 @@ import (
 )
 
 func TestNewHandlerCreatesSingMuxClient(t *testing.T) {
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+	ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 
 	handler, err := NewHandler(ctx, &configpb.OutboundHandlerConfig{
 		Tag: "smux-out",
@@ -43,7 +43,7 @@ func TestNewHandlerCreatesSingMuxClient(t *testing.T) {
 }
 
 func TestNewHandlerMapsSingMuxBrutalRates(t *testing.T) {
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+	ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 
 	_, err := NewHandler(ctx, &configpb.OutboundHandlerConfig{
 		Tag: "smux-brutal-out",

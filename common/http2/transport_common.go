@@ -109,6 +109,8 @@ type Transport struct {
 	// shows the peer smaller stream windows and hands on the credit given back, such as XHTTP's h2Flow; held
 	// back to half a window, the peer would stop.
 	CreditAsRead bool
+	// MaxWindowUpdate, if set, gives windows back at least this often, more often than the browser does.
+	MaxWindowUpdate int32
 
 	// MaxHeaderListSize is the http2 SETTINGS_MAX_HEADER_LIST_SIZE to
 	// send in the initial settings frame. It is how many bytes
@@ -379,7 +381,7 @@ func (t *Transport) roundTripViaPool(req *http.Request, opt RoundTripOpt, pool C
 				}
 			}
 		}
-		if err == errClientConnNotEstablished {
+		if errors.Is(err, errClientConnNotEstablished) {
 			// This ClientConn was created recently,
 			// this is the first request to use it,
 			// and the connection is closed and not usable.

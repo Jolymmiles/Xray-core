@@ -54,7 +54,7 @@ func TestRequestReleasesQueriesReadWithAFailedOne(t *testing.T) {
 				}
 			}
 			dest := net.Destination{Network: network, Address: net.LocalHostIP, Port: 53}
-			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 2*time.Second)
+			ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 2*time.Second)
 			defer cancel()
 			h := new(dns.Handler)
 			if err := h.Init(new(dns.Config), nil, &policy.Instance{}); err != nil {

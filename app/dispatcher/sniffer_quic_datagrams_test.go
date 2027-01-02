@@ -203,9 +203,9 @@ func TestFakeDNSThenOthersSniffsQUICDatagramsApart(t *testing.T) {
 	// packet comes in a short datagram.
 	aioquic := withoutPadding(t, readQUICCorpus(t, "quic-aioquic1.2", 1)[0], 673)
 	datagrams := [][]byte{aioquic, readQUICCorpus(t, "quic-ngtcp2-1.11", 1)[0]}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.UDPDestination(net.ParseAddress("198.18.0.1"), 443),
-	}})
+	})
 	result, err := wrapper.datagramSniffer(ctx, bytes.Join(datagrams, nil), datagrams)
 	if err == nil {
 		t.Fatalf("sniffed %q, want no server name", result.Domain())

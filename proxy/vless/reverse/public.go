@@ -76,7 +76,7 @@ func (p *PublicEndpoint) AcceptWithPresence(ctx context.Context, link *buf.Link,
 	// failure to read on after: its sessions end at once.
 	defer context.AfterFunc(ctx, func() { client.Close() })()
 	target := net.UDPDestination(net.DomainAddress(internalDomain), 0)
-	controlCtx := session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}})
+	controlCtx := session.ContextWithOutbound(ctx, &session.Outbound{Target: target})
 	s := multiplex.NewSession(controlCtx, &buf.Link{Writer: buf.Discard})
 	if !client.TryAdmit(controlCtx, s) {
 		client.Close()
@@ -132,8 +132,7 @@ func (p *PublicEndpoint) Close() error {
 }
 
 func (p *PublicEndpoint) HandleConnection(ctx context.Context, link *buf.Link) error {
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
+	ob := session.OutboundFromContext(ctx)
 	if ob == nil {
 		return errors.New("outbound metadata not found")
 	}

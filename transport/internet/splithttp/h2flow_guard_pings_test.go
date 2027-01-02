@@ -214,13 +214,16 @@ func TestFlowIdleResponsesDrawNoGuardPing(t *testing.T) {
 }
 
 // The XHTTP client credits a download as Chromium does, only once about half
-// of its 6 MiB window is read, so the guard treats it as it does Chromium:
+// of its 6 MiB window is read or 5 s after it last did, so the guard treats it
+// as it does Chromium:
 // a download past the 208 KiB a stream starts with waits for a guard round,
 // is raised to where such a reader credits, and one whose reader takes less
 // than that in a round is raised to the client's whole window, as much as a
 // stock server would send it. That is two PINGs, three for a reader whose
 // half window takes longer than a guard delay to read, all at the start: then
-// none for as long as the download lasts.
+// none for as long as the download lasts. A reader under some 13 KiB/s is
+// another matter: what it read in 5 s is a small credit, which the guard takes
+// for the level its reader credits at, and it draws one about every 50 s.
 func TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart(t *testing.T) {
 	for _, rate := range []int{2 << 10, 10 << 10, 100 << 10, 1 << 20, 8 << 20} {
 		for _, rtt := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond} {
@@ -231,10 +234,15 @@ func TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart(t *testing.T) {
 					body := startReading(t, s, pings, "/down")
 					defer body.Close()
 					var most, early int64 = 0, -1
+					length, late := 30*time.Second, int64(0)
+					if int64(rate)*int64(flowCreditTimer/time.Second) < flowSmallCredit {
+						length = 10 * time.Minute
+						late = int64(length / (45 * time.Second))
+					}
 					buf := make([]byte, 8<<10)
 					piece := max(min(rate/100, len(buf)), 4<<10)
 					start := time.Now()
-					for end := start.Add(30 * time.Second); time.Now().Before(end); {
+					for end := start.Add(length); time.Now().Before(end); {
 						if early < 0 && time.Since(start) >= flowCreditTimer {
 							early = pings.count.Load()
 						}
@@ -247,9 +255,9 @@ func TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart(t *testing.T) {
 						s.server.mu.Unlock()
 					}
 					n := pings.count.Load()
-					t.Logf("%d guard PINGs in 30 s, %d of them in the first 5 s, the client held at most %d KiB", n, early, most>>10)
-					if n > 3 || n != early {
-						t.Errorf("%d guard PINGs, %d after the first 5 s, want at most 3 and none after", n, n-early)
+					t.Logf("%d guard PINGs in %v, %d of them in the first 5 s, the client held at most %d KiB", n, length, early, most>>10)
+					if early > 3 || n-early > late {
+						t.Errorf("%d guard PINGs in the first 5 s and %d after, want at most 3 and %d", early, n-early, late)
 					}
 					if most > flowBrowserWindow {
 						t.Errorf("the client held %d KiB, past its own window of %d", most>>10, flowBrowserWindow>>10)

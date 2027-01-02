@@ -40,10 +40,9 @@ func (h *flowRecorder) Tag() string                          { return h.tag }
 func (h *flowRecorder) SenderSettings() *serial.TypedMessage { return nil }
 func (h *flowRecorder) ProxySettings() *serial.TypedMessage  { return nil }
 func (h *flowRecorder) Dispatch(ctx context.Context, link *buf.Link) {
-	outbounds := session.OutboundsFromContext(ctx)
 	h.flows <- routedFlow{
 		tag:      h.tag,
-		target:   outbounds[len(outbounds)-1].Target.Address.String(),
+		target:   session.OutboundFromContext(ctx).Target.Address.String(),
 		protocol: session.ContentFromContext(ctx).Protocol,
 	}
 	common.Interrupt(link.Reader)

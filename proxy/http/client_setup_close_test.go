@@ -211,9 +211,9 @@ func (d *ackGateDialer) Dial(ctx context.Context, _ net.Destination) (stat.Conne
 	return xtls.Client(conn, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}), nil
 }
 
-// A canceled CONNECT leaves its reset waiting for the proxy's PING ACK, which
-// net/http counts as an active stream. The last tunnel ends while the ACK is
-// still unread: the idle close must close the connection all the same.
+// A canceled CONNECT is reset while the client reads nothing from the proxy. A
+// browser sends no PING with a reset, so the reset holds no stream until an
+// answer, and the idle close after the last tunnel closes the connection.
 func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 	saved := http2IdleConnTimeout
 	http2IdleConnTimeout = 150 * time.Millisecond
@@ -255,8 +255,7 @@ func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 	}
 	defer first.Close()
 	cc := client.cachedH2.h2Conn
-	// From here on the client reads nothing from the proxy: the PING ACK of
-	// the reset below stays unread for the rest of the test.
+	// From here on the client reads nothing from the proxy.
 	gate.armed.Store(true)
 	caller, cancelCaller := context.WithCancel(ctx)
 	defer cancelCaller()
@@ -282,9 +281,8 @@ func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	// The open tunnel's stream and the reset awaiting its ACK.
-	if active := cc.State().StreamsActive; active < 2 {
-		t.Fatalf("net/http counts %d active streams, want the tunnel and the pending reset", active)
+	if active := cc.State().StreamsActive; active != 1 {
+		t.Fatalf("%d active streams, want only the tunnel's", active)
 	}
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
@@ -294,7 +292,7 @@ func TestHTTP2ConnectionClosesAfterAResetAndAnIdleTimeout(t *testing.T) {
 	select {
 	case <-gate.closed:
 	case <-wait.C:
-		t.Fatalf("the connection stayed open with no tunnel and a reset awaiting its ACK: %+v", cc.State())
+		t.Fatalf("the connection stayed open with no tunnel after a reset: %+v", cc.State())
 	}
 }
 

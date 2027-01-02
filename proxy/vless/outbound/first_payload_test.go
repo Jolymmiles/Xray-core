@@ -156,7 +156,7 @@ func startFirstPayloadRequestTo(t *testing.T, v *testInstance, target net.Destin
 		processed: make(chan error, 1),
 		closeConn: func() { _ = serverEnd.Close(); _ = clientEnd.Close() },
 	}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Target: target})
 	link := &buf.Link{Reader: wrap(reader), Writer: buf.Discard}
 	h.parent = &proxyman.Handler{Transport: pipeDialer{conn: outboundConn}}
 	go func() { f.processed <- h.Process(ctx, link) }()
@@ -417,9 +417,9 @@ func TestPendingReadReleasedAfterHeaderWriteFails(t *testing.T) {
 		defer serverEnd.Close()
 		reader := newHeldReader()
 		defer reader.close()
-		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 			Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-		}})
+		})
 		processed := make(chan error, 1)
 		link := &buf.Link{Reader: reader, Writer: buf.Discard}
 		h.parent = &proxyman.Handler{Transport: pipeDialer{conn: failingWriteConn{clientEnd}}}

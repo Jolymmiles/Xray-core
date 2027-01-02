@@ -32,6 +32,8 @@ type controlledOutbound struct {
 	contexts chan context.Context
 }
 
+func (*controlledOutbound) Name() string { return "controlled" }
+
 func (o *controlledOutbound) Process(ctx context.Context, link *buf.Link) error {
 	o.link <- link
 	if o.contexts != nil {
@@ -41,6 +43,8 @@ func (o *controlledOutbound) Process(ctx context.Context, link *buf.Link) error 
 	return ctx.Err()
 }
 
+func (*returningOutbound) Name() string { return "returning" }
+
 func (o *returningOutbound) Process(context.Context, *buf.Link) error {
 	close(o.returned)
 	return errors.New("carrier stopped")
@@ -49,7 +53,7 @@ func (o *returningOutbound) Process(context.Context, *buf.Link) error {
 func TestSingMuxDialerIsolatesCarrierPreface(t *testing.T) {
 	outbound := &controlledOutbound{link: make(chan *buf.Link, 1)}
 	dialer := newSMUXOutboundDialer(outbound, false)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+	ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +96,7 @@ func TestSingMuxDialerIsolatesCarrierPreface(t *testing.T) {
 func TestSingMuxDialerClosesConnectionWhenOutboundReturns(t *testing.T) {
 	outbound := &returningOutbound{returned: make(chan struct{})}
 	dialer := newSMUXOutboundDialer(outbound, false)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+	ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +124,7 @@ func TestSingMuxDialerDoesNotMutateParentOutbound(t *testing.T) {
 	dialer := newSMUXOutboundDialer(outbound, false)
 	original := X.TCPDestination(X.DomainAddress("example.com"), 443)
 	metadata := &session.Outbound{Target: original}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{metadata})
+	ctx := session.ContextWithOutbound(context.Background(), metadata)
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +142,7 @@ func TestSingMuxDialerPublishesPhysicalConnectionForBrutal(t *testing.T) {
 		contexts: make(chan context.Context, 1),
 	}
 	dialer := newSMUXOutboundDialer(outbound, true)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+	ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
 		t.Fatal(err)
@@ -191,7 +195,7 @@ func TestSingMuxDialerPublishesPhysicalConnectionForBrutal(t *testing.T) {
 func TestSingMuxDialerSetBrutalUnblocksOnDialError(t *testing.T) {
 	outbound := &returningOutbound{returned: make(chan struct{})}
 	dialer := newSMUXOutboundDialer(outbound, true)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+	ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
 		t.Fatal(err)
@@ -215,7 +219,7 @@ func TestSingMuxDialerSetBrutalUnblocksOnDialError(t *testing.T) {
 func TestSingMuxDialerSetBrutalUnblocksWhenCarrierCloses(t *testing.T) {
 	outbound := &controlledOutbound{link: make(chan *buf.Link, 1)}
 	dialer := newSMUXOutboundDialer(outbound, true)
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+	ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 	connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 	if err != nil {
 		t.Fatal(err)
@@ -365,9 +369,10 @@ type dialingOutbound struct {
 	parent *Handler
 }
 
+func (*dialingOutbound) Name() string { return "dialing" }
+
 func (o *dialingOutbound) Process(ctx context.Context, _ *buf.Link) error {
-	outbounds := session.OutboundsFromContext(ctx)
-	conn, err := o.parent.Transport.Dial(ctx, outbounds[len(outbounds)-1].Target)
+	conn, err := o.parent.Transport.Dial(ctx, session.OutboundFromContext(ctx).Target)
 	if err != nil {
 		return err
 	}
@@ -399,7 +404,7 @@ func TestSMUXBrutalCarrierMarkerIsOptIn(t *testing.T) {
 				contexts: make(chan context.Context, 1),
 			}
 			dialer := newSMUXOutboundDialer(outbound, brutal)
-			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+			ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 			connection, err := dialer.DialContext(ctx, X.TCPDestination(X.DomainAddress("sp.mux.sing-box.arpa"), 444))
 			if err != nil {
 				t.Fatal(err)

@@ -63,10 +63,10 @@ func (*freedomDirectDispatcher) Dispatch(context.Context, net.Destination) (*buf
 }
 
 func (d *freedomDirectDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{
+	ctx = session.ContextWithOutbound(ctx, &session.Outbound{
 		OriginalTarget: dest,
 		Target:         dest,
-	}})
+	})
 	return d.freedom.Process(ctx, link)
 }
 

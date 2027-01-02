@@ -76,8 +76,7 @@ guard it.
   panicking for a fingerprint whose hello cannot carry the session ID (the
   `*_psk` forms), reads the server's certificates through `VerifyConnection`
   instead of reflection, and closes the connection on failure except when it
-  hands it to the spider. The gRPC dialer completes the uTLS handshake under
-  gRPC's connect context instead of on gRPC's first write. Building the
+  hands it to the spider. Building the
   hello at creation takes a resumption ticket from the cache then, and with
   ECH the hello is built once more. Covered by
   `transport/internet/tls/hello_snapshot_test.go` and
@@ -513,11 +512,13 @@ guard it.
   (`TestListenerAcceptsWhileAnEarlierSessionIsServed`,
   `transport/internet/xdrive/accept_test.go`). A gRPC or XHTTP stream-one
   connection reads the request that carries it, and on the server a read that
-  waits for the client ended only with the RPC method or with `ServeHTTP`. A
+  waits for the client ended only with `ServeHTTP`. A
   SMUX or H2MUX server returns only after its reader has, so a `Close`, as in
   `RemoveUser`, left the carrier open for as long as the client kept it. The
-  gRPC handler runs in a goroutine of its own now, and the RPC returns as soon
-  as the connection is closed. An XHTTP `Close` wakes the read with a read
+  gRPC handler runs in a goroutine of its own, since `ServeHTTP` itself writes
+  the downlink, and `ServeHTTP` returns as soon as the connection is closed;
+  since upstream's 632c549b the server is net/http's, and a `Close` closes the
+  request body, which ends the read. An XHTTP `Close` wakes the read with a read
   deadline instead (over HTTP/1.1 it then closes the connection after the end
   of the response, since net/http cancels the later requests on it), and
   `ServeHTTP`
@@ -985,12 +986,16 @@ guard it.
   outgrows its window, each after a stall of a guard delay (the larger of
   200 ms and four round trips), at most one for a download whose reader keeps
   up, and none after that. So a connection's first download of more than
-  208 KiB takes a guard delay longer than before the sync. The round that
+  208 KiB takes a guard delay longer than before the sync. A download that is
+  read slower than some 13 KiB/s is an exception for a client that, as Chrome
+  does, also returns what was read 5 s after its last credit, which the XHTTP
+  client does since upstream's 8f054468: the guard takes that small credit for
+  the level its reader credits at, and the download draws a PING about every
+  50 s (known, not fixed). The round that
   raises it also teaches the connection where such a reader credits
   (`downStart`), so the next downloads start there and do not stall, also
-  those that end before the client's first credit at about 3 MiB. A browser
-  (the browser dialer) is an exception: Chrome also returns what was read 5 s
-  after its last credit, and once that was less than 64 KiB, what the
+  those that end before the client's first credit at about 3 MiB. Once a credit
+  of that timer was less than 64 KiB, what the
   connection learned fades within minutes and a later download may stall
   again, as before the sync. A slow reader's download may still draw up to two
   PINGs at its start
@@ -1307,7 +1312,7 @@ guard it.
   reads the PROXY header with the fork's wrapper, the one behind sockopt
   `acceptProxyProtocol` (`internet.AcceptProxyProtocol`), where upstream
   returns a bare `proxyproto.Conn`. That type has no `CloseWrite`, so under
-  another mask (`fragment`, `custom`, `xmc`, `sudoku`) REALITY's half-close
+  another mask (`fragment`, `custom`, `xmc`, `tsudoku`) REALITY's half-close
   of a failed probe sent no FIN, and no accepted peer, so the inbound
   counted the user online at the reverse proxy's address. The mask listener
   carries the header's source past the masks wrapped around it, and the
@@ -1368,10 +1373,9 @@ guard it.
   is upstream's. A peer that reaches the port past the reverse proxy gets no
   byte: the connection closes after 10 s of silence, and at once after a
   malformed header or a refused source, as before for the first two. The gRPC
-  server had the same stall without a filter: the fork carries each
-  connection's peers in its address (`net.CarryPhysicalPeerInRemoteAddr`) and
-  read the address in the accept loop. It now reads it when gRPC asks for it,
-  in the connection's goroutine. The peers of an abstract Unix socket have no
+  server takes each connection's peers in its HTTP server's `ConnContext`, as
+  the XHTTP one does, and not in its accept loop, which one connection without
+  a header would stall. The peers of an abstract Unix socket have no
   address, and an accept loop that looked for one asked the PROXY header again;
   `net.CapturePhysicalPeer` leaves a connection with a header alone now.
   Covered by
@@ -1626,8 +1630,8 @@ guard it.
   (`delayDialConn` in `transport/internet/websocket/dialer.go`), which dials on
   its first write, may be read from one goroutine, written from another and
   closed from any, as a proxy does with every carrier; upstream's reads and
-  writes its connection and closed flag unsynchronized. Concurrent writers or
-  readers after the dial keep Gorilla's one-reader, one-writer limit. A dial
+  writes its connection and closed flag unsynchronized. After the dial the
+  connection takes one reader and any writers (`common/websocket`). A dial
   that completes after `Close` closes the connection it dialed instead of
   publishing it, `Close` runs once, and a deadline set before the first write
   returns an error. Upstream rewrote this connection in 9e4260f6 and applies
@@ -2253,10 +2257,12 @@ guard it.
   shares that cooldown, and upstream took any value, so one answer could stop
   them all until the restart; the cooldown that XDRIVE doubles by itself still
   goes up to 30 s. A Drive announcement that is not Base64, describes no slot
-  ring or exceeds 1 MiB is reported once and then left alone, where upstream
-  downloaded it again at every poll until the session TTL. Covered by
+  ring or exceeds 1 MiB is reported once and read again every 2 s at most, until
+  the session TTL. That is upstream's rule since 2d8cff74, which replaces the
+  fork's single read, since a valid copy may follow a damaged one; upstream
+  leaves the one over 1 MiB out of it and downloads it at every poll. Covered by
   `TestDriveCooldownCapsRetryAfter` and
-  `TestListenerReadsABadDriveAnnouncementOnce`
+  `TestListenerRereadsABadDriveAnnouncementAfterAPause`
   (`transport/internet/xdrive/drive_test.go`).
 - Closing an XDRIVE S3 or template storage closes the connections of its root
   client, which serves the listener and the token requests, as Drive's does.
@@ -2283,8 +2289,9 @@ guard it.
   (`transport/internet/xdrive/s3_test.go`).
 - XDRIVE takes upstream's HTTP/2 PING periods (c932fd8f), and they cost
   camouflage. The client sends a PING after 1.5 s without a frame on a
-  connection to S3 or template storage and after 10 s on one to Google Drive,
-  where the fork waited 45 s before, as Chrome does. It does so on a connection
+  connection to S3 or template storage and after 10 s on one to Google Drive.
+  Chromium sends none in silence, only one with its next frame after 10 s of it,
+  as upstream's other clients do since 8f054468. XDRIVE does so on a connection
   without a request too, so an observer of the path sees a pair of small
   records at that fixed period until the connection has been idle for 300 s,
   which no browser shows. The short periods stay because only an unanswered

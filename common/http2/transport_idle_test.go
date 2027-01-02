@@ -31,6 +31,10 @@ func activeClientStream(t *testing.T) (*clientStream, net.Conn) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := NewFramer(peer, nil).WriteSettings(); err != nil { // or settingsTimeout closes it
+		t.Fatal(err)
+	}
+	<-cc.seenSettingsChan
 	// roundTripViaPool marks the connection used before handing it out.
 	atomic.StoreUint32(&cc.atomicReused, 1)
 	cs := &clientStream{cc: cc, peerClosed: make(chan struct{})}
@@ -166,7 +170,11 @@ func TestFailedReservationKeepsTheIdleTimeout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return cc, NewFramer(peer, nil)
+		framer := NewFramer(peer, nil)
+		if err := framer.WriteSettings(); err != nil { // or settingsTimeout closes it
+			t.Fatal(err)
+		}
+		return cc, framer
 	}
 	endStream := func(cc *ClientConn) {
 		cs := &clientStream{cc: cc, peerClosed: make(chan struct{})}

@@ -7,24 +7,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-type physicalPeerContextListener struct {
-	net.Listener
-}
-
-func (l *physicalPeerContextListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	return net.CarryPhysicalPeerInRemoteAddr(conn), nil
-}
-
-// PhysicalPeerContextListener carries provenance through connection-context
-// APIs that retain only RemoteAddr.
-func PhysicalPeerContextListener(listener net.Listener) net.Listener {
-	return &physicalPeerContextListener{Listener: listener}
-}
-
 type physicalPeerContextKey struct{}
 
 type physicalPeerContextValue struct {

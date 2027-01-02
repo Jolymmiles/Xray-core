@@ -13,6 +13,8 @@ import (
 // built but never run: Freedom imports this package.
 type stubOutbound struct{}
 
+func (stubOutbound) Name() string { return "stub" }
+
 func (stubOutbound) Process(context.Context, *buf.Link) error { return nil }
 
 func createStub(_ context.Context, message *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {

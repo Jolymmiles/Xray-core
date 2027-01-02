@@ -29,8 +29,7 @@ type udpProxy struct {
 func (p *udpProxy) GetHandler(string) outbound.Handler { return p }
 
 func (p *udpProxy) Dispatch(ctx context.Context, link *buf.Link) {
-	outbounds := session.OutboundsFromContext(ctx)
-	target := outbounds[len(outbounds)-1].Target
+	target := session.OutboundFromContext(ctx).Target
 	p.mu.Lock()
 	p.targets = append(p.targets, target.NetAddr())
 	p.mu.Unlock()
@@ -138,9 +137,9 @@ func TestPeerThatTheDialerCannotResolveIsAnError(t *testing.T) {
 func TestPeerBehindADialerProxyFollowsTheDomainStrategy(t *testing.T) {
 	defer internet.InitSystemDialer(nil, nil)
 	dest := xnet.UDPDestination(xnet.DomainAddress("localhost"), 443)
-	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(t.Context(), &session.Outbound{
 		Name: "freedom", Target: dest, OriginalTarget: xnet.UDPDestination(xnet.LocalHostIPv6, 443),
-	}})
+	})
 	v4, v6 := dns.IPOption{IPv4Enable: true}, dns.IPOption{IPv6Enable: true}
 	for strategy, want := range map[internet.DomainStrategy][]dns.IPOption{
 		internet.DomainStrategy_AS_IS:     {{IPv4Enable: true, IPv6Enable: true}},

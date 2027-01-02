@@ -117,8 +117,8 @@ type claimingPresenceOutbound struct {
 }
 
 func (*claimingPresenceOutbound) ClaimsPresence(ctx context.Context) bool {
-	outbounds := session.OutboundsFromContext(ctx)
-	return len(outbounds) != 0 && outbounds[len(outbounds)-1].Target.Address.Domain() == "carrier.example"
+	ob := session.OutboundFromContext(ctx)
+	return ob != nil && ob.Target.Address.Domain() == "carrier.example"
 }
 
 func (o *claimingPresenceOutbound) Dispatch(ctx context.Context, _ *buf.Link) {

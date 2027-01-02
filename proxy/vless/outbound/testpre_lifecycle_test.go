@@ -110,9 +110,9 @@ func newTestpreHandler(t *testing.T, v *testInstance) *Handler {
 }
 
 func testpreRequest(ctx context.Context, h *Handler, dialer *preconnectDialer) chan error {
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{
+	ctx = session.ContextWithOutbound(ctx, &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 443),
-	}})
+	})
 	// A client that sends nothing: Process reads the link before it writes
 	// the header, so the link needs a reader.
 	link := &buf.Link{Reader: buf.NewReader(strings.NewReader("")), Writer: buf.Discard}

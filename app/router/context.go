@@ -109,8 +109,7 @@ func ContextFromSession(ctx context.Context) *Context {
 
 // setSession fills c, which has to be empty.
 func (c *Context) setSession(ctx context.Context) {
-	outbounds := session.OutboundsFromContext(ctx)
-	c.ctx, c.inbound = ctx, session.InboundFromContext(ctx)
+	c.ctx, c.inbound, c.outbound = ctx, session.InboundFromContext(ctx), session.OutboundFromContext(ctx)
 	if in := c.inbound; in != nil {
 		c.InboundTag, c.VlessRoute = in.Tag, in.VlessRoute
 		if in.Source.IsValid() {
@@ -122,9 +121,6 @@ func (c *Context) setSession(ctx context.Context) {
 		if in.User != nil {
 			c.User, c.UserLevel = in.User.Email, uint16(in.User.Level)
 		}
-	}
-	if len(outbounds) > 0 {
-		c.outbound = outbounds[len(outbounds)-1]
 	}
 	if ob := c.outbound; ob != nil {
 		c.Network = ob.Target.Network

@@ -86,7 +86,7 @@ func TestHTTPHandlerCloseEndsAPendingConnect(t *testing.T) {
 			go func() {
 				defer close(dispatched)
 				target := net.TCPDestination(net.DomainAddress("example.com"), 443)
-				handler.Dispatch(session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}}), &buf.Link{Reader: upReader, Writer: downWriter})
+				handler.Dispatch(session.ContextWithOutbound(ctx, &session.Outbound{Target: target}), &buf.Link{Reader: upReader, Writer: downWriter})
 			}()
 			select {
 			case <-entered:

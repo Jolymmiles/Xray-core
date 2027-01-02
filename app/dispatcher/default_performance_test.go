@@ -205,7 +205,7 @@ func newPerformanceDispatcher(handler outbound.Handler) *DefaultDispatcher {
 }
 
 func performanceContext() context.Context {
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
+	ctx := session.ContextWithOutbound(context.Background(), new(session.Outbound))
 	return session.ContextWithContent(ctx, &session.Content{})
 }
 
@@ -227,17 +227,14 @@ func TestDispatchLinkRecordsHandlerTagOnCurrentOutbound(t *testing.T) {
 	handler := new(captureOutbound)
 	dispatcher := newPerformanceDispatcher(handler)
 	ctx := performanceContext()
-	outbounds := session.OutboundsFromContext(ctx)
-	if len(outbounds) != 1 {
-		t.Fatalf("outbounds = %d, want 1", len(outbounds))
-	}
+	outbound := session.OutboundFromContext(ctx)
 	link := &buf.Link{Reader: new(performanceReader), Writer: buf.Discard}
 
 	if err := dispatcher.DispatchLink(ctx, net.TCPDestination(net.DomainAddress("example.com"), 443), link); err != nil {
 		t.Fatal(err)
 	}
-	if outbounds[0].Tag != handler.Tag() {
-		t.Fatalf("outbound tag = %q, want %q", outbounds[0].Tag, handler.Tag())
+	if outbound.Tag != handler.Tag() {
+		t.Fatalf("outbound tag = %q, want %q", outbound.Tag, handler.Tag())
 	}
 }
 

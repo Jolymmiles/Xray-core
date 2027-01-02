@@ -31,7 +31,7 @@ func TestSniffHTTPTrackerKeepsItsDomain(t *testing.T) {
 		ob.RouteTarget = dest
 		ob.RouteTarget.Address = net.ParseAddress(domain)
 	}
-	if got := router.ContextFromSession(session.ContextWithOutbounds(t.Context(), []*session.Outbound{ob})).TargetDomain; got != "tracker.example.com" {
+	if got := router.ContextFromSession(session.ContextWithOutbound(t.Context(), ob)).TargetDomain; got != "tracker.example.com" {
 		t.Fatalf("routing domain = %q (shouldOverride %q, %v), want tracker.example.com", got, domain, override)
 	}
 }

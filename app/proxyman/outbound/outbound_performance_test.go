@@ -19,6 +19,8 @@ type lookupHandler struct {
 
 type performanceOutbound struct{}
 
+func (*performanceOutbound) Name() string { return "performance" }
+
 func (*performanceOutbound) Process(context.Context, *buf.Link) error {
 	return nil
 }

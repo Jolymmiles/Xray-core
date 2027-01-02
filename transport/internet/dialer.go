@@ -85,12 +85,14 @@ func LookupForIP(ctx context.Context, domain string, strategy DomainStrategy, lo
 
 func redirect(ctx context.Context, dst net.Destination, obt string, h outbound.Handler) net.Conn {
 	errors.LogInfo(ctx, "redirecting request "+dst.String()+" to "+obt)
-	outbounds := session.OutboundsFromContext(ctx)
-	ctx = session.ContextWithOutbounds(ctx, append(slices.Clone(outbounds), &session.Outbound{
-		Target:  dst,
-		Gateway: nil,
-		Tag:     obt,
-	})) // add another outbound in session ctx
+	ctx = session.ContextWithOutbound(ctx, &session.Outbound{Target: dst, Tag: obt})
+	// The next outbound must write back through the pipe, even if it can splice.
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		child := *inbound
+		child.Conn, child.Timer = nil, nil
+		child.CanSpliceCopy = 3
+		ctx = session.ContextWithInbound(ctx, &child)
+	}
 
 	ur, uw := pipe.New(pipe.OptionsFromContext(ctx)...)
 	dr, dw := pipe.New(pipe.OptionsFromContext(ctx)...)
@@ -201,13 +203,13 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 // udpDomainStrategy returns strategy with the address family that the client of
 // freedom asked for first, whose UDP session is to stay in it.
 func udpDomainStrategy(ctx context.Context, strategy DomainStrategy) DomainStrategy {
-	outbounds := session.OutboundsFromContext(ctx)
-	if len(outbounds) == 0 || outbounds[len(outbounds)-1].Name != "freedom" {
+	ob := session.OutboundFromContext(ctx)
+	if ob == nil || ob.Name != "freedom" {
 		return strategy
 	}
-	target := outbounds[len(outbounds)-1].OriginalTarget.Address
+	target := ob.OriginalTarget.Address
 	if target == nil {
-		target = outbounds[len(outbounds)-1].Target.Address
+		target = ob.Target.Address
 	}
 	if target == nil {
 		return strategy
@@ -218,9 +220,7 @@ func udpDomainStrategy(ctx context.Context, strategy DomainStrategy) DomainStrat
 // DialSystem calls system dialer to create a network connection.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	var src net.Address
-	outbounds := session.OutboundsFromContext(ctx)
-	if len(outbounds) > 0 {
-		ob := outbounds[len(outbounds)-1]
+	if ob := session.OutboundFromContext(ctx); ob != nil {
 		if sockopt == nil || len(sockopt.DialerProxy) == 0 {
 			src = ob.Gateway
 		}

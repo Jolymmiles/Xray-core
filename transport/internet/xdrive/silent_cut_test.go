@@ -169,7 +169,7 @@ func TestSessionSurvivesASilentlyCutConnection(t *testing.T) {
 			})
 			defer network.close()
 			storage := func(cuts bool) *templateStorage {
-				s, err := newTemplateStorage(nil, &Config{RemoteFolder: "folder", Template: `{
+				s, err := newTemplateStorage(nil, &Config{Endpoint: "folder", Template: `{
 					"flatten": true,
 					"put": {"method": "PUT", "url": "https://service.invalid/files/{name}"},
 					"get": {"method": "GET", "url": "https://service.invalid/files/{name}"},
@@ -226,8 +226,7 @@ func TestSessionSurvivesASilentlyCutConnection(t *testing.T) {
 			defer network.close()
 			storage := func(cuts bool) *s3Storage {
 				s, err := newS3Storage(nil, &Config{
-					RemoteFolder: "folder", Secrets: []string{"key", "secret"},
-					S3: &S3Config{Endpoint: "https://service.invalid", Bucket: "bucket", PathStyle: true},
+					Endpoint: "https://service.invalid/bucket", Secrets: []string{"key", "secret"},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -268,7 +267,7 @@ func TestSessionSurvivesASilentlyCutConnection(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(driveFile{ID: id, Description: string(description)})
 			})
 			defer network.close()
-			storage, err := newDriveStorage(nil, &Config{RemoteFolder: "folder", Secrets: []string{"a", "b", "c"}})
+			storage, err := newDriveStorage(nil, &Config{Endpoint: "folder", Secrets: []string{"a", "b", "c"}})
 			if err != nil {
 				t.Fatal(err)
 			}

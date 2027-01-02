@@ -69,7 +69,7 @@ func TestClientEndsWithAFirstPayloadReadWithEOF(t *testing.T) {
 	for _, mode := range []string{"last", "writeEOF"} {
 		t.Run(mode, func(t *testing.T) {
 			dest := net.TCPDestination(net.LocalHostIP, 80)
-			ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: dest}}), 4*time.Second)
+			ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: dest}), 4*time.Second)
 			defer cancel()
 
 			user := &protocol.MemoryUser{Account: &MemoryAccount{Key: hexSha224("test")}}

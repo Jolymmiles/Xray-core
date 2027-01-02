@@ -83,7 +83,7 @@ func (r *endRecorder) Close() error {
 func rewrittenUDPContext(t *testing.T) (context.Context, net.Destination, net.Destination) {
 	target := net.UDPDestination(net.LocalHostIP, 53)
 	original := net.UDPDestination(net.DomainAddress("dns.example"), 53)
-	ctx, cancel := context.WithTimeout(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: target, OriginalTarget: original}}), 5*time.Second)
+	ctx, cancel := context.WithTimeout(session.ContextWithOutbound(t.Context(), &session.Outbound{Target: target, OriginalTarget: original}), 5*time.Second)
 	t.Cleanup(cancel)
 	return ctx, target, original
 }
@@ -102,7 +102,7 @@ func TestSMUXFailedOpenEndsTheLinkBehindTheEndpointOverride(t *testing.T) {
 	_, downlink := pipe.New(pipe.WithoutSizeLimit())
 	uplink := &endRecorder{Reader: reader, Writer: writer, written: make(chan struct{})}
 	reply := &endRecorder{Writer: downlink, written: make(chan struct{})}
-	(&Handler{Ctx: context.Background(), smux: client}).Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
+	(&Handler{Ctx: context.Background(), Proxy: stubOutbound{}, smux: client}).Dispatch(ctx, &buf.Link{Reader: uplink, Writer: reply})
 	if uplink.interrupted != 1 || reply.closed != 0 || reply.interrupted != 1 {
 		t.Fatalf("reader interrupted %d times, writer closed %d and interrupted %d times; want 1, 0, 1", uplink.interrupted, reply.closed, reply.interrupted)
 	}
@@ -126,7 +126,7 @@ func TestSMUXCleanEndKeepsAQueuedReplyBehindTheEndpointOverride(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		(&Handler{Ctx: context.Background(), smux: client}).Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: reply})
+		(&Handler{Ctx: context.Background(), Proxy: stubOutbound{}, smux: client}).Dispatch(ctx, &buf.Link{Reader: uplinkReader, Writer: reply})
 	}()
 	query := buf.FromBytes([]byte("query"))
 	query.UDP = &original

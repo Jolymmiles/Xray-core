@@ -171,9 +171,7 @@ func (h *Handler) Close() error {
 // dial connects to dest through the outbound's transport, with its gateway
 // and its traffic counters.
 func (h *Handler) dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
-	ob := &session.Outbound{Target: dest}
-	h.parent.SetOutboundGateway(ctx, ob)
-	conn, err := h.parent.Transport.Dial(session.ContextWithOutbounds(ctx, []*session.Outbound{ob}), dest)
+	conn, err := h.parent.Transport.Dial(h.parent.NewDialContext(ctx, h, dest), dest)
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +230,10 @@ func (h *Handler) getPreConn(ctx context.Context) (stat.Connection, error) {
 	}
 }
 
+func (h *Handler) Name() string {
+	return "vless"
+}
+
 // Process implements proxy.Outbound.Process().
 func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 	if handled, err := h.multiplex.Dispatch(ctx, link); handled {
@@ -247,9 +249,7 @@ func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
 func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.RequestCommand) (nativeCtx context.Context, nativeLink *buf.Link, err error) {
 	native := command != 0
 	if native {
-		ob := &session.Outbound{Target: h.server.Destination}
-		h.parent.SetOutboundGateway(ctx, ob)
-		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
+		ctx = h.parent.NewDialContext(ctx, h, h.server.Destination)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var rawConn stat.Connection
@@ -266,12 +266,10 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		}
 	}()
 
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
+	ob := session.OutboundFromContext(ctx)
 	if !ob.Target.IsValid() {
 		return nil, nil, errors.New("target not specified")
 	}
-	ob.Name = "vless"
 
 	rec := h.server
 	var conn stat.Connection
@@ -352,16 +350,12 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		requestAddons.Flow = requestAddons.Flow[:16]
 		fallthrough
 	case vless.XRV:
-		ob.CanSpliceCopy = 2
 		visionCarrier = proxy.ResolveOutboundVisionCarrier(conn, iConn)
 		switch request.Command {
 		case protocol.RequestCommandUDP:
 		case protocol.RequestCommandTCP, protocol.RequestCommandMux, protocol.RequestCommandRvs:
 			if !visionCarrier.Supported() {
 				return nil, nil, errors.New("XTLS only supports TLS and REALITY directly for now.").AtWarning()
-			}
-			if !visionCarrier.CanSpliceCopy() {
-				ob.CanSpliceCopy = 3
 			}
 			var ok bool
 			input, rawInput, ok = visionCarrier.Buffers()
@@ -371,8 +365,6 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		default:
 			panic("unknown VLESS request command")
 		}
-	default:
-		ob.CanSpliceCopy = 3
 	}
 
 	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
@@ -402,7 +394,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 	}
 
 	// default: serverWriter := bufferWriter
-	serverWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, true, ctx, conn, ob)
+	serverWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, true, ctx, conn)
 	if singleXUDP {
 		serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
 	}
@@ -416,7 +408,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 		// default: serverReader := buf.NewReader(conn)
 		serverReader := encoding.DecodeBodyAddons(conn, request, responseAddons)
 		if requestAddons.Flow == vless.XRV {
-			serverReader = proxy.NewVisionReader(serverReader, trafficState, false, ctx, conn, input, rawInput, ob)
+			serverReader = proxy.NewVisionReader(serverReader, trafficState, false, ctx, conn, input, rawInput)
 		}
 		if singleXUDP {
 			if requestAddons.Flow == vless.XRV {
@@ -516,7 +508,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 			return err
 		}
 
-		if requestAddons.Flow == vless.XRV {
+		if requestAddons.Flow == vless.XRV && request.Command == protocol.RequestCommandTCP {
 			err = encoding.XtlsRead(serverReader, clientWriter, timer, conn, trafficState, false, ctx)
 		} else {
 			// from serverReader.ReadMultiBuffer to clientWriter.WriteMultiBuffer

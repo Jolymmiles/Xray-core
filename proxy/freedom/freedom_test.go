@@ -27,9 +27,9 @@ func TestUnconditionalBlockFastPath(t *testing.T) {
 			}}}, nil); err != nil {
 				t.Fatal(err)
 			}
-			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+			ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 				Target: net.Destination{Network: network, Address: net.DomainAddress("blocked.invalid"), Port: 443},
-			}})
+			})
 			var output bytes.Buffer
 			link := &buf.Link{
 				Reader: buf.NewReader(bytes.NewReader(nil)),
@@ -78,9 +78,9 @@ func TestBlockedConnectionEndsWithItsContext(t *testing.T) {
 					if err := h.Init(&Config{Firewall: []*FirewallConfig{{Action: RuleAction_Block, Reply: test.reply}}}, nil); err != nil {
 						t.Fatal(err)
 					}
-					ctx, cancel := context.WithCancel(session.ContextWithOutbounds(t.Context(), []*session.Outbound{{
+					ctx, cancel := context.WithCancel(session.ContextWithOutbound(t.Context(), &session.Outbound{
 						Target: net.Destination{Network: network, Address: net.LocalHostIP, Port: 443},
-					}}))
+					}))
 					defer cancel()
 					reader := deafReader{closed: make(chan struct{})}
 					defer close(reader.closed)

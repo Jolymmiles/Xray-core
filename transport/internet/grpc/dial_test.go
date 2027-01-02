@@ -14,9 +14,9 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-// The gRPC dialer completes the uTLS handshake itself, under gRPC's connect
-// context, and reports its failure as a dial error. Left to gRPC's first
-// write, the same failure would surface while writing the client preface.
+// The gRPC dialer completes the uTLS handshake itself, within the dial's time
+// limit, and reports its failure as a dial error. Left to the first write, the
+// same failure would surface while writing the client preface.
 func TestDialCompletesUTLSHandshake(t *testing.T) {
 	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -63,7 +63,6 @@ func TestDialCompletesUTLSHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Closing the dialer closes the gRPC clients it cached.
 	t.Cleanup(func() { _ = d.(io.Closer).Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -71,7 +70,7 @@ func TestDialCompletesUTLSHandshake(t *testing.T) {
 	if err == nil {
 		t.Fatal("dial through a peer that does not speak TLS succeeded")
 	}
-	if !strings.Contains(err.Error(), "Error while dialing") || !strings.Contains(err.Error(), "first record does not look like a TLS handshake") {
+	if !strings.Contains(err.Error(), "failed to dial gRPC") || !strings.Contains(err.Error(), "first record does not look like a TLS handshake") {
 		t.Fatalf("the TLS failure was not reported by the dialer: %v", err)
 	}
 }

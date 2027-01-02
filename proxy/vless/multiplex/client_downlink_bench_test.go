@@ -39,7 +39,7 @@ func BenchmarkClientWorkerDownlink(b *testing.B) {
 			worker := NewClientWorker(context.Background(), buf.Link{Reader: downlink, Writer: buf.Discard}, ClientStrategy{})
 			defer worker.Close()
 			sink := &countingSink{left: b.N * buf.Size, done: make(chan struct{})}
-			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}})
+			ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Target: net.TCPDestination(net.LocalHostIP, 80)})
 			for range sessions {
 				if !worker.TryAdmit(ctx, NewSession(ctx, &buf.Link{Writer: sink})) {
 					b.Fatal("the worker refused a session")

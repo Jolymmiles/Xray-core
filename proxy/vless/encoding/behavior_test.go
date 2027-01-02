@@ -387,7 +387,7 @@ func (*behaviorWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 func TestPlainTCPBodyAddonsArePassThrough(t *testing.T) {
 	request := behaviorRequest(t, protocol.RequestCommandTCP)
 	writer := new(behaviorWriter)
-	if got := EncodeBodyAddons(writer, request, &Addons{}, nil, true, nil, nil, nil); got != writer {
+	if got := EncodeBodyAddons(writer, request, &Addons{}, nil, true, nil, nil); got != writer {
 		t.Fatalf("plain TCP writer type = %T, want unchanged writer", got)
 	}
 
@@ -736,7 +736,7 @@ func BenchmarkEncodeBodyAddonsPlainHeader(b *testing.B) {
 	addons := HeaderAddons{}
 	b.ReportAllocs()
 	for b.Loop() {
-		behaviorWriterSink = EncodeBodyAddonsFlow(writer, request, addons.Flow, nil, false, nil, nil, nil)
+		behaviorWriterSink = EncodeBodyAddonsFlow(writer, request, addons.Flow, nil, false, nil, nil)
 	}
 }
 
@@ -755,6 +755,6 @@ func BenchmarkPlainBodyFlowDecision(b *testing.B) {
 		if vision {
 			behaviorStringSink = flow
 		}
-		behaviorWriterSink = EncodeBody(writer, request, vision, nil, false, nil, nil, nil)
+		behaviorWriterSink = EncodeBody(writer, request, vision, nil, false, nil, nil)
 	}
 }

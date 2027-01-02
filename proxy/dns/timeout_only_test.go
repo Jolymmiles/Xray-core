@@ -104,6 +104,8 @@ type reportingOutbound struct {
 	done chan<- error
 }
 
+func (reportingOutbound) Name() string { return "reporting" }
+
 func (o reportingOutbound) Process(ctx context.Context, link *buf.Link) error {
 	err := o.Outbound.Process(ctx, link)
 	o.done <- err
@@ -242,7 +244,7 @@ func startTimeoutOnlySession(t *testing.T, parent context.Context, config *dns_p
 		session.Content{Protocol: "dns"},
 	)
 	ctx = session.ContextWithTimeoutOnly(ctx, true)
-	s.outbound = session.OutboundsFromContext(ctx)[0]
+	s.outbound = session.OutboundFromContext(ctx)
 
 	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
 	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
@@ -336,9 +338,9 @@ func TestTimeoutOnlySessionDialsWithSessionValues(t *testing.T) {
 	if inbound := session.InboundFromContext(dialCtx); inbound == nil || inbound.Tag != timeoutOnlyInboundTag {
 		t.Errorf("dial inbound = %+v, want tag %q", inbound, timeoutOnlyInboundTag)
 	}
-	// The dialer reads the last outbound, for example to apply sendThrough.
-	if outbounds := session.OutboundsFromContext(dialCtx); len(outbounds) != 1 || outbounds[0] != s.outbound {
-		t.Errorf("dial outbounds = %v, want the session outbound %p", outbounds, s.outbound)
+	// The dialer reads the outbound, for example to apply sendThrough.
+	if outbound := session.OutboundFromContext(dialCtx); outbound != s.outbound {
+		t.Errorf("dial outbound = %p, want the session outbound %p", outbound, s.outbound)
 	}
 	if content := session.ContentFromContext(dialCtx); content == nil || content.Protocol != "dns" {
 		t.Errorf("dial content = %+v, want protocol dns", content)
@@ -428,8 +430,8 @@ func TestTimeoutOnlySessionDialsAfterParentCancel(t *testing.T) {
 	if len(dials) != 1 {
 		t.Fatalf("DNS outbound dialed %d times, want 1", len(dials))
 	}
-	if outbounds := session.OutboundsFromContext(dials[0]); len(outbounds) != 1 || outbounds[0] != s.outbound {
-		t.Errorf("dial outbounds after parent cancel = %v, want the session outbound %p", outbounds, s.outbound)
+	if outbound := session.OutboundFromContext(dials[0]); outbound != s.outbound {
+		t.Errorf("dial outbound after parent cancel = %p, want the session outbound %p", outbound, s.outbound)
 	}
 }
 

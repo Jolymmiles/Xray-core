@@ -51,7 +51,7 @@ func tcpOutboundContext() context.Context {
 }
 
 func outboundContext(target net.Destination) context.Context {
-	return session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: target}})
+	return session.ContextWithOutbound(context.Background(), &session.Outbound{Target: target})
 }
 
 // dispatchSession starts a TCP session on pool and returns its result.

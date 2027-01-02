@@ -70,22 +70,23 @@ func TestSpliceCopyCountsTrafficBeforeTheEnd(t *testing.T) {
 	source, readerConn := spliceTestTCPPair(t)
 	writerConn, sink := spliceTestTCPPair(t)
 
-	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{CanSpliceCopy: 1})
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
-	timer := signal.CancelAfterInactivity(ctx, func() {}, time.Minute)
-	defer timer.SetTimeout(0)
-
 	var counters [3]spliceProgressCounter // outbound, inbound, user
 	for i := range counters {
 		counters[i].moved = make(chan struct{}, 1)
 	}
+	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{
+		CanSpliceCopy: 1,
+		Conn:          &stat.CounterConnection{Connection: writerConn, WriteCounter: &counters[1]},
+	})
+	timer := signal.CancelAfterInactivity(ctx, func() {}, time.Minute)
+	defer timer.SetTimeout(0)
+
 	copied := make(chan error, 1)
 	go func() {
 		copied <- CopyRawConnIfExist(ctx,
 			&stat.CounterConnection{Connection: readerConn, ReadCounter: &counters[0]},
-			&stat.CounterConnection{Connection: writerConn, WriteCounter: &counters[1]},
 			&buf.SizeStatWriter{Counter: &counters[2], Writer: buf.NewWriter(writerConn)},
-			timer, nil)
+			timer)
 	}()
 
 	// One byte more than a chunk: the copy cannot end before the source closes.
