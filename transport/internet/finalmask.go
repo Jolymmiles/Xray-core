@@ -95,7 +95,8 @@ type FinalMask struct {
 	rawUDPErr error
 
 	// baseDialUDP and baseListenUDP open the socket below the UDP masks in
-	// the tests of this package; nil opens a system socket.
+	// the tests of this package, and baseListenUDP for WithListenPorts; nil
+	// opens a system socket.
 	baseDialUDP   func(context.Context, net.Destination) (net.PacketConn, net.Addr, error)
 	baseListenUDP func(context.Context, net.Addr) (net.PacketConn, error)
 }
@@ -309,7 +310,7 @@ func (fm FinalMask) ListenRawPacket(ctx context.Context, addr net.Addr) (net.Pac
 
 func (fm FinalMask) listenUDPBelowMasks(ctx context.Context, addr net.Addr, whole bool) (net.PacketConn, error) {
 	if len(fm.udpMasks) == 0 {
-		return ListenSystemUDP(ctx, addr, fm.SocketSettings)
+		return fm.listenBaseUDP(ctx, addr)
 	}
 	// A mask that preserves server packet reads (xdns) owns the read size of
 	// the socket below it, including its native truncation.

@@ -925,6 +925,62 @@ guard it.
   per second exceed a uint64 is a config error; upstream Xray converts the
   overflowing float to an arbitrary rate (`TestBandwidthRejectsOverflow`,
   `infra/conf/bandwidth_overflow_test.go`).
+- A Hysteria inbound with several ports, such as `"port": "20000-20999"`, has
+  one QUIC listener for all of them on Linux (`internet.Transport.ListensOnPorts`,
+  `transport/internet/udp_ports_linux.go`). Upstream starts a listener for each
+  port. A client that changes the port (`udphop` with `intervalRemote`,
+  `hop_interval` in sing-box, `ports` in Mihomo) keeps its QUIC connection, which
+  the listener of the new port does not know, so its connections stalled with
+  every change. The official server listens on one port and has nftables or
+  iptables redirect the others to it.
+  - Each port keeps its socket. A client is answered from the port it sent to
+    last, the only one a NAT or a firewall on the way lets through. The port is
+    noted above the 16 bits of the port in the client's address
+    (`internet.UDPPortsPeer` takes it off again; quic-go v0.67 compares the IP
+    and the port alone), and QUIC takes over the address of a packet only when
+    it has decrypted it. So a datagram with a forged source address does not
+    move the answers, and nothing is remembered for a stranger.
+    QUIC goes by the packet it read last, not by the newest: one to the old
+    port that is read after the first to the new one takes the answers back
+    until the client sends again. The official server has the same rule, but
+    there one socket keeps the order in which packets arrived.
+  - 16 batches of 8 datagrams serve all ports, and a port has one only while
+    there is something to read. They take up to 1 MB, or 8 MB with masks, which
+    may make a datagram of any length of a QUIC packet: sudoku makes up to nine
+    bytes of one. Linux looks at the checksum of a datagram when it is read and
+    drops a wrong one, so the read does not wait: a stranger could otherwise
+    take a batch for each port with one such datagram.
+  - A stateless reset is made with one key for all ports, as with the one
+    listener of the official server; with a listener for each port the keys
+    differed. With a mask (Salamander, Gecko) and a wildcard address the kernel
+    chooses the source IP of an answer, as with one port.
+  - The local address of a connection, as in logs and as the routing's local
+    port, has the port the client used when the connection began
+    (`internet.UDPPortsLocal`), and so have `local_port` and `dst_port_u16` of a
+    `header-custom` mask for each packet. Behind an `xdns` mask, which makes up
+    the addresses of its clients, it is the first port of the list. A port that
+    cannot be opened fails the inbound, as before.
+  - An inbound with one port is untouched, and so are other systems and
+    transports. With ten ports and a client that stays on one, the server took
+    8% more CPU for an upload and 2% more for a download, at the same speed
+    (medians of six runs of 1.5 s, loopback, BBR); with 10000 ports it held
+    72 MB when idle instead of 773 MB, and 122 MB instead of 2357 MB at the peak
+    of a flood of 1200-byte datagrams to all of them (6 s, one sender).
+    Eight clients on eight ports together uploaded 15% less, 8130 Mbit/s instead
+    of 9619, with 10% more CPU for the same data, as one QUIC listener reads for
+    all ports; the official server behind its redirect made 7365. Their
+    downloads were as fast as before (9018 and 9028, official 5775; medians of
+    five runs of 1.2 s on a machine with 16 threads that the clients share).
+  - On the wire the answers to a client come from the port it uses, as from the
+    official server behind its redirect. All ports answer a stranger as before.
+    A range of ports that all speak QUIC can itself be noticed by a scan; this
+    changes nothing about that, and was not tested against a classifier.
+  - `TestHysteriaPortRangeProcessMatrix` (`common/singmux`; Xray, sing-box and
+    Mihomo clients, plain and with Gecko), `TestHysteriaListenerServesItsPorts`,
+    `TestPortsOfAnInboundShareAListener`, `TestReadDeadlineIsReplacedAsItPasses`,
+    the `TestMasksOfAPortRange` tests (`transport/internet/finalmask`) and the
+    `TestUDPPorts` tests (`transport/internet`;
+    `TestUDPPortsDoNotFollowAForgedAddress` sends the forged datagrams) guard it.
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
   and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
   (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding
