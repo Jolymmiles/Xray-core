@@ -241,6 +241,36 @@ func TestLostAnswersDoNotDelayTheChannel(t *testing.T) {
 	})
 }
 
+// A peer whose last conn leaves while its channel is being renewed stays until
+// the server has answered.
+func TestPeerStaysWhileItsChannelIsRenewed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var binds atomic.Int32
+		a := testAllocation(&grantingSocket{newScriptedSocket(), func(_ *grantingSocket, method stun.Method) (bool, error) {
+			if method == stun.MethodChannelBind {
+				binds.Add(1)
+			}
+			return method == stun.MethodChannelBind, nil // no answer
+		}}, serverAddr)
+		a.cfg.Idle = 1
+		a.cfg.Timeout = int64(maxTimeout / time.Millisecond)
+		defer a.stop()
+		go a.readLoop()
+		c, _ := boundPeer(t, a)
+		time.Sleep(chanLifetime - chanRenew + time.Second)
+		go a.renewChannel(time.Now())
+		synctest.Wait()
+		require.NotZero(t, binds.Load())
+		require.NoError(t, c.Close())
+		time.Sleep(2 * time.Second)
+		a.maintain(time.Now())
+		require.Contains(t, a.snapshot(), c.peer)
+		time.Sleep(maxTimeout)
+		a.maintain(time.Now())
+		require.NotContains(t, a.snapshot(), c.peer)
+	})
+}
+
 // waitForBlocked waits until a goroutine waits for a mutex in fn.
 func waitForBlocked(t *testing.T, fn string) {
 	t.Helper()

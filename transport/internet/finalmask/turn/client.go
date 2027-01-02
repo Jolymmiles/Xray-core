@@ -1107,6 +1107,7 @@ func (a *allocation) renewChannel(now time.Time) {
 		p.mu.Lock()
 		ch := p.ch
 		renew := len(p.conns) > 0 && ch != 0 && now.Add(chanRenew).After(p.chUntil) && !now.Before(p.bindNext)
+		p.binding = p.binding || renew // evict spares it
 		p.mu.Unlock()
 		if renew {
 			a.bindingEnded(p, ch, a.bindChannel(p, ch))
