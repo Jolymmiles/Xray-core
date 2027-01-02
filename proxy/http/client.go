@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/bytespool"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/retry"
@@ -28,7 +29,6 @@ import (
 	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
-	"golang.org/x/net/http2"
 )
 
 type Client struct {
@@ -358,6 +358,14 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 	for _, h := range header {
 		req.Header.Set(h.Key, h.Value)
 	}
+	browser := http2.Chromium
+	if config := tls.ConfigFromStreamSettings(c.parent.StreamSettings); config != nil {
+		var userAgent string
+		browser, userAgent = tls.GetBrowser(config.Fingerprint)
+		if len(req.Header.Values("User-Agent")) == 0 {
+			req.Header.Set("User-Agent", userAgent)
+		}
+	}
 	utils.TryDefaultHeadersWith(req.Header, "nav")
 
 	connectHTTP1 := func(rawConn net.Conn) (net.Conn, error) {
@@ -473,8 +481,9 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 	case "", "http/1.1":
 		return connectHTTP1(rawConn)
 	case "h2":
-		// No IdleConnTimeout: the client closes an idle connection itself.
-		t := http2.Transport{}
+		// No IdleConnTimeout: the client closes an idle connection itself
+		// (http2IdleConnTimeout).
+		t := http2.Transport{Browser: browser, DisableCompression: true}
 		h2clientConn, err := t.NewClientConn(rawConn)
 		if err != nil {
 			rawConn.Close()

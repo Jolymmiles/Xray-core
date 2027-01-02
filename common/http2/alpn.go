@@ -21,6 +21,8 @@ type ClientConfig struct {
 	IdleConnTimeout        time.Duration
 	ReadIdleTimeout        time.Duration
 	DisableHTTP1KeepAlives bool
+	Browser                Browser
+	CreditAsRead           bool // see Transport.CreditAsRead
 }
 
 func (c ClientConfig) NewHTTP1Transport() *http.Transport {
@@ -37,7 +39,9 @@ func (c ClientConfig) NewHTTP1Transport() *http.Transport {
 
 func (c ClientConfig) NewHTTP2Transport() *Transport {
 	return &Transport{
-		HTTP2: c.HTTP2,
+		HTTP2:        c.HTTP2,
+		Browser:      c.Browser,
+		CreditAsRead: c.CreditAsRead,
 		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
 			return c.Dial(ctx)
 		},

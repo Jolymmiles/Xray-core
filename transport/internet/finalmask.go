@@ -23,6 +23,9 @@ type MaskDialer struct {
 	Source   net.Addr
 	DialTCP  func(context.Context, net.Destination) (net.Conn, error)
 	DialUDP  func(context.Context, net.Destination) (net.PacketConn, net.Addr, error)
+	// LookupIP resolves a domain if DialUDP goes through another outbound and
+	// so cannot tell the address of its peer; else it is nil.
+	LookupIP func(context.Context, string) ([]net.IP, error)
 }
 
 func (d *MaskDialer) Owner() context.Context {
@@ -134,13 +137,23 @@ func (fm FinalMask) dialBaseUDPPacket(ctx context.Context, dest net.Destination)
 }
 
 func (fm FinalMask) maskDialer() *MaskDialer {
-	return &MaskDialer{
+	dialer := &MaskDialer{
 		OwnerCtx: fm.OwnerCtx,
 		DialTCP: func(ctx context.Context, dest net.Destination) (net.Conn, error) {
 			return DialSystem(ctx, dest, fm.SocketSettings)
 		},
 		DialUDP: fm.dialBaseUDPPacket,
 	}
+	if sockopt := fm.SocketSettings; sockopt != nil && sockopt.DialerProxy != "" {
+		dialer.LookupIP = func(ctx context.Context, domain string) ([]net.IP, error) {
+			strategy := DomainStrategy_USE_IP
+			if sockopt.DomainStrategy.HasStrategy() {
+				strategy = udpDomainStrategy(ctx, sockopt.DomainStrategy)
+			}
+			return LookupForIP(ctx, domain, strategy, nil)
+		}
+	}
+	return dialer
 }
 
 func (fm FinalMask) DialTCP(ctx context.Context, dest net.Destination) (net.Conn, error) {

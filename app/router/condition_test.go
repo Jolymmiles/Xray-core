@@ -1,6 +1,7 @@
 package router_test
 
 import (
+	"context"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -8,8 +9,6 @@ import (
 	"testing"
 
 	. "github.com/xtls/xray-core/app/router"
-	routing_session "github.com/xtls/xray-core/app/router/session"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
@@ -18,25 +17,25 @@ import (
 	"github.com/xtls/xray-core/common/session"
 )
 
-func withBackground() routing.Context {
-	return &routing_session.Context{}
+func withBackground() *Context {
+	return &Context{}
 }
 
-func withOutbound(outbound *session.Outbound) routing.Context {
-	return &routing_session.Context{Outbound: outbound}
+func withOutbound(outbound *session.Outbound) *Context {
+	return ContextFromSession(session.ContextWithOutbounds(context.Background(), []*session.Outbound{outbound}))
 }
 
-func withInbound(inbound *session.Inbound) routing.Context {
-	return &routing_session.Context{Inbound: inbound}
+func withInbound(inbound *session.Inbound) *Context {
+	return ContextFromSession(session.ContextWithInbound(context.Background(), inbound))
 }
 
-func withContent(content *session.Content) routing.Context {
-	return &routing_session.Context{Content: content}
+func withContent(content *session.Content) *Context {
+	return ContextFromSession(session.ContextWithContent(context.Background(), content))
 }
 
 func TestRoutingRule(t *testing.T) {
 	type ruleTest struct {
-		input  routing.Context
+		input  *Context
 		output bool
 	}
 
@@ -180,6 +179,53 @@ func TestRoutingRule(t *testing.T) {
 		},
 		{
 			rule: &RoutingRule{
+				UserLevelList: &net.PortList{
+					Range: []*net.PortRange{
+						{From: 1, To: 1},
+						{From: 3, To: 5},
+						{From: 65535, To: 65535},
+					},
+				},
+			},
+			test: []ruleTest{
+				{
+					input:  withInbound(&session.Inbound{User: &protocol.MemoryUser{Level: 1}}),
+					output: true,
+				},
+				{
+					input:  withInbound(&session.Inbound{User: &protocol.MemoryUser{Level: 4}}),
+					output: true,
+				},
+				{
+					input:  withInbound(&session.Inbound{User: &protocol.MemoryUser{Level: 6}}),
+					output: false,
+				},
+				{
+					input:  withInbound(&session.Inbound{User: &protocol.MemoryUser{Level: 65535}}),
+					output: true,
+				},
+				{
+					input:  withBackground(),
+					output: false,
+				},
+			},
+		},
+		{
+			rule: &RoutingRule{
+				UserLevelList: &net.PortList{
+					Range: []*net.PortRange{{From: 0, To: 0}},
+				},
+			},
+			test: []ruleTest{
+				{input: withBackground(), output: true},
+				{
+					input:  withInbound(&session.Inbound{User: &protocol.MemoryUser{Level: 42}}),
+					output: true,
+				},
+			},
+		},
+		{
+			rule: &RoutingRule{
 				Protocol: []string{"http"},
 			},
 			test: []ruleTest{
@@ -299,6 +345,37 @@ func TestRoutingRule(t *testing.T) {
 				t.Error("test case failed: ", subtest.input, " expected ", subtest.output, " but got ", actual)
 			}
 		}
+	}
+}
+
+// A level is a 32-bit number, and a rule names levels up to 65535. A higher
+// level matches no such rule, in place of the one it has the low 16 bits of.
+func TestUserLevelDoesNotWrap(t *testing.T) {
+	matcher, err := NewUserLevelMatcher(&net.PortList{Range: []*net.PortRange{{From: 1, To: 65535}}})
+	common.Must(err)
+	for level, want := range map[uint32]bool{1: true, 65535: true, 65536: false, 65537: false} {
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{User: &protocol.MemoryUser{Level: level}})
+		route := ContextFromSession(ctx)
+		if route.UserLevel != level {
+			t.Errorf("level %d became %d", level, route.UserLevel)
+		}
+		if got := matcher.Apply(route); got != want {
+			t.Errorf("level %d matches: %v, want %v", level, got, want)
+		}
+	}
+	every, err := NewUserLevelMatcher(&net.PortList{Range: []*net.PortRange{{From: 0, To: 1}}})
+	common.Must(err)
+	if !every.Apply(&Context{UserLevel: 65537}) {
+		t.Error("a rule with level 0 is not for level 65537")
+	}
+}
+
+func TestUserLevelMatcherRejectsOverflow(t *testing.T) {
+	_, err := NewUserLevelMatcher(&net.PortList{
+		Range: []*net.PortRange{{From: 65536, To: 65536}},
+	})
+	if err == nil {
+		t.Fatal("expected user level overflow to be rejected")
 	}
 }
 

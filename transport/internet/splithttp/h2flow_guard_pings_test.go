@@ -2,6 +2,7 @@ package splithttp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -48,12 +49,13 @@ func tapPings(l *lagLink) *pingTap {
 }
 
 // guardPingsStand serves "/idle", 64 KiB and then nothing, and "/down",
-// without end, governed and with the default limit. The PINGs that sample the
-// round trip once a second, where the kernel does not vouch for it, are
+// without end, governed and with the default limit, to the XHTTP client, or
+// with goClient to a client that credits as Go's does. The PINGs that sample
+// the round trip once a second, where the kernel does not vouch for it, are
 // kept off: those left are the guard's.
-func guardPingsStand(t *testing.T, rtt time.Duration) (s *lagStand, pings *pingTap, stop func()) {
+func guardPingsStand(t *testing.T, rtt time.Duration, goClient bool) (s *lagStand, pings *pingTap, stop func()) {
 	t.Helper()
-	s, stop = newLagStand(t, lagSetup{rtt: rtt, up: testUp, down: testDown, sendWindow: flowServerSendWindow},
+	s, stop = newLagStand(t, lagSetup{rtt: rtt, up: testUp, down: testDown, sendWindow: flowServerSendWindow, goClient: goClient},
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Write(make([]byte, 64<<10))
 			w.(http.Flusher).Flush()
@@ -92,7 +94,8 @@ func startReading(t *testing.T, s *lagStand, pings *pingTap, path string) io.Rea
 }
 
 // A download its reader paces is out of window most of the time and gets
-// credit all the same. The guard found some stream waiting whenever it fired
+// credit all the same, from a reader that credits as it reads, as Go's does.
+// The guard found some stream waiting whenever it fired
 // and sent a PING, 4 a second for as long as the download lasted; and a
 // reader slower than a guard delay per credit was raised to half the client's
 // window and then given the budget, 4 MiB to hold for one that takes 2 KiB/s.
@@ -101,7 +104,7 @@ func TestFlowReaderPacedDownloadDrawsNoGuardPing(t *testing.T) {
 		for _, rtt := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond} {
 			t.Run(fmt.Sprintf("%d KiB per second at %v", rate>>10, rtt), func(t *testing.T) {
 				inBubble(t, func(t *testing.T) {
-					s, pings, stop := guardPingsStand(t, rtt)
+					s, pings, stop := guardPingsStand(t, rtt, true)
 					defer stop()
 					body := startReading(t, s, pings, "/down")
 					defer body.Close()
@@ -136,7 +139,7 @@ func TestFlowReaderPacedDownloadDrawsNoGuardPing(t *testing.T) {
 // PING only with each of its trickles, 8 in ten minutes, and none after that.
 func TestFlowStoppedReaderDrawsAPingPerTrickle(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
-		s, pings, stop := guardPingsStand(t, 50*time.Millisecond)
+		s, pings, stop := guardPingsStand(t, 50*time.Millisecond, false)
 		defer stop()
 		body := startReading(t, s, pings, "/down")
 		defer body.Close()
@@ -159,7 +162,7 @@ func TestFlowStoppedReaderDrawsAPingPerTrickle(t *testing.T) {
 // for what it needs all the same.
 func TestFlowGuardPingThatLearnsTheRoundTripGives(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
-		s, pings, stop := guardPingsStand(t, 300*time.Millisecond)
+		s, pings, stop := guardPingsStand(t, 300*time.Millisecond, false)
 		defer stop()
 		s.server.mu.Lock()
 		s.server.lastPing = time.Now().AddDate(1, 0, 0) // no PING before it
@@ -189,10 +192,11 @@ func TestFlowGuardPingThatLearnsTheRoundTripGives(t *testing.T) {
 }
 
 // Idle responses, whose windows the server has left, and a download beside
-// them that comes and goes: nothing is stuck, so nothing draws a PING.
+// them that comes and goes, from a reader that credits as it reads: nothing is
+// stuck, so nothing draws a PING.
 func TestFlowIdleResponsesDrawNoGuardPing(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
-		s, pings, stop := guardPingsStand(t, 50*time.Millisecond)
+		s, pings, stop := guardPingsStand(t, 50*time.Millisecond, true)
 		defer stop()
 		for range 3 {
 			defer startReading(t, s, pings, "/idle").Close()
@@ -205,6 +209,211 @@ func TestFlowIdleResponsesDrawNoGuardPing(t *testing.T) {
 		time.Sleep(20 * time.Minute)
 		if n := pings.count.Load(); n != 0 {
 			t.Errorf("%d guard PINGs with nothing stuck", n)
+		}
+	})
+}
+
+// The XHTTP client credits a download as Chromium does, only once about half
+// of its 6 MiB window is read, so the guard treats it as it does Chromium:
+// a download past the 208 KiB a stream starts with waits for a guard round,
+// is raised to where such a reader credits, and one whose reader takes less
+// than that in a round is raised to the client's whole window, as much as a
+// stock server would send it. That is two PINGs, three for a reader whose
+// half window takes longer than a guard delay to read, all at the start: then
+// none for as long as the download lasts.
+func TestFlowChromiumReaderDrawsGuardPingsOnlyAtItsStart(t *testing.T) {
+	for _, rate := range []int{2 << 10, 10 << 10, 100 << 10, 1 << 20, 8 << 20} {
+		for _, rtt := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond} {
+			t.Run(fmt.Sprintf("%d KiB per second at %v", rate>>10, rtt), func(t *testing.T) {
+				inBubble(t, func(t *testing.T) {
+					s, pings, stop := guardPingsStand(t, rtt, false)
+					defer stop()
+					body := startReading(t, s, pings, "/down")
+					defer body.Close()
+					var most, early int64 = 0, -1
+					buf := make([]byte, 8<<10)
+					piece := max(min(rate/100, len(buf)), 4<<10)
+					start := time.Now()
+					for end := start.Add(30 * time.Second); time.Now().Before(end); {
+						if early < 0 && time.Since(start) >= flowCreditTimer {
+							early = pings.count.Load()
+						}
+						if _, err := io.ReadFull(body, buf[:piece]); err != nil {
+							t.Fatal(err)
+						}
+						time.Sleep(time.Duration(piece) * time.Second / time.Duration(rate))
+						s.server.mu.Lock()
+						most = max(most, s.server.clientHolds())
+						s.server.mu.Unlock()
+					}
+					n := pings.count.Load()
+					t.Logf("%d guard PINGs in 30 s, %d of them in the first 5 s, the client held at most %d KiB", n, early, most>>10)
+					if n > 3 || n != early {
+						t.Errorf("%d guard PINGs, %d after the first 5 s, want at most 3 and none after", n, n-early)
+					}
+					if most > flowBrowserWindow {
+						t.Errorf("the client held %d KiB, past its own window of %d", most>>10, flowBrowserWindow>>10)
+					}
+				})
+			})
+		}
+	}
+}
+
+// tapWindowUpdates counts the client's WINDOW_UPDATEs of the connection, and
+// its writes.
+func tapWindowUpdates(l *lagLink) (conn, writes *atomic.Int64) {
+	conn, writes = &atomic.Int64{}, &atomic.Int64{}
+	var buf bytes.Buffer
+	preface := len(http2.ClientPreface)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.tap = func(b []byte) {
+		writes.Add(1)
+		buf.Write(b)
+		if preface > 0 {
+			preface -= len(buf.Next(preface))
+		}
+		for preface == 0 && buf.Len() >= h2FrameHeader {
+			head := buf.Bytes()[:h2FrameHeader]
+			size := h2FrameHeader + int(head[0])<<16 + int(head[1])<<8 + int(head[2])
+			if buf.Len() < size {
+				return
+			}
+			if head[3] == h2WindowUpdate && binary.BigEndian.Uint32(head[5:])&(1<<31-1) == 0 {
+				conn.Add(1)
+			}
+			buf.Next(size)
+		}
+	}
+	return conn, writes
+}
+
+// The governor hands connection credit on as the stack gives it. Under it the
+// XHTTP client's stack credits a stream as it is read, but the connection
+// still at half its window, as Chromium does: given back as DATA arrives, that
+// credit went in writes of its own, half as many again as the stream's.
+func TestGovernedXHTTPClientHoldsConnectionCredit(t *testing.T) {
+	const size = 32 << 20
+	inBubble(t, func(t *testing.T) {
+		s, stop := newLagStand(t, lagSetup{rtt: 40 * time.Millisecond, governed: true},
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.CopyN(w, zeroReader{}, size)
+			}))
+		defer stop()
+		conn, writes := tapWindowUpdates(s.toServer)
+		resp, err := s.client.Get("http://x/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if n, err := io.CopyBuffer(struct{ io.Writer }{io.Discard}, resp.Body, make([]byte, 8<<10)); n != size {
+			t.Fatalf("read %d of %d bytes: %v", n, size, err)
+		}
+		t.Logf("%d writes, %d connection WINDOW_UPDATEs", writes.Load(), conn.Load())
+		// One in the preface, then one for each half of 15 MiB.
+		if n := conn.Load(); n < 1 || n > 6 {
+			t.Errorf("%d connection WINDOW_UPDATEs in a download of %d MiB, want 1 to 6", n, size>>20)
+		}
+	})
+}
+
+// A download that ends before the XHTTP client credits it, at about 3 MiB,
+// teaches the server's governor nothing by its credit. The guard round that
+// raised it does: the next downloads start where that round left the first,
+// and none of them stops for a guard delay again, however long the connection
+// was idle.
+func TestFlowShortChromiumDownloadsStallOnlyOnce(t *testing.T) {
+	for _, size := range []int64{1 << 20, 2 << 20} {
+		for _, rtt := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond} {
+			t.Run(fmt.Sprintf("%d MiB at %v", size>>20, rtt), func(t *testing.T) {
+				inBubble(t, func(t *testing.T) {
+					s, pings, stop := guardPingsStand(t, rtt, false)
+					defer stop()
+					for i, idle := range []time.Duration{0, 0, 0, 65 * time.Second, 5 * time.Minute, time.Hour} {
+						time.Sleep(idle)
+						before, start := pings.count.Load(), time.Now()
+						resp, err := s.client.Get("http://x/down")
+						if err != nil {
+							t.Fatal(err)
+						}
+						if _, err := io.CopyN(io.Discard, resp.Body, size); err != nil {
+							t.Fatal(err)
+						}
+						took := time.Since(start)
+						resp.Body.Close()
+						s.server.mu.Lock()
+						s.server.lastPing = time.Now().AddDate(1, 0, 0) // only the guard's from here on
+						s.server.mu.Unlock()
+						n := pings.count.Load() - before
+						t.Logf("download %d took %v and drew %d PINGs", i, took, n)
+						if i == 0 {
+							continue
+						}
+						if n != 0 {
+							t.Errorf("download %d drew %d guard PINGs, want none after the first", i, n)
+						}
+						if took > 2*rtt {
+							t.Errorf("download %d took %v, want at most two round trips", i, took)
+						}
+					}
+				})
+			})
+		}
+	}
+}
+
+// Later downloads start where the reader credits only once a guard round has
+// lifted the connection's limit. While the limit holds, credit alone taught the
+// connection, so the client returns some without a round, and downloads that
+// started at half its window would use the limit up.
+func TestFlowDownStartKeepsTheConnectionLimit(t *testing.T) {
+	c := newFlowConn(&scriptConn{}, flowDefault, flowDefault)
+	c.clientInit, c.sendWindow = 6<<20, 4<<20
+	now := time.Now()
+	c.downLearned.note(now, c.down.init, c.down.init+256<<10)
+	later := now.Add(time.Hour)
+	if got, want := c.downStart(later), max(c.down.init, flowStartWindow); got != want {
+		t.Errorf("with the limit on a download starts at %d, want %d", got, want)
+	}
+	c.liftLimit()
+	if got, want := c.downStart(later), int32(c.readerPoint()); got != want {
+		t.Errorf("with the limit lifted a download starts at %d, want %d", got, want)
+	}
+}
+
+// Idle responses beside downloads of the XHTTP client draw nothing of their
+// own: the connection's first download waits for one guard round to be
+// raised to where its reader credits, and the next starts there.
+func TestFlowIdleResponsesBesideChromiumDownloads(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		s, pings, stop := guardPingsStand(t, 50*time.Millisecond, false)
+		defer stop()
+		for range 3 {
+			defer startReading(t, s, pings, "/idle").Close()
+		}
+		time.Sleep(time.Minute)
+		if n := pings.count.Load(); n != 0 {
+			t.Fatalf("%d guard PINGs from idle responses alone", n)
+		}
+		for i := range 2 {
+			before := pings.count.Load()
+			resp, err := s.client.Get("http://x/down")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.CopyN(io.Discard, resp.Body, 32<<20); err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if n := pings.count.Load() - before; n > 1-int64(i) {
+				t.Errorf("download %d drew %d guard PINGs, want at most %d", i, n, 1-i)
+			}
+		}
+		early := pings.count.Load()
+		time.Sleep(20 * time.Minute)
+		if n := pings.count.Load() - early; n != 0 {
+			t.Errorf("%d guard PINGs once the downloads ended", n)
 		}
 	})
 }

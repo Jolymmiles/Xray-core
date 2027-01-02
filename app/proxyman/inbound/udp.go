@@ -53,7 +53,7 @@ func (w *inboundWorker) newUDPListener(ctx context.Context) (*udpListener, error
 
 	ctx, cancel := context.WithCancel(ctx)
 	// Only direct kernel UDP reads prove their returned address is physical.
-	udpConn, trustedReadAddr := pktConn.(*net.UDPConn)
+	udpConn, trustedReadAddr := internet.SystemUDPConn(pktConn)
 	recvOrigDest := streamSettings.SocketSettings != nil && streamSettings.SocketSettings.ReceiveOriginalDestAddress
 	l := &udpListener{
 		worker:          w,

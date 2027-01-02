@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/http2/httpcommon"
 	"golang.org/x/net/http2"
 )
 
@@ -189,6 +190,42 @@ func TestFlowClientKeepsThroughput(t *testing.T) {
 				sc.name, rtt, base, gov, baseRamp, govRamp)
 			if !keepsRate(gov, base) {
 				t.Errorf("%s rtt=%v: governed client steady %.1f MiB/s of a stock one's %.1f", sc.name, rtt, gov, base)
+			}
+		}
+	}
+}
+
+// The client's stack is the one of the browser its TLS fingerprint is of, each
+// with windows and steps of credit of its own: Firefox's gives a stream most
+// of its 12 MiB as it opens it, Safari's credits each 500000 bytes of 2 MiB.
+// Governed at either end or at both, a download keeps the rate the stack has
+// with a stock server, or the one Go's window gives where that is lower.
+func TestFlowKeepsThroughputOfEveryBrowser(t *testing.T) {
+	for _, browser := range []struct {
+		name string
+		httpcommon.Browser
+	}{{"Firefox", httpcommon.Firefox}, {"Safari", httpcommon.Safari}} {
+		for _, rtt := range []time.Duration{40 * time.Millisecond, 150 * time.Millisecond} {
+			stock, _ := steadyRate(t, lagSetup{rtt: rtt, browser: browser.Browser}, false)
+			golang, _ := steadyRate(t, lagSetup{rtt: rtt, goClient: true}, false)
+			for _, end := range []struct {
+				name             string
+				server, governed bool
+				want             float64
+			}{
+				{"client", false, true, stock},
+				{"server", true, false, min(stock, golang)},
+				{"client and server", true, true, min(stock, golang)},
+			} {
+				setup := lagSetup{rtt: rtt, browser: browser.Browser, governed: end.governed}
+				if end.server {
+					setup.up, setup.down, setup.sendWindow = flowDefault, flowDefault, flowServerSendWindow
+				}
+				rate, _ := steadyRate(t, setup, false)
+				t.Logf("%s rtt=%v, governed %s: %.1f MiB/s, stock %.1f, Go %.1f", browser.name, rtt, end.name, rate, stock, golang)
+				if !keepsRate(rate, end.want) {
+					t.Errorf("%s rtt=%v: governed at the %s %.1f MiB/s, want %.1f", browser.name, rtt, end.name, rate, end.want)
+				}
 			}
 		}
 	}

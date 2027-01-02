@@ -7,6 +7,7 @@ import (
 	gotls "crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	stdnet "net"
 	"net/http"
 	"os"
@@ -16,11 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/raw"
 	"github.com/xtls/xray-core/transport/internet/reality"
+	"golang.org/x/net/http2/hpack"
 )
 
 const (
@@ -73,6 +76,13 @@ type spiderCover struct {
 
 func startSpiderCover(t *testing.T, handler func(cover *spiderCover, w http.ResponseWriter, r *http.Request)) *spiderCover {
 	t.Helper()
+	return startSpiderCoverSpeaking(t, handler, nil)
+}
+
+// startSpiderCoverSpeaking is startSpiderCover with the connections that
+// negotiated HTTP/2 given to h2, unless that is nil.
+func startSpiderCoverSpeaking(t *testing.T, handler func(cover *spiderCover, w http.ResponseWriter, r *http.Request), h2 func(*http.Server, *gotls.Conn, http.Handler)) *spiderCover {
+	t.Helper()
 	leaf, _ := cert.MustGenerate(testAuthority, cert.CommonName(spiderServerName), cert.DNSNames(spiderServerName))
 	certificate, err := gotls.X509KeyPair(leaf.ToPEM())
 	if err != nil {
@@ -105,6 +115,9 @@ func startSpiderCover(t *testing.T, handler func(cover *spiderCover, w http.Resp
 				cover.spiderConn = "closed"
 			}
 		},
+	}
+	if h2 != nil {
+		server.TLSNextProto = map[string]func(*http.Server, *gotls.Conn, http.Handler){"h2": h2}
 	}
 	go func() { _ = server.ServeTLS(listener, "", "") }()
 	t.Cleanup(func() { _ = server.Close() })
@@ -152,6 +165,12 @@ func startREALITYServer(t *testing.T, cover string) string {
 // client gets the cover's real certificate.
 func dialSpider(t *testing.T, server, spiderX string, spiderY []int64) {
 	t.Helper()
+	dialSpiderAs(t, server, "chrome", spiderX, spiderY)
+}
+
+// dialSpiderAs is dialSpider with the TLS fingerprint of another browser.
+func dialSpiderAs(t *testing.T, server, fingerprint, spiderX string, spiderY []int64) {
+	t.Helper()
 	wrongKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +185,7 @@ func dialSpider(t *testing.T, server, spiderX string, spiderY []int64) {
 		ProtocolName:     "tcp",
 		ProtocolSettings: &raw.Config{},
 		SecuritySettings: &reality.Config{
-			Fingerprint: "chrome",
+			Fingerprint: fingerprint,
 			ServerName:  spiderServerName,
 			PublicKey:   wrongKey.PublicKey().Bytes(),
 			ShortId:     []byte{1, 2, 3, 4, 5, 6, 7, 8},
@@ -215,6 +234,72 @@ func TestREALITYSpiderOverTCP(t *testing.T) {
 	case <-requests:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the spider sent no request after Dial returned: its connection was closed")
+	}
+}
+
+// The spider's HTTP/2 settings and requests are those of the browser whose TLS
+// handshake the site has just seen.
+func TestREALITYSpiderBrowsesAsItsFingerprint(t *testing.T) {
+	if !inTrustingChild(t) {
+		return
+	}
+	type visit struct {
+		window uint32
+		agent  string
+	}
+	visits := make(chan visit, 16)
+	cover := startSpiderCoverSpeaking(t, nil, func(_ *http.Server, conn *gotls.Conn, _ http.Handler) {
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		preface := make([]byte, len(http2.ClientPreface))
+		if _, err := io.ReadFull(conn, preface); err != nil {
+			return // the REALITY server looks at the cover too
+		}
+		if string(preface) != http2.ClientPreface {
+			t.Errorf("preface %q", preface)
+			return
+		}
+		framer := http2.NewFramer(nil, conn)
+		framer.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+		var got visit
+		for settings := false; ; settings = true {
+			frame, err := framer.ReadFrame()
+			if err != nil {
+				return
+			}
+			if first, ok := frame.(*http2.SettingsFrame); !settings && (!ok || first.IsAck()) {
+				t.Errorf("the first frame is %v, want SETTINGS", frame)
+				return
+			}
+			switch frame := frame.(type) {
+			case *http2.SettingsFrame:
+				if settings {
+					continue
+				}
+				got.window, _ = frame.Value(http2.SettingInitialWindowSize)
+			case *http2.MetaHeadersFrame:
+				for _, field := range frame.RegularFields() {
+					if field.Name == "user-agent" {
+						got.agent = field.Value
+					}
+				}
+				visits <- got
+				return
+			}
+		}
+	})
+	server := startREALITYServer(t, cover.address)
+	for fingerprint, want := range map[string]visit{
+		"chrome": {6 << 20, " Chrome/"}, "firefox": {128 << 10, " Firefox/"}, "safari": {2 << 20, " Version/"},
+	} {
+		dialSpiderAs(t, server, fingerprint, "/", []int64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+		select {
+		case got := <-visits:
+			if got.window != want.window || !strings.Contains(got.agent, want.agent) {
+				t.Errorf("with the fingerprint of %s the spider has a window of %d and is %q", fingerprint, got.window, got.agent)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("with the fingerprint of %s the spider sent no request", fingerprint)
+		}
 	}
 }
 

@@ -5,7 +5,7 @@ import (
 	"context"
 	"testing"
 
-	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 )
@@ -31,7 +31,7 @@ func TestSniffHTTPTrackerKeepsItsDomain(t *testing.T) {
 		ob.RouteTarget = dest
 		ob.RouteTarget.Address = net.ParseAddress(domain)
 	}
-	if got := (&routing_session.Context{Outbound: ob}).GetTargetDomain(); got != "tracker.example.com" {
+	if got := router.ContextFromSession(session.ContextWithOutbounds(t.Context(), []*session.Outbound{ob})).TargetDomain; got != "tracker.example.com" {
 		t.Fatalf("routing domain = %q (shouldOverride %q, %v), want tracker.example.com", got, domain, override)
 	}
 }

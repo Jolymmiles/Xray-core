@@ -38,6 +38,8 @@ type http2Config struct {
 	WriteByteTimeout             time.Duration
 	PermitProhibitedCipherSuites bool
 	CountError                   func(errType string)
+
+	refundOnArrival bool // the window of the connection is given back when data arrives, see processData
 }
 
 // configFromTransport merges configuration settings from h2 and h2.t1.HTTP2
@@ -67,6 +69,14 @@ func configFromTransport(h2 *Transport) http2Config {
 		fillNetHTTPConfig(&conf, h2.HTTP2)
 	}
 
+	switch h2.Browser {
+	case Chromium:
+		conf.setChromiumDefaults()
+	case Firefox:
+		conf.setFirefoxDefaults()
+	case Safari:
+		conf.setSafariDefaults()
+	}
 	setConfigDefaults(&conf, false)
 	return conf
 }

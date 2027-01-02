@@ -14,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
 	proxymanoutbound "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
@@ -342,8 +343,8 @@ func TestTimeoutOnlySessionDialsWithSessionValues(t *testing.T) {
 	if content := session.ContentFromContext(dialCtx); content == nil || content.Protocol != "dns" {
 		t.Errorf("dial content = %+v, want protocol dns", content)
 	}
-	if routing := session.RoutingContextFromContext(dialCtx); routing == nil || routing.GetInboundTag() != timeoutOnlyInboundTag {
-		t.Errorf("dial routing context = %v, want inbound tag %q", routing, timeoutOnlyInboundTag)
+	if route := router.ContextFromSession(dialCtx); route.InboundTag != timeoutOnlyInboundTag {
+		t.Errorf("dial route input has the inbound tag %q, want %q", route.InboundTag, timeoutOnlyInboundTag)
 	}
 	// The outbound handler detaches a timeout-only flow from its stream and
 	// consumes the mark, so nothing below it detaches the flow again.
