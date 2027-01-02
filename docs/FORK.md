@@ -1196,6 +1196,10 @@ guard it.
   address of an endpoint without a slice (`Context.directIP`), which the
   slice of upstream's `GetSourceIPs` and its siblings allocates
   (`TestDirectIPIsTheOneOfTheEndpoint`).
+- The `userLevel` of a routing rule is a number up to 65535, as upstream means it
+  (567dbc26), while an account can have a 32-bit level. Upstream compares its
+  low 16 bits, so level 65537 takes the rule of level 1; here it matches no
+  level of a rule (`TestUserLevelDoesNotWrap`, `app/router/condition_test.go`).
 - The dispatcher routes through `Router.PickRouteTag`, the fork's picker, not
   `PickRoute`. It takes the connection's context and fills a `router.Context`
   it reuses, with the target's lookup in it, so a decision by rules allocates
