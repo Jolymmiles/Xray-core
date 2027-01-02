@@ -130,7 +130,7 @@ func NewUserLevelMatcher(list *net.PortList) (*UserLevelMatcher, error) {
 }
 
 func (m *UserLevelMatcher) Apply(ctx *Context) bool {
-	return len(m.levels) == 0 || m.levels.Contains(0) || m.levels.Contains(net.Port(ctx.UserLevel))
+	return len(m.levels) == 0 || m.levels.Contains(0) || ctx.UserLevel <= 65535 && m.levels.Contains(net.Port(ctx.UserLevel))
 }
 
 // NewPortMatcher create a new port matcher that can match source or local or destination port

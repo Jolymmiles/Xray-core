@@ -23,7 +23,7 @@ func AsRoutingContext(r *RoutingContext) *router.Context {
 		TargetDomain: r.TargetDomain,
 		Protocol:     r.Protocol,
 		User:         r.User,
-		UserLevel:    uint16(r.UserLevel),
+		UserLevel:    r.UserLevel,
 		Attributes:   r.Attributes,
 		VlessRoute:   net.Port(r.VlessRoute),
 	}
@@ -47,7 +47,7 @@ var fieldMap = map[string]func(*RoutingContext, *router.Route){
 	"port_source":    func(s *RoutingContext, r *router.Route) { s.SourcePort = uint32(r.SourcePort) },
 	"port_target":    func(s *RoutingContext, r *router.Route) { s.TargetPort = uint32(r.TargetPort) },
 	"port_local":     func(s *RoutingContext, r *router.Route) { s.LocalPort = uint32(r.LocalPort) },
-	"user_level":     func(s *RoutingContext, r *router.Route) { s.UserLevel = uint32(r.UserLevel) },
+	"user_level":     func(s *RoutingContext, r *router.Route) { s.UserLevel = r.UserLevel },
 	"domain":         func(s *RoutingContext, r *router.Route) { s.TargetDomain = r.TargetDomain },
 	"protocol":       func(s *RoutingContext, r *router.Route) { s.Protocol = r.Protocol },
 	"user":           func(s *RoutingContext, r *router.Route) { s.User = r.User },
