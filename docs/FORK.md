@@ -1476,8 +1476,8 @@ guard it.
   `TestServerCloseRacingFirstWriteSendsOneResponse`.
 - Queries over DNS over QUIC that find no connection at the same time wait for
   the one the first of them opens. Upstream opens one for each and keeps the
-  last; the others, with a socket each, stay open until their server closes
-  them. Covered by `TestQUICQueriesShareOneConnection`
+  last; the others, with a socket each, stay open until they have been idle
+  for 30 seconds. Covered by `TestQUICQueriesShareOneConnection`
   (`app/dns/nameserver_quic_connection_test.go`).
 - The WebSocket client connection with early data
   (`delayDialConn` in `transport/internet/websocket/dialer.go`), which dials on

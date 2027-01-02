@@ -11,7 +11,7 @@ import (
 
 // Queries that find no connection at the same time open one. Each opened its
 // own, the last one was kept, and the others stayed open, with a socket and
-// goroutines each, until their server closed them.
+// goroutines each, until they had been idle for 30 seconds.
 func TestQUICQueriesShareOneConnection(t *testing.T) {
 	address, roots := localDoQServer(t)
 	server, err := NewQUICNameServer(address, false, false, 0, nil)
