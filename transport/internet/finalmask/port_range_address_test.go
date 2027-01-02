@@ -113,6 +113,7 @@ func TestMasksOfAPortRangeLogTheClientsPort(t *testing.T) {
 	}
 	lines := make(logLines, 16)
 	log.RegisterHandler(lines)
+	t.Cleanup(func() { log.RegisterHandler(log.NewLogger(log.CreateStdoutLogWriter())) })
 	for name, mask := range map[string]internet.UDPMask{
 		"sudoku":        &sudoku.Config{Password: "secret"},
 		"header custom": &custom.UDPConfig{Client: []*custom.UDPItem{{Packet: []byte("hi")}}, Server: []*custom.UDPItem{{Packet: []byte("hi")}}},
