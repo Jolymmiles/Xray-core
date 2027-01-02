@@ -734,7 +734,8 @@ func (ln *Listener) Addr() net.Addr {
 func (ln *Listener) Close() error {
 	ln.closeOnce.Do(func() {
 		if ln.h3server != nil {
-			ln.closeErr = errors.Combine(ln.h3server.Close(), ln.h3transport.Close(), ln.h3PacketConn.Close())
+			closeSocket := internet.LimitQUICClose(ln.h3PacketConn)
+			ln.closeErr = errors.Combine(ln.h3server.Close(), ln.h3transport.Close(), closeSocket())
 			<-ln.h3ServeDone
 			return
 		}

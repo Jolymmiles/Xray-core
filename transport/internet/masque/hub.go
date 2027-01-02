@@ -235,6 +235,10 @@ func (l *Listener) Addr() net.Addr {
 
 func (l *Listener) Close() error {
 	l.cancel()
+	closeSocket := func() error { return nil }
+	if l.pktConn != nil {
+		closeSocket = internet.LimitQUICClose(l.pktConn)
+	}
 	var errs []error
 	if l.quicServer != nil {
 		errs = append(errs, l.quicServer.Close())
@@ -245,9 +249,7 @@ func (l *Listener) Close() error {
 	if l.transport != nil {
 		errs = append(errs, l.transport.Close())
 	}
-	if l.pktConn != nil {
-		errs = append(errs, l.pktConn.Close())
-	}
+	errs = append(errs, closeSocket())
 	if l.tcpListener != nil {
 		errs = append(errs, l.tcpListener.Close())
 	}

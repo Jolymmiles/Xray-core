@@ -923,13 +923,16 @@ guard it.
   the listener accepts until it is closed, not until its context ends. A
   passive observer sees a packet of the server on each connection when it
   stops, and the same one again if the client sends more meanwhile; a visitor
-  sees what the XHTTP and MASQUE listeners send already. The server gives that
-  a second: the noise mask puts its plan before the packet, and the delays of a
-  plan can add up to minutes and more. A client behind a longer plan is not told, as before. Covered by
+  sees what the XHTTP and MASQUE listeners send already. All three give that,
+  and the handshakes under way, a second: the noise mask puts its plan before
+  the first answer and before a packet after a pause, and the delays of a plan
+  can add up to an hour. Upstream's XHTTP and MASQUE wait for all of them. A
+  client behind a longer plan is not told. Covered by
   `TestHysteriaListenerCloseTellsItsPeers`,
   `TestHysteriaListenerCloseTellsAPeerItHasNotAccepted` and
   `TestHysteriaListenerCloseDoesNotWaitForAMask`
-  (`transport/internet/hysteria/server_close_test.go`).
+  (`transport/internet/hysteria/server_close_test.go`), and by
+  `listener_noise_test.go` in each of the three packages.
 - The noise mask holds its lock for one address while it sends the noise and
   waits out the delays; upstream holds one lock for all. A server sent nobody
   anything while a new client got its noise, and a listener that closes would
