@@ -1474,6 +1474,11 @@ guard it.
   gets the configured response header or the error header, never both;
   upstream's unsynchronized `Conn` can send both. Covered by
   `TestServerCloseRacingFirstWriteSendsOneResponse`.
+- Queries over DNS over QUIC that find no connection at the same time wait for
+  the one the first of them opens. Upstream opens one for each and keeps the
+  last; the others, with a socket each, stay open until their server closes
+  them. Covered by `TestQUICQueriesShareOneConnection`
+  (`app/dns/nameserver_quic_connection_test.go`).
 - The WebSocket client connection with early data
   (`delayDialConn` in `transport/internet/websocket/dialer.go`), which dials on
   its first write, may be read from one goroutine, written from another and
