@@ -30,7 +30,6 @@ type noiseConn struct {
 type noisePeer struct {
 	mu     sync.Mutex
 	expiry time.Time // zero before the first noise
-	noise  []scriptPacket
 }
 
 func (c *noiseConn) peer(addr string) *noisePeer {
@@ -126,7 +125,7 @@ func (c *noiseConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	defer peer.mu.Unlock()
 
 	if peer.expiry.IsZero() || (c.config.ResetMax > 0 && time.Now().After(peer.expiry)) {
-		c.sendNoise(peer, addr)
+		c.sendNoise(addr)
 	}
 
 	peer.expiry = time.Now().Add(time.Duration(crypto.RandBetween(c.config.ResetMin, c.config.ResetMax)) * time.Second)
@@ -134,14 +133,13 @@ func (c *noiseConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	return c.PacketConn.WriteTo(p, addr)
 }
 
-func (c *noiseConn) sendNoise(peer *noisePeer, addr net.Addr) {
+func (c *noiseConn) sendNoise(addr net.Addr) {
 	if c.script != nil {
-		packets, err := c.script.packets(addr.String(), peer.noise[:0])
+		packets, err := c.script.packets(addr.String(), nil)
 		if err != nil {
 			errors.LogWarningInner(context.Background(), err, "the noise script produced no packets")
 			return
 		}
-		peer.noise = packets
 		for _, packet := range packets {
 			c.PacketConn.WriteTo(packet.packet, addr)
 			time.Sleep(packet.delay)

@@ -2,8 +2,13 @@ package noise
 
 import (
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // heldPacketConn holds the writes to one address until release is closed.
@@ -57,3 +62,38 @@ func TestNoiseForOnePeerDoesNotHoldTheOthers(t *testing.T) {
 		t.Fatal("the write to the first peer does not end")
 	}
 }
+
+// A server keeps an entry for each address it ever answered, so the entry must
+// not hold the noise that a script made for it.
+func TestPeersDoNotKeepTheirNoise(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "noise.lua")
+	require.NoError(t, os.WriteFile(script, []byte(`function HandleNoise(plan, address)
+	for i = 1, 5 do plan:AddRandom(1200) end
+end`), 0o600))
+	conn, err := NewConnServer(&Config{Script: script}, discardPacketConn{})
+	require.NoError(t, err)
+	heap := func() uint64 {
+		runtime.GC()
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return stats.HeapAlloc
+	}
+	write := func(from, to int) {
+		for i := from; i < to; i++ {
+			_, err := conn.WriteTo([]byte("x"), &net.UDPAddr{IP: net.IPv4(10, 0, byte(i>>8), byte(i)), Port: 1})
+			require.NoError(t, err)
+		}
+	}
+	write(0, 100) // what the script engine itself keeps
+	before := heap()
+	const peers = 5000
+	write(100, 100+peers)
+	after := heap()
+	runtime.KeepAlive(conn)
+	require.Less(t, after, before+peers*1024)
+}
+
+type discardPacketConn struct{ net.PacketConn }
+
+func (discardPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
