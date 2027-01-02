@@ -38,8 +38,9 @@ var idleTimeout = net.ConnIdleTimeout + 30*time.Second
 // ends with a call open, and it then holds the closed connection in memory until
 // it has passed.
 type idleConns struct {
-	mu     sync.Mutex
-	timers map[net.Conn]*time.Timer
+	timeout time.Duration
+	mu      sync.Mutex
+	timers  map[net.Conn]*time.Timer
 }
 
 // connState is a hook for http.Server.ConnState. The last state is StateClosed.
@@ -49,9 +50,9 @@ func (c *idleConns) connState(conn net.Conn, state http.ConnState) {
 	timer := c.timers[conn]
 	switch {
 	case state == http.StateIdle && timer == nil:
-		c.timers[conn] = time.AfterFunc(idleTimeout, func() { _ = conn.Close() })
+		c.timers[conn] = time.AfterFunc(c.timeout, func() { _ = conn.Close() })
 	case state == http.StateIdle:
-		timer.Reset(idleTimeout)
+		timer.Reset(c.timeout)
 	case timer != nil:
 		timer.Stop()
 		if state == http.StateClosed {
@@ -68,6 +69,7 @@ type Listener struct {
 	trustedXForwardedFor []string
 	tun                  string
 	tunMulti             string
+	closeTimeout         time.Duration
 }
 
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -86,7 +88,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pipeReader, pipeWriter := pipe.New(pipe.WithSizeLimit(64 << 10))
 	context.AfterFunc(ctx, pipeReader.Interrupt)
 
-	end := &streamEnd{body: r.Body, response: http.NewResponseController(w)}
+	end := &streamEnd{body: r.Body, response: http.NewResponseController(w), timeout: l.closeTimeout}
 	defer end.stop()
 
 	remoteAddr, err := net.ResolveTCPAddr("tcp", r.RemoteAddr)
@@ -132,6 +134,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type streamEnd struct {
 	body     io.Closer
 	response *http.ResponseController
+	timeout  time.Duration
 
 	mu      sync.Mutex
 	timer   *time.Timer
@@ -141,7 +144,7 @@ type streamEnd struct {
 func (e *streamEnd) Close() error {
 	e.mu.Lock()
 	if e.timer == nil && !e.stopped {
-		e.timer = time.AfterFunc(closeTimeout, func() {
+		e.timer = time.AfterFunc(e.timeout, func() {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			if !e.stopped {
@@ -159,7 +162,7 @@ func (e *streamEnd) closing() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.timer != nil {
-		e.timer.Reset(closeTimeout)
+		e.timer.Reset(e.timeout)
 	}
 	return e.timer != nil
 }
@@ -227,6 +230,8 @@ func Listen(ctx context.Context, address net.Address, port net.Port, settings *i
 		listener: internet.NewOnceCloseListener(listener),
 		tun:      service + grpcSettings.getTunStreamName(),
 		tunMulti: service + grpcSettings.getTunMultiStreamName(),
+
+		closeTimeout: closeTimeout,
 	}
 	if settings.SocketSettings != nil {
 		l.trustedXForwardedFor = settings.SocketSettings.TrustedXForwardedFor
@@ -242,7 +247,7 @@ func Listen(ctx context.Context, address net.Address, port net.Port, settings *i
 		Handler:           l,
 		Protocols:         protocols,
 		ReadHeaderTimeout: 4 * time.Second,
-		ConnState:         (&idleConns{timers: make(map[net.Conn]*time.Timer)}).connState,
+		ConnState:         (&idleConns{timeout: idleTimeout, timers: make(map[net.Conn]*time.Timer)}).connState,
 		ConnContext:       internet.ContextWithPhysicalPeer,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          1 << 20, // old clients have only one connection

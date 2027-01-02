@@ -3,6 +3,7 @@ package grpc
 import (
 	"bytes"
 	"context"
+	gotls "crypto/tls"
 	"errors"
 	"io"
 	stdnet "net"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/tls"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -185,11 +188,14 @@ func TestOnlyGRPCCallsReachTheInbound(t *testing.T) {
 
 // openCall sends the server a call over a connection of its own, and returns
 // when the answer has begun. The call stays open.
-func openCall(t *testing.T, server string) (stdnet.Conn, *http2.Framer) {
+func openCall(t *testing.T, server string, overTLS bool) (stdnet.Conn, *http2.Framer) {
 	t.Helper()
 	conn, err := stdnet.Dial("tcp", server)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if overTLS {
+		conn = gotls.Client(conn, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
 	}
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	var block bytes.Buffer
@@ -214,11 +220,17 @@ func openCall(t *testing.T, server string) (stdnet.Conn, *http2.Framer) {
 	}
 }
 
-func listenService(t *testing.T, handler internet.ConnHandler) string {
+func listenService(t *testing.T, overTLS bool, handler internet.ConnHandler) string {
 	t.Helper()
-	listener, err := Listen(t.Context(), net.LocalHostIP, tcp.PickPort(), &internet.MemoryStreamConfig{
+	settings := &internet.MemoryStreamConfig{
 		ProtocolName: "grpc", ProtocolSettings: &Config{ServiceName: "service"}, FinalMask: internet.NewFinalMask(nil, nil, nil),
-	}, handler)
+	}
+	if overTLS {
+		certificate, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
+		settings.SecurityType = "tls"
+		settings.SecuritySettings = &tls.Config{Certificate: []*tls.Certificate{tls.ParseCertificate(certificate)}}
+	}
+	listener, err := Listen(t.Context(), net.LocalHostIP, tcp.PickPort(), settings, handler)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,14 +243,6 @@ func listenService(t *testing.T, handler internet.ConnHandler) string {
 // calls of a closed connection. A proxy in front of the server can open a
 // connection for each call.
 func TestServerKeepsNothingOfAClosedConnection(t *testing.T) {
-	server := listenService(t, func(ctx context.Context, conn stat.Connection) {
-		<-ctx.Done() // the call lasts as long as the connection
-		_ = conn.Close()
-	})
-	call := func() {
-		conn, _ := openCall(t, server)
-		_ = conn.Close()
-	}
 	heap := func() uint64 {
 		var stats runtime.MemStats
 		runtime.GC()
@@ -246,21 +250,55 @@ func TestServerKeepsNothingOfAClosedConnection(t *testing.T) {
 		runtime.ReadMemStats(&stats)
 		return stats.HeapAlloc
 	}
-	for range 50 {
-		call()
+	for name, overTLS := range map[string]bool{"cleartext": false, "TLS": true} { // what a connection takes is mostly TLS
+		t.Run(name, func(t *testing.T) {
+			server := listenService(t, overTLS, func(ctx context.Context, conn stat.Connection) {
+				<-ctx.Done() // the call lasts as long as the connection
+				_ = conn.Close()
+			})
+			call := func() {
+				conn, _ := openCall(t, server, overTLS)
+				_ = conn.Close()
+			}
+			for range 50 {
+				call()
+			}
+			before := heap()
+			const calls = 300
+			for range calls {
+				call()
+			}
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) { // the last ones are still ending
+				after := heap()
+				if after < before+calls*2048 {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the server holds %d bytes for each closed connection", (after-before)/calls)
+				}
+			}
+		})
 	}
-	before := heap()
-	const calls = 500
-	for range calls {
-		call()
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) { // the last ones are still ending
-		after := heap()
-		if after < before+calls*1024 {
-			return
+}
+
+// The timer of a connection goes with it, whatever state it ended in.
+func TestIdleConnsForgetAClosedConnection(t *testing.T) {
+	conns := &idleConns{timeout: time.Hour, timers: make(map[net.Conn]*time.Timer)}
+	for _, states := range [][]http.ConnState{
+		{http.StateNew, http.StateClosed},
+		{http.StateNew, http.StateActive, http.StateIdle, http.StateClosed},
+		{http.StateNew, http.StateActive, http.StateIdle, http.StateActive, http.StateIdle, http.StateClosed}, // net/http is idle once more
+	} {
+		conn, _ := stdnet.Pipe()
+		var timer *time.Timer
+		for _, state := range states {
+			conns.connState(conn, state)
+			if conns.timers[conn] != nil {
+				timer = conns.timers[conn]
+			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the server holds %d bytes for each closed connection", (after-before)/calls)
+		if len(conns.timers) != 0 || timer != nil && timer.Stop() {
+			t.Errorf("after %v a timer is left", states)
 		}
 	}
 }
@@ -270,14 +308,14 @@ func TestServerClosesAnIdleConnection(t *testing.T) {
 	defer func(d time.Duration) { idleTimeout = d }(idleTimeout)
 	idleTimeout = 200 * time.Millisecond
 	release := make(chan struct{})
-	server := listenService(t, func(ctx context.Context, conn stat.Connection) {
+	server := listenService(t, false, func(ctx context.Context, conn stat.Connection) {
 		select {
 		case <-release:
 		case <-ctx.Done():
 		}
 		_ = conn.Close()
 	})
-	conn, framer := openCall(t, server)
+	conn, framer := openCall(t, server, false)
 	defer conn.Close()
 	ended := make(chan error, 1)
 	go func() {

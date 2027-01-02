@@ -1673,13 +1673,22 @@ guard it.
   (Mihomo 1.19.35, medians of three). Uploads are faster than before.
   A connection without a call is closed after 330 seconds by a timer of the
   fork and not by `IdleTimeout` of net/http (Go 1.27.5), which starts anew when
-  a connection ends with a call open and then holds some 7 KB of it for the
-  300 seconds upstream sets. nginx's `grpc_pass` without `keepalive` opens a
-  connection for each call, and a server behind it held 100 MB where gRPC-Go
-  held 6. The connection ends without a GOAWAY, which net/http would send;
-  Xray's client closes its own after 300 seconds, so before that. Covered by
-  `TestServerKeepsNothingOfAClosedConnection` and
-  `TestServerClosesAnIdleConnection`.
+  a connection ends with a call open and then holds it in memory, some 7 KB or
+  18 KB with TLS, for the 300 seconds upstream sets. nginx's `grpc_pass`
+  without `keepalive` opens a connection for each call, and a server behind it
+  held 100 MB where gRPC-Go held 6. The connection ends without the GOAWAY
+  that net/http sends a second before. Anyone who completes TLS and stays idle
+  can see that, without knowing the path, and can tell the server from one of
+  upstream's by it; gRPC-Go did not close such a connection at all. Behind
+  REALITY only a client with the key reaches this server. On the path it is one
+  short record less. The 404 above tells more. Xray's client closes an idle
+  connection after 300 seconds, before the server; Mihomo and sing-box do not,
+  and a call they send within a round trip of the close is lost, as with
+  upstream at 300 seconds. Covered by
+  `TestServerKeepsNothingOfAClosedConnection`,
+  `TestIdleConnsForgetAClosedConnection` and `TestServerClosesAnIdleConnection`.
+- A gRPC dial ends with its caller; upstream's 632c549b lets it go on for up to
+  ten seconds (`TestDialEndsWithItsCaller`, `transport/internet/grpc/dial_test.go`).
 - The WebSocket server of upstream's `common/websocket` gives a client four
   seconds to take the answer to its handshake, as gorilla's did; upstream
   waits without a limit (`TestUpgradeGivesUpOnAClientThatTakesNoAnswer`,
