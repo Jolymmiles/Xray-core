@@ -363,6 +363,11 @@ func TestUserLevelDoesNotWrap(t *testing.T) {
 			t.Errorf("level %d matches: %v, want %v", level, got, want)
 		}
 	}
+	every, err := NewUserLevelMatcher(&net.PortList{Range: []*net.PortRange{{From: 0, To: 1}}})
+	common.Must(err)
+	if !every.Apply(&Context{UserLevel: 65537}) {
+		t.Error("a rule with level 0 is not for level 65537")
+	}
 }
 
 func TestUserLevelMatcherRejectsOverflow(t *testing.T) {
