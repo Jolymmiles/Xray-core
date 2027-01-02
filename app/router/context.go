@@ -29,7 +29,7 @@ type Context struct {
 	TargetPort     net.Port
 	LocalPort      net.Port
 	VlessRoute     net.Port
-	UserLevel      uint16
+	UserLevel      uint32
 	SkipDNSResolve bool
 
 	ctx      context.Context
@@ -119,7 +119,7 @@ func (c *Context) setSession(ctx context.Context) {
 			c.LocalPort = in.Local.Port
 		}
 		if in.User != nil {
-			c.User, c.UserLevel = in.User.Email, uint16(in.User.Level)
+			c.User, c.UserLevel = in.User.Email, in.User.Level
 		}
 	}
 	if ob := c.outbound; ob != nil {

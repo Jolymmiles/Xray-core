@@ -348,6 +348,23 @@ func TestRoutingRule(t *testing.T) {
 	}
 }
 
+// A level is a 32-bit number, and a rule names levels up to 65535. A higher
+// level matches no such rule, in place of the one it has the low 16 bits of.
+func TestUserLevelDoesNotWrap(t *testing.T) {
+	matcher, err := NewUserLevelMatcher(&net.PortList{Range: []*net.PortRange{{From: 1, To: 65535}}})
+	common.Must(err)
+	for level, want := range map[uint32]bool{1: true, 65535: true, 65536: false, 65537: false} {
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{User: &protocol.MemoryUser{Level: level}})
+		route := ContextFromSession(ctx)
+		if route.UserLevel != level {
+			t.Errorf("level %d became %d", level, route.UserLevel)
+		}
+		if got := matcher.Apply(route); got != want {
+			t.Errorf("level %d matches: %v, want %v", level, got, want)
+		}
+	}
+}
+
 func TestUserLevelMatcherRejectsOverflow(t *testing.T) {
 	_, err := NewUserLevelMatcher(&net.PortList{
 		Range: []*net.PortRange{{From: 65536, To: 65536}},
