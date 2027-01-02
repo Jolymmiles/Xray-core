@@ -245,11 +245,12 @@ func (l *Listener) Addr() net.Addr {
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		closeSocket := internet.LimitQUICClose(l.pktConn)
+		// The transport drops its connections without a word, and their peers
+		// would wait for the idle timeout. This comes first, as the listener
+		// waits for handshakes; a connection accepted later is told at once.
+		l.tellAll()
 		err := l.listener.Close()
 		<-l.acceptDone
-		// The transport drops its connections without a word, and their peers
-		// would wait for the idle timeout.
-		l.tellAll()
 		l.untold.Wait()
 		l.closeErr = errors.Combine(err, l.tr.Close(), closeSocket())
 		l.clients.Wait()

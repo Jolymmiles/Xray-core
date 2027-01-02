@@ -929,9 +929,10 @@ guard it.
   can add up to an hour. Upstream's XHTTP and MASQUE wait for all of them. A
   client behind a longer plan is not told. Covered by
   `TestHysteriaListenerCloseTellsItsPeers`,
-  `TestHysteriaListenerCloseTellsAPeerItHasNotAccepted` and
+  `TestHysteriaListenerCloseTellsAPeerItHasNotAccepted`,
+  `TestHysteriaListenerCloseTellsPeersBesideAHandshake` and
   `TestHysteriaListenerCloseDoesNotWaitForAMask`
-  (`transport/internet/hysteria/server_close_test.go`), and by
+  (`transport/internet/hysteria`), and by
   `listener_noise_test.go` in each of the three packages.
 - The noise mask holds its lock for one address while it sends the noise and
   waits out the delays; upstream holds one lock for all. A server sent nobody
