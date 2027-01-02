@@ -385,7 +385,8 @@ func newAllocation(ctx context.Context, e *entry, dialer *internet.MaskDialer) (
 			continue
 		}
 		go a.refreshLoop(e)
-		go a.maintainLoop()
+		go a.everyTick(a.maintain)
+		go a.everyTick(a.renewChannel)
 		return a, nil
 	}
 	if lastErr == nil {
@@ -1062,9 +1063,10 @@ func (a *allocation) refreshLoop(e *entry) {
 	}
 }
 
-// maintainLoop waits for the answers about the peers, which can take longer
-// than the lifetime leaves for the refresh.
-func (a *allocation) maintainLoop() {
+// everyTick calls task, which waits for the server's answers, until the
+// allocation ends. Each task has a loop of its own: one that gets no answers
+// can take longer than the lifetimes leave for the others.
+func (a *allocation) everyTick(task func(now time.Time)) {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	for {
@@ -1072,28 +1074,21 @@ func (a *allocation) maintainLoop() {
 		case <-a.done:
 			return
 		case <-ticker.C:
-			a.maintain(time.Now())
+			task(time.Now())
 		}
 	}
 }
 
+// maintain evicts idle peers and renews the permissions of the others.
 func (a *allocation) maintain(now time.Time) {
-	var (
-		permPeers []*peer
-		chanPeer  *peer
-		evict     []*peer
-	)
+	var permPeers, evict []*peer
 	idle := a.cfg.idleTime()
 	for _, p := range a.snapshot() {
 		p.mu.Lock()
 		active := len(p.conns) > 0
 		lastUsed := p.lastUsed
 		needPerm := active && (p.permUntil.IsZero() || now.Add(permRenew).After(p.permUntil)) && p.pending == nil
-		rebind := active && p.ch != 0 && now.Add(chanRenew).After(p.chUntil) && !now.Before(p.bindNext) && chanPeer == nil
 		idleOut := !active && now.Sub(lastUsed) > idle
-		if rebind {
-			chanPeer = p
-		}
 		p.mu.Unlock()
 		if needPerm {
 			permPeers = append(permPeers, p)
@@ -1111,12 +1106,19 @@ func (a *allocation) maintain(now time.Time) {
 	if len(permPeers) > 0 {
 		a.refreshPerms(permPeers)
 	}
-	if chanPeer != nil {
-		p := chanPeer
+}
+
+// renewChannel renews one channel that is about to end.
+func (a *allocation) renewChannel(now time.Time) {
+	for _, p := range a.snapshot() {
 		p.mu.Lock()
 		ch := p.ch
+		renew := len(p.conns) > 0 && ch != 0 && now.Add(chanRenew).After(p.chUntil) && !now.Before(p.bindNext)
 		p.mu.Unlock()
-		a.bindingEnded(p, ch, a.bindChannel(p, ch))
+		if renew {
+			a.bindingEnded(p, ch, a.bindChannel(p, ch))
+			return
+		}
 	}
 }
 
