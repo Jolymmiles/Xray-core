@@ -1000,9 +1000,10 @@ guard it.
   208 KiB takes a guard delay longer than before the sync. A download that is
   read slower than some 13 KiB/s is an exception for a client that, as Chrome
   does, also returns what was read 5 s after its last credit, which the XHTTP
-  client does since upstream's 8f054468: the guard takes that small credit for
-  the level its reader credits at, and the download draws a PING about every
-  50 s (known, not fixed). The round that
+  client does since upstream's 8f054468: in simulated time the guard takes that
+  small credit for the level its reader credits at, and the download draws a
+  PING about every 50 s. On a real connection none was seen in 170 s at 5 and
+  at 10 KiB/s, with Mihomo 1.19.35, PrizrakCore and Xray as the client. The round that
   raises it also teaches the connection where such a reader credits
   (`downStart`), so the next downloads start there and do not stall, also
   those that end before the client's first credit at about 3 MiB. Once a credit
