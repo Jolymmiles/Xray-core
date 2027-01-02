@@ -197,23 +197,27 @@ func openCall(t *testing.T, server string, overTLS bool) (stdnet.Conn, *http2.Fr
 	if overTLS {
 		conn = gotls.Client(conn, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
 	}
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+	}
+	must(conn.SetDeadline(time.Now().Add(10 * time.Second)))
 	var block bytes.Buffer
 	encoder := hpack.NewEncoder(&block)
 	for _, field := range [][2]string{{":method", "POST"}, {":scheme", "http"}, {":authority", "a"}, {":path", "/service/Tun"}, {"content-type", "application/grpc"}} {
-		_ = encoder.WriteField(hpack.HeaderField{Name: field[0], Value: field[1]})
+		must(encoder.WriteField(hpack.HeaderField{Name: field[0], Value: field[1]}))
 	}
-	_, _ = io.WriteString(conn, http2.ClientPreface)
+	_, err = io.WriteString(conn, http2.ClientPreface)
+	must(err)
 	framer := http2.NewFramer(conn, conn)
-	_ = framer.WriteSettings()
-	if err := framer.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true}); err != nil {
-		t.Fatal(err)
-	}
+	must(framer.WriteSettings())
+	must(framer.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: block.Bytes(), EndHeaders: true}))
 	for {
 		frame, err := framer.ReadFrame()
-		if err != nil {
-			t.Fatal(err)
-		}
+		must(err)
 		if frame.Header().Type == http2.FrameHeaders {
 			return conn, framer
 		}
