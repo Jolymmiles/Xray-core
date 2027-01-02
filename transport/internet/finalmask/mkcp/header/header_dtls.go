@@ -1,6 +1,9 @@
 package header
 
+import "sync"
+
 type dtls struct {
+	mu       sync.Mutex // all connections of a listener write with one header
 	epoch    uint16
 	length   uint16
 	sequence uint32
@@ -11,6 +14,8 @@ func (*dtls) Size() int {
 }
 
 func (h *dtls) Serialize(b []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	b[0] = 23
 	b[1] = 254
 	b[2] = 253

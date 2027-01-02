@@ -1,9 +1,12 @@
 package header
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"sync/atomic"
+)
 
 type wechat struct {
-	sn uint32
+	sn atomic.Uint32 // counted by all connections of a listener
 }
 
 func (*wechat) Size() int {
@@ -11,10 +14,9 @@ func (*wechat) Size() int {
 }
 
 func (h *wechat) Serialize(b []byte) {
-	h.sn++
 	b[0] = 0xa1
 	b[1] = 0x08
-	binary.BigEndian.PutUint32(b[2:], h.sn)
+	binary.BigEndian.PutUint32(b[2:], h.sn.Add(1))
 	b[6] = 0x00
 	b[7] = 0x10
 	b[8] = 0x11
