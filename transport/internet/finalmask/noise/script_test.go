@@ -189,7 +189,7 @@ function HandleNoise(plan, address) plan:Add("n") end`
 	addr := &net.UDPAddr{Port: 1}
 	_, err = noiseConn.WriteTo([]byte("p"), addr)
 	require.NoError(t, err)
-	noiseConn.m[addr.String()] = time.Now().Add(-time.Second)
+	noiseConn.peers[addr.String()].expiry = time.Now().Add(-time.Second)
 	_, err = noiseConn.WriteTo([]byte("p"), addr)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("n"), []byte("p"), []byte("n"), []byte("p")}, raw.packets())

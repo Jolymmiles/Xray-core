@@ -20,17 +20,38 @@ type noiseConn struct {
 	net.PacketConn
 	config  *Config
 	script  *scriptEngine
-	noise   []scriptPacket
-	m       map[string]time.Time
-	mu      sync.Mutex
+	peers   map[string]*noisePeer
+	mu      sync.Mutex // guards peers
 	counter atomic.Uint32
+
+	closed    chan struct{} // ends the delays of the noise under way
+	closeOnce sync.Once
+}
+
+// noisePeer is an address noise goes to. Its lock is held while the noise is
+// sent, so what follows to the same address waits for it, and nothing else.
+type noisePeer struct {
+	mu     sync.Mutex
+	expiry time.Time // zero before the first noise
+}
+
+func (c *noiseConn) peer(addr string) *noisePeer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.peers[addr]
+	if p == nil {
+		p = new(noisePeer)
+		c.peers[addr] = p
+	}
+	return p
 }
 
 func NewConnClient(c *Config, raw net.PacketConn) (net.PacketConn, error) {
 	conn := &noiseConn{
 		PacketConn: raw,
 		config:     c,
-		m:          make(map[string]time.Time),
+		peers:      make(map[string]*noisePeer),
+		closed:     make(chan struct{}),
 	}
 	if c.Script != "" {
 		engine, err := c.engine()
@@ -103,36 +124,64 @@ func (c *noiseConn) buildSegment(seg *Segment) []byte {
 }
 
 func (c *noiseConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	peer := c.peer(addr.String())
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
 
-	t := c.m[addr.String()]
-
-	if t.IsZero() || (c.config.ResetMax > 0 && time.Now().After(t)) {
+	if peer.expiry.IsZero() || (c.config.ResetMax > 0 && time.Now().After(peer.expiry)) {
 		c.sendNoise(addr)
 	}
 
-	c.m[addr.String()] = time.Now().Add(time.Duration(crypto.RandBetween(c.config.ResetMin, c.config.ResetMax)) * time.Second)
+	peer.expiry = time.Now().Add(time.Duration(crypto.RandBetween(c.config.ResetMin, c.config.ResetMax)) * time.Second)
 
+	if !c.wait(0) {
+		return 0, net.ErrClosed
+	}
 	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *noiseConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.PacketConn.Close()
+}
+
+// wait reports whether the connection is still open after the delay.
+func (c *noiseConn) wait(delay time.Duration) bool {
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-c.closed:
+		}
+	}
+	select {
+	case <-c.closed:
+		return false
+	default:
+		return true
+	}
 }
 
 func (c *noiseConn) sendNoise(addr net.Addr) {
 	if c.script != nil {
-		packets, err := c.script.packets(addr.String(), c.noise[:0])
+		packets, err := c.script.packets(addr.String(), nil)
 		if err != nil {
 			errors.LogWarningInner(context.Background(), err, "the noise script produced no packets")
 			return
 		}
-		c.noise = packets
 		for _, packet := range packets {
 			c.PacketConn.WriteTo(packet.packet, addr)
-			time.Sleep(packet.delay)
+			if !c.wait(packet.delay) {
+				return
+			}
 		}
 		return
 	}
 	for _, item := range c.config.Items {
 		c.PacketConn.WriteTo(c.buildPacket(item), addr)
-		time.Sleep(time.Duration(crypto.RandBetween(item.DelayMin, item.DelayMax)) * time.Millisecond)
+		if !c.wait(time.Duration(crypto.RandBetween(item.DelayMin, item.DelayMax)) * time.Millisecond) {
+			return
+		}
 	}
 }
