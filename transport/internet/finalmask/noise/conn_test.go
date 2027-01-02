@@ -37,7 +37,7 @@ func (c *fakePacketConn) SetReadDeadline(time.Time) error          { return nil 
 func (c *fakePacketConn) SetWriteDeadline(time.Time) error         { return nil }
 
 func newConn() *noiseConn {
-	return &noiseConn{PacketConn: &fakePacketConn{}, config: &Config{}, m: make(map[string]time.Time)}
+	return &noiseConn{PacketConn: &fakePacketConn{}, config: &Config{}, peers: make(map[string]*noisePeer)}
 }
 
 func TestBuildSegmentBytes(t *testing.T) {
@@ -113,7 +113,7 @@ func TestWriteToSendsNoiseThenPayload(t *testing.T) {
 	raw := &fakePacketConn{}
 	c := &noiseConn{
 		PacketConn: raw,
-		m:          make(map[string]time.Time),
+		peers:      make(map[string]*noisePeer),
 		config: &Config{Items: []*Item{
 			{Segments: []*Segment{{Kind: Segment_BYTES, Bytes: []byte{0x0d, 0x0a, 0x0d, 0x0a}}, {Kind: Segment_RANDOM, MinSize: 8, MaxSize: 8}}},
 			{RandMin: 40, RandMax: 41},

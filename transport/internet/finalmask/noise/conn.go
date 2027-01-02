@@ -20,17 +20,35 @@ type noiseConn struct {
 	net.PacketConn
 	config  *Config
 	script  *scriptEngine
-	noise   []scriptPacket
-	m       map[string]time.Time
-	mu      sync.Mutex
+	peers   map[string]*noisePeer
+	mu      sync.Mutex // guards peers
 	counter atomic.Uint32
+}
+
+// noisePeer is an address noise goes to. Its lock is held while the noise is
+// sent, so what follows to the same address waits for it, and nothing else.
+type noisePeer struct {
+	mu     sync.Mutex
+	expiry time.Time // zero before the first noise
+	noise  []scriptPacket
+}
+
+func (c *noiseConn) peer(addr string) *noisePeer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.peers[addr]
+	if p == nil {
+		p = new(noisePeer)
+		c.peers[addr] = p
+	}
+	return p
 }
 
 func NewConnClient(c *Config, raw net.PacketConn) (net.PacketConn, error) {
 	conn := &noiseConn{
 		PacketConn: raw,
 		config:     c,
-		m:          make(map[string]time.Time),
+		peers:      make(map[string]*noisePeer),
 	}
 	if c.Script != "" {
 		engine, err := c.engine()
@@ -103,28 +121,27 @@ func (c *noiseConn) buildSegment(seg *Segment) []byte {
 }
 
 func (c *noiseConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	peer := c.peer(addr.String())
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
 
-	t := c.m[addr.String()]
-
-	if t.IsZero() || (c.config.ResetMax > 0 && time.Now().After(t)) {
-		c.sendNoise(addr)
+	if peer.expiry.IsZero() || (c.config.ResetMax > 0 && time.Now().After(peer.expiry)) {
+		c.sendNoise(peer, addr)
 	}
 
-	c.m[addr.String()] = time.Now().Add(time.Duration(crypto.RandBetween(c.config.ResetMin, c.config.ResetMax)) * time.Second)
+	peer.expiry = time.Now().Add(time.Duration(crypto.RandBetween(c.config.ResetMin, c.config.ResetMax)) * time.Second)
 
 	return c.PacketConn.WriteTo(p, addr)
 }
 
-func (c *noiseConn) sendNoise(addr net.Addr) {
+func (c *noiseConn) sendNoise(peer *noisePeer, addr net.Addr) {
 	if c.script != nil {
-		packets, err := c.script.packets(addr.String(), c.noise[:0])
+		packets, err := c.script.packets(addr.String(), peer.noise[:0])
 		if err != nil {
 			errors.LogWarningInner(context.Background(), err, "the noise script produced no packets")
 			return
 		}
-		c.noise = packets
+		peer.noise = packets
 		for _, packet := range packets {
 			c.PacketConn.WriteTo(packet.packet, addr)
 			time.Sleep(packet.delay)
