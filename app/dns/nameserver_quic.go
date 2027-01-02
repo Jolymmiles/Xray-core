@@ -262,6 +262,10 @@ func (s *QUICNameServer) getConnection(ctx context.Context) (*quic.Conn, error) 
 	if s.closed {
 		return nil, context.Canceled
 	}
+	// Another query may have opened one while this one waited for the lock.
+	if s.connection != nil && isActive(s.connection) {
+		return s.connection, nil
+	}
 
 	var err error
 	conn, err = s.openConnection(ctx)
