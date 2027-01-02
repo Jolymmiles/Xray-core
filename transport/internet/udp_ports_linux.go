@@ -21,7 +21,10 @@ const CanListenPorts = true
 
 const (
 	udpBatchSize = 8
-	// udpBatches bounds the batches of a connection, some 66 KB each. A socket
+	// udpDatagramSize has room for a datagram that a mask has made longer: a QUIC
+	// packet is up to 1472 bytes, and sudoku makes nine of one.
+	udpDatagramSize = 16 << 10
+	// udpBatches bounds the batches of a connection, some 130 KB each. A socket
 	// whose datagrams find none keeps them, as when nobody reads.
 	udpBatches = 16
 )
@@ -36,7 +39,7 @@ type udpBatch struct {
 func newUDPBatch() *udpBatch {
 	b := &udpBatch{messages: make([]ipv4.Message, udpBatchSize)}
 	for i := range b.messages {
-		b.messages[i].Buffers = [][]byte{make([]byte, 8192)}
+		b.messages[i].Buffers = [][]byte{make([]byte, udpDatagramSize)}
 		b.messages[i].OOB = make([]byte, 128)
 	}
 	return b
@@ -284,7 +287,7 @@ func (c *udpPortsConn) each(f func(*net.UDPConn) error) error {
 	return errors.Combine(errs...)
 }
 
-// LocalAddr returns the address with the first port.
+// LocalAddr returns the address with the first port (UDPPortsLocal).
 func (c *udpPortsConn) LocalAddr() net.Addr { return c.sockets[0].LocalAddr() }
 
 func (c *udpPortsConn) SetReadBuffer(bytes int) error {

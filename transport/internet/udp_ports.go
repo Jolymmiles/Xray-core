@@ -58,6 +58,22 @@ func UDPPortsPeer(addr net.Addr) net.Addr {
 	return addr
 }
 
+// UDPPortsLocal returns the local address with the port that the client at the
+// remote one uses. The connection's own has the first port.
+func UDPPortsLocal(local, remote net.Addr) net.Addr {
+	peer, ok := remote.(*net.UDPAddr)
+	if !ok {
+		return local
+	}
+	udpAddr, ok := local.(*net.UDPAddr)
+	if mark := udpPortMarkOf(peer.Port); ok && mark != 0 {
+		own := *udpAddr
+		own.Port = int(uint32(mark) >> udpPortShift)
+		return &own
+	}
+	return local
+}
+
 // readDeadline is a deadline a select can wait for, as of net.Pipe.
 type readDeadline struct {
 	mu     sync.Mutex

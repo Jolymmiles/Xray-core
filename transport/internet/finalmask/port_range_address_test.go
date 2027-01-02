@@ -23,12 +23,16 @@ import (
 func listenOnRange(t *testing.T, mask internet.UDPMask) (net.PacketConn, *net.UDPConn) {
 	t.Helper()
 	var ports []xnet.Port
+	var reserved []*net.UDPConn
 	for range 2 {
 		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			t.Fatal(err)
 		}
+		reserved = append(reserved, conn)
 		ports = append(ports, xnet.Port(conn.LocalAddr().(*net.UDPAddr).Port))
+	}
+	for _, conn := range reserved { // together, or the second may be the first again
 		_ = conn.Close()
 	}
 	masks := internet.NewFinalMask(nil, []internet.UDPMask{mask}, nil).WithListenPorts(ports)
@@ -47,6 +51,7 @@ func listenOnRange(t *testing.T, mask internet.UDPMask) (net.PacketConn, *net.UD
 
 // What a mask makes of a client's address has the client's own port, also when
 // the listener is on several ports and notes in the address which one was used.
+// The port of the server is that one, not the first of the range.
 func TestMasksOfAPortRangeSeeTheClientsPort(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("listeners on several ports are Linux only")
@@ -59,7 +64,7 @@ func TestMasksOfAPortRangeSeeTheClientsPort(t *testing.T) {
 		"noise script": &noise.Config{Script: script},
 		"header custom": &custom.UDPConfig{
 			Client: []*custom.UDPItem{{Packet: []byte("hi")}},
-			Server: []*custom.UDPItem{{Expr: &custom.Expr{Op: "be16", Args: []*custom.ExprArg{{Value: &custom.ExprArg_Metadata{Metadata: "remote_port"}}}}}},
+			Server: []*custom.UDPItem{{Expr: portOf("remote_port")}, {Expr: portOf("local_port")}},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -85,13 +90,19 @@ func TestMasksOfAPortRangeSeeTheClientsPort(t *testing.T) {
 			}
 			want := own.String()
 			if name == "header custom" {
-				want = string(binary.BigEndian.AppendUint16(nil, uint16(own.Port))) + "answer"
+				server := client.RemoteAddr().(*net.UDPAddr)
+				ports := binary.BigEndian.AppendUint16(nil, uint16(own.Port))
+				want = string(binary.BigEndian.AppendUint16(ports, uint16(server.Port))) + "answer"
 			}
 			if string(got[:n]) != want {
 				t.Errorf("the client got %q, want %q", got[:n], want)
 			}
 		})
 	}
+}
+
+func portOf(metadata string) *custom.Expr {
+	return &custom.Expr{Op: "be16", Args: []*custom.ExprArg{{Value: &custom.ExprArg_Metadata{Metadata: metadata}}}}
 }
 
 // logLines is a log handler that keeps the lines about dropped datagrams.

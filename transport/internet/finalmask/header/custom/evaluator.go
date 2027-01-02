@@ -29,7 +29,7 @@ func newEvalContext() *evalContext {
 
 func newEvalContextWithAddrs(local, remote net.Addr) *evalContext {
 	ctx := newEvalContext()
-	loadMetadata(ctx.metadata, "local", local)
+	loadMetadata(ctx.metadata, "local", internet.UDPPortsLocal(local, remote))
 	loadMetadata(ctx.metadata, "remote", remote)
 	return ctx
 }

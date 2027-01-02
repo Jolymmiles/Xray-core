@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	gotls "crypto/tls"
+	"fmt"
 	"io"
 	stdnet "net"
 	"sync/atomic"
@@ -173,6 +174,9 @@ func TestUDPPortsPeer(t *testing.T) {
 		}
 		if got := UDPPortsPeer(addr).String(); got != client.LocalAddr().String() {
 			t.Errorf("on port %d the client is %q, want %q", port, got, client.LocalAddr())
+		}
+		if got, want := UDPPortsLocal(conn.LocalAddr(), addr).String(), fmt.Sprintf("127.0.0.1:%d", port); got != want {
+			t.Errorf("the local address is %q, want %q", got, want)
 		}
 	}
 	// quic-go v0.67 takes over an address only if the IP or the port is another.

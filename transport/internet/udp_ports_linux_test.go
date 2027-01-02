@@ -398,3 +398,21 @@ func TestReadDeadlineIsReplacedAsItPasses(t *testing.T) {
 	}
 	d.set(time.Time{})
 }
+
+// A mask makes a datagram longer, sudoku up to nine times with all its padding.
+// Cut short it is of no use to the mask.
+func TestUDPPortsReadWholeDatagrams(t *testing.T) {
+	ports := freeUDPPorts(t, 2)
+	conn := listenPorts(t, "127.0.0.1", ports)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	client := newUDPClient(t)
+	sent := bytes.Repeat([]byte("datagram"), 9*1472/8+1)
+	if _, err := client.WriteToUDP(sent, &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(ports[1])}); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 65535)
+	n, _, err := conn.ReadFrom(got)
+	if err != nil || !bytes.Equal(got[:n], sent) {
+		t.Errorf("%d of %d bytes were read, %v", n, len(sent), err)
+	}
+}

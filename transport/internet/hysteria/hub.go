@@ -154,7 +154,7 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 
 		h.addConn(ContextWithUser(h.ctx, user), &interConn{
 			stream:       stream,
-			local:        h.conn.LocalAddr(),
+			local:        internet.UDPPortsLocal(h.conn.LocalAddr(), h.conn.RemoteAddr()),
 			remote:       internet.UDPPortsPeer(h.conn.RemoteAddr()),
 			physicalPeer: internet.UDPPortsPeer(h.conn.RemoteAddr()),
 
