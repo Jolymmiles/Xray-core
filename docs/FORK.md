@@ -1663,6 +1663,10 @@ guard it.
   right. Xray, sing-box, Mihomo and nginx's `grpc_pass` send both. Covered by
   `TestOnlyGRPCCallsReachTheInbound`
   (`transport/internet/grpc/server_end_test.go`).
+  The server on net/http takes more CPU for a download than gRPC-Go's, since
+  net/http hands each DATA frame to a goroutine: behind REALITY on loopback
+  7.0 s per GiB and not 4.1 with one stream, 6.6 and not 5.4 with sixteen
+  (Mihomo 1.19.35, medians of three). Uploads are faster than before.
 - The WebSocket server of upstream's `common/websocket` gives a client four
   seconds to take the answer to its handshake, as gorilla's did; upstream
   waits without a limit (`TestUpgradeGivesUpOnAClientThatTakesNoAnswer`,
