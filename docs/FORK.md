@@ -938,12 +938,16 @@ guard it.
     noted above the 16 bits of the port in the client's address
     (`internet.UDPPortsPeer` takes it off again; quic-go v0.67 compares the IP
     and the port alone), and QUIC takes over the address of a packet only when
-    it has decrypted it. So a datagram with a forged source address does not move the
-    answers, and nothing is remembered for a stranger.
+    it has decrypted it. So a datagram with a forged source address does not
+    move the answers, and nothing is remembered for a stranger.
     QUIC goes by the packet it read last, not by the newest: one to the old
     port that is read after the first to the new one takes the answers back
     until the client sends again. The official server has the same rule, but
     there one socket keeps the order in which packets arrived.
+  - 16 batches of buffers serve all ports, and a port has one only while there
+    is something to read. Linux looks at the checksum of a datagram when it is
+    read and drops a wrong one, so the read does not wait: a stranger could
+    otherwise take a batch for each port with one such datagram.
   - A stateless reset is made with one key for all ports, as with the one
     listener of the official server; with a listener for each port the keys
     differed. With a mask (Salamander, Gecko) and a wildcard address the kernel
@@ -968,9 +972,10 @@ guard it.
     changes nothing about that, and was not tested against a classifier.
   - `TestHysteriaPortRangeProcessMatrix` (`common/singmux`; Xray, sing-box and
     Mihomo clients, plain and with Gecko), `TestHysteriaListenerServesItsPorts`,
-    `TestPortsOfAnInboundShareAListener`, `TestReadDeadlineIsReplacedAsItPasses`
-    and the `TestUDPPorts` tests (`transport/internet`;
-    `TestUDPPortsFollowTheClientOnly` sends the forged datagrams) guard it.
+    `TestPortsOfAnInboundShareAListener`, `TestReadDeadlineIsReplacedAsItPasses`,
+    the `TestMasksOfAPortRange` tests (`transport/internet/finalmask`) and the
+    `TestUDPPorts` tests (`transport/internet`;
+    `TestUDPPortsDoNotFollowAForgedAddress` sends the forged datagrams) guard it.
 - The Hysteria proxy keeps the fork's UDP path (`proxy/hysteria/client.go`
   and `protocol.go`, #85, Hysteria 2.14) instead of upstream 9576662b
   (XTLS/Xray-core#7487), which ports the same Hysteria 2.14.0 forwarding

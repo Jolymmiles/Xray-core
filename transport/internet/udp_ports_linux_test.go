@@ -274,6 +274,112 @@ func TestUDPPortsKeepNoBatchForASilentPort(t *testing.T) {
 	}
 }
 
+// A socket can be readable with nothing to read: Linux looks at the checksum of
+// a datagram only when it is read, and drops a wrong one. The batch goes back,
+// or a stranger could take all of them with one such datagram for each port.
+func TestUDPPortsKeepNoBatchWithNothingToRead(t *testing.T) {
+	c := &udpPortsConn{idle: make(chan *udpBatch, 1), batches: make(chan *udpBatch), closed: make(chan struct{})}
+	c.idle <- nil
+	returned := make(chan bool, 1)
+	conn := newUDPClient(t)
+	go func() { returned <- c.receive(ipv4.NewPacketConn(conn), 0) }()
+	select {
+	case more := <-returned:
+		if !more || len(c.idle) != 1 {
+			t.Errorf("the reader goes on: %v, with %d of 1 batches idle", more, len(c.idle))
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("the reader waits for a datagram and keeps the batch")
+	}
+}
+
+// What only tells of an error that no read takes away is not worth a batch, and
+// the reader would ask for it again and again.
+func TestUDPPortsWaitOutALastingError(t *testing.T) {
+	conn, closed := newUDPClient(t), newUDPClient(t)
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := closed.LocalAddr().(*stdnet.UDPAddr)
+	closed.Close()
+	var setErr error
+	_ = raw.Control(func(fd uintptr) { setErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVERR, 1) })
+	if setErr != nil {
+		t.Fatal(setErr)
+	}
+	if _, err := conn.WriteToUDP([]byte("x"), to); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Control(func(fd uintptr) {
+		poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		for err = unix.EINTR; err == unix.EINTR; {
+			_, err = unix.Poll(poll, 5000)
+		}
+		if err != nil || poll[0].Revents != unix.POLLERR {
+			t.Errorf("the socket reports %#x, %v, want an error", poll[0].Revents, err)
+		}
+		if readable(fd) {
+			t.Error("a socket with nothing but an error is readable")
+		}
+	})
+}
+
+// A client is answered from the port in its address, whatever came to the
+// others from there: an address can be forged.
+func TestUDPPortsAnswerTheAddressTheyAreGiven(t *testing.T) {
+	ports := freeUDPPorts(t, 3)
+	conn := listenPorts(t, "127.0.0.1", ports)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	client := newUDPClient(t)
+	from := make([]stdnet.Addr, len(ports))
+	for i, port := range ports {
+		if _, err := client.WriteToUDP([]byte("x"), &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: int(port)}); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if _, from[i], err = conn.ReadFrom(make([]byte, 10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, port := range ports {
+		if _, err := conn.WriteTo([]byte("answer"), from[i]); err != nil {
+			t.Fatal(err)
+		}
+		_, server, err := client.ReadFromUDP(make([]byte, 10))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if server.Port != int(port) {
+			t.Errorf("the answer to port %d comes from %d", port, server.Port)
+		}
+	}
+}
+
+// Port 0 is any free one. It must not take the place of the first port.
+func TestUDPPortsWithAnyPort(t *testing.T) {
+	first := freeUDPPorts(t, 1)[0]
+	conn := listenPorts(t, "127.0.0.1", []net.Port{first, 0})
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	client := newUDPClient(t)
+	for _, socket := range conn.sockets {
+		want := socket.LocalAddr().(*stdnet.UDPAddr)
+		if _, err := client.WriteToUDP([]byte("x"), want); err != nil {
+			t.Fatal(err)
+		}
+		_, addr, err := conn.ReadFrom(make([]byte, 10))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.WriteTo([]byte("answer"), addr); err != nil {
+			t.Fatal(err)
+		}
+		if _, got, err := client.ReadFromUDP(make([]byte, 10)); err != nil || got.Port != want.Port {
+			t.Errorf("the answer to %v comes from %v, %v", want, got, err)
+		}
+	}
+}
+
 // A deadline that is replaced as it passes does not pass for the new one.
 func TestReadDeadlineIsReplacedAsItPasses(t *testing.T) {
 	d := newReadDeadline()

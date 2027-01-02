@@ -92,7 +92,7 @@ func listenUDPPorts(ctx context.Context, addr *net.UDPAddr, ports []net.Port, so
 		}
 		mark := 0
 		if len(c.sockets) > 0 {
-			mark = udpPortMark(port)
+			mark = udpPortMark(net.Port(socket.LocalAddr().(*net.UDPAddr).Port)) // port 0 is any
 		}
 		c.sockets = append(c.sockets, udpPortSocket{socket, mark})
 		c.byMark[mark] = socket
@@ -115,38 +115,53 @@ func (c *udpPortsConn) read(socket udpPortSocket) {
 		if err := raw.Read(readable); err != nil {
 			return // closed
 		}
-		var b *udpBatch
-		select {
-		case b = <-c.idle:
-		case <-c.closed:
-			return
-		}
-		if b == nil {
-			b = newUDPBatch()
-		}
-		b.next = 0
-		b.n, b.err = reader.ReadBatch(b.messages, 0)
-		if goerrors.Is(b.err, stdnet.ErrClosed) {
-			return
-		}
-		for i := range b.messages[:max(b.n, 0)] {
-			if client, ok := b.messages[i].Addr.(*net.UDPAddr); ok {
-				client.Port |= socket.mark
-			}
-		}
-		select {
-		case c.batches <- b:
-		case <-c.closed:
+		if !c.receive(reader, socket.mark) {
 			return
 		}
 	}
 }
 
+// receive hands on what there is to read, and reports whether the reader goes on.
+func (c *udpPortsConn) receive(reader *ipv4.PacketConn, mark int) bool {
+	var b *udpBatch
+	select {
+	case b = <-c.idle:
+	case <-c.closed:
+		return false
+	}
+	if b == nil {
+		b = newUDPBatch()
+	}
+	b.next = 0
+	b.n, b.err = reader.ReadBatch(b.messages, unix.MSG_DONTWAIT)
+	switch {
+	case goerrors.Is(b.err, unix.EAGAIN): // the datagram had a wrong checksum
+		c.idle <- b
+		return true
+	case goerrors.Is(b.err, stdnet.ErrClosed):
+		return false
+	}
+	for i := range b.messages[:max(b.n, 0)] {
+		if client, ok := b.messages[i].Addr.(*net.UDPAddr); ok {
+			client.Port |= mark
+		}
+	}
+	select {
+	case c.batches <- b:
+		return true
+	case <-c.closed:
+		return false
+	}
+}
+
+// readable leaves out an error without a datagram: a read may not take it away,
+// and would be asked for again at once.
 func readable(fd uintptr) bool {
 	for {
-		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
+		poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		_, err := unix.Poll(poll, 0)
 		if err != unix.EINTR { // Go signals its own threads
-			return n != 0 || err != nil
+			return err != nil || poll[0].Revents&unix.POLLIN != 0
 		}
 	}
 }
